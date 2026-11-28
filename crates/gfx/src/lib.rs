@@ -129,6 +129,16 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
     let bad = sev == D3D12_MESSAGE_SEVERITY_ERROR || sev == D3D12_MESSAGE_SEVERITY_CORRUPTION;
     if bad {
         DEBUG_ERRORS.hit();
+        const ERROR: usize = 1;
+        const MAP_OOM: usize = 2;
+        static SAMPLED: AtomicUsize = AtomicUsize::new(0);
+        // Keep a sample for kernel memory failure even if a different error arrived first.
+        let flags = if id == D3D12_MESSAGE_ID_MAP_OUTOFMEMORY_RETURN { ERROR | MAP_OOM } else { ERROR };
+        if SAMPLED.fetch_or(flags, Relaxed) & flags != flags {
+            if let Some(line) = mem::ram_error_line() {
+                host::log!("gfx: at d3d error {}: {line}", id.0);
+            }
+        }
         LAST_DEBUG_ERROR.with(|e| *e.borrow_mut() = format!("{}: {text}", id.0));
         #[cfg(test)]
         states::ERROR_TEXTS.lock().unwrap().push(format!("{}: {text}", id.0));
@@ -152,7 +162,7 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
     // `VICTORY_D3D_ERRORS=stop` stops at the first, for bisecting.
     if bad && !EXPECTED.get() && d3d_ledger::stop_on_error() {
         if let Some(v) = viewcache::making() {
-            host::log!("gfx: the error was at {v}; from {}", host::callers(6));
+            host::log!("gfx: the error was at {v}; thread {}; from {}", unsafe { GetCurrentThreadId() }, host::callers(24));
         }
         host::stop!("gfx: a debug-layer error (the d3d12 ERROR line before; VICTORY_D3D_ERRORS=stop)");
     }
@@ -225,7 +235,7 @@ pub(crate) mod d3d_ledger {
             if fresh {
                 if sev == "warning" { DISTINCT_WARNINGS.hit() } else { DISTINCT_ERRORS.hit() };
                 // What gfx had in hand, for the first one only (the stack walk is not cheap).
-                row.context = format!("{}pipeline last made on this thread {}; from {}", crate::viewcache::making().map_or(String::new(), |v| format!("{v}; ")), crate::programs::last_number(), host::callers(6));
+                row.context = format!("{}pipeline last made on this thread {}; thread {}; from {}", crate::viewcache::making().map_or(String::new(), |v| format!("{v}; ")), crate::programs::last_number(), unsafe { super::GetCurrentThreadId() }, host::callers(24));
             }
             row.count
         };
@@ -535,6 +545,7 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
         // callback on it would count every message twice (tests make the device again).
         static ROUTED_ON: AtomicUsize = AtomicUsize::new(0);
         if DEBUG_LAYER.load(Relaxed) && ROUTED_ON.swap(dev.as_raw() as usize, Relaxed) != dev.as_raw() as usize {
+            mem::prepare_ram_log(&dev);
             let routed = step("debug messages into the log", || {
                 let q = dev.cast::<ID3D12InfoQueue1>()?;
                 let mut cookie = 0;

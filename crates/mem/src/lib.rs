@@ -45,7 +45,7 @@ mod streaming;
 pub mod census;
 mod watch;
 
-pub use budget::set_streamed;
+pub use budget::{prepare_ram_log, ram_error_line, set_streamed};
 pub use card::{attach_device, write_only_heaps, WINDOW};
 pub use homes::{buffer_homes, card_reads, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
 pub use pages::{MapEvent, PAGE};

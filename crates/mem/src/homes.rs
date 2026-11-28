@@ -475,7 +475,7 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
     slow_bind(region.what, access);
     match region.home {
         Home::Plain | Home::WriteOnlyPool => {
-            let r = opened(|h| &mut h.regions, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev)?;
+            let r = opened(|h| &mut h.regions, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev, "from address", region.base)?;
             Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc_class(va)))
         }
         Home::Placeholder | Home::Part => {
@@ -484,7 +484,7 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
                 let s = crate::state();
                 (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
             };
-            let r = opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev)?;
+            let r = opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev, "from file mapping", va)?;
             Some(at(&r, off, left as u64, pc_class(va)))
         }
     }
@@ -547,16 +547,22 @@ fn opened(
     open: impl FnOnce() -> windows::core::Result<ID3D12Heap>,
     size: u64,
     dev: &ID3D12Device3,
+    source: &str,
+    va: usize,
 ) -> Option<ID3D12Resource> {
     let mut g = OPENED_HEAPS.lock().unwrap();
     let h = g.get_or_insert_with(Default::default);
     if let Some(r) = map(h).get(&key) {
         return Some(r.0.clone());
     }
-    let made = open().and_then(|heap| buffer_over(dev, &heap, size));
+    let made = open().and_then(|heap| {
+        let buffer = buffer_over(dev, &heap, size)?;
+        Ok((heap.as_raw(), buffer))
+    });
     match made {
-        Ok(r) => {
+        Ok((heap, r)) => {
             OPENED.hit();
+            host::log!("mem: opened heap {heap:p} {source} at VA {va:#x}, {} MB ({size} bytes)", size >> 20);
             map(h).insert(key, Res(r.clone()));
             Some(r)
         }

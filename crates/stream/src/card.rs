@@ -152,7 +152,9 @@ pub fn make_heap(device: &ID3D12Device, tiles: u64, flags: D3D12_HEAP_FLAGS) -> 
         ..Default::default()
     };
     let mut h: Option<ID3D12Heap> = None;
-    unsafe { device.CreateHeap(&d, &mut h)? };
+    unsafe { device.CreateHeap(&d, &mut h) }.inspect_err(|e| {
+        host::log!("stream: CreateHeap failed HRESULT {:#010x}, requested {} bytes, flags {:#x}", e.code().0 as u32, d.SizeInBytes, flags.0);
+    })?;
     let h = h.unwrap();
     mem::ledger::heap("stream: tile heaps", &h);
     Ok(h)
@@ -825,7 +827,8 @@ impl D3dCard {
                     // Unordered access: the game makes shader-written buffer views inside the window
                     // (gate5b: error 340 on one at present 3151, then the device was removed).
                     let mut r: Option<ID3D12Resource> = None;
-                    unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
+                    unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }
+                        .inspect_err(|e| host::log!("stream: CreateReservedResource failed HRESULT {:#010x}, requested {len} buffer bytes", e.code().0 as u32))?;
                     Ok(r.unwrap())
                 })
                 .collect();
@@ -995,10 +998,7 @@ impl D3dCard {
             }
             Err(e) => {
                 self.small_tiles.give(c, at, units);
-                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                    host::log!("stream: a small texture ({}x{} format {}) not placed: {e}", d.Width, d.Height, d.Format.0);
-                }
+                host::log!("stream: small texture placement failed HRESULT {:#010x}, requested {} bytes ({}x{}, format {})", e.code().0 as u32, info.SizeInBytes, d.Width, d.Height, d.Format.0);
                 None
             }
         }
@@ -1312,7 +1312,7 @@ impl D3dCard {
         // pools its small textures: reserved, each level would take a 64 KiB tile of its own
         // (gate5j: 13,341 filled streamed textures of 256 MB in about 1.2 GB of tiles).
         let small = self.small(&desc);
-        let reserved = if small.is_none() && slices == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D { self.reserved(&desc).ok() } else { None };
+        let reserved = if small.is_none() && slices == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D { self.reserved(&desc, len).ok() } else { None };
         let small_run = small.as_ref().map(|s| s.1);
         let (res, reserved) = match (small, reserved) {
             (Some((r, _)), _) => (r, false),
@@ -1389,12 +1389,13 @@ impl D3dCard {
     }
 
     /// A reserved card texture (memory per level), castable as `committed`.
-    fn reserved(&self, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
+    fn reserved(&self, desc: &D3D12_RESOURCE_DESC, source_bytes: u64) -> windows::core::Result<ID3D12Resource> {
         let d = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..*desc };
         let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
         let dev: ID3D12Device12 = self.device.cast()?;
         let mut r: Option<ID3D12Resource> = None;
-        unsafe { dev.CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
+        unsafe { dev.CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r) }
+            .inspect_err(|e| host::log!("stream: CreateReservedResource2 failed HRESULT {:#010x}, requested {}x{}x{} texture, {} mips, format {}, {source_bytes} source bytes", e.code().0 as u32, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0))?;
         Ok(r.unwrap())
     }
 
