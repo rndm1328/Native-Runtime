@@ -16,6 +16,13 @@
 //! which proves the watch fires, and none from the game's image or anything else. A game
 //! address is a writer gfx does not see: disassemble it.
 //!
+//! (lane I2) `VICTORY_WRITE_WATCH_AT=<hex address>,<bytes>`: a third range, any game address (a
+//! record or count buffer an indirect call reads), armed at the first table bound. The same
+//! writer lines, and the first `SAMPLES` writes each with its address and the present it came in:
+//! whether the processor writes memory the card reads, and when. The card's writes do not fault,
+//! so a range whose bytes change with no processor writer was written by the card. Each page
+//! keeps its own cache bits (the write-only pool is write-combined).
+//!
 //! ponytail: while a page is open for one thread's single step, another thread's write to it is
 //! not seen; a per-page count of open windows if a run ever shows a writer only sometimes.
 
@@ -26,9 +33,15 @@ use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EX
 use windows::Win32::System::Memory::*;
 
 const PAGE: usize = 4096;
-const NAMES: [&str; 2] = ["ring chunk", "shared block"];
-/// The two watched ranges: [start, end) each (0: not yet armed).
-static RANGES: [(AtomicUsize, AtomicUsize); 2] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 2];
+const NAMES: [&str; 3] = ["ring chunk", "shared block", "watched address range"];
+/// The watched ranges: [start, end) each (0: not yet armed).
+static RANGES: [(AtomicUsize, AtomicUsize); 3] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 3];
+/// Each range's cache bits (PAGE_NOCACHE, PAGE_WRITECOMBINE), kept through its protections.
+static CACHE: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+/// The first writes into the address range: (address + 1, instruction, present).
+const SAMPLES: usize = 64;
+static SAMPLED: [(AtomicUsize, AtomicUsize, AtomicU64); SAMPLES] = [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; SAMPLES];
+static NEXT_SAMPLE: AtomicUsize = AtomicUsize::new(0);
 /// Writers: (instruction address + 1, range index, count), open addressing.
 const SLOTS: usize = 512;
 static WRITERS: [(AtomicUsize, AtomicUsize, AtomicU64); SLOTS] = [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; SLOTS];
@@ -38,6 +51,8 @@ pub(crate) static WRITES: host::Counter = host::Counter::new("gfx: write watch: 
 thread_local! {
     /// The page this thread opened for its single step (0: none).
     static OPEN: Cell<usize> = const { Cell::new(0) };
+    /// That page's range.
+    static OPEN_RANGE: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(crate) fn on() -> bool {
@@ -45,8 +60,26 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VIEW_WRITE_WATCH").as_deref() == Ok("1"))
 }
 
-/// A table bound at game handle `h`: arms the ring chunk or shared-block page it lies in, once.
+/// `VICTORY_WRITE_WATCH_AT`: the address range to watch (page-aligned outward).
+pub(crate) fn at_range() -> Option<(usize, usize)> {
+    static AT: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| parse_at(&std::env::var("VICTORY_WRITE_WATCH_AT").ok()?))
+}
+
+fn parse_at(v: &str) -> Option<(usize, usize)> {
+    let (a, n) = v.split_once(',')?;
+    let a = usize::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()?;
+    let n: usize = n.trim().parse().ok()?;
+    let start = a & !(PAGE - 1);
+    Some((start, (a + n.max(1)).div_ceil(PAGE) * PAGE - start))
+}
+
+/// A table bound at game handle `h`: arms the ring chunk or shared-block page it lies in, once
+/// (and the address range, `VICTORY_WRITE_WATCH_AT`).
 pub(crate) fn table_bound(h: u64) {
+    if let Some((start, len)) = at_range() {
+        arm(2, start, len);
+    }
     if !on() {
         return;
     }
@@ -70,18 +103,33 @@ pub(crate) fn arm(i: usize, start: usize, len: usize) {
         AddVectoredExceptionHandler(1, Some(handler));
         start_seconds();
     });
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    unsafe { VirtualQuery(Some(start as _), &mut m, size_of_val(&m)) };
+    CACHE[i].store((m.Protect.0 & (PAGE_NOCACHE.0 | PAGE_WRITECOMBINE.0)) as usize, Release);
     RANGES[i].1.store(start + len, Release);
-    host::log!("gfx: write watch: {} armed at {start:#x}, {len} bytes", NAMES[i]);
-    protect(start, len, PAGE_READONLY);
+    host::log!("gfx: write watch: {} armed at {start:#x}, {len} bytes (protection {:#x})", NAMES[i], m.Protect.0);
+    protect(start, len, PAGE_READONLY, i);
 }
 
-fn protect(va: usize, len: usize, p: PAGE_PROTECTION_FLAGS) -> bool {
+/// `p` with range `i`'s cache bits.
+fn protect(va: usize, len: usize, p: PAGE_PROTECTION_FLAGS, i: usize) -> bool {
     let mut old = PAGE_PROTECTION_FLAGS(0);
+    let p = PAGE_PROTECTION_FLAGS(p.0 | CACHE[i].load(Acquire) as u32);
     unsafe { VirtualProtect(va as _, len, p, &mut old) }.is_ok()
 }
 
 fn range_of(at: usize) -> Option<usize> {
-    (0..2).find(|&i| at >= RANGES[i].0.load(Acquire) && at < RANGES[i].1.load(Acquire))
+    (0..RANGES.len()).find(|&i| at >= RANGES[i].0.load(Acquire) && at < RANGES[i].1.load(Acquire))
+}
+
+/// A write into the address range: kept among the first `SAMPLES`.
+fn sample(at: usize, from: usize) {
+    let k = NEXT_SAMPLE.fetch_add(1, Relaxed);
+    if let Some(s) = SAMPLED.get(k) {
+        s.1.store(from, Relaxed);
+        s.2.store(host::meter::presents(), Relaxed);
+        s.0.store(at + 1, Release);
+    }
 }
 
 fn record(from: usize, i: usize) {
@@ -112,7 +160,7 @@ unsafe extern "system" fn handler(p: *mut EXCEPTION_POINTERS) -> i32 {
         if page == 0 {
             return 0; // not ours (the listener's, a debugger's)
         }
-        protect(page, PAGE, PAGE_READONLY);
+        protect(page, PAGE, PAGE_READONLY, OPEN_RANGE.with(|o| o.get()));
         return -1;
     }
     if r.ExceptionCode != NTSTATUS(EXCEPTION_ACCESS_VIOLATION.0) || r.NumberParameters < 2 || r.ExceptionInformation[0] != 1 {
@@ -121,11 +169,15 @@ unsafe extern "system" fn handler(p: *mut EXCEPTION_POINTERS) -> i32 {
     let at = r.ExceptionInformation[1];
     let Some(i) = range_of(at) else { return 0 };
     let page = at & !(PAGE - 1);
-    if !protect(page, PAGE, PAGE_READWRITE) {
+    if !protect(page, PAGE, PAGE_READWRITE, i) {
         return 0;
     }
     record(r.ExceptionAddress as usize, i);
+    if i == 2 {
+        sample(at, r.ExceptionAddress as usize);
+    }
     OPEN.with(|o| o.set(page));
+    OPEN_RANGE.with(|o| o.set(i));
     c.EFlags |= 0x100; // the trap flag: one instruction, then the page closes again
     -1
 }
@@ -162,6 +214,14 @@ pub(crate) fn lines() -> Vec<String> {
         .collect();
     if LOST.load(Relaxed) != 0 {
         out.push(format!("gfx: write watch: {} writes from writers past the table's {SLOTS}", LOST.load(Relaxed)));
+    }
+    let samples: Vec<String> = SAMPLED
+        .iter()
+        .filter(|s| s.0.load(Acquire) != 0)
+        .map(|s| format!("{:#x} by {:#x} at present {}", s.0.load(Acquire) - 1, s.1.load(Relaxed), s.2.load(Relaxed)))
+        .collect();
+    if !samples.is_empty() {
+        out.push(format!("gfx: write watch: watched address range, first writes: {}", samples.join("; ")));
     }
     out
 }
@@ -208,6 +268,23 @@ mod tests {
         assert_eq!(WRITES.get(), n + 3);
         let l = lines();
         assert!(l.iter().any(|l| l.contains("shared block writer") && l.contains("(ours)")), "{l:?}");
-        protect(va, 2 * PAGE, PAGE_READWRITE);
+        protect(va, 2 * PAGE, PAGE_READWRITE, 1);
+    }
+
+    /// (lane I2) The address range: parsed page-aligned outward; a write there is a writer line
+    /// and a sample with its address; the page keeps its cache bits (here none).
+    #[test]
+    fn the_address_range_records_its_writes_with_their_place() {
+        assert_eq!(parse_at("0x1ff6718800,4096"), Some((0x1ff6718000, 2 * PAGE)));
+        assert_eq!(parse_at("1000,1"), Some((0x1000, PAGE)));
+        assert_eq!(parse_at("nonsense"), None);
+        let va = unsafe { VirtualAlloc(None, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        arm(2, va, PAGE);
+        unsafe { std::ptr::write_volatile((va + 0x40) as *mut u32, 9) };
+        assert_eq!(unsafe { std::ptr::read_volatile((va + 0x40) as *const u32) }, 9);
+        let l = lines();
+        assert!(l.iter().any(|l| l.contains("watched address range writer") && l.contains("(ours)")), "{l:?}");
+        assert!(l.iter().any(|l| l.contains("first writes") && l.contains(&format!("{:#x} by", va + 0x40))), "{l:?}");
+        protect(va, PAGE, PAGE_READWRITE, 2);
     }
 }
