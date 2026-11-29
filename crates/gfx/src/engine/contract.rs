@@ -49,7 +49,12 @@ kinds! {
     MEMORY_UNMADE: "a title-memory program with no directory",
 }
 
-pub(crate) static LAYOUT_NOT_KNOWN: host::Counter = host::Counter::new("gfx: contract: texture entries whose layout at the draw is not known (no barrier on them in their own list; the layout model off): not judged");
+pub(crate) static LAYOUT_NOT_KNOWN: host::Counter = host::Counter::new("gfx: contract: texture entries whose layout at the draw is not known (no barrier on them in their own list): not judged");
+/// The short entries (`ENTRY_SHORT`) by the game's view's form: a structured view (the console
+/// checks only the index: it reads the bytes after the view where ours reads 0), and a typed one
+/// (the console's check for it not traced). The rest are raw or constant-buffer views.
+pub(crate) static SHORT_STRUCTURED: host::Counter = host::Counter::new("gfx: contract: buffer entries with fewer bytes than the program reads whose view is structured (the console checks only the index there: it reads the bytes after the view, ours 0)");
+pub(crate) static SHORT_TYPED: host::Counter = host::Counter::new("gfx: contract: buffer entries with fewer bytes than the program reads whose view is typed (the console's range check for it not traced)");
 static CHECKS: host::Counter = host::Counter::new("gfx: contract: pipelines and binding sets checked");
 static SEEN: Mutex<Option<HashMap<u64, u8>>> = Mutex::new(None);
 static LOGGED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
@@ -324,19 +329,33 @@ fn entry(c: &Ctx, table: (usize, u32), i: u32, at: &str, e: Option<&super::Expec
     // program's element size is read through its raw twin.
     let form_ok = match e.form {
         Form::Raw => flags & 1 != 0 || kind == 3 || flags & 2 != 0,
-        Form::Structured => (flags & 2 != 0 || flags & 3 == 0) && (e.elem == 0 || elem == e.elem),
+        // (lane I1, run 19) A structured reader of a structured view steps by the view's own
+        // stride (xlate `view_stride`, from the slot table), as the console's buffer instructions
+        // take it from the descriptor: the program's element size need not match.
+        Form::Structured => flags & 2 != 0 || (flags & 3 == 0 && (e.elem == 0 || elem == e.elem)),
         Form::Typed => flags & 3 == 0 && (e.elem == 0 || elem == e.elem),
         Form::Texture => true,
     };
+    let form_of = |kind: u32, elem: u32, flags: u32| if kind == 3 { "constant buffer".to_string() } else if flags & 1 != 0 { "raw".to_string() } else if flags & 2 != 0 { format!("structured of {elem} bytes") } else { format!("typed of {elem} bytes") };
     if !form_ok && e.access != Access::Cbv {
-        let found = if flags & 1 != 0 { "raw".to_string() } else if flags & 2 != 0 { format!("structured of {elem} bytes") } else { format!("typed of {elem} bytes") };
+        let found = form_of(kind, elem, flags);
         // Where the view starts (its element line decides whether the program's form can be made
         // over the same bytes) and whether its slot has a raw twin's source and a twin (lane S).
         let found = format!("{found} (view at {:#x}, twin source {}, twin {})", crate::views::address(game), crate::views::twin_src(game), twin.is_some());
         c.fail(&ENTRY_FORM, at, &format!("{:?} of {} bytes", e.form, e.elem), &found);
     }
     if e.reach != 0 && bytes < e.reach {
-        c.fail(&ENTRY_SHORT, at, &format!("{} bytes", e.reach), &format!("{bytes}"));
+        // (lane I1, row C2) The game's own view's form (not its raw twin's): the console checks
+        // a raw view per dword (0 past its end, as the card does) but a structured one by index
+        // only, so a read past its last element reads the bytes after it there, and 0 here. A
+        // typed view's range check was not traced: counted apart.
+        let g = crate::views::facts(game);
+        let (gkind, gflags) = (g[0] & 0xff, g[6]);
+        if gkind != 3 && gflags & 1 == 0 {
+            (if gflags & 2 != 0 { &SHORT_STRUCTURED } else { &SHORT_TYPED }).hit();
+        }
+        let found = format!("{bytes} ({} view{})", form_of(gkind, g[1], gflags), if twin.is_some() { ", read through its raw twin" } else { "" });
+        c.fail(&ENTRY_SHORT, at, &format!("{} bytes", e.reach), &found);
     }
 }
 
@@ -346,14 +365,14 @@ fn layout_ok(c: &Ctx, game: usize, at: &str, uav: bool) {
     if owner == 0 || owner & crate::OWNER_AT != 0 {
         return;
     }
-    // The layout at the draw's place: the list's own last barrier on it; else, with the layout
-    // model on, the submitted one (layouts.rs; a list not yet submitted after others recorded
-    // later: inexact there). With it off nothing else is evidence: the last layout recorded on
-    // another list is in recording order, not the card's (run 16: 9 of the 33 traced lines had
-    // no barrier of their own list), so the entry is counted as not known and not judged.
-    let here = crate::layouts::at(c.list as *mut _, crate::real_of(owner as *mut _)).filter(|&l| l != u32::MAX);
-    let own = here.or_else(|| crate::own_layout(c.list as *mut _, owner as *mut _).filter(|&l| l != u32::MAX));
-    let Some(l) = own.or_else(|| crate::layouts::on().then(|| crate::texture_layout(owner as *mut _)).flatten()) else {
+    // The layout at the draw's place: the list's own last barrier on it (the layout model's
+    // record of the list, else gfx's own). Nothing else is evidence, with the model on or off:
+    // the submitted layout is the one after the lists submitted when this one is *recorded*,
+    // and lists submitted between that and this list's submission move it too (run 25: 7,517
+    // judged with the model on that way against 267 off). So such an entry is counted as not
+    // known and not judged (run 16: 9 of the 33 traced lines had no barrier of their own list).
+    let here = crate::layouts::own_at(c.list as *mut _, crate::real_of(owner as *mut _)).filter(|&l| l != u32::MAX);
+    let Some(l) = here.or_else(|| crate::own_layout(c.list as *mut _, owner as *mut _).filter(|&l| l != u32::MAX)) else {
         LAYOUT_NOT_KNOWN.hit();
         return;
     };

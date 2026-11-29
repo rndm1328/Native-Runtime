@@ -44,13 +44,15 @@ mod ring;
 mod streaming;
 pub mod census;
 mod watch;
+mod viewed;
 
 pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
-pub use homes::{buffer_homes, card_reads, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
+pub use homes::{buffer_home, buffer_homes, card_reads, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
 pub use pages::{MapEvent, PAGE};
-pub use resources::{buffer_made, resource_made, resource_released, resource_spans, ResourceHome, Span};
+pub use resources::{buffer_made, live_resource_at, resource_made, resource_released, resource_spans, ResourceHome, Span};
 pub use residue::graphics_page_sent;
+pub use viewed::viewed;
 pub use ring::{chunk_handed, ring_address, ring_flush, ring_home};
 pub use streaming::{on_pool, pool_page, pool_page_number, pool_windows, PoolEvent, PoolView, PoolWindows};
 
@@ -291,6 +293,7 @@ fn fire(ev: Vec<MapEvent>) {
     }
     streaming::translate(&ev);
     resources::count(&ev);
+    viewed::mapped(&ev);
     watch::mapped(&ev);
     census::mapped(&ev);
 }
@@ -770,10 +773,11 @@ macro_rules! export {
 
 type SiteFn = unsafe extern "system" fn(usize, usize, usize, usize, usize);
 
-static EXPORTS: [host::Export; 15] = [
+static EXPORTS: [host::Export; 16] = [
     // Patch sites of `sites\mem.patches.txt`, called by host after the original call.
     host::Export { dll: "site", name: "mem_chunk_pop_a", addr: ring::chunk_popped as SiteFn as *const c_void },
     host::Export { dll: "site", name: "mem_chunk_pop_b", addr: ring::chunk_popped as SiteFn as *const c_void },
+    host::Export { dll: "site", name: "mem_area_pages", addr: resources::area_pages_picked as unsafe extern "system" fn(usize, usize, usize, usize) as *const c_void },
     export!("XMemAlloc", alloc as AllocFn),
     export!("XMemAllocDefault", alloc_default as AllocFn),
     export!("XMemAllocatePhysicalPages", allocate_physical_pages as unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32),

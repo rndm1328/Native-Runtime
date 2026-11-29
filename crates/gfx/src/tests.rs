@@ -2434,10 +2434,11 @@ fn world(timing: bool) {
     let not_known = LAYOUT_NOT_KNOWN.get();
     engine::before_draw(&mut st, &rs, &l);
     // The check is off in release test builds and under VICTORY_CONTRACTS=0: nothing to count.
-    // `rt`'s layout is the submitted one (the layout model's); with the model off no list here
-    // moved it, so its layout at the draw is not known and not judged (run 16's 9 of 33).
+    // No list here moved `rt`, so its layout at the draw is not known and not judged, with the
+    // layout model on or off: the submitted layout is not the draw's (run 16's 9 of 33; run 25's
+    // 7,517 judged that way with the model on).
     for (k, b) in kinds.iter().zip(&before).filter(|_| on()) {
-        if std::ptr::eq(*k, &ENTRY_LAYOUT) && !crate::layouts::on() {
+        if std::ptr::eq(*k, &ENTRY_LAYOUT) {
             assert_eq!(k.get(), *b, "not judged from another list's layout");
             assert!(LAYOUT_NOT_KNOWN.get() > not_known, "counted as not known");
             continue;
@@ -2494,8 +2495,23 @@ fn world(timing: bool) {
     st9.table(2, t9 as u64);
     let holes = [0usize, 1, 7000, 7001].map(|e| t9 + e * 32);
     assert!(holes.iter().all(|&g| views::holds_own(g) == Some(false)), "the entries start never written");
+    // What the console reads at a hole: the game's own record there. Entry 7001's holds an image
+    // descriptor the game wrote itself (no call made a view there); entry 7000's only a first
+    // dword (the game's free-list link, run 32): a null descriptor on the console, as the zeros.
+    unsafe { std::ptr::write_unaligned(holes[3] as *mut [u64; 4], [0x1234_5600, 0x2403c, 0, 0]) };
+    unsafe { std::ptr::write_unaligned(holes[2] as *mut [u64; 4], [0x1f40, 0, 0, 0]) };
+    let counts = || [engine::NULLS_ZERO_RECORD.get(), engine::NULLS_READS_ZERO.get(), engine::NULLS_GAME_RECORD.get()];
+    let c0 = counts();
     let filled = views::NULLS_FILLED.get();
     let a9 = engine::before_draw(&mut st9, &rs9, &l9);
+    let c1 = counts();
+    assert_eq!([c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]], [2, 1, 1], "two zero records, a free-list link, one descriptor the game wrote");
+    // The console's rules: a buffer of 0 records reads 0 whatever its base; an image with a
+    // format and size does not.
+    assert_eq!(engine::console_record([0x1234_5600, 0, 0, 0], true), 1);
+    assert_eq!(engine::console_record([0x1234_5600 | 0x10 << 32, 0x2403c, 0, 0], true), 2, "a buffer of 0x2403c records");
+    assert_eq!(engine::console_record([0x1234_5600 | 0x10 << 32, 0x0, 0, 0], true), 1, "a buffer of 0 records");
+    assert_eq!(engine::console_record([0x1234_5600 | 0x10 << 32, 0x0, 0, 0], false), 2, "an image with dword 1 set");
     assert!(a9.slots.is_some_and(|s| s.1 != 0) && a9.remainders.is_some_and(|s| s.1 != 0) && a9.rt.is_some_and(|s| s.1 != 0), "t255, t244, t249 bound");
     assert!(a9.memory.is_some_and(|m| m.1 != 0 && m.3 != 0), "title memory's directory and faults bound");
     assert!(a9.views.iter().all(|v| v.4 != 0), "every game root view bound");
@@ -2780,7 +2796,9 @@ fn buffer_views_in_the_programs_form() {
 
     // The contract check: two programs read slot 0, one raw and one structured, and others read
     // the rest in the forms their bind files say; nothing is named. A structured read of another
-    // element size than the title's view is (no twin can meet it) is named.
+    // element size than the title's structured view is not named (xlate steps by the view's own
+    // stride, as the console does: run 19's ped materials); a typed read of another element size
+    // than the title's typed view is (no twin can meet it).
     use engine::contract::*;
     let check = |views_: &str| {
         let bind = engine::parse(&format!("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\n{views_}")).unwrap();
@@ -2795,8 +2813,27 @@ fn buffer_views_in_the_programs_form() {
         check("view\t1\t0\tsrv\traw\t0\t0\nview\t1\t1\tsrv\traw\t0\t0\nview\t1\t3\tuav\traw\t0\t0\nview\t1\t4\tsrv\traw\t0\t0\nview\t1\t5\tsrv\traw\t0\t0\nview\t1\t2\tsrv\traw\t0\t0\n"),
         check("view\t1\t0\tsrv\tstructured\t16\t0\nview\t1\t1\tsrv\ttyped\t16\t0\nview\t1\t3\tuav\tstructured\t8\t0\nview\t1\t5\tsrv\tstructured\t32\t0\n"),
         check("view\t1\t0\tsrv\tstructured\t8\t0\n"),
+        check("view\t1\t1\tsrv\ttyped\t8\t0\n"),
     ];
     println!("ENTRY_FORM per check (raw readers, the title's form, another element size): {red:?}");
+    // Row C2: a read past a view's end counted by the game's view's form. Slot 0 is structured
+    // (160 bytes), slot 2 raw (64), slot 1 typed (64): each short, counted structured, neither,
+    // typed. A raw read of slot 1 goes through its raw twin and is still counted typed.
+    let short = |views_: &str| {
+        let bind = engine::parse(&format!("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\n{views_}")).unwrap();
+        let (rs, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
+        let mut st = engine::ListState::default();
+        st.table(1, at(0) as u64);
+        let before = [ENTRY_SHORT.get(), SHORT_STRUCTURED.get(), SHORT_TYPED.get()];
+        engine::before_draw(&mut st, &rs, &l);
+        [ENTRY_SHORT.get() - before[0], SHORT_STRUCTURED.get() - before[1], SHORT_TYPED.get() - before[2]]
+    };
+    let shorts = [
+        short("view\t1\t0\tsrv\tstructured\t16\t200\n"),
+        short("view\t1\t2\tsrv\traw\t0\t100\n"),
+        short("view\t1\t1\tsrv\ttyped\t16\t100\n"),
+        short("view\t1\t1\tsrv\traw\t0\t100\n"),
+    ];
     // The slot table: each slot's own host slot, and the twin a raw reader reads.
     let v = views::get().unwrap();
     let runs: Vec<(u32, u32)> = (0..9).map(|k| engine::slot_entries(v.game_slot(at(k)).unwrap()).unwrap()).collect();
@@ -2915,7 +2952,8 @@ fn buffer_views_in_the_programs_form() {
     }
 
     if on() {
-        assert_eq!(red, [0, 0, 1], "ENTRY_FORM per check: raw readers, the title's form, another element size");
+        assert_eq!(red, [0, 0, 0, 1], "ENTRY_FORM per check: raw readers, the title's form, a structured read of another element size, a typed one");
+        assert_eq!(shorts, [[1, 1, 0], [1, 0, 0], [1, 0, 1], [1, 0, 1]], "short entries by the game's view's form: structured, raw, typed, typed read raw through its twin");
     }
     engine::TEST_ENGINE.set(false);
     if debug_layer_on() {
@@ -3114,8 +3152,29 @@ fn states_on_homes(k: StatesKit) {
         assert_eq!((c5[5], c5[6]), (c4[5] + 1, c4[6] + 1), "a writing list after a reading one: a new ExecuteCommandLists: {c4:?} -> {c5:?}");
     }
     let e4 = if model_on { debug_errors() } else { e3 };
+
+    // 5. Lane S, round 3g: the game's enhanced buffer barriers (slot 146) on windows of the home,
+    //    which now reach it: two windows of the one home in one group with different state pairs
+    //    (the game batches up to 1,024: its copy-dest -> indirect-argument and its shader-resource
+    //    -> unordered forms), after gfx's own legacy move of the home for a copy in the same list,
+    //    then an ExecuteIndirect from the window (gfx's legacy move to INDIRECT_ARGUMENT).
+    open();
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+    compute_binds(0);
+    copy_in(list, w1);
+    let sent = crate::BUFFER_BARRIERS_PC.get();
+    let bb = |w: P, sync: [u64; 2], access: [u64; 2]| [sync[0] | sync[1] << 32, access[0] | access[1] << 32, w as u64, 0, u64::MAX];
+    let group = [bb(w1, [0x200, 0x800], [0x400, 0x200]), bb(w2, [0x80, 0x1000], [0x80, 0x10])].concat();
+    call!(list, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 2 << 32, group.as_ptr() as u64]);
+    assert_eq!(crate::BUFFER_BARRIERS_PC.get(), sent + 2, "both of the game's barriers reached the home");
+    ei(w1, 28, 2200);
+    out_back(list);
+    run(&[list], 26);
+    assert_eq!(read(rb_out, 32)[28..32], [2200, 2201, 2202, 2203], "dispatched from the copied records after the game's barriers");
+    let e5 = debug_errors();
+    println!("states 5 (the game's enhanced buffer barriers on two windows of one home, beside gfx's legacy moves): {} errors {:?}", e5 - e4, texts());
     mem::clear_home(home_va, 1);
-    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3), (0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
+    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3, e5 - e4), (0, 0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
 }
 
 /// Run 16's screen-door draws drawn solid (139, every one with a fade form made later) and the
@@ -3483,6 +3542,66 @@ fn waits_and_writes_keep_the_consoles_order_on_warp() {
     finished(fc, 6);
     assert_eq!(read(p9.1)[1], 2, "(b) the closed list ran twice");
 
+    if debug_layer_on() {
+        assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
+    }
+}
+
+/// Lane S, round 3g: the game's buffer barrier on a buffer whose home is game memory opened for
+/// the card (a window of one home, slot 133: the game's pools, mem's pieces) reaches the card's
+/// list. Before, a split buffer's barriers went only to its card parts, so a dispatch's writes
+/// there met the next ExecuteIndirect with no barrier (the garbage-size families). The barrier is
+/// the game's own UAV -> indirect-argument form (its state 5 -> 6: ALL_SHADING, UNORDERED_ACCESS
+/// -> EXECUTE_INDIRECT, INDIRECT_ARGUMENT), and the debug layer takes it on that home.
+#[test]
+fn a_buffer_barrier_on_a_home_in_pc_memory_reaches_the_card_on_warp() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+    let errors_before = debug_errors();
+    let mut q: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0, 0, 0, 1], &NO_IID, &mut q).is_ok());
+    let (mut a, mut l): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
+    assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, 0, &NO_IID, &mut a).is_ok());
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0, 2, 1, 0], a, std::ptr::null_mut(), &NO_IID, &mut l).is_ok());
+    // The home: game memory opened as a heap, one buffer over it (as mem's `buffer_over`).
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let buf = |w: u64, f: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: w, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: f, ..Default::default() };
+    let len = 1usize << 16;
+    let mem_at = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, len, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) };
+    let heap: ID3D12Heap = unsafe { dev12.cast::<ID3D12Device3>().unwrap().OpenExistingHeapFromAddress(mem_at) }.expect("game memory opened as a heap");
+    let home: ID3D12Resource = {
+        let d = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | uav, ..buf(len as u64, uav) };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev12.CreatePlacedResource(&heap, 0, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let home_va = 0x5310_0000_0000usize;
+    mem::set_home(home_va, len, &home, 0);
+    // The game's records buffer: a window of the home (slot 133).
+    let d = buf(256, uav);
+    let d1 = D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Width: d.Width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() };
+    let mut w: P = std::ptr::null_mut();
+    assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, (home_va + 0x100) as u64, &d1, -1, std::ptr::null(), &NO_IID, &mut w).is_ok());
+    assert_eq!(real_of(w), home.as_raw(), "a window of the home");
+    assert!(crate::is_split(w), "a window has its home as its one part");
+    // The game's barrier (slot 146, one buffer group): state 5 -> 6.
+    let sent = crate::BUFFER_BARRIERS_PC.get();
+    let e = [0x1000u64 | 0x800 << 32, 0x10u64 | 0x200 << 32, w as u64, 0, u64::MAX];
+    call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e.as_ptr() as u64]);
+    assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+    assert_eq!(crate::BUFFER_BARRIERS_PC.get(), sent + 1, "the game's barrier reached the home in PC memory");
+    call!(q, 35, fn(u32, *const P, u64, u32), 1, [l].as_ptr(), 0, 0);
+    let mut f: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut f).is_ok());
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    assert!(call!(q, 16, fn(P, u64) -> HRESULT, f, 1).is_ok());
+    assert!(call!(f, 9, fn(u64, HANDLE) -> HRESULT, 1, event).is_ok());
+    assert_eq!(unsafe { WaitForSingleObject(event, 10_000) }, windows::Win32::Foundation::WAIT_OBJECT_0, "the card reached 1");
     if debug_layer_on() {
         assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
     }
@@ -4063,7 +4182,8 @@ fn every_recording_slot_of_the_list_table_makes_its_list_a_holder() {
 }
 
 /// Run 21b's release rows on WARP: with 600 lists made and idle a release is let go and a card
-/// mark passes at once; one list that recorded a use holds both until its submission has run;
+/// mark passes at once; one list that recorded a use holds both until its submission has run,
+/// and what is released between its runs until it has run again (r3i);
 /// a reset through slot 139 (the thunk first, then the reset) leaves the list holding nothing.
 #[test]
 fn a_release_waits_only_for_lists_that_recorded() {
@@ -4127,19 +4247,51 @@ fn a_release_waits_only_for_lists_that_recorded() {
     // Its submission, run to the end; the next drain lets both go.
     assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
     call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
-    assert_eq!(holders(), 0, "a submitted list holds nothing (its holds are the queue's)");
+    assert_eq!(holders(), 0, "a list submitted once holds nothing (its holds are the queue's)");
+    assert!(pre(l).held.lock().unwrap().is_empty(), "what it held went with the run");
     let q = pre(queue);
-    while unsafe { q.fence.get().unwrap().GetCompletedValue() } < q.signalled.load(Acquire) {
-        std::thread::yield_now();
-    }
-    drain();
+    let ran = || {
+        while unsafe { q.fence.get().unwrap().GetCompletedValue() } < q.signalled.load(Acquire) {
+            std::thread::yield_now();
+        }
+        drain();
+    };
+    ran();
     assert_eq!(refs(&r), before, "let go once the list ran");
     assert!(mark.passed(), "the mark passed once the list ran");
 
+    // r3i (gate6q): the game runs a closed list again without a reset. Known only at its second
+    // submission; from there it holds until its reset, what it held going with each run.
+    call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
+    assert_eq!(holders(), 1, "a list run again holds on (until its reset)");
+    ran();
+    release_after_recorded(vec![r.clone()]);
+    let mark = card_mark();
+    assert_eq!(refs(&r), before + 1, "held for the list's next run");
+    assert!(!mark.passed());
+    call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
+    ran();
+    assert_eq!(refs(&r), before, "let go once the list ran again");
+    assert!(mark.passed(), "the mark passed once the list ran again");
+
     // Slot 139 (a reset with console flags 0) goes through the thunk, then resets: not holding.
     assert!(call!(allocs[7], 8, fn() -> HRESULT,).is_ok());
+    // Held across the reset only by the queue, if its last run is still on the card.
+    release_after_recorded(vec![r.clone()]);
     assert!(call!(l, 139, fn(P, P, u32) -> HRESULT, allocs[7], std::ptr::null_mut(), 0).is_ok());
     assert_eq!(holders(), 0, "a reset list holds nothing until it records");
+    assert_eq!(refs(&r), before, "a release held for the next run is let go at the reset (its runs done)");
+    release_after_recorded(vec![r.clone()]);
+    assert_eq!(refs(&r), before, "and the next release is let go at once");
+    // A list submitted once of another kind (lists[8]: recorded, submitted, never run again or
+    // reset, as the game's pool leaves them): it holds nothing after its run.
+    let once = lists[8];
+    call!(once, 20, fn(u32), 4);
+    assert!(call!(once, 9, fn() -> HRESULT,).is_ok());
+    call!(queue, 35, fn(u32, *const P, u64, u32), 1, &once, 0, 0);
+    ran();
+    release_after_recorded(vec![r.clone()]);
+    assert_eq!(refs(&r), before, "a list submitted once and left unreset holds nothing");
     call!(l, 20, fn(u32), 4);
     assert_eq!(holders(), 1, "its first recorded call makes it a holder");
     // A list released while holding leaves the holders (release_later must never reach it).

@@ -1261,6 +1261,70 @@ fn a_raw_views_reads_add_its_remainder() {
     }
 }
 
+/// (lane I1, run 19's form rows) A structured load (an index) takes the element size from the
+/// view, as the console's buffer instructions take it from the descriptor's stride: the program
+/// declares 4-byte elements, the view's slot-table word says 16, and lane i reads dword 4i.
+/// WARP only (never the card).
+#[test]
+fn a_structured_load_steps_by_the_views_own_stride() {
+    use super::{SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_STRIDES};
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x8F06_8500, // s_lshl_b32 s6, s0, 5
+        0xF408_0202,
+        0x0C00_0000, // s_load_dwordx4 s[8:11], s[4:5], s6     (the picked view)
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20  (the UAV, slot 1)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_2000,
+        0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 idxen
+        0xBF8C_0000, // s_waitcnt (all)
+        0x342A_0082, // v_lshlrev_b32 v21, 2, v0
+        0xE070_1000,
+        0x8003_0115, // buffer_store_dword v1, v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let was = super::shader::TEST_SLOT_REMAP.replace(true);
+    let made = build_compute_shader(&native(&words));
+    super::shader::TEST_SLOT_REMAP.set(was);
+    let shader = made.expect("the program lowers").0;
+    assert!(shader.root_srvs.contains(&SLOT_STRIDES), "{:?}", shader.root_srvs);
+    // Index 7 is host slot 0 (the data) with a 16-byte stride; the UAV's index 1 host slot 1.
+    let mut table = vec![0u32; SLOT_REMAP_BYTES as usize / 4];
+    table[7] = 16;
+    table[(SLOT_REMAP / 4 + 7) as usize] = 0;
+    table[(SLOT_REMAP / 4 + 1) as usize] = 1;
+    let data: Vec<u32> = (0..THREADS * 4).map(|i| 0xE000_0000 + i).collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; skipped");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("compute_pipeline failed: {e}"));
+    let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+    for u in &shader.user_data {
+        if (u.root, u.slot, u.dword) == (RootType::Constants, 0, 0) {
+            constants[u.index as usize] = 7;
+        }
+    }
+    let mut roots = vec![(0, Root::Constants(constants))];
+    for (i, srv) in shader.root_srvs.iter().enumerate() {
+        if *srv == SLOT_STRIDES {
+            roots.push((1 + i as u32, Root::View { srv: true, data: table.clone() }));
+        }
+    }
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch { roots, views: &[View::Buffer { data: &data, stride: Stride::Raw }, View::RawUav(THREADS)], samplers: &[], groups: [1, 1, 1] },
+        )
+        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    for lane in 0..THREADS as usize {
+        assert_eq!(out[0][lane], data[4 * lane], "lane {lane}: element {lane} at the view's 16-byte stride");
+    }
+}
+
 /// `VICTORY_COUNT_UNMADE` (guards lane, ZERO-AUDIT M1): a pick whose remap entry is the null
 /// slot (the table's last entry says which), or carries `UNMADE_BIT`, adds 1 to the root UAV
 /// `u<SLOT_UNMADE>`; a pick of a made slot adds 0, and the flagged one still reads its slot.

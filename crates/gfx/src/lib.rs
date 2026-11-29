@@ -58,6 +58,7 @@ mod writers;
 mod subchain;
 pub use writers::last_write;
 mod watch; // lane I2 (diag)
+mod rangewatch; // lane I2 (diag)
 mod worldpasses; // lane I2 (diag)
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
@@ -724,7 +725,8 @@ struct Pre {
     /// Lists: what must outlive this list's next submission.
     held: Mutex<Vec<Arc<Held>>>,
     /// Lists: in `OPEN_LISTS` (holds releases and card marks): set at its first recorded call
-    /// since its creation or reset (`victory_list_record`), cleared at its reset and submission.
+    /// since its creation or reset (`victory_list_record`), cleared at its reset and at its
+    /// submission (unless it `reruns`).
     holder: AtomicBool,
     /// Queues: our fence, signalled after each of the game's submissions, and what waits on it.
     fence: OnceLock<ID3D12Fence>,
@@ -741,6 +743,11 @@ struct Pre {
     /// Lists: submitted since the last reset (a second submit without a reset runs the same
     /// recording again).
     submitted_once: std::sync::atomic::AtomicBool,
+    /// Lists: seen to run a recording again without a reset (gate6q). From then on a submission
+    /// leaves it a holder until its reset (its holds go with each run). Kept across resets: the
+    /// game takes lists from a pool and resets them only at the take (X-435), so a list
+    /// submitted once may sit unreset; only lists that really run again keep holding.
+    reruns: std::sync::atomic::AtomicBool,
     /// Queues: fences this queue waits on before its next execute (`wait_before_next_submits`).
     waits: Mutex<Vec<(ID3D12Fence, u64)>>,
     /// Queues: the timestamps that time each submission (lane A's meter).
@@ -1056,8 +1063,10 @@ pub fn card_mark_until() -> (CardMark, impl FnOnce()) {
 }
 
 /// The lists that hold releases and card marks: those that recorded a call since their creation
-/// or reset and are not yet submitted. A list made or reset and idle references nothing on the
-/// card, so it holds nothing (run 21b: the game keeps about 600 such lists).
+/// or reset and are not yet submitted, and those seen to run again without a reset (until their
+/// reset). A list made or reset and idle references nothing on the card, so it holds nothing
+/// (run 21b: the game keeps about 600 such lists). At each submission a list's holds go to the
+/// queue with that run.
 static OPEN_LISTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static QUEUES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 pub static HELD: host::Counter = host::Counter::new("gfx: resources held for release at a fence");
@@ -1074,8 +1083,9 @@ pub(crate) fn hold_with_list(list: *mut c_void, r: ID3D12Resource) {
 /// The one deferred release for card memory (rt's retired structures, stream's dropped
 /// textures and copies, mem's replaced homes, gfx's released objects): the objects are released
 /// when every list that had recorded before this call (since its creation or reset) has been
-/// submitted and completed (or discarded) and every queue has finished what it was given before
-/// this call. The cost is one push for each such list and each busy queue.
+/// submitted and completed (or discarded), every list that runs again without a reset has run
+/// once more or been reset, and every queue has finished what it was given before this call.
+/// The cost is one push for each such list and each busy queue.
 pub fn release_after_recorded<T: Into<windows::core::IUnknown>>(items: Vec<T>) {
     if items.is_empty() {
         return;
@@ -3081,7 +3091,8 @@ fn home_parts(va: u64, len: u64) -> Option<Vec<Part>> {
     let mut ps = Vec::new();
     let mut at = 0;
     while at < len {
-        let h = mem::home(va + at).filter(|h| h.contiguous > 0)?;
+        // A texture's home is no buffer's: the bytes under it, or none (mem::buffer_home).
+        let h = mem::buffer_home(va + at, mem::Access::Unknown).filter(|h| h.contiguous > 0)?;
         let n = h.contiguous.min(len - at);
         ps.push(Part { offset: at, len: n, res: h.resource, res_off: h.offset, card: false });
         at += n;
@@ -3411,6 +3422,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             let elem = srv_elem(&v);
             let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
             views::set_address(game, addr + b.FirstElement * elem);
+            mem::viewed(addr + b.FirstElement * elem, b.NumElements as u64 * elem);
             if engine::on() && !structured_on_host_raw(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0) {
                     raw_twin(game, home.resource.as_raw(), off, b.NumElements as u64 * elem, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, false);
@@ -3419,6 +3431,9 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
                     return viewcache::srv(dev, home.resource.as_raw(), Some(&d), h);
                 }
                 ENGINE_RAW_VIEWS.hit();
+            }
+            if b.NumElements as u64 * elem > left {
+                cut_note(false, &r, addr + b.FirstElement * elem, b.NumElements as u64 * elem);
             }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, addr + b.FirstElement * elem);
             set_view_remainder(game, rem);
@@ -3437,6 +3452,23 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             viewcache::srv(dev, t.as_raw(), Some(&v), h)
         }
         _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&null_srv(&v)), h),
+    }
+}
+
+static CUT_UAVS: host::Counter = host::Counter::new("gfx: unordered-access views at a GPU address cut to their home (the card's writes past the cut are lost)");
+static CUT_SRVS: host::Counter = host::Counter::new("gfx: shader-resource views at a GPU address cut to their home (reads past the cut give nothing)");
+
+/// A view at a GPU address cut to its home (C21): which kind, what the game says lies there,
+/// and whether the card writes it (an unordered-access view, or a resource that allows one).
+fn cut_note(uav: bool, r: &D3D12_RESOURCE_DESC, at: u64, bytes: u64) {
+    let n = if uav { CUT_UAVS.hit() } else { CUT_SRVS.hit() };
+    if n <= 32 {
+        let writes = uav || r.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+        let live = match mem::live_resource_at(at) {
+            Some((b, l, card)) => format!("inside the live resource at {b:#x} ({l} bytes{})", if card { ", homed on the card" } else { "" }),
+            None => "under no live resource (a view at a bare address)".into(),
+        };
+        host::log!("gfx: the cut view at {at:#x} ({bytes} bytes) is {}; what lies there is described as {} bytes, flags {:#x}: the card {}; {live}", if uav { "an unordered-access view" } else { "a shader-resource view" }, r.Width, r.Flags.0, if writes { "writes it" } else { "only reads it" });
     }
 }
 
@@ -3474,6 +3506,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             let elem = uav_elem(&v);
             let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
             views::set_address(game, addr + b.FirstElement * elem);
+            mem::viewed(addr + b.FirstElement * elem, b.NumElements as u64 * elem);
             if engine::on() && !structured_on_host_raw(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
                     raw_twin(game, home.resource.as_raw(), off, b.NumElements as u64 * elem, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, true);
@@ -3482,6 +3515,9 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
                     return viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&d), h);
                 }
                 ENGINE_RAW_VIEWS.hit();
+            }
+            if b.NumElements as u64 * elem > left {
+                cut_note(true, &r, addr + b.FirstElement * elem, b.NumElements as u64 * elem);
             }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, addr + b.FirstElement * elem);
             set_view_remainder(game, rem);
@@ -5003,6 +5039,7 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     static RUN_TWICE: host::Counter = host::Counter::new("gfx: lists executed again without a reset since their last execute (the same recording run twice)");
     for &l in &game {
         if pre(l as *mut c_void).submitted_once.swap(true, Relaxed) {
+            pre(l as *mut c_void).reruns.store(true, Relaxed);
             if RUN_TWICE.hit() <= 8 {
                 host::log!("gfx: list {:#x} executed again without a reset", l);
             }
@@ -5095,11 +5132,24 @@ fn submit(this: usize, game: &[usize]) {
         }
         let mut open = OPEN_LISTS.lock().unwrap();
         let mut waiting = q.waiting.lock().unwrap();
+        // (lane I1, r3i) A submission takes a list out of the holders, unless it is one seen to
+        // run again without a reset (gate6q: Direct3D lets a closed list run again): that one
+        // holds on until its reset, what it held going with each run. Not every submitted list:
+        // the game resets a list only when it takes it from its pool again (X-435), so a list
+        // submitted once may sit unreset there, and holding it would keep every release.
         for &l in game {
-            open.retain(|&o| o != l as usize);
-            pre(l).holder.store(false, Relaxed);
+            let p = pre(l);
+            if !p.reruns.load(Relaxed) {
+                open.retain(|&o| o != l as usize);
+                p.holder.store(false, Relaxed);
+            } else if !p.holder.load(Relaxed) {
+                open.push(l as usize);
+                p.holder.store(true, Relaxed);
+            }
         }
-        host::meter::gauge("gfx: lists holding releases (recorded since made or reset, not yet submitted: each holds every release and card mark made meanwhile)", open.len() as f64);
+        let rerun = open.iter().filter(|&&o| pre(o as *mut c_void).reruns.load(Relaxed)).count();
+        host::meter::gauge("gfx: lists holding releases (recorded since made or reset and not submitted, or run again without a reset: each holds every release and card mark made meanwhile)", open.len() as f64);
+        host::meter::gauge("gfx: lists holding releases that run again without a reset (held until their reset, their holds going with each run)", rerun as f64);
         for &l in game {
             waiting.extend(std::mem::take(&mut *pre(l).held.lock().unwrap()).into_iter().map(|h| (value, h)));
             let moved: Vec<(u64, StampPage)> = std::mem::take(&mut *pre(l).stamp_pages.lock().unwrap()).into_iter().map(|(_, s)| (value, s)).collect();
@@ -5196,7 +5246,8 @@ fn map_regions(regions: Vec<(u64, Vec<[u32; 3]>)>) {
 }
 
 /// A list holds releases and card marks from its first recorded call (or a reset or creation
-/// with a pipeline: the PC list references it) until its submission or next reset.
+/// with a pipeline: the PC list references it) until its submission (or, one that runs again,
+/// its reset) or its release.
 fn holding(list: *mut c_void) {
     let mut open = OPEN_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     let p = pre(list);
@@ -5502,7 +5553,9 @@ unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(57, "list_close");
     cursor_unmoved(this);
     passes::closing(this); // lane I2
+    rangewatch::before(this, "our timestamp writes into game memory"); // lane I2 (diag)
     resolve_stamps(this);
+    rangewatch::closing(this); // lane I2 (diag)
     states::close(this);
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -6211,6 +6264,7 @@ static MEMORY_COPIES: host::Counter = host::Counter::new("gfx: memory-to-memory 
 static TEXTURE_BYTES_COPIES: host::Counter = host::Counter::new("gfx: memory copies out of a texture's home (from the game's bytes under it)");
 unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64, bytes: u64, flags: u32) {
     let _ours = crate::ours_at(68, "list_copy_memory");
+    rangewatch::before(this, "copy"); // lane I2 (diag)
     if bytes == 0 {
         return;
     }
@@ -6533,6 +6587,7 @@ unsafe extern "system" fn list_slot128(_this: *mut c_void, rec: *const [u32; 2])
 
 unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, n: u64) {
     let _ours = crate::ours_at(78, "list_copy_buffer_region");
+    rangewatch::before(this, "copy"); // lane I2 (diag)
     still_home(dst, "a buffer copy into");
     still_home(src, "a buffer copy from");
     unsafe {
@@ -6571,6 +6626,7 @@ unsafe fn location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_COPY_
 }
 unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
     let _ours = crate::ours_at(79, "list_copy_texture_region");
+    rangewatch::before(this, "copy"); // lane I2 (diag)
     // The location's resource pointer is its first word.
     still_home(unsafe { *(dst as *const *mut c_void) }, "a texture copy into");
     still_home(unsafe { *(src as *const *mut c_void) }, "a texture copy from");
@@ -6589,6 +6645,7 @@ unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *cons
 }
 unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
     let _ours = crate::ours_at(80, "list_copy_resource");
+    rangewatch::before(this, "copy"); // lane I2 (diag)
     still_home(dst, "a resource copy into");
     still_home(src, "a resource copy from");
     unsafe {
@@ -6977,6 +7034,9 @@ fn layout_access(l: u32) -> Option<D3D12_BARRIER_ACCESS> {
 static LEGACY_SIMULTANEOUS: host::Counter = host::Counter::new("gfx layouts: legacy transitions sent as enhanced on a simultaneous-access texture (it no longer decays to COMMON at the submission's end)");
 static LEGACY_TEXTURE: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions (slot 26) sent as enhanced texture barriers, as the console does (error 1350's class)");
 static LEGACY_TEXTURE_BEGINS: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions that only begin a split barrier (the move made at its end)");
+static BUFFER_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
+pub(crate) static BUFFER_BARRIERS_PC: host::Counter = host::Counter::new("gfx: the game's enhanced buffer barriers sent on a home in PC memory (the card writes and reads it there)");
+static BUFFER_BARRIERS_LEFT: host::Counter = host::Counter::new("gfx: the game's enhanced buffer barriers left out on an upload or read-back part (its state is fixed for life)");
 static ENHANCED_BARRIERS: host::Counter =host::Counter::new("gfx: enhanced barriers (list slot 146)");
 
 /// Diag: once per resource and direction, a barrier with layout 31 on either side, as the game
@@ -7041,7 +7101,32 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 continue;
             }
             if ty == 2 && is_split(o) {
-                for p in pre(o).parts.get().unwrap().iter().filter(|p| p.card) {
+                // Every part the card can write: its card buffers and the homes in PC memory it
+                // reads and writes (the game's pools opened for the card, mem's pieces). Lane S,
+                // round 3g: only card parts took the game's buffer barriers, so a dispatch's
+                // writes into a buffer in PC memory met the next ExecuteIndirect, or the next
+                // program reading them, with no barrier between (the garbage-size families: the
+                // cascade records and the ptfx draw records live there, lane I2's F21, F23). An
+                // upload or read-back part keeps its state for life and takes none.
+                let parts = pre(o).parts.get().unwrap();
+                if BUFFER_BARRIER_LINES.fetch_add(1, Relaxed) < 32 {
+                    let ps: Vec<String> = parts.iter().map(|p| format!("+{:#x} {} bytes {} {:p}", p.offset, p.len, if p.card { "card" } else if states::tracked(p.res.as_raw()) { "PC home" } else { "upload/read-back" }, p.res.as_raw())).collect();
+                    host::log!("gfx: the game's buffer barrier on {:#x} (list {}): sync {:#x} -> {:#x}, access {:#x} -> {:#x}; parts {ps:?}", pre(o).at.load(Relaxed), object_name(real_of(this)), e[0] as u32, (e[0] >> 32) as u32, e[1] as u32, (e[1] >> 32) as u32);
+                }
+                // One entry per real resource (two parts can share one home).
+                let mut sent: Vec<usize> = Vec::new();
+                for p in parts.iter() {
+                    if !p.card && !states::tracked(p.res.as_raw()) {
+                        BUFFER_BARRIERS_LEFT.hit();
+                        continue;
+                    }
+                    if sent.contains(&(p.res.as_raw() as usize)) {
+                        continue;
+                    }
+                    sent.push(p.res.as_raw() as usize);
+                    if !p.card {
+                        BUFFER_BARRIERS_PC.hit();
+                    }
                     let mut e = e.to_vec();
                     (e[2], e[3], e[4]) = (p.res.as_raw() as u64, 0, u64::MAX);
                     v.extend_from_slice(&e);

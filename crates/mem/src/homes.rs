@@ -474,6 +474,29 @@ pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
     })
 }
 
+/// The home a buffer at game address `game` lives in, as a resource (`home_parts`' lookup, part by
+/// part): the innermost home when it is a buffer's, else an enclosing buffer home, else, under a
+/// texture's home, the region's own memory up to that texture's end (a texture's home is no
+/// buffer's: the bytes under it, as `gpu_at` answers). None where no buffer holds those bytes (a
+/// card-only commit under a texture: its only home is the texture).
+pub fn buffer_home(game: u64, access: Access) -> Option<GpuHome> {
+    let va = game as usize;
+    let inner = INNER.read().unwrap().range(..=va).next_back().filter(|(b, e)| va < *b + e.len).map(|(&b, e)| (e.at(b, va), b + e.len));
+    if let Some((h, _)) = inner.as_ref().filter(|(h, _)| h.is_buffer()) {
+        return Some(h.clone());
+    }
+    if let Some(h) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len).map(|(b, e)| e.at(*b, va)).filter(GpuHome::is_buffer) {
+        return Some(h);
+    }
+    match inner {
+        Some((_, end)) => {
+            TEXTURE_UNDER_BUFFER.hit();
+            region_home(va, access).filter(GpuHome::is_buffer).map(|h| GpuHome { contiguous: h.contiguous.min((end - va) as u64), ..h })
+        }
+        None => home_for(game, access).filter(GpuHome::is_buffer),
+    }
+}
+
 /// The real GPU address the card reads game GPU address `game` at (the shape `rt` asks for).
 pub fn gpu_address(game: u64) -> Option<u64> {
     home(game).map(|h| h.gpu)
@@ -541,6 +564,11 @@ static COVERING_OVER_INNER: host::Counter = host::Counter::new("mem: homes cover
 /// heap when it does. A buffer the game places over a range with a smaller resource's home at its
 /// start (one allocation on the console) is one real resource this way, not parts. One lock at a
 /// time (INNER, then OUTER, then the state's in `region_home`).
+/// Whether any registered home lies in `[va, va+len)`.
+pub(crate) fn any_inner(va: usize, len: usize) -> bool {
+    INNER.read().unwrap().range(..va + len).next_back().is_some_and(|(&b, e)| b + e.len > va)
+}
+
 pub fn home_covering(game: u64, len: u64, access: Access) -> Option<GpuHome> {
     covering(game, len, Some(access))
 }

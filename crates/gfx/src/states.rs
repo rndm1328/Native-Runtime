@@ -57,7 +57,7 @@ struct Buf {
 #[derive(Default)]
 pub(crate) struct Bufs(Vec<Buf>);
 
-fn tracked(real: *mut c_void) -> bool {
+pub(crate) fn tracked(real: *mut c_void) -> bool {
     let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&real) }) else { return false };
     if unsafe { r.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         return false;

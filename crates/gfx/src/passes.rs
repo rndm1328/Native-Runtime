@@ -344,6 +344,7 @@ pub(crate) fn with_open<R>(list: *mut c_void, f: impl FnOnce(&mut Rec) -> R) -> 
 /// A list was created or reset (after the PC list's own reset): a new record, the old one left to
 /// its submissions.
 pub(crate) fn opened(list: *mut c_void) {
+    crate::rangewatch::opened(list);
     let (times, census) = (times_on(), census_on());
     if !times && !census {
         return;
@@ -388,6 +389,14 @@ static NAMES: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
 
 /// A draw or dispatch the card will run (after every skip), with the list's current pipeline.
 pub(crate) fn call(list: *mut c_void, what: Use, indirect: bool) {
+    crate::rangewatch::before(list, match (what, indirect) {
+        (Use::Draw, false) => "draw",
+        (Use::Dispatch, false) => "dispatch",
+        (Use::Mesh, false) => "mesh dispatch",
+        (Use::Draw, true) => "indirect draw",
+        (Use::Dispatch, true) => "indirect dispatch",
+        (Use::Mesh, true) => "indirect mesh dispatch",
+    });
     if !any() {
         return;
     }
@@ -639,6 +648,7 @@ pub(crate) fn stall(prefix: &str, fence: Option<&ID3D12Fence>) -> Vec<Vec<u32>> 
     static PRINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     if PRINTED.swap(host::meter::presents(), Relaxed) != host::meter::presents() {
         crate::watch::report(prefix);
+        crate::rangewatch::report(prefix);
     }
     seen
 }

@@ -103,6 +103,16 @@ unsafe impl Send for Piece {}
 
 /// Live resources: base -> (length, a target with a card resource of gfx's).
 static LIVE: Mutex<BTreeMap<usize, (usize, bool)>> = Mutex::new(BTreeMap::new());
+/// Buffers the card writes given a card home of their own over scattered pages (`card_written`):
+/// base -> one sample of the PC bytes under each 64 KiB page at the making, read again at the
+/// release to see whether anything wrote them meanwhile.
+static CARD_WRITTEN: Mutex<BTreeMap<usize, Vec<Option<u64>>>> = Mutex::new(BTreeMap::new());
+
+/// The live placeholder-area resource whose range holds `va`: (base, length, homed on the card).
+pub fn live_resource_at(va: u64) -> Option<(u64, u64, bool)> {
+    let va = va as usize;
+    LIVE.lock().unwrap().range(..=va).next_back().filter(|(&b, &(l, _))| va < b + l).map(|(&b, &(l, t))| (b as u64, l as u64, t))
+}
 /// Pieces moved onto the card: base -> piece. They stay for the game's run.
 static PIECES: Mutex<BTreeMap<usize, Piece>> = Mutex::new(BTreeMap::new());
 
@@ -125,6 +135,9 @@ static IN_PIECE: host::Counter = host::Counter::new("mem: placeholder-area resou
 static PIECES_MOVED: host::Counter = host::Counter::new("mem: placeholder-area pieces moved onto GPU upload heaps");
 pub(crate) static BYTES_CARRIED: host::Counter = host::Counter::new("mem: placeholder-area bytes carried onto the card");
 static UPLOAD_FAILED: host::Counter = host::Counter::new("mem: placeholder-area pieces the card could not take (their resources stay in PC memory: slow form)");
+static CARD_WRITTEN_HOMES: host::Counter = host::Counter::new("mem: buffers the card writes over scattered pages of the area kept in PC memory, given a card home of their whole length (one memory for every view, resource and bind over them)");
+static CARD_WRITTEN_BYTES_BEFORE: host::Counter = host::Counter::new("mem: card-homed buffers over scattered pages with bytes in PC memory at their making (not carried: the card home starts empty)");
+static CARD_WRITTEN_PC_CHANGED: host::Counter = host::Counter::new("mem: card-homed buffers over scattered pages whose PC bytes changed while they lived (the processor, or the card through a view made before, wrote where their readers no longer look)");
 static STRADDLES: host::Counter = host::Counter::new("mem: placeholder-area resources reaching past a moved piece (left in PC memory: slow form)");
 static SHARED: host::Counter = host::Counter::new("mem: placeholder-area resources sharing addresses with a live one");
 static MAPS_UNDER: host::Counter = host::Counter::new("mem: page maps and unmaps under a live placeholder-area resource (theory: 0)");
@@ -181,6 +194,11 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
     // resource and views them past their own length up to the arena's end (X-703, gate5g), which
     // a card heap of the buffer's own size refuses.
     let target = flags.0 & targets.0 != 0 && !buffer;
+    let card_written = buffer && wants_card_home(flags, crate::card::in_pc(), va, len);
+    let target = target || card_written;
+    if card_written {
+        card_written_made(va, len);
+    }
     {
         let mut live = LIVE.lock().unwrap();
         if let Some((&b, &(l, _))) = live.range(..va + len).next_back().filter(|(&b, &(l, _))| b + l > va) {
@@ -247,9 +265,123 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
 pub fn resource_released(va: u64) {
     let va = va as usize;
     let gone = LIVE.lock().unwrap().remove(&va);
+    if let Some(before) = CARD_WRITTEN.lock().unwrap().remove(&va) {
+        if samples(va, before.len() * PAGE) != before && CARD_WRITTEN_PC_CHANGED.hit() <= 16 {
+            host::log!("mem: the PC bytes under the card-homed buffer at {va:#x} ({} KiB) changed while it lived", (before.len() * PAGE) >> 10);
+        }
+    }
     if let Some((_, true)) = gone {
         crate::homes::clear_home_at(va);
     }
+}
+
+static AREA_RUNS: host::Counter = host::Counter::new("mem: placeholder-area records given one contiguous run of the pool's pages (the game's planner, patched: one memory run under one address run)");
+static AREA_SCATTERED: host::Counter = host::Counter::new("mem: placeholder-area records given scattered pages (no free run long enough: the game's own pick; their views are cut in PC memory)");
+
+/// Patch site `mem_area_pages` (`sites\mem.patches.txt`, inline-call with r13 r14 rsi rbx;
+/// exe: B-01.14, X-71): the placeholder area's planner gives each record (a transient
+/// resource with an address range of its own) `count` of the pool's pages, marking them in its
+/// table of `total` bytes (1 = in use in this lifetime group), and writes their indices to `out`.
+/// The game takes the first free page after a turning cursor, page by page, so a record's pages
+/// lie scattered in the pool's one section and a view over it is cut in PC memory (row G, C21).
+/// Here a record takes the shortest free run that holds it (best fit), so its address run is one
+/// run of the section; with none, the game's own way (free pages in order, index 0 when none is
+/// free, unmarked). The pages are the same pool's, aliased across lifetime groups as the game
+/// plans, so the memory used is the console's. The cursor is not moved (it only speeds the
+/// game's search).
+pub(crate) unsafe extern "system" fn area_pages_picked(out: usize, table: usize, count: usize, total: usize) {
+    let (out, t) = unsafe { (std::slice::from_raw_parts_mut(out as *mut u64, count), std::slice::from_raw_parts_mut(table as *mut u8, total)) };
+    pick_run(out, t);
+}
+
+fn pick_run(out: &mut [u64], t: &mut [u8]) {
+    let count = out.len();
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] != 0 {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < t.len() && t[i] == 0 {
+            i += 1;
+        }
+        if i - s >= count && best.is_none_or(|b| i - s < b.1) {
+            best = Some((s, i - s));
+            if i - s == count {
+                break;
+            }
+        }
+    }
+    match best {
+        Some((s, _)) => {
+            AREA_RUNS.hit();
+            for (k, o) in out.iter_mut().enumerate() {
+                t[s + k] = 1;
+                *o = (s + k) as u64;
+            }
+        }
+        None => {
+            if AREA_SCATTERED.hit() <= 8 {
+                host::log!("mem: a placeholder-area record of {count} pages found no free run in {} (taking scattered pages)", t.len());
+            }
+            let mut j = 0;
+            for o in out.iter_mut() {
+                while j < t.len() && t[j] != 0 {
+                    j += 1;
+                }
+                *o = if j < t.len() {
+                    t[j] = 1;
+                    j as u64
+                } else {
+                    0
+                };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pick_run_for_test(out: &mut [u64], t: &mut [u8]) {
+    pick_run(out, t)
+}
+
+/// Round 3m form (a), row G: `[va, va+len)` does not lie in one run of contiguous section pages
+/// (the game maps the area's physical pages in an order of its own), so in PC memory it is
+/// several homes: a view over it is cut to the first (C21), and its resource is split into parts.
+fn scattered(va: usize, len: usize) -> bool {
+    crate::state().pages.view_at(va).is_some_and(|(_, _, left)| left < len)
+}
+
+/// Round 3m form (a): a buffer the card writes, in the area kept in PC memory, over scattered
+/// pages and under no registered home, gets a card home of its whole length. Every view, the
+/// resource's parts and every bind over it then resolve to that one memory; a buffer in one run
+/// of pages stays a window of the area (X-703: the game views small buffers past their length).
+pub(crate) fn wants_card_home(flags: D3D12_RESOURCE_FLAGS, in_pc: bool, va: usize, len: usize) -> bool {
+    flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 && in_pc && scattered(va, len) && !crate::homes::any_inner(va, len)
+}
+
+/// One sample (the first 8 bytes) of each mapped 64 KiB page of `[va, va+len)`.
+fn samples(va: usize, len: usize) -> Vec<Option<u64>> {
+    (0..len / PAGE)
+        .map(|i| {
+            let p = va + i * PAGE;
+            crate::state().pages.view_at(p).map(|_| unsafe { std::ptr::read_volatile(p as *const u64) })
+        })
+        .collect()
+}
+
+/// A buffer the card writes given a card home over scattered pages: counted, and its PC bytes
+/// sampled (any not zero were written before the making and are not in the card home).
+// ponytail: checked at the release only; a buffer that lives to the end is never checked again.
+fn card_written_made(va: usize, len: usize) {
+    CARD_WRITTEN_HOMES.hit();
+    let s = samples(va, len);
+    if s.iter().any(|x| x.is_some_and(|x| x != 0)) && CARD_WRITTEN_BYTES_BEFORE.hit() <= 16 {
+        host::log!("mem: the card-homed buffer at {va:#x} ({} KiB) has bytes in PC memory at its making", len >> 10);
+    }
+    CARD_WRITTEN.lock().unwrap().insert(va, s);
 }
 
 /// Whether `[va, va+len)` touches a piece on the card (a map there cannot show the game's page).

@@ -229,9 +229,17 @@ pub(crate) fn at(list: *mut c_void, real: *mut c_void) -> Option<u32> {
     if !on() {
         return None;
     }
+    own_at(list, real).or_else(|| submitted(real))
+}
+
+/// The layout `list`'s own last barrier left texture `real`'s subresource 0 in (None: the list
+/// has not moved it, or the model is off).
+pub(crate) fn own_at(list: *mut c_void, real: *mut c_void) -> Option<u32> {
+    if !on() {
+        return None;
+    }
     let pc = crate::real_of(list) as usize;
-    let here = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&pc)).and_then(|l| l.iter().find(|t| t.0 == real as usize)).and_then(|t| t.1.first()?.1);
-    here.or_else(|| submitted(real))
+    LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&pc)).and_then(|l| l.iter().find(|t| t.0 == real as usize)).and_then(|t| t.1.first()?.1)
 }
 
 /// The submitted layout of texture `real`'s subresource 0 (None: not seen, or not known).

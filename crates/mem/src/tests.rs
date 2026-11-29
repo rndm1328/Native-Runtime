@@ -18,6 +18,91 @@ fn map(at: usize, p: &[u64]) -> usize {
     unsafe { map_physical_pages(at, p.len() as u64, p.as_ptr()) }
 }
 
+/// w-r3m: a view at an address in the write-only placeholder area is turned into (section,
+/// offset) when it is made. The game maps another page there: mem's lookup at a later use names the
+/// new page (it is resolved per lookup), and the remap under the earlier view is counted (that
+/// view still reads the old page).
+#[test]
+fn a_page_remapped_under_a_view_is_counted_and_a_lookup_names_the_new_page() {
+    let _serial = crate::serial();
+    let a = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    let p = pages(2);
+    assert_eq!(map(a, &p[..1]), a);
+    let old = page_at(a + 8);
+    assert_eq!(old, page_of(p[0]).map(|(s, o)| (s, o + 8)));
+    crate::viewed(a as u64 + 8, 64);
+    let stale = crate::viewed::stale();
+    unmap_pages(a, 1);
+    assert_eq!(map(a, &p[1..2]), a);
+    assert_eq!(crate::viewed::stale(), stale + 1, "the unmap under the view is counted, once");
+    assert_eq!(page_at(a + 8), page_of(p[1]).map(|(s, o)| (s, o + 8)), "a lookup now names the new page");
+    assert_ne!(page_at(a + 8), old);
+}
+
+/// w-r3m form (a): a buffer the card writes over pages that are not one run in the section (the
+/// game's own order) gets a card home of its whole length; one over a single run, one the card
+/// does not write, one under a registered home, and the PC-memory form off, do not.
+#[test]
+fn a_card_written_buffer_over_scattered_pages_gets_a_card_home() {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    let _serial = crate::serial();
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let p = pages(3);
+    let (s0, o0) = page_of(p[0]).unwrap();
+    assert_eq!(page_of(p[2]), Some((s0, o0 + 2 * PAGE as u64)), "the pages lie in order in their section");
+    // Scattered: p0 then p2 at adjacent addresses.
+    let a = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    assert_eq!(map(a, &p[..1]), a);
+    assert_eq!(map(a + PAGE, &p[2..3]), a + PAGE);
+    assert!(resources::wants_card_home(uav, true, a, 2 * PAGE), "card-written, scattered: a card home");
+    assert!(!resources::wants_card_home(D3D12_RESOURCE_FLAGS(0), true, a, 2 * PAGE), "not card-written: the area's window");
+    assert!(!resources::wants_card_home(uav, false, a, 2 * PAGE), "the area on the card: its pieces are one memory already");
+    assert!(!resources::wants_card_home(uav, true, a, PAGE), "inside one page run: the area's window (X-703)");
+    // One run: p0, p1 in order.
+    let b = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    assert_eq!(map(b, &p[..2]), b);
+    assert!(!resources::wants_card_home(uav, true, b, 2 * PAGE), "one run of pages: the area's window");
+    unmap_pages(a, 2);
+    unmap_pages(b, 2);
+}
+
+/// w-r3m (i): the placeholder area's planner, patched, gives a record the shortest free run of
+/// the pool's pages that holds it; with none, free pages in order. Mapped page by page at the
+/// record's addresses as the game does, a record from a run is one home over all its bytes; the
+/// game's own rotating pick gave pages out of order, and the home ended at the first break.
+#[test]
+fn an_area_record_takes_one_run_of_pool_pages_and_is_one_home() {
+    let _serial = crate::serial();
+    // The table: 0 free, 1 in use. Free runs: [1,3) of 2, [4,8) of 4.
+    let mut t = [1u8, 0, 0, 1, 0, 0, 0, 0];
+    let mut out = [0u64; 3];
+    resources::pick_run_for_test(&mut out, &mut t);
+    assert_eq!(out, [4, 5, 6], "the shortest run that holds 3: [4, 8)");
+    let mut two = [0u64; 2];
+    resources::pick_run_for_test(&mut two, &mut t);
+    assert_eq!(two, [1, 2], "the run of exactly 2");
+    assert_eq!(t, [1, 1, 1, 1, 1, 1, 1, 0]);
+    let mut t = [0u8, 1, 0, 1, 0, 1];
+    let mut out = [9u64; 4];
+    resources::pick_run_for_test(&mut out, &mut t);
+    assert_eq!(out, [0, 2, 4, 0], "no run of 4: free pages in order, then index 0 (the game's own way)");
+    // The pool: one allocation, one section; a record's pages mapped one by one at its addresses.
+    let pool = pages(4);
+    let a = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    for (k, &i) in [1usize, 2, 3].iter().enumerate() {
+        assert_eq!(map(a + k * PAGE, &pool[i..i + 1]), a + k * PAGE);
+    }
+    assert_eq!(crate::state().pages.view_at(a + 8).map(|v| v.2), Some(3 * PAGE - 8), "a run of the pool: one home over the record");
+    // The game's rotating pick: pages 3, 0, 1 at the record's addresses.
+    let b = va(1 << 20, 0x20402000, 0x23, 0x2404);
+    for (k, &i) in [3usize, 0, 1].iter().enumerate() {
+        assert_eq!(map(b + k * PAGE, &pool[i..i + 1]), b + k * PAGE);
+    }
+    assert_eq!(crate::state().pages.view_at(b).map(|v| v.2), Some(PAGE), "out of order: the home ends at the first page");
+    unmap_pages(a, 3);
+    unmap_pages(b, 3);
+}
+
 #[test]
 fn page_numbers_fit_the_games_field() {
     let _serial = crate::serial();
@@ -629,6 +714,49 @@ fn virtual_query_answers_the_consoles_shape() {
     let flags = crate::state().regions.iter().find(|r| r.base == a).unwrap().flags;
     assert_eq!((i.flags, i.tag_code, i.tag), (flags, 0, [0; 4]));
     assert_eq!(crate::virtual_query(usize::MAX, a, std::ptr::null_mut()), 0);
+}
+
+/// (lane I1, run 19's 1,120 views made null) A buffer's part at an address a texture's home holds
+/// is never the texture: `buffer_home` answers an enclosing buffer home there, an inner buffer
+/// home as itself, and none where no buffer holds the bytes (no enclosing home, no region).
+#[test]
+fn a_buffers_home_under_a_texture_is_never_the_texture() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let make = |desc: D3D12_RESOURCE_DESC| {
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let buf = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 20, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let tex = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D, Width: 32, Height: 1, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+    let (big, t, small) = (make(buf), make(tex), make(D3D12_RESOURCE_DESC { Width: 65536, ..buf }));
+    let at = 0x7ffd_0000_0000usize; // a game address no other test uses
+    set_home(at, 65536, &t, 0);
+    set_home(at + 65536, 65536, &small, 0);
+    // No enclosing home and no region: no buffer holds the texture's bytes.
+    assert!(home(at as u64 + 0x700).is_some_and(|h| !h.is_buffer()), "the address's own home is the texture");
+    assert!(buffer_home(at as u64 + 0x700, Access::Read).is_none(), "never the texture");
+    // An enclosing buffer home: the bytes under the texture are its.
+    set_outer_home(at, 1 << 20, &big, 0);
+    let h = buffer_home(at as u64 + 0x700, Access::Read).expect("the enclosing buffer");
+    assert_eq!((h.resource.as_raw(), h.offset), (big.as_raw(), 0x700));
+    // An inner buffer home answers itself.
+    let h = buffer_home(at as u64 + 65536 + 0x40, Access::Read).expect("the inner buffer");
+    assert_eq!((h.resource.as_raw(), h.offset), (small.as_raw(), 0x40));
+    clear_home(at, 65536);
+    clear_home(at + 65536, 65536);
+    clear_outer_home(at);
 }
 
 /// A small resource's home at the start of a bigger buffer's range (one allocation on the

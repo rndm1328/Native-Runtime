@@ -10144,18 +10144,38 @@ impl<'a> Lower<'a> {
     /// `ResourceHeap`): read from the host's table by heap slot in the
     /// current block.
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src)?;
+        let word = self.slot_word(src, false)?;
         Ok(word.map(|word| {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
         }))
     }
 
+    /// (lane I1 round 3g, run 19's form rows) The element size a structured access (an index)
+    /// steps by: the console's buffer instructions take it from the descriptor's stride field,
+    /// not from the program, so the view's own stride from the slot table where the host has one,
+    /// else the program's `declared` stride. (The game's ped materials read a 576-byte-stride
+    /// view as 4-byte elements.)
+    fn view_stride(&mut self, src: &Source, declared: u32) -> Result<V, Why> {
+        let c = self.cur;
+        let k = self.s.m.i32(declared);
+        Ok(match self.slot_word(src, true)? {
+            Some(word) => {
+                let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+                let w = self.s.m.bin(c, Bin::And, word, bits);
+                let zero = self.s.m.i32(0);
+                let none = self.s.m.cmp(c, pred::EQ, w, zero);
+                self.s.m.select(c, none, k, w)
+            }
+            None => k,
+        })
+    }
+
     /// Whether the typed buffer view `src` names is one of an integer format,
     /// and whether a signed one, as [`Self::slot_stride`] (`None`: a view the
     /// program does not pick from the heap).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src)? else {
+        let Some(word) = self.slot_word(src, false)? else {
             return Ok(None);
         };
         let c = self.cur;
@@ -10170,7 +10190,8 @@ impl<'a> Lower<'a> {
 
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`]).
-    fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    /// `tables`: also a view at a fixed place of a descriptor table (the structured accesses').
+    fn slot_word(&mut self, src: &Source, tables: bool) -> Result<Option<V>, Why> {
         let Source::Loaded { load, first } = src else {
             return Ok(None);
         };
@@ -10178,7 +10199,7 @@ impl<'a> Lower<'a> {
             .scalar
             .get(load)
             .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
+            .is_some_and(|p| p.root == RootType::ResourceHeap || tables && p.root == RootType::Table);
         if !heap {
             return Ok(None);
         }
@@ -14473,7 +14494,7 @@ impl<'a> Lower<'a> {
             && u.stride >= 4
             && u.stride.is_multiple_of(4)
         {
-            let k = self.s.m.i32(u.stride);
+            let k = self.view_stride(src, u.stride)?;
             let at = self.s.m.bin(c, Bin::Mul, element, k);
             off = self.s.m.bin(c, Bin::Add, at, off);
             index = None;
