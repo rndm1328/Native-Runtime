@@ -628,6 +628,28 @@ unsafe extern "system" fn free_default(p: *mut c_void, _attrs: u64) {
     }
 }
 
+/// This process's commit charge in bytes (PROCESS_MEMORY_COUNTERS_EX.PrivateUsage): beside the machine's
+/// free commit on the frame line, it says who took the memory when a run ends with none left.
+pub(crate) fn process_commit() -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        faults: u32,
+        sizes: [usize; 9],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+    }
+    let mut c = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
+    // -1 is the current process's pseudo handle; sizes[8] is PrivateUsage.
+    if unsafe { K32GetProcessMemoryInfo(-1, &mut c, c.cb) } == 0 {
+        return 0;
+    }
+    c.sizes[8] as u64
+}
+
 fn status() -> MEMORYSTATUSEX {
     let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     unsafe {

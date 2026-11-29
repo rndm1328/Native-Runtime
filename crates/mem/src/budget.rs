@@ -202,6 +202,7 @@ fn gauges(f: &crate::Figures, streamed_on_card: u64, info: &DXGI_QUERY_VIDEO_MEM
         // (orchestrator, run 19) The machine's free commit: the run's process ended with no crash line while
         // three compilers died of out-of-memory in the same second. A run that ends near 0 here died of it.
         ("mem: system commit free MB", mb(crate::status().ullAvailPageFile)),
+        ("mem: process commit MB", mb(crate::process_commit())),
         ("mem: 1 static assets PC MB", mb(f.pc[0] as u64)),
         ("mem: 1 static assets card copies MB", mb(streamed_on_card)),
         ("mem: 2 per-frame PC MB", mb(f.pc[1] as u64)),
@@ -278,5 +279,15 @@ mod tests {
         assert_eq!(word_for(start, 0, 500 * M, 2000 * M, 5000 * M, 2000 * M), 500 * M);
         // Never below what the loader already holds.
         assert_eq!(word_for(start, 4000 * M, 500 * M, 6000 * M, 5000 * M, 2000 * M), 4000 * M);
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    /// The process's commit charge is read (a running test process holds more than 1 MB and less than 1 TB).
+    #[test]
+    fn the_process_commit_is_read() {
+        let b = crate::process_commit();
+        assert!(b > 1 << 20 && b < 1 << 40, "{b}");
     }
 }
