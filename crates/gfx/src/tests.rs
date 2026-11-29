@@ -3487,6 +3487,52 @@ fn waits_and_writes_keep_the_consoles_order_on_warp() {
     }
 }
 
+/// Lane S, round 3f: with the layout model off, a texture's layout (what stream's read-backs move
+/// it from) is the one the lists submitted so far left it in, never one a list recorded and not
+/// yet submitted set. The game locks a texture after a render it recorded and has not submitted
+/// (X-723): a read-back from the recorded layout names one the layer does not hold (run 19's
+/// RT/SR pair, 1334 on an unnamed list).
+#[test]
+fn a_textures_layout_is_the_submitted_lists_with_the_model_off() {
+    if crate::layouts::on() {
+        return;
+    }
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let errors_before = debug_errors();
+    let mut q: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0, 0, 0, 1], &NO_IID, &mut q).is_ok());
+    let (mut a, mut l): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
+    assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, 0, &NO_IID, &mut a).is_ok());
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0, 2, 1, 0], a, std::ptr::null_mut(), &NO_IID, &mut l).is_ok());
+    let td = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 16, Height: 16, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+    };
+    let t = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &td, D3D12_RESOURCE_STATE_COMMON);
+    assert_eq!(texture_layout(t), Some(0), "made in the common layout");
+    // The game's barrier: common -> render target, the whole texture.
+    let w = |p: [u32; 2]| p[0] as u64 | (p[1] as u64) << 32;
+    call!(l, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, [w([1, 1]), w([0, 8]), w([0, 2]), t as u64, u32::MAX as u64, 0, 0, 0].as_ptr() as u64]);
+    assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+    assert_eq!(texture_layout(t), Some(0), "recorded and closed, not submitted: the layer still holds the common layout");
+    call!(q, 35, fn(u32, *const P, u64, u32), 1, [l].as_ptr(), 0, 0);
+    assert_eq!(texture_layout(t), Some(2), "submitted: the render-target layout");
+    let mut f: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut f).is_ok());
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    assert!(call!(q, 16, fn(P, u64) -> HRESULT, f, 1).is_ok());
+    assert!(call!(f, 9, fn(u64, HANDLE) -> HRESULT, 1, event).is_ok());
+    assert_eq!(unsafe { WaitForSingleObject(event, 10_000) }, windows::Win32::Foundation::WAIT_OBJECT_0, "the card reached 1");
+    if debug_layer_on() {
+        assert_eq!(debug_errors(), errors_before, "no debug-layer errors");
+    }
+}
+
 /// Lane S, round 3b: texture layouts across queues and gfx's own moves, on WARP under the debug
 /// layer, through the game's slots (8 queues, 73 lists, 146 barriers, 35 submits).
 /// (a) A compute list's first barrier names SHADER_RESOURCE where a direct list left the texture

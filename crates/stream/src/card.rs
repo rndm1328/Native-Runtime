@@ -23,6 +23,9 @@ static SENT: host::Counter = host::Counter::new("stream: ranges copied to the ca
 static SENT_BYTES: host::Counter = host::Counter::new("stream: bytes copied to the card");
 static FREED: host::Counter = host::Counter::new("stream: card copies freed");
 static FAILED: host::Counter = host::Counter::new("stream: card copies refused by Direct3D 12");
+static HEAPS_BY_WORKERS: host::Counter = host::Counter::new("stream: tile heaps made by a send's worker without the wire lock (its levels needed more tiles than were free)");
+static PREMADE: host::Counter = host::Counter::new("stream: card textures of a texture description made without the wire lock");
+static PREMADE_UNUSED: host::Counter = host::Counter::new("stream: card textures made without the wire lock and not used (the address described otherwise meanwhile)");
 static TEX_MADE: host::Counter = host::Counter::new("stream: streamed textures made on the card (reserved: memory per level)");
 static TEX_WHOLE: host::Counter = host::Counter::new("stream: streamed textures made whole (arrays, or reserved refused: memory for every level at once)");
 /// What reached the card for each texture address, by route: gfx's question at a black frame
@@ -200,6 +203,27 @@ static GFX_ROWS: host::Counter = host::Counter::new("stream: XG row copies into 
 /// same texture with its own mips and a format of its family (typeless, X-349). Another size, a
 /// format of another family (gate4y: a BC1 texture described where a BC7 one of the same size
 /// was, error 28 then device removal) or more levels than were made is a new texture.
+/// The tiles subresources `subs` of reserved texture `t` still need (none for one that is not
+/// reserved): each standard level without memory, and the packed levels once if they have none.
+fn tiles_needed(t: &Tex, subs: &[u32]) -> u64 {
+    if !t.reserved {
+        return 0;
+    }
+    let mut packed = t.packed_heap.is_none();
+    subs.iter()
+        .map(|&sub| {
+            if sub % t.desc.MipLevels as u32 >= t.packed.NumStandardMips as u32 {
+                std::mem::take(&mut packed).then_some(t.packed.NumTilesForPackedMips as u64).unwrap_or(0)
+            } else if t.heaps.contains_key(&sub) {
+                0
+            } else {
+                let s = t.tiling[sub as usize];
+                s.WidthInTiles as u64 * s.HeightInTiles as u64 * s.DepthInTiles as u64
+            }
+        })
+        .sum()
+}
+
 fn same_texture(old: &D3D12_RESOURCE_DESC, game: (u64, u32, i32, u16), new_game: (u64, u32, i32, u16), d: &D3D12_RESOURCE_DESC1) -> bool {
     let family = d.Format == old.Format || gfx::castable_formats(old.Format, false).contains(&d.Format);
     game == new_game && family && (d.MipLevels == 0 || d.MipLevels <= old.MipLevels)
@@ -494,7 +518,9 @@ pub struct Job {
 }
 
 enum What {
-    Levels { va: u64, subs: Vec<u32>, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: Vec<Level> },
+    /// `heap`: a tile heap the worker made without the lock when the levels need more tiles than
+    /// were free at the plan (added at the finish, before the levels get memory).
+    Levels { va: u64, subs: Vec<u32>, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: Vec<Level>, heap: Option<(ID3D12Heap, u64)> },
     Buffer { gpu: u64, dst: ID3D12Resource },
     /// Bytes of a window tile, copied into the window buffer at the tile's place.
     Page { tile: u32, gen: u64, lo: u64 },
@@ -535,6 +561,10 @@ unsafe impl Send for Staging {}
 
 type SharedStaging = std::sync::Arc<std::sync::Mutex<Staging>>;
 
+#[cfg(test)]
+pub(crate) static HOLD_PREMAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static AT_HELD_PREMAKE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 pub(crate) static HOLD_STAGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
@@ -598,6 +628,97 @@ fn stage(device: &ID3D12Device, staging: &SharedStaging, orphans: &Orphans, len:
     }
 }
 
+/// A committed card texture, castable to every format of its size class (the console views a
+/// texture in any format of the same size: gfx::castable_formats).
+fn make_committed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
+    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
+    let d1 = D3D12_RESOURCE_DESC1 {
+        Dimension: desc.Dimension, Alignment: desc.Alignment, Width: desc.Width, Height: desc.Height, DepthOrArraySize: desc.DepthOrArraySize, MipLevels: desc.MipLevels,
+        Format: desc.Format, SampleDesc: desc.SampleDesc, Layout: desc.Layout, Flags: desc.Flags, ..Default::default()
+    };
+    let dev: ID3D12Device10 = device.cast()?;
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource3(&props, D3D12_HEAP_FLAG_NONE, &d1, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
+    let r = r.unwrap();
+    Ok(r)
+}
+
+fn make_reserved(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
+    let d = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..*desc };
+    let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
+    let dev: ID3D12Device12 = device.cast()?;
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
+    Ok(r.unwrap())
+}
+
+/// The card's description of a game texture description (stream's textures: no flags, the
+/// layout the card chooses, every level when the game gives 0).
+fn card_desc(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
+    let (w, h) = (d.Width as usize, d.Height as usize);
+    let mips = if d.MipLevels == 0 { w.max(h).max(1).ilog2() + 1 } else { d.MipLevels as u32 };
+    D3D12_RESOURCE_DESC {
+        Dimension: d.Dimension,
+        Width: d.Width,
+        Height: d.Height,
+        DepthOrArraySize: d.DepthOrArraySize.max(1),
+        MipLevels: mips as u16,
+        Format: d.Format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: d.SampleDesc.Count.max(1), Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        ..Default::default()
+    }
+}
+
+/// What a texture description needs (`D3dCard::texture_premake`).
+pub enum Pre {
+    /// Nothing: the texture is there.
+    Nothing,
+    /// All of it under the lock (a target the game makes; a small texture placed in a shared
+    /// heap, which takes a run of the heap's).
+    Here,
+    /// A card texture to make without the lock first.
+    Make(PreMake),
+}
+
+pub struct PreMake {
+    device: ID3D12Device,
+    desc: D3D12_RESOURCE_DESC,
+    reserved: bool,
+}
+
+/// A card texture made without the lock, for `D3dCard::texture_with`.
+pub struct Premade {
+    res: ID3D12Resource,
+    desc: D3D12_RESOURCE_DESC,
+    reserved: bool,
+}
+
+// SAFETY: Direct3D 12 objects may be used from any thread.
+unsafe impl Send for PreMake {}
+unsafe impl Send for Premade {}
+
+impl PreMake {
+    /// The card texture made, with no lock of ours held. None when Direct3D refused (made again
+    /// under the lock, where a refusal is logged).
+    pub fn make(self) -> Option<Premade> {
+        // A test stands in for a driver that blocks while it makes the texture.
+        #[cfg(test)]
+        if HOLD_PREMAKE.load(std::sync::atomic::Ordering::Acquire) && std::thread::current().name() == Some("held premake") {
+            AT_HELD_PREMAKE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            while HOLD_PREMAKE.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            AT_HELD_PREMAKE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        let t = std::time::Instant::now();
+        let res = if self.reserved { make_reserved(&self.device, &self.desc) } else { make_committed(&self.device, &self.desc) };
+        host::meter::count("stream: microseconds making card textures of descriptions (outside the wire lock)", t.elapsed().as_micros() as u64, false);
+        res.ok().map(|res| Premade { res, desc: self.desc, reserved: self.reserved })
+    }
+}
+
 /// A send's plan, made under the wire lock (its ticket or tile generation checked, its
 /// texture's description read): its staging and card buffer are made from it without the lock
 /// (`make`). `finish` and `finish_page` check the ticket and generation again, as they do for
@@ -613,7 +734,8 @@ pub struct Plan {
 }
 
 enum Kind {
-    Levels { desc: D3D12_RESOURCE_DESC, subs: Vec<u32>, what: What },
+    /// `heap_tiles`: a tile heap of this many tiles to make (the levels need more than are free).
+    Levels { desc: D3D12_RESOURCE_DESC, subs: Vec<u32>, what: What, heap_tiles: Option<u64> },
     Buffer { gpu: u64 },
     Page(What),
 }
@@ -628,7 +750,13 @@ impl Plan {
         let t = std::time::Instant::now();
         let Plan { range, ticket, len, device, staging, orphans, kind } = self;
         let made = match kind {
-            Kind::Levels { desc, subs, what } => {
+            Kind::Levels { desc, subs, mut what, heap_tiles } => {
+                // A heap the levels' tiles need, made here and not inline under the lock
+                // (CreateHeap of 64 MiB takes milliseconds; the game's takes would wait behind it).
+                if let (Some(n), What::Levels { heap, .. }) = (heap_tiles, &mut what) {
+                    *heap = make_heap(&device, n, TEXTURE_TILES).ok().map(|h| (h, n));
+                    HEAPS_BY_WORKERS.hit();
+                }
                 let (fps, rows, total) = footprints_of(&device, &desc, &subs);
                 stage(&device, &staging, &orphans, total, fps, rows).map(|up| (up, what))
             }
@@ -1192,18 +1320,22 @@ impl D3dCard {
         }
     }
 
-    /// A placed texture at 4 KiB alignment in a small-texture heap, when the card allows the
-    /// small alignment for it (all of it in 64 KiB): the resource and its run.
-    fn small(&mut self, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, Run)> {
+    /// The 4 KiB units a small texture takes, when the card allows the small alignment for it
+    /// (all of it in 64 KiB).
+    fn small_fits(&self, desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
         if !self.small_ok {
             return None;
         }
         let d = D3D12_RESOURCE_DESC { Alignment: 4096, Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..*desc };
         let info = unsafe { self.device.GetResourceAllocationInfo(0, &[d]) };
-        if info.Alignment != 4096 || info.SizeInBytes == u64::MAX || info.SizeInBytes > 65536 {
-            return None;
-        }
-        let units = info.SizeInBytes.div_ceil(4096);
+        (info.Alignment == 4096 && info.SizeInBytes != u64::MAX && info.SizeInBytes <= 65536).then(|| info.SizeInBytes.div_ceil(4096))
+    }
+
+    /// A placed texture at 4 KiB alignment in a small-texture heap, when the card allows the
+    /// small alignment for it (all of it in 64 KiB): the resource and its run.
+    fn small(&mut self, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, Run)> {
+        let units = self.small_fits(desc)?;
+        let d = D3D12_RESOURCE_DESC { Alignment: 4096, Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..*desc };
         let (c, at) = match self.small_tiles.take(units, 1) {
             Some(r) => r,
             None => {
@@ -1278,7 +1410,10 @@ impl D3dCard {
         let kind = match self.tex_ranges.get(&range) {
             Some(r) => {
                 let t = &self.textures[&r.tex];
-                Kind::Levels { desc: t.desc, subs: r.subs.clone(), what: What::Levels { va: r.tex, subs: r.subs.clone(), res: t.res.clone(), desc: t.desc, pattern: t.pattern, levels: t.levels.clone() } }
+                let need = tiles_needed(t, &r.subs);
+                let free = self.tiles.free_now();
+                let heap_tiles = (need > free).then(|| self.tiles.chunk_for(need - free));
+                Kind::Levels { desc: t.desc, subs: r.subs.clone(), what: What::Levels { va: r.tex, subs: r.subs.clone(), res: t.res.clone(), desc: t.desc, pattern: t.pattern, levels: t.levels.clone(), heap: None }, heap_tiles }
             }
             None => Kind::Buffer { gpu },
         };
@@ -1293,7 +1428,12 @@ impl D3dCard {
             return;
         }
         let r = match j.what {
-            What::Levels { va, subs, res, .. } => self.finish_levels(j.range, va, &subs, &res, j.up),
+            What::Levels { va, subs, res, heap, .. } => {
+                if let Some((h, n)) = heap {
+                    self.add_heap(h, n, false);
+                }
+                self.finish_levels(j.range, va, &subs, &res, j.up)
+            }
             What::Buffer { gpu, dst } => self.finish_buffer(j.range, gpu, j.len, dst, j.up),
             What::Whole { .. } | What::Rows { .. } | What::Page { .. } => unreachable!("finished by finish_whole, finish_rows and finish_page"),
         };
@@ -1503,6 +1643,32 @@ impl D3dCard {
     /// tail block. Nothing for a texture gfx makes itself (render target, depth, unordered
     /// access) or one already made.
     pub fn texture(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1, id: &mut dyn FnMut(u64, u64) -> u64) -> Vec<(u64, u64, u64)> {
+        self.texture_with(va, d, id, None)
+    }
+
+    /// The wire lock held, for a texture description at `va`: what `texture` will do. Nothing
+    /// (the texture is there already), a card texture to make without the lock first (`Make`:
+    /// its creation, CreateReservedResource or CreateCommittedResource, is what held the lock
+    /// in a game thread's description: run 17, 13.8 s at that site), or all of it here.
+    pub fn texture_premake(&self, va: u64, d: &D3D12_RESOURCE_DESC1) -> Pre {
+        if d.Flags.0 & 7 != 0 {
+            return Pre::Here;
+        }
+        let game = (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1));
+        if self.textures.get(&va).is_some_and(|t| same_texture(&t.desc, t.game, game, d) || sub_chain(t, game, d).is_some()) {
+            return Pre::Nothing;
+        }
+        let desc = card_desc(d);
+        if self.small_fits(&desc).is_some() {
+            return Pre::Here;
+        }
+        let reserved = desc.DepthOrArraySize == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        Pre::Make(PreMake { device: self.device.clone(), desc, reserved })
+    }
+
+    /// `texture`, with a card texture made without the lock (`premade`), used if it is what
+    /// this description needs here and now (else let go, and made here).
+    pub fn texture_with(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1, id: &mut dyn FnMut(u64, u64) -> u64, premade: Option<Premade>) -> Vec<(u64, u64, u64)> {
         if d.Flags.0 & 7 != 0 {
             crate::ledger::made(va, crate::ledger::Route::CardWritten, desc_tuple(d), 0, crate::ledger::Proof::None);
             self.give_way(va);
@@ -1538,17 +1704,8 @@ impl D3dCard {
             let p = proof(&s);
             (s.pattern, (s.levels, s.slice), s.arrays, p)
         });
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: d.Dimension,
-            Width: d.Width,
-            Height: d.Height,
-            DepthOrArraySize: arrays,
-            MipLevels: mips as u16,
-            Format: d.Format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: d.SampleDesc.Count.max(1), Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            ..Default::default()
-        };
+        let desc = card_desc(d);
+        debug_assert_eq!((desc.DepthOrArraySize, desc.MipLevels as u32), (arrays, mips));
         let Some((pattern, (levels, slice), slices, proven)) = read else {
             crate::ledger::made(va, crate::ledger::Route::Streamed, desc_tuple(d), 0, crate::ledger::Proof::NotRead);
             host::log!("stream: texture at {va:#x} not read: dim {} {}x{}x{} levels {} format {} layout {:#x} samples {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.SampleDesc.Count);
@@ -1564,12 +1721,26 @@ impl D3dCard {
         // pools its small textures: reserved, each level would take a 64 KiB tile of its own
         // (gate5j: 13,341 filled streamed textures of 256 MB in about 1.2 GB of tiles).
         let small = self.small(&desc);
-        let reserved = if small.is_none() && slices == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D { self.reserved(&desc).ok() } else { None };
+        let want_reserved = small.is_none() && slices == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        // The texture made without the lock, if it is the one wanted here (the same description
+        // and kind); else it goes unused.
+        let offered = premade.is_some();
+        let mut premade = premade.filter(|p| p.desc == desc && small.is_none() && p.reserved == want_reserved);
+        if premade.is_some() {
+            PREMADE.hit();
+        } else if offered {
+            PREMADE_UNUSED.hit();
+        }
+        let reserved = if want_reserved { premade.take().map(|p| p.res).or_else(|| self.reserved(&desc).ok()) } else { None };
         let small_run = small.as_ref().map(|s| s.1);
+        let committed = premade.take().map(|p| {
+            mem::ledger::resource("stream: textures", &p.res);
+            Ok(p.res)
+        });
         let (res, reserved) = match (small, reserved) {
             (Some((r, _)), _) => (r, false),
             (None, Some(r)) => (r, true),
-            (None, None) => match self.committed(&desc) {
+            (None, None) => match committed.unwrap_or_else(|| self.committed(&desc)) {
                 Ok(r) => (r, false),
                 Err(e) => {
                     FAILED.hit();
@@ -1626,28 +1797,14 @@ impl D3dCard {
     /// A card texture, castable to every format of its size class (the console views a texture
     /// in any format of the same size: gfx::castable_formats).
     fn committed(&self, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
-        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
-        let d1 = D3D12_RESOURCE_DESC1 {
-            Dimension: desc.Dimension, Alignment: desc.Alignment, Width: desc.Width, Height: desc.Height, DepthOrArraySize: desc.DepthOrArraySize, MipLevels: desc.MipLevels,
-            Format: desc.Format, SampleDesc: desc.SampleDesc, Layout: desc.Layout, Flags: desc.Flags, ..Default::default()
-        };
-        let dev: ID3D12Device10 = self.device.cast()?;
-        let mut r: Option<ID3D12Resource> = None;
-        unsafe { dev.CreateCommittedResource3(&props, D3D12_HEAP_FLAG_NONE, &d1, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
-        let r = r.unwrap();
+        let r = make_committed(&self.device, desc)?;
         mem::ledger::resource("stream: textures", &r);
         Ok(r)
     }
 
     /// A reserved card texture (memory per level), castable as `committed`.
     fn reserved(&self, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
-        let d = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..*desc };
-        let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
-        let dev: ID3D12Device12 = self.device.cast()?;
-        let mut r: Option<ID3D12Resource> = None;
-        unsafe { dev.CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
-        Ok(r.unwrap())
+        make_reserved(&self.device, desc)
     }
 
     /// The game makes a target, depth or shader-written texture at `va`, where a texture of
@@ -2467,6 +2624,33 @@ mod tests {
         assert!(!card.textures.contains_key(&va), "ours went");
         assert!(mem::home(va).is_none_or(|h| h.resource.as_raw() != ours.as_raw()), "and its home: gfx makes the game's");
         assert_eq!(card.take_forgotten().len(), ranges.len(), "its ranges are forgotten");
+    }
+
+    /// w-r3k: a send whose levels need more tiles than are free makes the tile heap on its
+    /// worker (in `Plan::make`, without the lock), and the finish adds it before the levels get
+    /// memory: no heap is made inline under the lock.
+    #[test]
+    fn a_sends_worker_makes_the_tile_heap_its_levels_need() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let (_, va) = game_memory();
+        let va = va.next_multiple_of(65536);
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+        let mut next = 0;
+        let ranges = card.texture(va, &d, &mut |_, _| {
+            next += 1;
+            next
+        });
+        assert!(card.textures[&va].reserved, "a reserved texture (memory per level)");
+        let (gpu, len, id) = ranges[0];
+        card.send(id, gpu, &vec![0u8; len as usize]);
+        let (range, gpu, len, ticket) = card.take_queued()[0];
+        assert!(card.tile_heaps.is_empty(), "no tile heap yet");
+        let job = card.begin(range, gpu, len, ticket).unwrap();
+        assert!(matches!(&job.what, What::Levels { heap: Some(_), .. }), "the worker made the heap");
+        assert!(card.tile_heaps.is_empty(), "none made under the lock");
+        card.finish(job);
+        assert_eq!(card.tile_heaps.len(), 1, "the worker's heap, none made inline");
+        assert!(card.tiles_held(va) > 0, "the level got its tiles from it");
     }
 
     /// w-r3j: 1,000 sends of 8 MiB in sequence, the copy queue passing every 16 of them: the

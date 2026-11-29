@@ -424,7 +424,7 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
                     l.pool.refill(&at, &mut c);
                     l.card = Some(c);
                     for (va, d) in std::mem::take(&mut l.early) {
-                        describe_texture(l, va, d);
+                        describe_texture(l, va, d, None);
                     }
                 }
                 Err(e) => host::log!("stream: the card's copy queue refused: {e}"),
@@ -473,9 +473,21 @@ fn on_gpu_use(u: gfx::GpuUse) {
             report(l);
         }
         gfx::GpuUse::Texture { va, desc } => {
+            // The card texture a new description needs is made between two takes of the lock, not
+            // under it (run 17: this site held the lock 13.8 s, the texture's creation in it).
+            let pre = {
+                let mut g = wire_lock!();
+                let Some(l) = live(&mut g) else { return };
+                match premake(l, va, &desc) {
+                    crate::card::Pre::Nothing => return,
+                    crate::card::Pre::Here => return describe_texture(l, va, desc, None),
+                    crate::card::Pre::Make(p) => p,
+                }
+            };
+            let made = pre.make();
             let mut g = wire_lock!();
             let Some(l) = live(&mut g) else { return };
-            describe_texture(l, va, desc);
+            describe_texture(l, va, desc, made);
         }
     }
 }
@@ -486,7 +498,16 @@ static EARLY: host::Counter = host::Counter::new("stream: textures described bef
 /// A texture the game describes at `va`: its card texture made and its ranges given to the
 /// pool (or, outside the window, made from the game's bytes). Before the device it is kept and
 /// described when the card comes (audit B3).
-fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) {
+/// What a description at `va` needs (`D3dCard::texture_premake`), for the window's textures only:
+/// before the device, at address 0 and outside the window, all of it is done under the lock.
+fn premake(l: &Live, va: u64, desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) -> crate::card::Pre {
+    match l.card.as_ref() {
+        Some(c) if va != 0 && (l.gpu..l.gpu + l.window).contains(&va) => c.texture_premake(va, desc),
+        _ => crate::card::Pre::Here,
+    }
+}
+
+fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, premade: Option<crate::card::Premade>) {
     let Some(c) = l.card.as_mut() else {
         EARLY.hit();
         l.early.push((va, desc));
@@ -507,12 +528,12 @@ fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direc
         return;
     }
     let (ids, next) = (&mut l.ids, &mut l.next_id);
-    let ranges = c.texture(va, &desc, &mut |gpu, len| {
+    let ranges = c.texture_with(va, &desc, &mut |gpu, len| {
         *ids.entry((gpu, len, true)).or_insert_with(|| {
             *next += 1;
             *next
         })
-    });
+    }, premade);
     // A replaced texture's ranges go before the new ones are described (an id the new
     // texture took again is described afresh).
     forget(l);
@@ -1469,5 +1490,61 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(TASKS_AT_LOCK_PEAK.load(std::sync::atomic::Ordering::Acquire), 1, "one task at a time at the wire lock");
+    }
+
+    /// w-r3k, by class: a game thread's texture description makes its card texture without the
+    /// wire lock. While a description is held inside the creation (a test's hold standing in for
+    /// the driver), another take of the lock gets it at once; let go, the texture is the
+    /// address's home.
+    #[test]
+    fn a_texture_description_makes_its_card_texture_without_the_wire_lock() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use std::sync::atomic::Ordering::*;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, gpu, _) = pool_up().clone();
+        let dev: ID3D12Device = crate::testdev::warp();
+        let mut card = D3dCard::new(dev, |_, _| {}).unwrap();
+        {
+            let mut g = wire_lock!();
+            let l = live(&mut g).expect("the pool");
+            card.make_window(l.gpu, l.window).unwrap();
+            assert!(l.card.replace(card).is_none(), "no card in the live wire of a test (no device)");
+        }
+        struct Out;
+        impl Drop for Out {
+            fn drop(&mut self) {
+                crate::card::HOLD_PREMAKE.store(false, Release);
+                drop(wire_lock!().as_mut().and_then(|l| l.card.take()));
+            }
+        }
+        let _out = Out;
+        crate::card::HOLD_PREMAKE.store(true, Release);
+        let va = (gpu + 20 * mem::PAGE) as u64;
+        let game = std::thread::Builder::new()
+            .name("held premake".into())
+            .spawn(move || {
+                let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+                on_gpu_use(gfx::GpuUse::Texture { va, desc });
+            })
+            .unwrap();
+        let t = std::time::Instant::now();
+        while crate::card::AT_HELD_PREMAKE.load(Acquire) < 1 {
+            assert!(t.elapsed().as_secs() < 20, "the description never reached its texture's creation");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (done, seen) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            drop(wire_lock!());
+            done.send(()).unwrap();
+        });
+        assert!(seen.recv_timeout(std::time::Duration::from_secs(20)).is_ok(), "the wire lock was held through the texture's creation");
+        other.join().unwrap();
+        assert_eq!(crate::card::AT_HELD_PREMAKE.load(Acquire), 1, "the creation was still held");
+        crate::card::HOLD_PREMAKE.store(false, Release);
+        game.join().unwrap();
+        let home = mem::home(va).expect("the texture is the address's home");
+        let d = unsafe { home.resource.GetDesc() };
+        assert_eq!((d.Width, d.Height, d.Format), (1024, 1024, DXGI_FORMAT_R8G8B8A8_UNORM));
     }
 }

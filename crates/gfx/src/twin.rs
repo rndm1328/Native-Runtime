@@ -24,6 +24,10 @@ pub(crate) static VIEWS: host::Counter = host::Counter::new("gfx: unordered-acce
 pub(crate) static NO_PLANE: host::Counter = host::Counter::new("gfx: unordered-access views on a depth plane with no twin (the console's 16-bit depth with stencil, made 24-bit: null)");
 static ENTERED: host::Counter = host::Counter::new("gfx: depth-twin copies depth -> twin (a barrier into the unordered or target layout)");
 static LEFT: host::Counter = host::Counter::new("gfx: depth-twin copies twin -> depth (a barrier out of the unordered or target layout)");
+static SEEN: [host::Counter; 2] = [
+    host::Counter::new("gfx: depth textures with a twin given an unordered-access view (each counted once: the rest need no twin)"),
+    host::Counter::new("gfx: depth textures with a twin given a depth-stencil view (each counted once: the rest need no depth form)"),
+];
 static INSIDE: host::Counter = host::Counter::new("gfx: barriers between the unordered and target layouts on a depth texture with a twin (made on the twin)");
 
 /// A depth texture's twin: one colour texture per plane shaders write (depth: the plane's own
@@ -35,6 +39,8 @@ pub(crate) struct Twin {
     planar: bool,
     mips: u32,
     slices: u32,
+    /// Diag: bit 0 an unordered view made on it, bit 1 a depth-stencil view (`seen`).
+    seen: std::sync::atomic::AtomicU8,
 }
 unsafe impl Send for Twin {}
 unsafe impl Sync for Twin {}
@@ -45,6 +51,15 @@ impl Twin {
     }
     pub(crate) fn resources(&self) -> impl Iterator<Item = &ID3D12Resource> {
         self.planes.iter().map(|x| &x.1)
+    }
+    /// Diag (lane S, round 3f): the first unordered view (0) or depth-stencil view (1) made on
+    /// this texture, counted once per texture. A twinned texture with no unordered view needs no
+    /// twin; one with no depth-stencil view needs no depth form (run 19: 315 twins, 322 MB, 316
+    /// unordered views and 1,045 depth-stencil views on them, not per texture).
+    pub(crate) fn seen(&self, kind: u8) {
+        if self.seen.fetch_or(1 << kind, std::sync::atomic::Ordering::Relaxed) & 1 << kind == 0 {
+            SEEN[kind as usize].hit();
+        }
     }
 }
 
@@ -115,7 +130,7 @@ pub(crate) fn make(dev: &ID3D12Device10, d: &D3D12_RESOURCE_DESC1) -> Option<Twi
         planes.push((plane, r));
     }
     MADE.hit();
-    Some(Twin { planes, planar: crate::planar(d.Format), mips: d.MipLevels.max(1) as u32, slices: d.DepthOrArraySize.max(1) as u32 })
+    Some(Twin { planes, planar: crate::planar(d.Format), mips: d.MipLevels.max(1) as u32, slices: d.DepthOrArraySize.max(1) as u32, seen: Default::default() })
 }
 
 /// lane H: any twin made (the view paths look twins up only then).

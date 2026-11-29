@@ -85,6 +85,7 @@ static UNMOVED: host::Counter = host::Counter::new("gfx layouts: texture subreso
 static UNSURE: host::Counter = host::Counter::new("gfx layouts: fix-ups not sent: the list's queue waits for a fence not yet reached, or another queue touched the texture behind such a wait, or its layout is not known (the layer's order is the card's: run 5's 1334s)");
 static HELD: host::Counter = host::Counter::new("gfx layouts: PC lists submitted behind a queue wait not yet reached (the layer checks them when it is)");
 static OWN_UNSURE: host::Counter = host::Counter::new("gfx layouts: own moves of a texture whose layout the model cannot tell (from its last known layout)");
+static NOT_MADE: host::Counter = host::Counter::new("gfx layouts: textures first met at a submission that no creation path told the model of (taken as made in COMMON)");
 static ONE_QUEUE: host::Counter = host::Counter::new("gfx layouts: fix-ups sent before a list behind a queue wait on a texture subresource only its own queue ever touched (its before is the one its queue's earlier lists left)");
 static OWN: host::Counter = host::Counter::new("gfx layouts: texture subresources gfx or stream moved for its own copy and returned (the present, the read-backs)");
 
@@ -157,6 +158,7 @@ fn entry<'a>(m: &'a mut HashMap<usize, (Shape, Vec<u32>)>, real: usize, made: u3
 /// Texture `real` was made in layout `layout` (a new texture at that address: its old layouts gone).
 pub(crate) fn made(real: *mut c_void, layout: u32) {
     if !on() {
+        OFF.lock().unwrap().get_or_insert_with(HashMap::new).insert(real as usize, layout);
         return;
     }
     this_device();
@@ -233,6 +235,24 @@ pub(crate) fn at(list: *mut c_void, real: *mut c_void) -> Option<u32> {
 }
 
 /// The submitted layout of texture `real`'s subresource 0 (None: not seen, or not known).
+/// The model off: each real texture's layout after the lists submitted so far (whole-texture
+/// barriers only; a one-subresource move is not followed), else the one it was made in. The
+/// read-backs' and the present's before.
+// ponytail: an entry stays after its texture's release until a texture made at the same real
+// address replaces it (`made`); forget at release if the table's size shows.
+static OFF: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+
+pub(crate) fn off_submitted(real: usize, after: u32) {
+    OFF.lock().unwrap().get_or_insert_with(HashMap::new).insert(real, after);
+}
+
+pub(crate) fn off_at(real: *mut c_void) -> Option<u32> {
+    if on() {
+        return None;
+    }
+    OFF.lock().unwrap().as_ref()?.get(&(real as usize)).copied()
+}
+
 pub(crate) fn submitted(real: *mut c_void) -> Option<u32> {
     if !on() {
         return None;
@@ -363,6 +383,10 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
         let mut g = SUBMITTED.lock().unwrap();
         let m = g.get_or_insert_with(Default::default);
         for (real, subs) in &rec {
+            if !m.contains_key(real) {
+                // Risk (lane S, round 3f): no creation path told the model of it.
+                NOT_MADE.hit();
+            }
             let t = entry(m, *real, D3D12_BARRIER_LAYOUT_COMMON.0 as u32);
             for (i, (first, last)) in subs.iter().enumerate() {
                 let Some(have) = t.1.get_mut(i) else { continue };

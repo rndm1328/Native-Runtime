@@ -243,6 +243,12 @@ pub(crate) struct Bind {
     pub root_cbv: Vec<u8>,
     pub root_srv: Vec<u8>,
     pub root_uav: Vec<u8>,
+    /// The program may write one of the title's views: a `view` line of unordered access, a root
+    /// UAV below the translator's own registers written through (or whose line does not say), or
+    /// no `view` lines at all (a cache before them). Its only results beside its targets and
+    /// depth. Not `table_uav_write`: xlate names there every table entry a handle of which goes
+    /// to anything but a load, a sampled texture too (its copy-back's safe side).
+    pub writes_views: bool,
     /// Title memory by address (lane H's `memory` line): directory root SRV, faults root UAV.
     pub memory: Option<(u8, u8)>,
 }
@@ -304,7 +310,10 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
             })),
             "root_cbv" => b.root_cbv.push(n(1)? as u8),
             "root_srv" => b.root_srv.push(n(1)? as u8),
-            "root_uav" => b.root_uav.push(n(1)? as u8),
+            "root_uav" => {
+                b.root_uav.push(n(1)? as u8);
+                b.writes_views |= n(1)? < REMAINDERS as u32 && w.get(2) != Some(&"0");
+            }
             "view" => b.expects.push(expect(&w, line)?),
             "table" => b.tables.push((n(1)? as u8, n(2)?)),
             // memory <directory slot> <pages> <page bytes> <read-only bit> <faults slot> <faults dwords>
@@ -317,6 +326,7 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
             other => return Err(format!("a .bind item gfx does not bind yet: {other} ({line:?})")),
         }
     }
+    b.writes_views |= b.expects.is_empty() || b.expects.iter().any(|e| e.access == Access::Uav);
     Ok(b)
 }
 
@@ -998,6 +1008,18 @@ mod tests {
         assert_eq!((q.user[0].kind, q.user[1].kind), (super::UserKind::QuadMask { high: false }, super::UserKind::QuadMask { high: true }));
         assert_eq!(b.samplers[0].1.MaxLOD, 12.0);
         assert!(super::parse("root_view\t0\t1\t2\t3\t4\n").is_err(), "an item gfx cannot bind is named");
+        // Lane S, round 3f: what slot 75's forced Z order can change (view writes).
+        // The shape of run 19's impostor (PS_OctaVsplit): sampled textures named by
+        // `table_uav_write`, no view of unordered access.
+        let w = |t: &str| super::parse(t).unwrap().writes_views;
+        let read = "stage\tPs\ntable_uav_write\t255\t4294967295\ntable_uav_write\t1\t64\nview\t1\t8\tsrv\ttex2d\t0\t0\nview\t0\t55\tsrv\traw\t0\t1524\n";
+        assert!(!w(read), "a program that only reads its views");
+        assert!(w(&format!("{read}view\t1\t9\tuav\ttex2d\t0\t0\n")), "a view of unordered access");
+        assert!(!w(&format!("{read}root_uav\t3\t0\n")), "a root view only read");
+        assert!(w(&format!("{read}root_uav\t3\t1\n")), "a root view written");
+        assert!(w(&format!("{read}root_uav\t3\n")), "a root view whose line does not say");
+        assert!(!w(&format!("{read}root_uav\t250\t1\n")), "the translator's own marks");
+        assert!(w("stage\tPs\n"), "no view lines: not known");
         // The remainder table (t244) is a root SRV of its own, beside the slot table.
         let r = super::parse("root_srv\t255\nroot_srv\t244\n").unwrap();
         assert_eq!(r.root_srv, vec![255, super::REMAINDERS]);

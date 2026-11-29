@@ -801,6 +801,12 @@ struct Pre {
     /// Lists: the layout this recording's own last texture barrier on subresource 0 left each game
     /// texture in (the contract's layout check: exact at the draw, whatever other lists did).
     own_layouts: Mutex<Vec<(usize, u32)>>,
+    /// Lists, with the layout model off: the layout this recording's own last whole-texture
+    /// barrier left each real texture in, given to it at the list's submission (the layer's
+    /// order), never at its recording (layouts.rs `off_submitted`).
+    whole_layouts: Mutex<Vec<(usize, u32)>>,
+    /// Lists: slot 75 (force Z order) is 1.
+    forced_z: AtomicBool,
     /// Lists (diag): the game handle of each graphics root table bound (roots 0..8).
     tables: [AtomicU64; 8],
     /// Pipelines (diag): draws whose bound views were logged (the first three).
@@ -2278,6 +2284,7 @@ fn uav_on_dropped(real: *mut c_void, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_D
     }
     if let Some(t) = twin::of(real as usize) {
         twin::VIEWS.hit();
+        t.seen(0);
         let mut v = desc.copied().unwrap_or(D3D12_UNORDERED_ACCESS_VIEW_DESC {
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_UAV { ArraySize: d.DepthOrArraySize as u32, ..Default::default() } },
@@ -2389,8 +2396,9 @@ unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, de
         let (v, r) = pc::<ID3D12Device>(this);
         let mut d = desc.as_ref().map(|d| D3D12_DEPTH_STENCIL_VIEW_DESC { Format: pcrange::format(d.Format, "a depth-stencil view"), ..*d });
         let mut real = real_of(res);
-        if twin::ANY.load(Relaxed) && twin::of(real as usize).is_some() {
+        if let Some(t) = twin::ANY.load(Relaxed).then(|| twin::of(real as usize)).flatten() {
             twin::DEPTH_VIEWS.hit(); // lane H
+            t.seen(1);
         }
         if !viewcache::target_fits(real, d.map_or(0, |d| d.ViewDimension.0), true) {
             let f = d.map(|d| d.Format).filter(|f| f.0 != 0).unwrap_or(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT);
@@ -5040,7 +5048,17 @@ fn submit(this: usize, game: &[usize]) {
         if !run && first(&EXECUTED_NOT, 8) {
             host::log!("gfx: a submission's lists left out (VICTORY_SUBMITS_UPTO={upto})");
         }
+        // With the layout model off, the layouts these lists' whole-texture barriers left reach
+        // their textures here, under the order lock stream's read-backs take: a read-back's
+        // before is then the layout the lists submitted ahead of it left, never one a list
+        // recorded and not yet submitted set (run 19's RT/SR pair). With the model on, sched::run
+        // takes the lock and the model keeps the layouts.
+        let off = (!layouts::on()).then(layouts::layout_order);
         sched::run(this, &parts, bracket.map(|b| b.0), bracket.map(|b| b.1), run);
+        if off.is_some() {
+            submitted_layouts(game);
+        }
+        drop(off);
         let value = q.signalled.load(Relaxed) + 1;
         if let Some(st) = stamps.as_mut() {
             st.submitted(value, format!("queue {this:p}, {} lists {:x?}", game.len(), game.iter().map(|&l| object_name(real_of(l))).take(40).collect::<Vec<_>>()), game.iter().map(|&l| l as usize).collect());
@@ -5423,10 +5441,12 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     p.ceng.lock().unwrap().reset();
     trace::note(this, trace::What::Reset, 0, 0, 0);
     pre(this).own_layouts.lock().unwrap().clear();
+    pre(this).whole_layouts.lock().unwrap().clear();
     p.marked.store(0, Relaxed);
     p.rt_dirty.store(true, Relaxed);
     p.variant.store(std::ptr::null_mut(), Relaxed);
     p.fade_on.store(false, Relaxed);
+    p.forced_z.store(false, Relaxed);
     // Pages of a recording that was not submitted: not on the card, back to the pool.
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
         s.put();
@@ -6323,23 +6343,45 @@ static QUAD_MASKS: host::Counter = host::Counter::new("gfx: per-quad sample mask
 
 // exe: X-528
 /// List slot 75: the console's SetPixelShaderDepthForceZOrderX(BOOL), from bit 46 of the pixel
-/// program object's flags. 0 (the default order) needs nothing; 1 forces the late-Z order, which
-/// Direct3D 12 does not offer per draw: a named stop until seen.
+/// program object's flags. 0 (the default order) needs nothing; 1 makes the depth unit take the
+/// bound pixel program's own Z order. Direct3D 12 has no per-draw order: nothing to do for a
+/// program with no view writes, else counted and named (the default order kept).
 unsafe extern "system" fn list_slot75(this: *mut c_void, flag: u32) {
     SLOT75.hit();
-    if flag & 0xff != 0 {
-        // The console's driver writes DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER (lane S, round 3d):
-        // the depth unit takes the pixel program's own Z order. Named with the pipeline bound now
-        // (the game sends it when the bound pixel program's flag changes, X-528).
-        let p = pre(this).pipeline.load(Relaxed);
-        // (go_on is true only at its first: the count and the lines are this counter's.)
-        let _ = host::go_on("gfx: a pixel program forcing its Z order (list slot 75 = 1; the default order kept)");
-        if FORCED_Z.hit() <= 32 {
-            host::log!("gfx: list slot 75 (force Z order) with {flag:#x} on list {}, pipeline {p:p} (game key {:?}; {})", object_name(real_of(this)), (!p.is_null()).then(|| pre(p).game_key.get()).flatten(), if p.is_null() { "-" } else { pre(p).programs.get().map_or("-", |s| s.as_str()) });
-        }
+    let on = flag & 0xff != 0;
+    pre(this).forced_z.store(on, Relaxed);
+    if on {
+        forced_z(this, pre(this).pipeline.load(Relaxed));
     }
 }
-static FORCED_Z: host::Counter = host::Counter::new("gfx: list slot 75 calls with 1 (the first 32 logged with their pipeline)");
+/// List `this` has slot 75 = 1 with pipeline `p` bound: at the call, and at each pipeline bound
+/// while it holds (the game sends the flag only when the bound pixel program's changes, X-528).
+/// The console's driver writes DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER (lane S, round 3d): the
+/// depth unit takes the pixel program's own Z order. Each Z order is one the compiler chose as
+/// right for that program's kills and depth export, so depth, stencil and targets come out the
+/// same in any of them [inferred]: only side effects run against the depth test differ, and a
+/// pixel program that writes no view has none (run 19: all 32 logged calls are one impostor
+/// program, RE_Z with a conservative depth export, no view stores).
+fn forced_z(this: *mut c_void, p: *mut c_void) {
+    let ps_writes = (!p.is_null() && kind_of(p) == Some(Kind::Pipeline)).then(|| pre(p).engine.get()).flatten().map(|(_, l)| l.binds.iter().any(|b| b.stage == "Ps" && b.writes_views));
+    let quiet = ps_writes == Some(false);
+    let n = if quiet {
+        ZORDER_NO_RESULT.hit()
+    } else {
+        // (go_on is true only at its first: the count and the lines are this counter's.)
+        let _ = host::go_on("gfx: a pixel program forcing its Z order (list slot 75 = 1; the default order kept)");
+        FORCED_Z.hit()
+    };
+    if n <= 32 {
+        host::log!("gfx: list slot 75 (force Z order) = 1 on list {}, pipeline {p:p} (game key {:?}; {}): {}", object_name(real_of(this)), (!p.is_null()).then(|| pre(p).game_key.get()).flatten(), if p.is_null() { "-" } else { pre(p).programs.get().map_or("-", |s| s.as_str()) }, match ps_writes {
+            Some(false) => "its pixel program writes no views, nothing to do",
+            Some(true) => "its pixel program may write views, the default order kept",
+            None => "its pipeline's pixel program is not known yet, the default order kept",
+        });
+    }
+}
+static ZORDER_NO_RESULT: host::Counter = host::Counter::new("gfx: list slot 75 = 1 at a call or a pipeline bound while it holds, the pixel program writing no views: the forced Z order changes no result (nothing to do; the first 32 logged)");
+static FORCED_Z: host::Counter = host::Counter::new("gfx: list slot 75 = 1 at a call or a pipeline bound while it holds, the pixel program writing views or not known (the default order kept; the first 32 logged with their pipeline)");
 // exe: X-529
 /// List slot 101: (2, 1) before and (2, 0) after a batch of three or more clears: the console's
 /// bracket; Direct3D 12 needs nothing.
@@ -6528,6 +6570,9 @@ unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
     tally(BIND);
     first_bind(p);
     pre(this).pipeline.store(p, Relaxed);
+    if pre(this).forced_z.load(Relaxed) {
+        forced_z(this, p);
+    }
     pre(this).fade_on.store(false, Relaxed);
     pre(this).variant.store(std::ptr::null_mut(), Relaxed);
     pre(this).rt_dirty.store(true, Relaxed);
@@ -6607,6 +6652,11 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
             LEGACY_TEXTURE.hit();
             // The states the texture's flags allow (as slot 26 does for the others), then their layouts.
             let fl = unsafe { ID3D12Resource::from_raw_borrowed(&real_of(o)) }.map_or(0, |r| unsafe { r.GetDesc() }.Flags.0);
+            // Risk (lane S, round 3f): a simultaneous-access texture decays to COMMON at an
+            // ExecuteCommandLists' end under legacy transitions, and does not as an enhanced one.
+            if fl & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 != 0 {
+                LEGACY_SIMULTANEOUS.hit();
+            }
             let st = |x: i32| layout_of_state(pcrange::legal_for(x, fl, false)).0 as u32;
             let (b, a) = (st((w[2] >> 32) as u32 as i32), st(w[3] as u32 as i32));
             let access = |l: u32| layout_access(l).unwrap_or(D3D12_BARRIER_ACCESS_COMMON).0 as u32 as u64;
@@ -6752,13 +6802,25 @@ fn layout31() -> u32 {
     })
 }
 
+/// The model off: each submitted game list's whole-texture layouts given to its textures (by
+/// real resource: the game may release a texture's wrapper before the list that moved it is
+/// submitted; the real one outlives the list), in the submission's order.
+fn submitted_layouts(game: &[*mut c_void]) {
+    for &l in game {
+        for &(real, after) in pre(l).whole_layouts.lock().unwrap().iter() {
+            layouts::off_submitted(real, after);
+        }
+    }
+}
+
 /// The layout texture `o` is in after the lists submitted so far, its subresource 0 (`layouts`),
 /// else the one it was made in (None: not known, or undefined).
 pub(crate) fn texture_layout(o: *mut c_void) -> Option<u32> {
     if o.is_null() || kind_of(o) != Some(Kind::Resource) {
         return None;
     }
-    if let Some(l) = layouts::submitted(real_of(o)) {
+    // An undefined layout after (u32::MAX) is not known: gate4z panicked on it.
+    if let Some(l) = layouts::submitted(real_of(o)).or_else(|| layouts::off_at(real_of(o))) {
         return (l != u32::MAX).then_some(l);
     }
     match pre(o).layout.load(Relaxed) {
@@ -6808,6 +6870,7 @@ fn layout_access(l: u32) -> Option<D3D12_BARRIER_ACCESS> {
         _ => return None,
     })
 }
+static LEGACY_SIMULTANEOUS: host::Counter = host::Counter::new("gfx layouts: legacy transitions sent as enhanced on a simultaneous-access texture (it no longer decays to COMMON at the submission's end)");
 static LEGACY_TEXTURE: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions (slot 26) sent as enhanced texture barriers, as the console does (error 1350's class)");
 static LEGACY_TEXTURE_BEGINS: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions that only begin a split barrier (the move made at its end)");
 static ENHANCED_BARRIERS: host::Counter =host::Counter::new("gfx: enhanced barriers (list slot 146)");
@@ -6933,10 +6996,12 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                         e[1] = e[1] & !(0xffff_ffffu64 << side) | (access as u32 as u64) << side;
                     }
                 }
-                if gb == 31 && texture_layout(o).is_some_and(|l| l != before) {
+                // This list's own last move of it first (exact here), else the submitted lists'.
+                let known = own_layout(this, o).or_else(|| texture_layout(o));
+                if gb == 31 && known.is_some_and(|l| l != before) {
                     LAYOUT_DISAGREES.hit();
                     if LAYOUT_DISAGREES.get() <= 8 {
-                        host::log!("gfx: a barrier out of layout 31 on {o:p} where gfx last recorded layout {} (lists recorded out of their run order, or the game's 31 is not where it left the texture)", texture_layout(o).unwrap());
+                        host::log!("gfx: a barrier out of layout 31 on {o:p} where gfx last recorded layout {} (lists recorded out of their run order, or the game's 31 is not where it left the texture)", known.unwrap());
                     }
                 }
                 e[2] = before as u64 | (after as u64) << 32;
@@ -6948,8 +7013,10 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 }
                 // Subresources word 4: IndexOrFirstMipLevel u32::MAX with no count is the whole texture.
                 if !layouts::on() && e[4] as u32 == u32::MAX && kind_of(o) == Some(Kind::Resource) {
-                    // An undefined layout after (u32::MAX) is recorded as not known (0): gate4z panicked here.
-                    pre(o).layout.store(after.wrapping_add(1), Relaxed);
+                    let real = real_of(o) as usize;
+                    let mut whole = pre(this).whole_layouts.lock().unwrap();
+                    whole.retain(|t| t.0 != real);
+                    whole.push((real, after));
                 }
                 if gb == 31 || ga == 31 {
                     layout31_log(o, &e, gb, ga);

@@ -5,12 +5,13 @@
 //! report prints them with the first
 //! words at each address, read by the processor.
 //!
-//! The processor's words are the card's only for PC memory. A buffer homed in card memory (the
-//! write-only pool's card heaps: what the card writes) holds the game's processor copy at its title
-//! address, not the card's bytes (F19: zeros there are no evidence). So for every entry in card
-//! memory the card itself copies the entry's bytes (at most `CARD_BYTES`) into a read-back buffer
-//! in the list, right before the watched call: "card bytes before this use". A region still holding
-//! `SENTINEL` is one the card had not copied yet (it had not reached that call).
+//! The processor's words at a title address need not be the card's: a buffer's home (card heaps,
+//! or a custom heap of PC memory) is not always the title address's own pages (F19: zeros there
+//! are no evidence). So for every entry with a buffer home the card itself copies the entry's
+//! bytes (at most `CARD_BYTES`) into a read-back buffer in the list, right before the watched
+//! call: "card bytes before this use". A region still holding `SENTINEL` is one the card had not
+//! copied yet (it had not reached that call). Entries with no buffer home print the processor's
+//! words.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -44,7 +45,7 @@ struct Use {
     /// The card's copies at this use: the read-back, and per entry its (offset, bytes) there and
     /// its home (resource, offset: as the census names an indirect call's record "at +off of its
     /// buffer").
-    card: Option<(ID3D12Resource, Vec<Option<(u64, u64, usize, u64)>>)>,
+    card: Option<(ID3D12Resource, Vec<Option<(u64, u64, usize, u64, u8)>>)>,
 }
 unsafe impl Send for Use {}
 
@@ -168,7 +169,7 @@ pub(crate) fn keep(key: &str, pipeline: u32, entries: Vec<Seen>, consts: Vec<Vec
     g.get_or_insert_with(Default::default).insert(inst, Use { pipeline, entries, consts, groups, card });
 }
 
-fn card_copies(key: &str, entries: &[Seen], list: *mut c_void) -> Option<(ID3D12Resource, Vec<Option<(u64, u64, usize, u64)>>)> {
+fn card_copies(key: &str, entries: &[Seen], list: *mut c_void) -> Option<(ID3D12Resource, Vec<Option<(u64, u64, usize, u64, u8)>>)> {
     let mut plan = Vec::new();
     let mut which = Vec::new();
     for (i, e) in entries.iter().enumerate() {
@@ -177,13 +178,21 @@ fn card_copies(key: &str, entries: &[Seen], list: *mut c_void) -> Option<(ID3D12
             continue;
         }
         let Some(h) = mem::registered_covering(e.va, n) else { continue };
-        if !h.is_buffer() || h.pc != 0 || h.contiguous < n {
+        if !h.is_buffer() || h.contiguous < n {
+            continue;
+        }
+        // Every buffer home, card memory or PC memory: a home in PC memory need not be the title
+        // address's own pages (run21b: the records' home is a custom heap with CPU pages, and the
+        // processor's words at the title address were zeros in F19). A read-back heap cannot be
+        // a copy source.
+        let mut hp = D3D12_HEAP_PROPERTIES::default();
+        if unsafe { h.resource.GetHeapProperties(Some(&mut hp), None) }.is_ok() && hp.Type == D3D12_HEAP_TYPE_READBACK {
             continue;
         }
         // Read as a copy source, from the state the list holds for it (states.rs).
         crate::states::read(list, h.resource.as_raw(), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         plan.push((h.resource.as_raw(), h.offset, n));
-        which.push((i, h.resource.as_raw() as usize, h.offset));
+        which.push((i, h.resource.as_raw() as usize, h.offset, h.pc));
     }
     if plan.is_empty() {
         return None;
@@ -194,8 +203,8 @@ fn card_copies(key: &str, entries: &[Seen], list: *mut c_void) -> Option<(ID3D12
     let (v, r) = unsafe { crate::pc::<crate::List>(list) };
     let at = copy_on_card(v, r, &back, &plan);
     let mut per = vec![None; entries.len()];
-    for (&(i, res, home), (o, n)) in which.iter().zip(at) {
-        per[i] = Some((o, n, res, home));
+    for (&(i, res, home, pc), (o, n)) in which.iter().zip(at) {
+        per[i] = Some((o, n, res, home, pc));
     }
     Some((back, per))
 }
@@ -213,9 +222,9 @@ pub(crate) fn report(prefix: &str) -> usize {
     for (key, u) in m {
         host::log!("{prefix}:   watched program {key} (pipeline {}): groups {:?}, root constants {:?}", u.pipeline, u.groups, u.consts);
         for (i, e) in u.entries.iter().enumerate() {
-            let card = u.card.as_ref().and_then(|(b, per)| per[i].map(|(o, n, res, home)| (b, o, n, res, home)));
+            let card = u.card.as_ref().and_then(|(b, per)| per[i].map(|(o, n, res, home, pc)| (b, o, n, res, home, pc)));
             let w = match card {
-                Some((b, o, n, res, home)) => card_words(b, o, n).map_or("(the card's copy could not be read)".to_string(), |w| format!("home +{home:#x} of {:p}; CARD BYTES before this use: {}", res as *const u8, shown(&w))),
+                Some((b, o, n, res, home, pc)) => card_words(b, o, n).map_or("(the card's copy could not be read)".to_string(), |w| format!("home {} +{home:#x} of {:p}; CARD BYTES before this use: {}", if pc == 0 { "in card memory" } else { "in PC memory" }, res as *const u8, shown(&w))),
                 None => words(e.va, e.bytes).map_or("(not readable by the processor)".to_string(), |w| format!("{w:x?}")),
             };
             host::log!("{prefix}:   watched program {key}: {} at {:#x} ({} bytes): {w}", e.at, e.va, e.bytes);

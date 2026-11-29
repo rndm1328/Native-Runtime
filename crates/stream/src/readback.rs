@@ -48,6 +48,7 @@ static WRITE_KITS: Mutex<Vec<Kit>> = Mutex::new(Vec::new());
 /// Textures mapped by a lock that may write (mode not 1): written back at their unmap.
 static WRITING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static WRITE_BACKS: host::Counter = host::Counter::new("stream: write-backs of card-written textures the processor wrote through a map (console bytes onto the card at the unmap)");
+static RACED: host::Counter = host::Counter::new("stream: read-backs whose texture a submission wrote or moved between gfx's read of its layout and the copy's order lock (its before may be stale)");
 static UNKNOWN_LAYOUT: host::Counter = host::Counter::new("stream: read-backs and write-backs refused because gfx did not know the texture's layout");
 static WRITE_LOCKS: host::Counter = host::Counter::new("stream: write locks of textures the card writes (mode 2): nothing read back, no wait on the card");
 static WRITE_FAILED: host::Counter = host::Counter::new("stream: write-backs that failed (the card keeps its bytes)");
@@ -233,6 +234,8 @@ fn kit<'a>(guard: &'a mut Option<Kit>, dev: &ID3D12Device) -> Result<&'a mut Kit
         let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.map_err(e)?;
         let list: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.map_err(e)?;
         unsafe { list.Close() }.map_err(e)?;
+        // Named, so the layer's lines tell stream's copies from the game's lists.
+        let _ = unsafe { list.SetName(windows::core::w!("stream read-back or write-back list")) };
         let fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(e)?;
         let event = unsafe { CreateEventW(None, false, false, None) }.map_err(e)?;
         *guard = Some(Kit { alloc, list: list.cast().map_err(e)?, fence, value: 0, event, buf: None, up: None });
@@ -308,6 +311,11 @@ fn read_into(dev: &ID3D12Device, res: &ID3D12Resource, game: &D3D12_RESOURCE_DES
         kit.alloc.Reset().map_err(e)?;
         kit.list.Reset(&kit.alloc, None).map_err(e)?;
         let (order, moved) = own_or_old(&kit.list, res, D3D12_BARRIER_LAYOUT_COPY_SOURCE, at_layout);
+        // Risk (lane S, round 3f): a submission moved or wrote the texture between gfx's read of
+        // its layout and this lock (the layout may be stale).
+        if gfx::last_write(res).map(|w| w.1) != after.map(|w| w.1) {
+            RACED.hit();
+        }
         for (sub, fp) in fps.iter().enumerate() {
             let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&buf), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp } };
             let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub as u32 } };
@@ -350,18 +358,24 @@ fn read_into(dev: &ID3D12Device, res: &ID3D12Resource, game: &D3D12_RESOURCE_DES
 }
 
 /// The texture moved into `to` for a copy of stream's own: through gfx's layout model when it is
-/// on, else (off, as before it) all of it from `at_layout`; `Back::back` returns it.
+/// on, else (off) all of it from `at_layout`, the layout the lists submitted so far left it in;
+/// `Back::back` returns it. Either way under the order lock gfx's submissions take, so no list
+/// moving it is submitted between that layout and this copy's ExecuteCommandLists.
 unsafe fn own_or_old(list: &ID3D12GraphicsCommandList7, res: &ID3D12Resource, to: D3D12_BARRIER_LAYOUT, at_layout: u32) -> (Option<std::sync::MutexGuard<'static, ()>>, Back) {
     if gfx::layouts_on() {
         let order = gfx::layout_order();
         return (Some(order), Back::Own(gfx::own_move(list, res, None, to, at_layout)));
     }
+    // ponytail: gfx read `at_layout` just before this lock; a list moving the texture submitted
+    // on another thread in between (the game's own lock of it in flight) is not seen. Read it
+    // under the lock (a gfx lookup by real resource) if a run counts a 1334 on a read-back list.
+    let order = gfx::layout_order();
     let from = D3D12_BARRIER_LAYOUT(at_layout as i32);
     if from == to {
-        return (None, Back::None);
+        return (Some(order), Back::None);
     }
     unsafe { barrier(list, res, from, to) };
-    (None, Back::Old(res.clone(), to, from))
+    (Some(order), Back::Old(res.clone(), to, from))
 }
 
 enum Back {
