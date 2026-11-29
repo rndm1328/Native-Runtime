@@ -11,14 +11,6 @@
 //! its before-state from here. The console has no buffer states; the game's own windows of one
 //! home share that home's one state here, so a game buffer's own idea of its state is never used.
 //!
-//! A buffer a list only read (promoted, never moved by a barrier nor written) is not returned:
-//! a transition there is an access of its own, and the layer bars it while another queue still
-//! reads the buffer (error 1047, lanes1: the compute queue's close-time return met the direct
-//! queue's reads). It stays in its read state to the end of the submission, where it decays; a
-//! later list in the same batch that reads it only adds to that state, and one that needs it in
-//! COMMON (a write, a barrier from the model's state) starts a new ExecuteCommandLists (`joins`,
-//! called by `sched::run`; one queue's submissions run in order, so nothing waits).
-//!
 //! Fed by the uses the layer checks: copies (source and destination), query resolves,
 //! ExecuteIndirect's argument and count buffers, and the game's legacy transitions (slot 26).
 //! Root views and vertex and index buffers are not checked by the layer (nor by GPU-based
@@ -36,8 +28,6 @@ static READS_MOVED: host::Counter = host::Counter::new("gfx states: buffers move
 static GAME_KEPT: host::Counter = host::Counter::new("gfx states: the game's legacy buffer transitions sent from the buffer's real state");
 static GAME_SAME: host::Counter = host::Counter::new("gfx states: the game's legacy buffer transitions left out (the buffer is already there)");
 static CLOSE_BACK: host::Counter = host::Counter::new("gfx states: buffers returned to COMMON at their list's close (the next list in the submission starts them there)");
-static LEFT_READ: host::Counter = host::Counter::new("gfx states: buffers a list only read, left in their read state at its close (no transition: error 1047's class)");
-static BATCH_CUTS: host::Counter = host::Counter::new("gfx states: submissions split before a list that needs COMMON on a buffer an earlier list in the batch left in a read state");
 
 const WRITES: i32 = D3D12_RESOURCE_STATE_COPY_DEST.0 | D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 | D3D12_RESOURCE_STATE_RESOLVE_DEST.0 | D3D12_RESOURCE_STATE_STREAM_OUT.0 | D3D12_RESOURCE_STATE_RENDER_TARGET.0 | D3D12_RESOURCE_STATE_DEPTH_WRITE.0;
 
@@ -47,8 +37,6 @@ struct Buf {
     now: i32,
     /// `now` was set by a barrier (it does not grow by promotion).
     explicit: bool,
-    /// A barrier was sent for it in this list (its start state was relied on).
-    moved: bool,
     /// A buffer with a state of its own: not on an upload or read-back heap (those keep theirs for life).
     tracked: bool,
 }
@@ -72,7 +60,7 @@ impl Bufs {
         let k = match self.0.iter().position(|b| b.real == real as usize) {
             Some(k) => k,
             None => {
-                self.0.push(Buf { real: real as usize, now: 0, explicit: false, moved: false, tracked: tracked(real) });
+                self.0.push(Buf { real: real as usize, now: 0, explicit: false, tracked: tracked(real) });
                 self.0.len() - 1
             }
         };
@@ -105,7 +93,7 @@ pub(crate) fn read(list: *mut c_void, real: *mut c_void, bits: i32) {
     let after = if b.now & WRITES == 0 { b.now | bits } else { bits };
     READS_MOVED.hit();
     unsafe { transition(list, b.real, b.now, after) };
-    (b.now, b.explicit, b.moved) = (after, true, true);
+    (b.now, b.explicit) = (after, true);
 }
 
 /// Before a write of `real` (a buffer or not, null allowed) in write state `state` on game list `list`.
@@ -125,7 +113,7 @@ pub(crate) fn write(list: *mut c_void, real: *mut c_void, state: i32) {
     }
     WRITES_MOVED.hit();
     unsafe { transition(list, b.real, b.now, state) };
-    (b.now, b.explicit, b.moved) = (state, true, true);
+    (b.now, b.explicit) = (state, true);
 }
 
 /// Whether the model holds a state for `real` (a buffer not on an upload or read-back heap).
@@ -145,21 +133,17 @@ pub(crate) fn game_transition(list: *mut c_void, real: *mut c_void, game_before:
     }
     GAME_KEPT.hit();
     let before = b.now;
-    (b.now, b.explicit, b.moved) = (after, after != 0, true);
+    (b.now, b.explicit) = (after, after != 0);
     Some(before)
 }
 
-/// At the close of `list`'s PC list (the game's, or a cut): every buffer it wrote or moved goes
-/// back to COMMON (one barrier call); those it only read stay, and are recorded for `joins`.
+/// At the game's close of `list`: every buffer it moved back to COMMON, so the next list in the
+/// same submission starts it there (one barrier call for all of them).
+// ponytail: a barrier per buffer the list used at every close; a submit-time pass over a
+// submission's lists could leave out those no later list writes.
 pub(crate) fn close(list: *mut c_void) {
     let mut g = crate::pre(list).bufs.lock().unwrap();
-    let only_read = |b: &Buf| !b.moved && b.now != 0 && b.now & WRITES == 0;
-    let used: Vec<&Buf> = g.0.iter().filter(|b| b.tracked && (b.moved || b.now != 0)).collect();
-    let back: Vec<[usize; 4]> = used.iter().filter(|b| !only_read(b) && b.now != 0).map(|b| [0, b.real, 0xffff_ffff | (b.now as u32 as usize) << 32, 0]).collect();
-    let (read, needs): (Vec<&Buf>, Vec<&Buf>) = used.iter().partition(|b| only_read(b));
-    LEFT_READ.add(read.len() as u64);
-    let rec = (read.iter().map(|b| b.real).collect(), needs.iter().map(|b| b.real).collect());
-    CARRY.lock().unwrap().get_or_insert_with(Default::default).insert(crate::real_of(list) as usize, rec);
+    let back: Vec<[usize; 4]> = g.0.iter().filter(|b| b.tracked && b.now != 0).map(|b| [0, b.real, 0xffff_ffff | (b.now as u32 as usize) << 32, 0]).collect();
     g.0.clear();
     if back.is_empty() {
         return;
@@ -171,30 +155,6 @@ pub(crate) fn close(list: *mut c_void) {
     }
 }
 
-/// Per PC list (its real pointer), from its last close: the buffers it left in a read state, and
-/// those it needs in COMMON at its start.
-// ponytail: an entry per PC list ever closed (the pool's lists are few and reused).
-#[allow(clippy::type_complexity)]
-static CARRY: std::sync::Mutex<Option<std::collections::HashMap<usize, (Vec<usize>, Vec<usize>)>>> = std::sync::Mutex::new(None);
-
-/// Whether PC list `pc` may join a batch whose earlier lists left the buffers in `left` in a read
-/// state (false: it starts a new batch, and `left` is emptied); its own read buffers are added.
-pub(crate) fn joins(pc: *mut c_void, left: &mut Vec<usize>) -> bool {
-    let carry = CARRY.lock().unwrap();
-    let Some((read, needs)) = carry.as_ref().and_then(|m| m.get(&(pc as usize))) else { return true };
-    let ok = !needs.iter().any(|b| left.contains(b));
-    if !ok {
-        BATCH_CUTS.hit();
-        left.clear();
-    }
-    for b in read {
-        if !left.contains(b) {
-            left.push(*b);
-        }
-    }
-    ok
-}
-
 /// At the game's reset of `list`.
 pub(crate) fn reset(list: *mut c_void) {
     crate::pre(list).bufs.lock().unwrap().0.clear();
@@ -202,6 +162,6 @@ pub(crate) fn reset(list: *mut c_void) {
 
 /// Counters for the tests.
 #[cfg(test)]
-pub(crate) fn counts() -> [u64; 7] {
-    [WRITES_MOVED.get(), READS_MOVED.get(), GAME_KEPT.get(), GAME_SAME.get(), CLOSE_BACK.get(), LEFT_READ.get(), BATCH_CUTS.get()]
+pub(crate) fn counts() -> [u64; 5] {
+    [WRITES_MOVED.get(), READS_MOVED.get(), GAME_KEPT.get(), GAME_SAME.get(), CLOSE_BACK.get()]
 }

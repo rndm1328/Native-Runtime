@@ -309,10 +309,7 @@ fn layout_ok(c: &Ctx, game: usize, at: &str, uav: bool) {
     if owner == 0 || owner & crate::OWNER_AT != 0 {
         return;
     }
-    // The layout at the draw's place: the list's own last barrier on it, else the submitted one
-    // (layouts.rs; a list not yet submitted after others recorded later: inexact there).
-    let here = crate::layouts::at(c.list as *mut _, crate::real_of(owner as *mut _)).filter(|&l| l != u32::MAX);
-    let Some(l) = here.or_else(|| crate::texture_layout(owner as *mut _)) else { return };
+    let Some(l) = crate::texture_layout(owner as *mut _) else { return };
     let l = D3D12_BARRIER_LAYOUT(l as i32);
     let ok = if uav {
         [D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS].contains(&l)

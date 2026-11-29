@@ -205,7 +205,6 @@ fn recording(ty: D3D12_COMMAND_LIST_TYPE, alloc: usize, pipeline: *mut c_void) -
             host::log!("gfx: a pooled PC list's reset failed: {e}");
             return host::stop!("gfx: a pooled PC list could not be reset", None);
         }
-        crate::layouts::begin(raw);
         return Some(l);
     }
     static MADE: AtomicUsize = AtomicUsize::new(0);
@@ -216,9 +215,7 @@ fn recording(ty: D3D12_COMMAND_LIST_TYPE, alloc: usize, pipeline: *mut c_void) -
             if let Ok(o) = l.cast::<ID3D12Object>() {
                 crate::name_object(&o, &format!("cut list {} type {}", MADE.fetch_add(1, Relaxed), ty.0));
             }
-            let raw = l.into_raw();
-            crate::layouts::begin(raw);
-            Some(raw as usize)
+            Some(l.into_raw() as usize)
         }
         Err(e) => {
             host::log!("gfx: a PC list after a cut could not be made: {e}");
@@ -299,8 +296,8 @@ unsafe fn cut(l: *mut c_void) -> bool {
     }
     // The pipeline on the PC list now (a fade form is set again at its next draw).
     let pipeline = p.pc_pipeline.load(Relaxed);
-    // The part after a cut runs in an ExecuteCommandLists of its own: this PC list returns the
-    // buffers it wrote or moved to COMMON, as at the game's close (lane S, states.rs).
+    // The part after a cut runs in an ExecuteCommandLists of its own, where every buffer starts
+    // in COMMON: this PC list returns them there, as at the game's close (lane S, states.rs).
     crate::passes::cut(l);
     crate::states::close(l);
     let hr = unsafe { (v.Close)(r) };
@@ -380,46 +377,29 @@ pub(crate) fn ran_before(parts: &[Part]) {
 pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_void>, end: Option<*mut c_void>, run: bool) {
     let queue = unsafe { ID3D12CommandQueue::from_raw_borrowed(&(*(q as *const Obj)).real) }.unwrap();
     let mut batch: Vec<*mut c_void> = begin.into_iter().collect();
-    // Buffers the batch's lists left in a read state (states.rs): a list that needs one in COMMON
-    // starts a new batch.
-    let mut left: Vec<usize> = Vec::new();
-    // Texture layouts (layouts.rs): a fix-up list before a list whose first barriers expect a
-    // texture elsewhere than the lists submitted before it left it.
-    let ty = unsafe { queue.GetDesc() }.Type;
-    let done = crate::pre(q).fence.get().map(|f| (f, crate::pre(q).signalled.load(Relaxed) + 1));
-    let flush = |batch: &mut Vec<*mut c_void>, left: &mut Vec<usize>| {
+    let flush = |batch: &mut Vec<*mut c_void>| {
         if run && !batch.is_empty() {
             unsafe { execute(q, queue, batch) };
         }
         batch.clear();
-        left.clear();
     };
     for p in parts {
         if !p.waits.is_empty() {
-            flush(&mut batch, &mut left);
+            flush(&mut batch);
             for &(at, value) in &p.waits {
                 wait_cell(q, queue, at, value);
             }
         }
-        if !crate::states::joins(p.list, &mut left) {
-            if run && !batch.is_empty() {
-                unsafe { execute(q, queue, &batch) };
-            }
-            batch.clear();
-        }
-        if let Some(f) = done.filter(|_| run).and_then(|d| crate::layouts::fixup(ty, p.list, d)) {
-            batch.push(f);
-        }
         batch.push(p.list);
         if !p.writes.is_empty() {
-            flush(&mut batch, &mut left);
+            flush(&mut batch);
             for &(at, value) in &p.writes {
                 signal_cell(q, queue, at, value);
             }
         }
     }
     batch.extend(end);
-    flush(&mut batch, &mut left);
+    flush(&mut batch);
 }
 
 /// Every real ExecuteCommandLists of a game submission: one call per run of PC lists between two
