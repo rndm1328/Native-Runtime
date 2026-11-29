@@ -642,6 +642,9 @@ pub(crate) struct Layout {
     pub remainders: Option<u32>,
     /// The stages' bindings, for the contract check.
     pub binds: Vec<Arc<Bind>>,
+    /// A number no other layout of the process has (the contract's shape: a freed layout's
+    /// address is taken again by another).
+    pub id: u64,
 }
 
 /// The engine root signature for a pipeline's stages (visibility, bind), made once per distinct
@@ -649,7 +652,8 @@ pub(crate) struct Layout {
 pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBILITY, &Bind)]) -> Result<(ID3D12RootSignature, Arc<Layout>), String> {
     let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
     let mut statics: Vec<D3D12_STATIC_SAMPLER_DESC> = Vec::new();
-    let mut layout = Layout::default();
+    static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut layout = Layout { id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Layout::default() };
     let mut dwords = 0;
     for &(vis, b) in stages {
         if b.user_dwords > 0 {
@@ -1513,7 +1517,7 @@ fn fill_holes(st: &ListState, layout: &Layout) {
                 // through the API (this handle has one on record, or a tag with VICTORY_SLOT_TRUTH)
                 // the record is zero here but the console's holds that view's descriptor: a lost
                 // view, whatever the bytes say. Only the rest are judged by the record.
-                let made_here = crate::views::dim(game).is_some() || (rec[3] >> 32) as u32 == crate::views::truth::MAGIC;
+                let made_here = crate::views::dim(game).is_some() || crate::views::truth::is_tag(&unsafe { std::mem::transmute::<[u64; 4], [u32; 8]>(rec) });
                 let kind = if made_here { 3 } else { console_record(rec, buffer) };
                 [&NULLS_ZERO_RECORD, &NULLS_READS_ZERO, &NULLS_GAME_RECORD, &NULLS_MADE_HERE][kind as usize].hit();
                 // A lost view: what the console's descriptor names (the first 32).

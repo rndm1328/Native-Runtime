@@ -213,6 +213,9 @@ pub(crate) struct Rec {
     /// game's place it came from (the wrapper's caller: the object or arena form) and its
     /// arguments' offset in the buffer.
     calls: Vec<(usize, crate::indirect::Shape, usize, u64)>,
+    /// (lane I1, `VICTORY_SLOT_TRUTH`) Per indirect call by number: its watched entries' host slots
+    /// and generations at the call (only calls that read a watched entry).
+    truth: Vec<(usize, crate::views::truth::Entries)>,
     pub(crate) census: crate::argcensus::Copies,
     /// (lane I2) The cuts' waits and writes: (the gate mark's index, cell, value, a wait).
     gates: Vec<(usize, usize, u64, bool)>,
@@ -258,12 +261,16 @@ impl Rec {
     /// its number, copied by the card into the record's slot right before the call, so a stall
     /// reads the arguments of the last call the card began. (Each call's copies overwrite the
     /// last's; copies of one list run in order on the queue, as the progress words' do.)
-    pub(crate) fn last_call(&mut self, v: &<List as Interface>::Vtable, r: *mut c_void, kind: crate::indirect::Shape, from: usize, real: *mut c_void, off: u64, bytes: u64) {
+    pub(crate) fn last_call(&mut self, list: *mut c_void, v: &<List as Interface>::Vtable, r: *mut c_void, kind: crate::indirect::Shape, from: usize, real: *mut c_void, off: u64, bytes: u64) {
         if self.progress.is_none() {
             self.progress = Slots::take(r);
         }
         let (Some(nums), Some(to)) = (numbers(r), self.progress.and_then(Slots::buffer)) else { return };
         self.calls.push((self.marks.len() - 1, kind, from, off));
+        let t = crate::views::truth::at_call(list as usize);
+        if !t.is_empty() {
+            self.truth.push((self.calls.len(), t));
+        }
         let at = (8 + 8 * ((self.calls.len() - 1) % Slots::RING) as u64) * 4;
         unsafe { (v.CopyBufferRegion)(r, to, at, real, off, bytes.min(20)) };
         unsafe { (v.CopyBufferRegion)(r, to, at + 28, nums.as_raw(), (self.calls.len() as u32 % NUMBERS) as u64 * 4, 4) };
@@ -356,7 +363,7 @@ pub(crate) fn opened(list: *mut c_void) {
     static HOOKED: std::sync::Once = std::sync::Once::new();
     HOOKED.call_once(|| host::on_write(write));
     ANY.store(true, Relaxed);
-    let mut rec = Rec { times, pages: Vec::new(), marks: vec![Mark { pipeline: UNSET, draws: 0, dispatches: 0, indirect: 0, groups: 0 }], stamps: 0, progress: None, calls: Vec::new(), census: Default::default(), gates: Vec::new() };
+    let mut rec = Rec { times, pages: Vec::new(), marks: vec![Mark { pipeline: UNSET, draws: 0, dispatches: 0, indirect: 0, groups: 0 }], stamps: 0, progress: None, calls: Vec::new(), truth: Vec::new(), census: Default::default(), gates: Vec::new() };
     if times {
         rec.stamp(v, r);
     }
@@ -641,6 +648,9 @@ pub(crate) fn stall(prefix: &str, fence: Option<&ID3D12Fence>) -> Vec<Vec<u32>> 
                         );
                         if i == 0 {
                             crate::rangewatch::record_report(prefix, off);
+                            if let Some((_, t)) = rec.truth.iter().find(|x| x.0 == n) {
+                                crate::views::truth::at_card(prefix, t);
+                            }
                         }
                     }
                 }
@@ -842,7 +852,7 @@ pub(crate) mod tests {
                         call(list, Use::Dispatch, k == 2);
                         if k == 2 {
                             let (v, r) = crate::pc::<List>(list);
-                            with_open(list, |rec| rec.last_call(v, r, crate::indirect::Shape::Dispatch, 0, records.as_raw(), j as u64 * 12, 12));
+                            with_open(list, |rec| rec.last_call(list, v, r, crate::indirect::Shape::Dispatch, 0, records.as_raw(), j as u64 * 12, 12));
                         }
                         real.Dispatch(4, 1, 1);
                     }

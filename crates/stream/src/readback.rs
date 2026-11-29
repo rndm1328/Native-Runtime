@@ -465,6 +465,15 @@ mod tests {
         let dev: ID3D12Device = crate::testdev::warp();
         let game: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
         let (wf, hold): (ID3D12Fence, ID3D12Fence) = unsafe { (dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(), dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()) };
+        // A failing check lets the held work go before the queue is released: it fails, not hangs
+        // in the queue's release behind a wait nothing signals (lane S, r3j).
+        struct Lift<'a>(&'a ID3D12Fence);
+        impl Drop for Lift<'_> {
+            fn drop(&mut self) {
+                let _ = unsafe { self.0.Signal(1) };
+            }
+        }
+        let _lift = Lift(&hold);
         // 32x32 R32_UINT with the unordered flag, written by a copy on the game's queue (value 1).
         let pc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 32, Height: 32, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32_UINT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
         let gdesc = D3D12_RESOURCE_DESC1 { Layout: D3D12_TEXTURE_LAYOUT(0x100), ..desc1(&pc) };

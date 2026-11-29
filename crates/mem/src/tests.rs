@@ -103,6 +103,46 @@ fn an_area_record_takes_one_run_of_pool_pages_and_is_one_home() {
     unmap_pages(b, 3);
 }
 
+/// w-r3o: moving a placeholder-area piece onto the card fences every other hole of its size,
+/// which the driver's heap needs, while the piece is still mem's own placeholder. An allocation
+/// made while the fence walks the address space (a new thread's 2 MiB stack took the freed piece
+/// there: the suite's abort, once in four) lands outside it, and the piece is taken back or moved.
+/// Run alone (`cargo test -p mem an_allocation_while_the_fence_walks_does_not_take_the_piece -- --ignored --test-threads=1`): the window left is `CreateHeap` itself, and a thread the
+/// harness makes for a parallel test can take the freed range there (the suite's abort, 5 runs in 30).
+#[test]
+#[ignore]
+fn an_allocation_while_the_fence_walks_does_not_take_the_piece() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS};
+    let _serial = crate::serial();
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    attach_device(&dev);
+    let len = 2 * resources::PIECE;
+    let a = va(len, 0x20402000, 0x23, 0x2404);
+    assert_eq!(map(a, &pages(1)), a);
+    let got = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let g = got.clone();
+    *resources::WHILE_FENCED.lock().unwrap() = Some((std::thread::current().id(), Box::new(move || {
+        // As a new thread's stack: 2 MiB reserved, first fit from the bottom.
+        *g.lock().unwrap() = unsafe { VirtualAlloc(None, 2 << 20, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    })));
+    let _ = resources::buffer_made(a as u64, 0x10000, D3D12_RESOURCE_FLAGS(0));
+    let p = *got.lock().unwrap();
+    assert!(resources::WHILE_FENCED.lock().unwrap().is_none(), "the move ran the fence");
+    assert_ne!(p, 0, "the allocation made while the fence walked");
+    assert!(!(a..a + resources::PIECE).contains(&p), "it landed outside the piece kept for the heap ({p:#x} in {a:#x}+{:#x})", resources::PIECE);
+    assert!(region_at(a).is_some(), "the area keeps its address");
+    unsafe { VirtualFree(p as _, 0, MEM_RELEASE).unwrap() };
+}
+
 #[test]
 fn page_numbers_fit_the_games_field() {
     let _serial = crate::serial();
@@ -362,7 +402,10 @@ fn commits_and_sections_open_as_d3d12_heaps() {
 
 /// The card reads a game address's bytes at the address `home` gives: a commit opened as a heap
 /// and a page in a placeholder, each copied on WARP into a read-back buffer and compared.
+/// Run alone (`cargo test -p mem the_card_reads_game_addresses_at_their_homes -- --ignored --test-threads=1`): its graphics-heap move frees the range for `CreateHeap`, and a thread the
+/// harness makes for a parallel test can take the freed range there (the suite's abort, 5 runs in 30).
 #[test]
+#[ignore]
 fn the_card_reads_game_addresses_at_their_homes() {
     let _serial = crate::serial();
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;

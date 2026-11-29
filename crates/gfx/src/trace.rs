@@ -33,6 +33,9 @@ pub(crate) enum What {
     /// a: the game's texture, b: the layouts sent (before | after << 32), c: its subresources
     /// word (a contract line on a texture's layout then shows whether the list moved it first).
     TextureBarrier,
+    /// a: the sync words, b: the access words of a global barrier gfx sent for the game's buffer
+    /// barriers on homes in PC memory.
+    Global,
     Reset,
 }
 
@@ -54,6 +57,33 @@ pub(crate) fn note(list: *mut c_void, what: What, a: u64, b: u64, c: u64) {
         return;
     }
     push(ring(list), what, a, b, c);
+}
+
+/// A global barrier (sync, access words) on `list`, noted; true when the list's last global had
+/// the same words and no draw, dispatch, mesh or indirect call came between (diag: what joining
+/// them would save; copies are not traced, so an upper bound). False when the trace is off.
+pub(crate) fn global(list: *mut c_void, sync: u64, access: u64) -> bool {
+    if !on() || list.is_null() {
+        return false;
+    }
+    let r = ring(list);
+    let same = {
+        let q = r.0.lock().unwrap();
+        let mut same = false;
+        for e in q.iter().rev() {
+            match e.0 {
+                What::Global if (e.1, e.2) == (sync, access) => {
+                    same = true;
+                    break;
+                }
+                What::Draw { .. } | What::Dispatch | What::Mesh | What::Indirect | What::Reset => break,
+                _ => {}
+            }
+        }
+        same
+    };
+    push(r, What::Global, sync, access, 0);
+    same
 }
 
 fn push(r: &Ring, what: What, a: u64, b: u64, c: u64) {
@@ -86,6 +116,7 @@ fn line(e: &(What, u64, u64, u64)) -> String {
         What::Dispatch => format!("dispatch {a}x{}x{c}{}", b & 0xffff_ffff, if b >> 32 != 0 { format!(" flags {:#x}", b >> 32) } else { String::new() }),
         What::Mesh => format!("mesh dispatch {a}x{b}x{c}"),
         What::Indirect => format!("ExecuteIndirect {}, at most {b}", ["Draw", "DrawIndexed", "Dispatch", "Mesh", "Console69"].get(a as usize).unwrap_or(&"?")),
+        What::Global => format!("global barrier: sync {:#x} -> {:#x}, access {:#x} -> {:#x}", a as u32, a >> 32, b as u32, b >> 32),
         What::TextureBarrier => format!("texture barrier on {a:#x}: layout {} -> {}, subresources {c:#x}", b as u32 as i32, (b >> 32) as u32 as i32),
         What::Reset => "reset".into(),
     }

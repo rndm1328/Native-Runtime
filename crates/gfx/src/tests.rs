@@ -1219,12 +1219,13 @@ fn engine_buffer_views_keep_the_titles_form_on_their_line() {
     assert_eq!(title_first(32, u64::MAX, 4, 8, true), Some(8));
     assert_eq!(title_first(36, u64::MAX, 4, 8, true), None);
     // the console's views carry a format and a stride: typed where they agree, else structured
-    // The host ring: the game's (X-715: 108 chunks of 8,192 slots) where it fits; on the 3080's
-    // 1,000,000 beside the game's 360,448 other slots, 54 chunks (game chunk k on host chunk k mod
-    // 54); a ring that is no whole number of chunks and does not fit has none.
-    assert_eq!(views::ring_size(884_736, 360_448, 1 << 21), Some(884_736));
-    assert_eq!(views::ring_size(884_736, 360_448, 1_000_000), Some(54 * 8192));
-    assert_eq!(views::ring_size(884_736 + 1, 360_448, 1_000_000), None);
+    // The host ring (the fixed fold, VICTORY_RING_FOLD=1): the game's (X-715: 216 chunks of 4,096
+    // slots, read from the game) where it fits; on the 3080's 1,000,000 beside the game's 360,448
+    // other slots, 108 chunks (the most that divide 216 in 574,016 slots); a ring that is no whole
+    // number of chunks and does not fit has none.
+    assert_eq!(views::ring_size(884_736, 4096, 360_448, 1 << 21), Some(884_736));
+    assert_eq!(views::ring_size(884_736, 4096, 360_448, 1_000_000), Some(108 * 4096));
+    assert_eq!(views::ring_size(884_736 + 1, 4096, 360_448, 1_000_000), None);
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 4), (DXGI_FORMAT_R8G8B8A8_UNORM, 0));
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 16), (DXGI_FORMAT_UNKNOWN, 16));
     assert_eq!(title_buffer_form(DXGI_FORMAT_UNKNOWN, 24), (DXGI_FORMAT_UNKNOWN, 24));
@@ -1405,6 +1406,32 @@ fn planar_depth_reads_are_views_of_their_texture() {
         // Another family stays null.
         assert!(!viewcache::format_fits(r.as_raw(), DXGI_FORMAT_R8G8B8A8_UNORM));
         assert!(!viewcache::format_fits(r.as_raw(), if tex.0 <= 22 { DXGI_FORMAT_R24_UNORM_X8_TYPELESS } else { DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS }));
+    }
+}
+
+/// w-r3o: an unordered-access view of a texture in a format outside its cast class is made null,
+/// as a shader-resource view is (the unordered path made it: an invalid view on the PC); one in
+/// its class is made. Both on the debug layer with no error.
+#[test]
+fn an_unordered_view_outside_its_textures_class_is_null() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().unwrap()).unwrap().join().unwrap();
+    let errors = || d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
+    let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32_TYPELESS, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+    let r = r.unwrap();
+    let heap: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() }) }.unwrap();
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let view = |f: DXGI_FORMAT| D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } } };
+    let (e0, other0) = (errors(), viewcache::OTHER_FAMILY.get());
+    viewcache::uav(&dev, r.as_raw(), std::ptr::null_mut(), Some(&view(DXGI_FORMAT_R32_UINT)), at);
+    assert_eq!(viewcache::OTHER_FAMILY.get(), other0, "R32_UINT on R32_TYPELESS: in its class, made");
+    viewcache::uav(&dev, r.as_raw(), std::ptr::null_mut(), Some(&view(DXGI_FORMAT_R16_FLOAT)), at);
+    assert_eq!(viewcache::OTHER_FAMILY.get(), other0 + 1, "R16_FLOAT on R32_TYPELESS: another class, null");
+    if debug_layer_on() {
+        assert_eq!(errors(), e0, "no debug-layer error: {:?}", d3d_ledger::rows_with(""));
     }
 }
 
@@ -2875,6 +2902,26 @@ fn buffer_views_in_the_programs_form() {
         short("view\t1\t1\tsrv\ttyped\t16\t100\n"),
         short("view\t1\t1\tsrv\traw\t0\t100\n"),
     ];
+    // (lane S) The check samples the first few draws of each shape. A layout made in the place of
+    // a dropped one (the same address) is another pipeline's: its draws are checked as a new shape.
+    let same_place = {
+        let make = |views_: &str| {
+            let bind = engine::parse(&format!("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\n{views_}")).unwrap();
+            let (rs, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
+            (rs, std::sync::Arc::try_unwrap(l).unwrap())
+        };
+        let mut st = engine::ListState::default();
+        st.table(1, at(0) as u64);
+        let (rs, mut l) = make("view\t1\t2\tsrv\traw\t0\t16\n");
+        for _ in 0..8 {
+            engine::before_draw(&mut st, &rs, &l);
+        }
+        let (rs, second) = make("view\t1\t1\tsrv\ttyped\t16\t100\n");
+        l = second;
+        let before = SHORT_TYPED.get();
+        engine::before_draw(&mut st, &rs, &l);
+        SHORT_TYPED.get() - before
+    };
     // The slot table: each slot's own host slot, and the twin a raw reader reads.
     let v = views::get().unwrap();
     let runs: Vec<(u32, u32)> = (0..9).map(|k| engine::slot_entries(v.game_slot(at(k)).unwrap()).unwrap()).collect();
@@ -2995,6 +3042,7 @@ fn buffer_views_in_the_programs_form() {
     if on() {
         assert_eq!(red, [0, 0, 0, 1], "ENTRY_FORM per check: raw readers, the title's form, a structured read of another element size, a typed one");
         assert_eq!(shorts, [[1, 1, 0], [1, 0, 0], [1, 0, 1], [1, 0, 1]], "short entries by the game's view's form: structured, raw, typed, typed read raw through its twin");
+        assert_eq!(same_place, 1, "a layout made where a dropped one was is checked as a new shape");
     }
     engine::TEST_ENGINE.set(false);
     if debug_layer_on() {
@@ -3073,7 +3121,12 @@ fn states_on_homes(k: StatesKit) {
         call!(l, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)].as_ptr());
         call!(l, 86, fn(P, P, u32), rb_out, out, 0);
     };
+    // (lane S, r3j) Each case's fence value must be above the last: a value already passed makes
+    // `wait` return before the card has run the case, and its read-back is the last case's.
+    let last = std::cell::Cell::new(0u64);
     let run = |lists: &[P], value: u64| {
+        assert!(value > last.get(), "fence value {value} after {}: the wait would not wait", last.get());
+        last.set(value);
         for &l in lists {
             assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
         }
@@ -3277,7 +3330,7 @@ fn states_on_homes(k: StatesKit) {
     set(40, 3000);
     call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, record, at, std::ptr::null_mut(), 0);
     out_back(list);
-    run(&[list], 26);
+    run(&[list], 28); // (orchestrator) 28: cases 5 and 6 used 26 and 27; a value already passed made this wait return at once (the suite aborted in 4 runs of 6)
     assert_eq!(read(rb_out, 44)[40..44], [3000, 3001, 3002, 3003], "dispatched from the record the compute pass wrote past the first page");
     let e7 = debug_errors();
     println!("states 7 (a compute write past the first page, read by an indirect call through the object): {} errors {:?}", e7 - e6, texts());
@@ -3702,6 +3755,13 @@ fn a_buffer_barrier_on_a_home_in_pc_memory_reaches_the_card_on_warp() {
     let e = [0x1000u64 | 0x800 << 32, 0x10u64 | 0x200 << 32, w as u64, 0, u64::MAX];
     call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e.as_ptr() as u64]);
     assert_eq!(crate::BUFFER_BARRIERS_PC.get(), sent + 1, "the game's barrier reached the card (a global barrier for a home in PC memory)");
+    // Round 3i's diag: the same barrier again with no work between is what joining would save;
+    // both calls are sync points of their own (no other barrier in them).
+    let (only, joinable) = (crate::GLOBAL_ONLY.get(), crate::GLOBAL_JOINABLE.get());
+    call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e.as_ptr() as u64]);
+    if cfg!(debug_assertions) {
+        assert_eq!((crate::GLOBAL_ONLY.get() - only, crate::GLOBAL_JOINABLE.get() - joinable), (1, 1), "a second global with the same words and no work between");
+    }
     // A reserved buffer as a home (stream's window is one): the game's barrier on a window of it
     // asks nothing of its heap (901: GetHeapProperties on a reserved resource, run 33).
     let reserved: ID3D12Resource = {
@@ -4476,7 +4536,7 @@ fn the_slot_truth_finds_a_game_slot_rewritten_behind_gfx() {
     view_at(a + 0x200, at(2));
     view_at(b + 0x100, at(3));
     call!(dev, 24, fn(u32, usize, usize, u32), 1, at(4), at(1), 0);
-    assert_eq!(record(at(1))[7], truth::MAGIC, "a view made through the API leaves its tag");
+    assert!(truth::is_tag(&record(at(1))), "a view made through the API leaves its tag");
     assert_eq!(record(at(4)), record(at(1)), "an API copy carries the record");
     let check = |entries: &[u32]| {
         let views: String = entries.iter().map(|e| format!("view\t1\t{e}\tsrv\traw\t0\t0\n")).collect();
@@ -4500,6 +4560,11 @@ fn the_slot_truth_finds_a_game_slot_rewritten_behind_gfx() {
     // the old resource.
     mem::set_home(a, 1 << 16, &real_resource(c).unwrap(), 0);
     assert_eq!(check(&[3, 4]), [2, 0, 1, 0], "the home replaced under entry 4's view");
+    // The game frees a slot: its free-list link over dword 0 only (X-548), the rest the old tag.
+    view_at(b + 0x100, at(5));
+    unsafe { std::ptr::write_unaligned(at(5) as *mut u32, 0x1f40) };
+    assert!(!truth::is_tag(&record(at(5))), "a link over a tag unmakes it");
+    assert_eq!(check(&[5]), [1, 1, 0, 0], "a freed slot read: its record is no longer the published view, no home judged from a link");
     // A host slot written again between the call and the submission.
     truth::reset(0);
     let seen = truth::LATER_OFF.get();
@@ -4507,6 +4572,90 @@ fn the_slot_truth_finds_a_game_slot_rewritten_behind_gfx() {
     view_at(b + 0x100, at(3));
     truth::submitted(0);
     assert_eq!(truth::LATER_OFF.get(), seen + 1, "written again before the submission");
+    // At the card: the latest call's entries (an indirect call's pass record keeps them), against
+    // the host slot's generation when a stall report reads them.
+    check(&[3]);
+    let kept = truth::at_call(0);
+    assert_eq!(kept.len(), 1, "the latest call's one watched entry");
+    let off = truth::AT_CARD_OFF.get();
+    truth::at_card("test", &kept);
+    assert_eq!(truth::AT_CARD_OFF.get(), off, "unchanged since the call");
+    view_at(b + 0x100, at(3));
+    truth::at_card("test", &kept);
+    assert_eq!(truth::AT_CARD_OFF.get(), off + 1, "written again after the call");
+    // Not judged: the view at record 0 was made with the switch off (no tag, no serial).
+    let untagged = truth::UNTAGGED.get();
+    assert_eq!(check(&[0])[0], 1);
+    assert_eq!(truth::UNTAGGED.get(), untagged + 1, "an entry made before the switch is counted as not judged");
     truth::TEST_ON.with(|t| t.set(false));
     engine::TEST_ENGINE.set(false);
+}
+
+/// (lane I1 r3m, X-730) The presented surfaces' block at every size of the game's own display
+/// table: the game carves its surfaces out of one block of a fixed size planned for two at
+/// 3840x2160, each as slot 25 answers it rounded to 64 KiB, and traps unless the block holds them
+/// and is used within 2 MiB. Run 41 trapped at 2560x1440 with 34 MiB left; sized by the site, the
+/// game's own slack (its 4K remainder) is kept at each size, and 4K is as the game has it.
+#[test]
+fn the_presented_surfaces_block_holds_the_output_at_each_size_of_the_games_table() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let info: unsafe extern "system" fn(*mut D3D12_RESOURCE_ALLOCATION_INFO, P, u32, u32, *const D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_ALLOCATION_INFO = unsafe { transmute(slot(dev, 25)) };
+    let block: unsafe extern "system" fn(usize, usize, usize, usize) = unsafe { transmute(exports().iter().find(|e| e.dll == "site" && e.name == "gfx_output_block").unwrap().addr) };
+    let (x, s) = (0x400_0000usize, 0x520_0000usize);
+    let mut words = [0u32; 2];
+    output::TEST_SIZE_AT.with(|t| t.set(words.as_mut_ptr() as usize));
+    output::TEST_SURFACES.with(|t| t.set(Some((2, 28))));
+    let mut remainders = Vec::new();
+    for (w, h) in [(3840u32, 2160u32), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)] {
+        words = [w, h];
+        // The site: the game's choice of block (flags ZF set: Series X's), then its store.
+        let mut scope = [0u64; 2];
+        unsafe { block(scope.as_mut_ptr() as usize, x, s, 0x40) };
+        let budget = scope[1];
+        // The game's carve (its allocation hook): each surface as slot 25 answers, rounded to 64 KiB.
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: w as u64, Height: h, DepthOrArraySize: 1, MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28), SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+        };
+        let mut a = D3D12_RESOURCE_ALLOCATION_INFO::default();
+        unsafe { info(&mut a, dev, 1, 1, &d) };
+        let mut cursor = 0u64;
+        for _ in 0..2 {
+            cursor += (a.SizeInBytes + 0xffff) & !0xffff;
+            assert!(cursor <= budget, "{w}x{h}: a surface past the block's end ({cursor} > {budget}): the game's hook traps");
+        }
+        let left = budget - cursor;
+        assert!(left < 0x20_0000, "{w}x{h}: {left} bytes of the block unused: the game's check traps (run 41: 2560x1440, 0x2200000)");
+        remainders.push(left);
+        if (w, h) == (3840, 2160) {
+            assert_eq!(budget, x as u64, "4K: the game's own block");
+        }
+        // Series S's block is the game's, whatever the size (that profile is not run).
+        unsafe { block(scope.as_mut_ptr() as usize, x, s, 0) };
+        assert_eq!(scope[1], s as u64);
+    }
+    assert!(remainders.iter().all(|&r| r == remainders[0]), "the game's own 4K slack at every size: {remainders:?}");
+    // Without the addresses the block stays the game's (and the check would trap: named in the log).
+    output::TEST_SURFACES.with(|t| t.set(None));
+    words = [2560, 1440];
+    let mut scope = [0u64; 2];
+    unsafe { block(scope.as_mut_ptr() as usize, x, s, 0x40) };
+    assert_eq!(scope[1], x as u64);
+}
+
+/// The game's hang handler's trap (site gfx_hang_trap): the export returns, counted; no write to 0.
+#[test]
+fn the_games_hang_trap_is_not_taken() {
+    let trap: unsafe extern "system" fn() = unsafe { transmute(exports().iter().find(|e| e.dll == "site" && e.name == "gfx_hang_trap").unwrap().addr) };
+    let before = HANG_TRAPS.get();
+    unsafe { trap() };
+    assert_eq!(HANG_TRAPS.get(), before + 1);
 }

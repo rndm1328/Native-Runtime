@@ -3264,6 +3264,11 @@ mod tests {
         }
         use std::sync::Mutex;
         let device = warp();
+        // The game's queue and its mark are made before the card, so a failing check drops the
+        // card first: its drop submits the batch the queue waits for, and the test fails instead
+        // of hanging in the queue's release (lane S, r3j).
+        let game: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
+        let ran: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         let mut card = D3dCard::new(device.clone(), wait).unwrap();
         let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
         let res = card.committed(&d).unwrap();
@@ -3274,15 +3279,15 @@ mod tests {
         let (bv, _, n, _) = card.open_batch().expect("the copy is in the open batch");
         assert_eq!((bv, n), (v, 1), "the value waited for is the open batch's");
         // The game's queue: waits for the value, then marks that its next lists ran.
-        let game: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
-        let ran: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         unsafe {
             game.Wait(&fence, v).unwrap();
             game.Signal(&ran, 1).unwrap();
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(unsafe { ran.GetCompletedValue() }, 0, "held while the batch is open");
-        assert!(BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire), "the flusher is told");
+        // Not checked here: `BATCH_OPEN`, the flusher's flag. It is one flag for the process (the
+        // game has one card), and in this test binary the shared wire's flusher thread, started by
+        // any wire test before, takes it at any time: the check failed at random (lane S, r3j).
         card.flush().unwrap();
         let t = std::time::Instant::now();
         while unsafe { ran.GetCompletedValue() } < 1 {

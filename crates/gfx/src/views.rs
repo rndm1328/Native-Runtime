@@ -184,9 +184,42 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
     Ok(VIEWS.get().unwrap())
 }
 
-/// The game's ring chunk (X-715): 256 KiB of 32-byte records; tables are cut inside one, and a
-/// chunk is used again only once the fence of its last submission has passed.
-pub(crate) const CHUNK: usize = 8192;
+/// The game's ring chunk in slots (X-715): tables are cut inside one, and a chunk is used again
+/// only once the fence of its last submission has passed. READ from the game at the ring's naming
+/// (`ring_chunk`), never ours: 0 until then. (It was a constant 8,192, 256 KiB, inferred from the
+/// 27 MiB total; the game's is 128 KiB, 4,096 records, 216 chunks: two game chunks with their own
+/// fences shared one host chunk, the odd one's retirement unread: run 40's 1,791 "no ring chunk's
+/// start".)
+static CHUNK_SLOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The game's ring chunk in slots (0 before the ring is named).
+pub(crate) fn chunk() -> usize {
+    CHUNK_SLOTS.load(Relaxed)
+}
+
+/// (lane I2, F32) The game's ring chunk, read where the game keeps it: site `view_ring_chunk`
+/// (gfx.sites.txt, X-715), the u32 chunk bytes then the u32 chunk count the ring is made of
+/// (copied there from the game's settings, +0x158 of its 0x1e8-byte block: 0x20000 and 216). The
+/// slots of one chunk, if they are whole records and the count of them is the ring's `bytes`.
+fn ring_chunk(bytes: usize) -> Result<usize, String> {
+    // (tests: the game's 128 KiB chunks over the test's ring; the view table is one a process)
+    #[cfg(test)]
+    return chunk_of(0x20000, bytes / 0x20000, bytes);
+    #[cfg(not(test))]
+    {
+        let at = site("view_ring_chunk").ok_or("no view_ring_chunk in sites gfx.sites.txt")?;
+        let (Some(size), Some(count)) = (read::<u32>(at), read::<u32>(at + 4)) else { return Err(format!("view_ring_chunk {at:#x} not readable")) };
+        chunk_of(size as usize, count as usize, bytes)
+    }
+}
+
+/// The slots of a chunk of `size` bytes, `count` of them making a ring of `bytes`.
+fn chunk_of(size: usize, count: usize, bytes: usize) -> Result<usize, String> {
+    if size == 0 || size % RECORD != 0 || size.checked_mul(count) != Some(bytes) {
+        return Err(format!("the game's ring chunk ({size:#x} bytes x {count}) is not whole records making the ring's {bytes:#x} bytes"));
+    }
+    Ok(size / RECORD)
+}
 
 /// The ring's game addresses: [start, end) (None before it is named).
 pub(crate) fn ring_bounds() -> Option<(usize, usize)> {
@@ -197,28 +230,39 @@ pub(crate) fn ring_bounds() -> Option<(usize, usize)> {
 /// Host slots kept beside the game's own for gfx's views (directory, null, ray tracing, twins).
 const OWN_RESERVE: usize = 65_536;
 
-/// The host ring for a game ring of `n` slots beside `others` slots kept elsewhere, in a host
-/// heap of `host`: `n` where it fits, else the most whole game chunks that divide its chunk count.
-pub(crate) fn ring_size(n: usize, others: usize, host: usize) -> Option<usize> {
+/// The host ring for a game ring of `n` slots in chunks of `chunk` slots beside `others` slots
+/// kept elsewhere, in a host heap of `host`: `n` where it fits, else the most whole game chunks
+/// that divide its chunk count.
+pub(crate) fn ring_size(n: usize, chunk: usize, others: usize, host: usize) -> Option<usize> {
     let room = host.saturating_sub(others + OWN_RESERVE);
     if n <= room {
         return Some(n);
     }
-    let c = (n % CHUNK == 0).then_some(n / CHUNK)?;
-    (1..=c).rev().find(|d| c % d == 0 && d * CHUNK <= room).map(|d| d * CHUNK)
+    let c = (chunk > 0 && n % chunk == 0).then_some(n / chunk)?;
+    (1..=c).rev().find(|d| c % d == 0 && d * chunk <= room).map(|d| d * chunk)
 }
 
 /// The ring part of the game's view table: `bytes` from game address `lo`. Its slots map by offset
 /// into a host ring at the top of the host heap: the game ring's size where the heap holds it
 /// beside the game's other slots, else a whole divisor of its chunks (the 3080's 1,000,000 hold
-/// 54 of the game's 108): game chunk k is host chunk k mod that, so a table stays contiguous and
+/// 108 of the game's 216; the chunk is the game's, read: `ring_chunk`): game chunk k is host chunk
+/// k mod that (with VICTORY_RING_FOLD=1; else given per use, ring.rs), so a table stays contiguous and
 /// the chunks in flight (the game takes them in ring order, about two frames' worth) never share
 /// one; a host chunk taken again within two presents is counted and logged.
 pub fn set_view_ring(lo: usize, bytes: usize) {
     let Some(v) = get() else { return host::stop!("gfx: the view ring named before the view table exists (no ring)", ()) };
     let (a, b) = ((lo - v.base) / RECORD, (lo - v.base + bytes) / RECORD);
     let n = b - a;
-    let r = ring_size(n, v.slots.saturating_sub(n) + v.next.load(Relaxed) as usize, host_slots() as usize);
+    let chunk = match ring_chunk(bytes) {
+        Ok(c) => c,
+        Err(e) => {
+            host::log!("gfx: {e}");
+            return host::stop!("gfx: the view ring's chunk could not be read from the game (no ring: its slots get host slots one by one)", ());
+        }
+    };
+    CHUNK_SLOTS.store(chunk, Relaxed);
+    host::log!("gfx: the game's ring chunk: {} bytes ({chunk} records), {} chunks (read from the game, X-715)", chunk * RECORD, n / chunk);
+    let r = ring_size(n, chunk, v.slots.saturating_sub(n) + v.next.load(Relaxed) as usize, host_slots() as usize);
     let Some(r) = r.filter(|_| b <= v.slots) else {
         host::log!("gfx: view ring slots [{a}, {b}) of {}; {} persistent host slots taken", v.slots, v.next.load(Relaxed));
         return host::stop!("gfx: the view ring does not fit the host heap (no ring: its slots get host slots one by one)", ());
@@ -227,19 +271,19 @@ pub fn set_view_ring(lo: usize, bytes: usize) {
         return host::stop!("gfx: the view ring named twice (the first kept)", ());
     }
     let _ = v.host_ring.set(r);
-    let _ = v.chunk_owner.set((0..r.div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect());
+    let _ = v.chunk_owner.set((0..r.div_ceil(chunk)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect());
     // (lane I2) A folded ring: host chunks given per game chunk as it is used (its slot-table
     // entries then); the fixed fold with VICTORY_RING_FOLD=1.
     if r < n && std::env::var("VICTORY_RING_FOLD").as_deref() != Ok("1") {
         // As many host chunks as the game has, the heap's room permitting (`GameTokens::room`).
-        let _ = v.chunks.set(ring::Chunks::new(n / CHUNK, (n / CHUNK).min(host_slots() as usize / CHUNK)));
+        let _ = v.chunks.set(ring::Chunks::new(n / chunk, (n / chunk).min(host_slots() as usize / chunk)));
         host::log!("gfx: view ring host chunks given per game chunk at its first use, taken back once no list in flight bound them");
     } else {
         for s in a..b {
             unsafe { *(v.slot_ptr as *mut u32).add(s) = v.in_ring(s).unwrap() };
         }
     }
-    host::log!("gfx: view ring = game slots [{a}, {b}) -> host slots [{}, {}) ({} game chunks on {} host chunks)", host_slots() as usize - r, host_slots(), n / CHUNK, r / CHUNK);
+    host::log!("gfx: view ring = game slots [{a}, {b}) -> host slots [{}, {}) ({} game chunks on {} host chunks)", host_slots() as usize - r, host_slots(), n / chunk, r / chunk);
     mem::census::range("gfx: the game's view table ring", lo, bytes);
 }
 
@@ -253,7 +297,7 @@ impl Views {
         let i = s - a;
         match self.chunks.get() {
             None => Some((host_slots() as usize - r + i % r) as u32),
-            Some(c) => Some((chunk_start(self.host_chunk(c, i / CHUNK)) + i % CHUNK) as u32),
+            Some(c) => Some((chunk_start(self.host_chunk(c, i / chunk())) + i % chunk()) as u32),
         }
     }
     /// (lane I2) The host chunk of game ring chunk `g`, given at its first use: the slot table's
@@ -262,8 +306,8 @@ impl Views {
         let a = self.ring.get().unwrap().0;
         c.host_of(g, &GameTokens, &|g, h| {
             let first = chunk_start(h);
-            for i in 0..CHUNK {
-                unsafe { *(self.slot_ptr as *mut u32).add(a + g * CHUNK + i) = (first + i) as u32 };
+            for i in 0..chunk() {
+                unsafe { *(self.slot_ptr as *mut u32).add(a + g * chunk() + i) = (first + i) as u32 };
             }
         })
     }
@@ -271,7 +315,7 @@ impl Views {
     /// host chunks given per game chunk, the ring is as many chunks as it has now (ring.rs).
     fn ring_base(&self) -> u32 {
         match self.chunks.get() {
-            Some(c) => (host_slots() as usize - c.count() * CHUNK) as u32,
+            Some(c) => (host_slots() as usize - c.count() * chunk()) as u32,
             None => host_slots() - self.host_ring.get().copied().unwrap_or(0) as u32,
         }
     }
@@ -283,10 +327,10 @@ impl Views {
             return;
         }
         if let Some(c) = self.chunks.get() {
-            return c.written((s - a) / CHUNK);
+            return c.written((s - a) / chunk());
         }
-        let g = ((s - a) / CHUNK) as u64;
-        let o = &owners[(s - a) % r / CHUNK];
+        let g = ((s - a) / chunk()) as u64;
+        let o = &owners[(s - a) % r / chunk()];
         let w = o.load(Relaxed);
         if w >> 40 == g + 1 {
             return;
@@ -294,7 +338,7 @@ impl Views {
         let now = host::meter::presents();
         o.store((g + 1) << 40 | now & ((1 << 40) - 1), Relaxed);
         if w != 0 && now.saturating_sub(w & ((1 << 40) - 1)) < 2 && RING_REUSED_SOON.hit() <= 8 {
-            host::log!("gfx: host ring chunk {} taken by game chunk {g} from game chunk {} within two presents (present {now}): a list in flight may read the new views", (s - a) % r / CHUNK, (w >> 40) - 1);
+            host::log!("gfx: host ring chunk {} taken by game chunk {g} from game chunk {} within two presents (present {now}): a list in flight may read the new views", (s - a) % r / chunk(), (w >> 40) - 1);
         }
     }
     /// A host slot below the ring: a given-back one old enough, else the next never used; None
@@ -564,7 +608,7 @@ pub(crate) fn bound(_list: *mut std::ffi::c_void, game: u64) {
     let Some(v) = get() else { return };
     let (Some(c), Some(&(a, b))) = (v.chunks.get(), v.ring.get()) else { return };
     let Some(s) = v.slot_of(game as usize).filter(|s| (a..b).contains(s)) else { return };
-    let g = (s - a) / CHUNK;
+    let g = (s - a) / chunk();
     v.host_chunk(c, g);
     if c.lost(g) && ring::LOST_BOUND.hit() <= 8 {
         host::log!("gfx: a table bound at game slot {s} (game ring chunk {g}) whose host chunk was given back since its views were written");
@@ -578,7 +622,7 @@ pub(crate) fn bound(_list: *mut std::ffi::c_void, game: u64) {
 
 /// The game addresses gfx reads at run time, from `gfx.sites.txt` beside the patch lists (outside
 /// the tree): one per line, `<name> <address> # <ledger id>`.
-fn site(name: &str) -> Option<usize> {
+pub(crate) fn site(name: &str) -> Option<usize> {
     let text = std::fs::read_to_string(host::paths::sites_dir().join("gfx.sites.txt")).ok()?;
     let line = text.lines().find(|l| l.split_whitespace().next() == Some(name))?;
     usize::from_str_radix(line.split_whitespace().nth(1)?.trim_start_matches("0x"), 16).ok()
@@ -664,7 +708,7 @@ impl ring::Tokens for GameTokens {
     fn room(&self, chunks: usize) -> bool {
         let Some(v) = get() else { return false };
         let bottom = v.next.load(SeqCst) as usize;
-        let fits = bottom <= (host_slots() as usize).saturating_sub(chunks * CHUNK);
+        let fits = bottom <= (host_slots() as usize).saturating_sub(chunks * chunk());
         if !fits && NO_ROOM.hit() <= 4 {
             host::log!("gfx: the host ring cannot grow to {chunks} chunks: the persistent slots, twins and gfx's own reach host slot {bottom} of {}", host_slots());
         }
@@ -675,7 +719,7 @@ static NO_ROOM: host::Counter = host::Counter::new("gfx: host ring growths refus
 
 /// The first host slot of host ring chunk `h` (chunks from the top of the heap down).
 fn chunk_start(h: usize) -> usize {
-    host_slots() as usize - (h + 1) * CHUNK
+    host_slots() as usize - (h + 1) * chunk()
 }
 
 /// (lane I2) Site `gfx_chunk_retired`: called after each of the game's three retirement calls
@@ -691,8 +735,15 @@ pub(crate) unsafe extern "system" fn chunk_retired(_returned: usize, _queue: usi
     RETIRE_CALLS.hit();
     let Some(v) = get() else { return };
     let (Some(c), Some(&(a, b))) = (v.chunks.get(), v.ring.get()) else { return };
-    let out = walk(retired, 4 * c.game_chunks(), &|chunk| v.slot_of(chunk).filter(|s| (a..b).contains(s) && (s - a) % CHUNK == 0).map(|s| (s - a) / CHUNK));
+    let k = chunk();
+    let out = walk(retired, 4 * c.game_chunks(), &|at| v.slot_of(at).and_then(|s| chunk_at(s, a, b, k)));
     c.retired(&out, &GameTokens);
+}
+
+/// The game ring chunk whose first slot is `s` (ring slots [a, b) in chunks of `chunk` slots):
+/// None for a slot inside a chunk or outside the ring.
+fn chunk_at(s: usize, a: usize, b: usize, chunk: usize) -> Option<usize> {
+    ((a..b).contains(&s) && chunk > 0 && (s - a) % chunk == 0).then(|| (s - a) / chunk)
 }
 
 /// The retired list from record `rec` (by +0x38, at most `limit`): (game chunk, record, takes,
@@ -737,6 +788,59 @@ mod retire_tests {
         assert_eq!(got, vec![(1, at(0), 3, 1 << 56 | 7), (3, at(2), 2, u64::MAX)]);
         recs[2][7] = at(0) as u64;
         assert_eq!(super::walk(at(0), 7, &chunk_of).len(), 5, "a loop in the list ends at the limit");
+    }
+
+    /// (F32) The ring's chunk is the game's words, checked against the ring: 0x20000 bytes x 216
+    /// is 4,096 records each over the 27 MiB ring; words that are not whole records, or whose
+    /// count is not the ring, are refused (no ring, a stop: never a size of ours).
+    #[test]
+    fn the_ring_chunk_is_read_from_the_games_words() {
+        let ring = 884_736 * super::RECORD;
+        assert_eq!(super::chunk_of(0x20000, 216, ring), Ok(4096));
+        assert!(super::chunk_of(0x20000, 108, ring).is_err(), "a count that is not the ring");
+        assert!(super::chunk_of(0x20010, 216, ring).is_err());
+        assert!(super::chunk_of(0, 216, ring).is_err());
+    }
+
+    /// (F32) With the game's 4,096-slot chunks every 128 KiB chunk start is its own game chunk, the
+    /// odd ones too (with 8,192 they were "no ring chunk's start": run 40's 1,791, their
+    /// retirements unread); a slot inside a chunk or outside the ring is none.
+    #[test]
+    fn every_128_kib_chunk_start_is_its_own_game_chunk() {
+        let (a, b) = (1000, 1000 + 216 * 4096);
+        for k in 0..216 {
+            assert_eq!(super::chunk_at(a + k * 4096, a, b, 4096), Some(k));
+        }
+        assert_eq!(super::chunk_at(a + 4096 + 1, a, b, 4096), None, "inside chunk 1");
+        assert_eq!(super::chunk_at(b, a, b, 4096), None, "past the ring");
+        assert_eq!(super::chunk_at(a + 4096, a, b, 8192), None, "the old size: the odd chunk unread");
+        assert_eq!(super::chunk_at(a, a, b, 0), None, "no chunk read yet");
+    }
+
+    /// (F32) The retired list walked over 216 chunks: every record's chunk named, in order, at the
+    /// hook's limit (4 x the game's chunks).
+    #[test]
+    fn the_retired_list_walk_names_all_216_chunks() {
+        let n = 216;
+        let mut recs = vec![[0u64; 11]; n];
+        let base = recs.as_mut_ptr() as usize;
+        let at = |i: usize| base + i * 88;
+        let ring = 0x24f7_0000usize;
+        for i in 0..n {
+            let k = (i * 7) % n; // retired in another order than the ring's
+            recs[i][2] = (ring + k * 0x20000) as u64;
+            recs[i][3] = 1 << 56 | (100 + i) as u64;
+            recs[i][4] = 1 << 32;
+            recs[i][7] = if i + 1 < n { at(i + 1) as u64 } else { 0 };
+        }
+        let chunk_of = |c: usize| c.checked_sub(ring).filter(|o| o % super::RECORD == 0).and_then(|o| super::chunk_at(o / super::RECORD, 0, n * 4096, 4096));
+        let got = super::walk(at(0), 4 * n, &chunk_of);
+        assert_eq!(got.len(), n, "every record");
+        assert!(got.iter().enumerate().all(|(i, &(g, rec, takes, token))| g == (i * 7) % n && rec == at(i) && takes == 1 && token == 1 << 56 | (100 + i) as u64));
+        let mut gs: Vec<usize> = got.iter().map(|x| x.0).collect();
+        gs.sort();
+        gs.dedup();
+        assert_eq!(gs.len(), n, "216 distinct game chunks");
     }
 
     /// The records' pages are asked of Windows once, not at every read; an unreadable address is

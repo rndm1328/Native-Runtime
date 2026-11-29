@@ -4,7 +4,7 @@
 //! gfx writes nothing into the game's 32-byte records (its views live on the host side), so a
 //! record by itself says nothing. With the switch on, every view the game makes through the API
 //! leaves a **tag** in its record, as the console's driver leaves a descriptor there: the view's
-//! title address, bytes and form words, a serial and `MAGIC`. A copy carries the record as the
+//! title address, bytes and form words, a serial and `MAGIC` sealed with the other seven words. A copy carries the record as the
 //! console's does (the API copies copy the 32 bytes; the six inlined sites already do; a view in
 //! one of the game's CPU-only heaps keeps its tag beside it, `SIDE`). gfx's own null fills write
 //! nothing. **The switch changes game memory**: the records of views made through the API hold
@@ -23,14 +23,20 @@
 //!
 //! The card reads descriptors and the slot table when the list runs, not at the call: each watched
 //! entry's host-slot write generation is kept and compared again at the list's submission (4,
-//! **later**). What changes after the submission, before the card runs it, is not seen.
+//! **later**). After the submission, each indirect call keeps its entries' generations in its
+//! pass record (passes.rs), and a stall report prints them against the generations at the card's
+//! time for the last call the card began (5, **at the card**).
+//!
+//! Every store is bounded: `HOST` by the host slots and heap handles, `SIDE` by the CPU-only
+//! heaps' handles, `LATER` at `KEEP` entries a list (more are counted, not kept), `LAST` by one
+//! call's entries.
 
 use super::*;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// The tag's last word (`VCI1`).
-pub(crate) const MAGIC: u32 = 0x5643_4931;
+/// The tag's seal's start (`VCI1`).
+const MAGIC: u32 = 0x5643_4931;
 
 static SERIAL: AtomicU32 = AtomicU32::new(1);
 /// Tags of views at handles in the game's CPU-only heaps (no game record there).
@@ -60,12 +66,20 @@ fn key(game: usize) -> Option<u64> {
 }
 /// Per game list: the watched entries checked in its recording, (host slot, generation, label).
 static LATER: Mutex<Option<HashMap<usize, Vec<(u32, u32, String)>>>> = Mutex::new(None);
+/// At most this many kept for one list between its submissions or resets.
+const KEEP: usize = 1 << 14;
+/// Per game list: the watched entries of its latest checked call (host slot, generation, label).
+static LAST: Mutex<Option<HashMap<usize, Vec<(u32, u32, String)>>>> = Mutex::new(None);
+/// One call's entries, as an indirect call's pass record keeps them.
+pub(crate) type Entries = Vec<(u32, u32, String)>;
 
 pub(crate) static CHECKED: host::Counter = host::Counter::new("gfx: slot truth: watched table entries checked (VICTORY_SLOT_TRUTH)");
 pub(crate) static SERIAL_OFF: host::Counter = host::Counter::new("gfx: slot truth: entries whose game record does not hold the view their host slot was published with (an unseen copy or write, a retaken ring chunk, a view not yet remade, gfx's null fill)");
 pub(crate) static HOME_OFF: host::Counter = host::Counter::new("gfx: slot truth: entries whose host view is not over the memory the game's record names now (another resource or range, or null)");
 pub(crate) static TABLE_OFF: host::Counter = host::Counter::new("gfx: slot truth: entries the engine slot table sends to another host slot than the game slot's, or whose host slot another game slot owns");
 pub(crate) static LATER_OFF: host::Counter = host::Counter::new("gfx: slot truth: watched entries whose host slot was written again between the call and the list's submission");
+pub(crate) static NOT_KEPT: host::Counter = host::Counter::new("gfx: slot truth: watched entries not kept for the submission check (a list over 16384 between submissions: counted, not judged later)");
+pub(crate) static AT_CARD_OFF: host::Counter = host::Counter::new("gfx: slot truth: entries of the card's last indirect call (stall report) whose host slot was written again after the call");
 pub(crate) static UNTAGGED: host::Counter = host::Counter::new("gfx: slot truth: watched entries whose game record holds no tag and whose host slot none (made before the switch, or never through the API: not judged)");
 
 fn keys() -> &'static [String] {
@@ -74,7 +88,11 @@ fn keys() -> &'static [String] {
         if !cfg!(debug_assertions) {
             return Vec::new();
         }
-        std::env::var("VICTORY_SLOT_TRUTH").map(|v| v.split(',').map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).collect()).unwrap_or_default()
+        let k: Vec<String> = std::env::var("VICTORY_SLOT_TRUTH").map(|v| v.split(',').map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).collect()).unwrap_or_default();
+        if !k.is_empty() {
+            host::log!("gfx: slot truth: armed for {} program keys ({}); tags written at views made through the API", k.len(), k.join(","));
+        }
+        k
     })
 }
 #[cfg(test)]
@@ -98,8 +116,14 @@ pub(crate) fn watched(key: &str) -> bool {
     keys().iter().any(|k| k == "all" || k == key)
 }
 
-fn is_tag(r: &[u32; 8]) -> bool {
-    r[7] == MAGIC
+/// A tag's last word: `MAGIC` sealed with the other seven, so any later write over the record
+/// (the game's free-list link over dword 0 of a freed slot, X-548, leaves the rest) unmakes it.
+fn seal(r: &[u32; 8]) -> u32 {
+    r[..7].iter().fold(MAGIC, |h, &w| (h ^ w).wrapping_mul(0x0100_0193))
+}
+/// Whether a record holds a whole tag.
+pub(crate) fn is_tag(r: &[u32; 8]) -> bool {
+    r[7] == seal(r)
 }
 /// The 32 bytes at a game handle: its record in the view table, or the tag beside a CPU-only
 /// heap's handle (zeros: none).
@@ -129,7 +153,9 @@ pub(crate) fn made(game: usize) {
         return;
     }
     let (a, f) = (address(game), facts(game));
-    put(game, [a as u32, (a >> 32) as u32, f[3], f[0], f[6], f[1], SERIAL.fetch_add(1, Relaxed), MAGIC]);
+    let mut r = [a as u32, (a >> 32) as u32, f[3], f[0], f[6], f[1], SERIAL.fetch_add(1, Relaxed), 0];
+    r[7] = seal(&r);
+    put(game, r);
 }
 /// A descriptor copy `src` -> `dst` (the API's, or an inlined site's after its own 32-byte copy):
 /// the record goes with it, as the console's copy copies it.
@@ -249,8 +275,49 @@ pub(crate) fn check(list: usize, key: &str, param: u8, i: u32, game: usize, raw:
         TABLE_OFF.hit();
         line("the program indexes another host slot, or another game slot owns it", &label, format!("slot table (own, twin) {entries:?}, host slot's owner game slot {:?}, twin {th:?}", owner.checked_sub(1)));
     }
-    // 4. Kept for the list's submission.
-    LATER.lock().unwrap().get_or_insert_with(Default::default).entry(list).or_default().push((hs, host.gen, label));
+    // 4. Kept for the list's submission, and as its latest call's (5).
+    LAST.lock().unwrap().get_or_insert_with(Default::default).entry(list).or_default().push((hs, host.gen, label.clone()));
+    let mut g = LATER.lock().unwrap();
+    let kept = g.get_or_insert_with(Default::default).entry(list).or_default();
+    if kept.len() < KEEP {
+        kept.push((hs, host.gen, label));
+    } else {
+        NOT_KEPT.hit();
+    }
+}
+
+/// A watched call's checks begin on game list `list` (contract.rs): its latest call's entries
+/// start again.
+pub(crate) fn call_begins(list: usize) {
+    if let Some(m) = LAST.lock().unwrap().as_mut() {
+        m.remove(&list);
+    }
+}
+/// The entries of game list `list`'s latest checked call (an indirect call's pass record keeps
+/// them): none when the switch is off or that call read no watched entry.
+pub(crate) fn at_call(list: usize) -> Entries {
+    if !on() {
+        return Vec::new();
+    }
+    LAST.lock().unwrap().as_ref().and_then(|m| m.get(&list).cloned()).unwrap_or_default()
+}
+/// The stall report's last indirect call: each of its entries' host slot generation at the call
+/// against now (written again after the submission, before or while the card ran it). Try-locks.
+pub(crate) fn at_card(prefix: &str, entries: &[(u32, u32, String)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let Ok(g) = HOST.try_lock() else {
+        host::log!("{prefix}:   slot truth at the card: the lock is held");
+        return;
+    };
+    for (hs, gen, label) in entries {
+        let now = g.as_ref().and_then(|m| m.get(&(*hs as u64))).map_or(0, |e| e.gen);
+        if now != *gen {
+            AT_CARD_OFF.hit();
+        }
+        host::log!("{prefix}:   slot truth at the card: {label}: generation {gen} at the call, {now} now{}", if now != *gen { ": WRITTEN AGAIN" } else { "" });
+    }
 }
 
 /// Game list `list` is submitted: its watched entries' host slots against their generation at
@@ -271,4 +338,5 @@ pub(crate) fn reset(list: usize) {
     if let Some(m) = LATER.lock().unwrap().as_mut() {
         m.remove(&list);
     }
+    call_begins(list);
 }

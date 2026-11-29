@@ -521,6 +521,20 @@ pub(crate) fn graphics_heap_moved(base: usize, size: usize) -> bool {
 
 static GRAPHICS_HEAP_ON_CARD: host::Counter = host::Counter::new("mem: the graphics heap's one buffer moved onto a GPU upload heap");
 
+/// A test stands in for the process allocating while the fence walks (`WHILE_FENCED`, tied to
+/// the test's thread).
+#[cfg(test)]
+pub(crate) static WHILE_FENCED: Mutex<Option<(std::thread::ThreadId, Box<dyn FnOnce() + Send>)>> = Mutex::new(None);
+#[cfg(test)]
+fn while_fenced() {
+    let mut g = WHILE_FENCED.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().is_some_and(|w| w.0 == std::thread::current().id()) {
+        let f = g.take().unwrap().1;
+        drop(g);
+        f();
+    }
+}
+
 fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), String> {
     if crate::card::in_pc() {
         return Err("VICTORY_MEM_POOL_IN_PC=1: no fenced card heaps".into());
@@ -547,15 +561,26 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
         c
     };
     crate::fire(ev);
-    // The range out of the placeholder, then free, then the only hole of its size.
-    free_range(va, len);
+    // Every other hole of its size fenced while the range is still our placeholder (the fence walks
+    // the whole address space: milliseconds), then the range out of it and free, the only hole of
+    // its size, for the heap. Freed only for CreateHeap and taken back before the fences go, so
+    // the process's other allocations (a new thread's stack: mem's test abort, w-r3o) cannot take
+    // it during the walk. A narrowing, not a closing: one made during CreateHeap itself (the
+    // driver's one-time wait at the first fenced heap is 15 s on the card) still can; placement
+    // before the game holds the range closes that (w-r3o).
     let fenced = crate::card::fence(len, va, len);
+    #[cfg(test)]
+    while_fenced();
+    free_range(va, len);
     let made = crate::card::make_heap(&dev, ty, len, D3D12_HEAP_FLAG_NONE);
-    for f in fenced {
-        crate::card::release(f);
-    }
+    let release = |fenced: Vec<usize>| {
+        for f in fenced {
+            crate::card::release(f);
+        }
+    };
     match made {
         Ok((heap, res, p, _)) if p == va => {
+            release(fenced);
             for (at, .., b) in &carried {
                 unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), *at as *mut u8, PAGE) };
             }
@@ -571,10 +596,15 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
                 Ok((.., p, _)) => format!("the heap mapped at {p:#x}"),
                 Err(e) => e.to_string(),
             };
-            // Back to a placeholder with the same pages.
+            // Back to a placeholder with the same pages, the fences still up.
             let back = unsafe { VirtualAlloc2(None, Some(va as _), len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS.0, None) as usize };
+            let err = unsafe { windows::Win32::Foundation::GetLastError() };
+            release(fenced);
             if back != va {
-                host::log!("mem: the placeholder at {va:#x} could not be taken back: {why}");
+                // What holds the range now (w-r3o: a new thread's stack in mem's test abort).
+                let mut m = MEMORY_BASIC_INFORMATION::default();
+                let held = unsafe { VirtualQuery(Some(va as _), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+                host::log!("mem: the placeholder at {va:#x} could not be taken back ({err:?}; at its start now: state {:#x}, type {:#x}, {} KiB from {:#x}): {why}", if held { m.State.0 } else { 0 }, if held { m.Type.0 } else { 0 }, m.RegionSize >> 10, m.AllocationBase as usize);
                 gap!("mem: a placeholder-area range lost its address");
                 return Err(format!("{why}; the placeholder could not be taken back"));
             }

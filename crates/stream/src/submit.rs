@@ -101,6 +101,18 @@ impl Submitter {
         self.shared.unblocked.notify_all();
     }
 
+    /// A test's driver: `block_tiles` from a handle of its own, used with no other lock held (a
+    /// test's guard lets a blocked call go even while another thread holds the wire lock inside
+    /// it: lane S, round 3i, two hung stream test binaries).
+    #[cfg(test)]
+    pub(crate) fn tiles_handle(&self) -> impl Fn(bool) + Send + 'static {
+        let s = self.shared.clone();
+        move |on| {
+            s.block.lock().unwrap_or_else(|p| p.into_inner()).0 = on;
+            s.unblocked.notify_all();
+        }
+    }
+
     /// The submitter is inside a blocked UpdateTileMappings.
     #[cfg(test)]
     pub(crate) fn in_blocked_tiles(&self) -> bool {

@@ -2,11 +2,12 @@
 //! given back by the game's own rule; as many as the host heap has room for.
 //!
 //! exe: X-249, X-251, X-256, X-715
-//! The game's ring has more chunks (108 of 8,192 slots) than the host heap holds beside the
-//! game's other slots (54 on the 3080's 1,000,000; run 14: 122,968 persistent slots and about
-//! 69,000 live twins beside gfx's own 65,536, so the whole ring cannot fit). The game takes its
+//! The game's ring has more chunks (216 of 4,096 slots, read from the game: views.rs `ring_chunk`;
+//! 108 of 8,192 was an inference, F32) than the host heap holds beside the game's other slots
+//! (run 14: 122,968 persistent slots and about 69,000 live twins beside gfx's own 65,536, so the
+//! whole ring cannot fit). The game takes its
 //! chunks from a free list (X-249), not in ring order, so any two can be live at once; a fixed fold
-//! (game chunk k on host chunk k mod 54) put two live chunks' views in one host chunk (runs 8-10).
+//! (game chunk k on host chunk k mod a divisor) put two live chunks' views in one host chunk (runs 8-10).
 //! Here a game chunk gets a host chunk at its first use (write or bind) and keeps it until the game
 //! retires it (the three retirement sites, hook `gfx_chunk_retired`) and the record's token has
 //! completed on its queue's fence: the test the game's pop makes before taking the chunk again
@@ -16,8 +17,8 @@
 //! queue (it will complete); with none coming, more game chunks are live than host chunks: a stop
 //! with the counts.
 //!
-//! Size: no fixed count (run 15: a world frame held 54 at once and wanted more). Host chunks sit at
-//! the top of the host heap, chunk h at slots [top - (h + 1) x 8,192, top - h x 8,192); the
+//! Size: no fixed count (run 15: a world frame held 54 at once, in 8,192-slot chunks and wanted more). Host chunks sit at
+//! the top of the host heap, chunk h at slots [top - (h + 1) x chunk, top - h x chunk) (chunk: the game's, read); the
 //! persistent slots, twins and gfx's own views grow from the bottom. A chunk is added when every
 //! one in use is live and the bottom's high-water mark is below the new boundary (`Tokens::room`,
 //! asked after the new count is published; the bottom checks the count after its own take, so the
@@ -162,7 +163,7 @@ impl Chunks {
                 continue;
             }
             // Every host chunk holds a live game chunk, or one retired with a token not yet
-            // handed to a queue: more live than fit (the game takes at most 106 at once, X-249).
+            // handed to a queue: more live than fit (the game takes all but about two of its chunks at most, X-249).
             host::log!("gfx: no host ring chunk for game chunk {g}: {} of {} host chunks live (at most {} by the heap's size; the bottom's slots stop it growing further), {} retired not complete ({} coming), {} strays given so far", self.live.load(Relaxed), self.count(), self.owner.len(), pending.len(), pending.iter().filter(|p| t.coming(p.token)).count(), STRAYS.get());
             host::stop!("gfx: more live game ring chunks than host ring chunks (counts in the log line before)");
         };
@@ -407,6 +408,32 @@ mod tests {
         assert!(m.completed.get() >= 5);
         // (With no token coming and every chunk live, the take is a stop with the counts; a stop
         // ends a test, so that path is not run here.)
+    }
+
+    /// (F32) The game's 216 chunks: an odd chunk and the even one beside it (one 256 KiB host chunk
+    /// under the old size) each hold a host chunk of their own, and each comes back only at its
+    /// OWN token; 216 game chunks on the host's room never share one.
+    #[test]
+    fn an_odd_chunk_comes_back_only_at_its_own_token() {
+        let (c, m) = (Chunks::new(216, 181), Model::default());
+        let (even, odd) = (c.host_of(40, &m, &|_, _| {}), c.host_of(41, &m, &|_, _| {}));
+        assert_ne!(even, odd, "game chunks 40 and 41 (one host chunk of 8,192 slots before)");
+        let (te, to) = (1 << 56 | 9, 2 << 56 | 7);
+        c.retired(&[(40, 140, 1, te), (41, 141, 1, to)], &m);
+        // The odd one's token (7) completes first; the even one's (9) not yet: only the odd comes back.
+        m.completed.set(7);
+        c.retired(&[], &m);
+        assert_eq!((c.mapped(40), c.mapped(41)), (Some(even), None), "41 back at its own 7; 40 waits for its 9");
+        m.completed.set(8);
+        c.retired(&[], &m);
+        assert_eq!(c.mapped(40), Some(even), "not by the other's token or any before its own");
+        m.completed.set(9);
+        c.retired(&[], &m);
+        assert_eq!(c.mapped(40), None, "40 back at 9");
+        // Every game chunk live at once up to the host's room: all distinct.
+        let (c, m) = (Chunks::new(216, 181), Model::default());
+        let hs: std::collections::HashSet<usize> = (0..181).map(|g| c.host_of(g, &m, &|_, _| {})).collect();
+        assert_eq!(hs.len(), 181, "181 live game chunks on 181 host chunks, none shared");
     }
 
     /// Tokens compare in 56 bits, wrapped (X-256).

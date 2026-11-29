@@ -208,7 +208,7 @@ unsafe fn census(list: *mut c_void, sites: [usize; 2], kind: Shape, real: *mut c
     let taken = crate::passes::with_open(list, |rec| {
         if last {
             let (v, r) = unsafe { crate::pc::<crate::List>(list) };
-            rec.last_call(v, r, kind, sites[1], real, off, words as u64 * 4);
+            rec.last_call(list, v, r, kind, sites[1], real, off, words as u64 * 4);
         }
         if !take {
             return Some(());
@@ -378,6 +378,9 @@ mod tests {
     }
 
     fn body(dev: &ID3D12Device, ty: D3D12_COMMAND_LIST_TYPE, console: u32, kind: Shape) {
+        // (lane I2) Every dispatch record watched (VICTORY_WATCH_RECORDS=dispatch), through the
+        // game's own entries: slot 61 names each record's block, submit copies them after the lists.
+        crate::rangewatch::tests::records_on(2);
         let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }) }.unwrap();
         let f: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         let qo = wrap(Kind::Queue, q.clone()) as *mut c_void;
@@ -485,6 +488,14 @@ mod tests {
         assert!(seen.iter().all(|w| *w == [0, 0, 0]), "the card has run none, custom heaps' copies too: {seen:?}");
         crate::submit(qo as usize, &[list as usize]);
         crate::passes::tests::wait(&q, &f, 2);
+        // Each argument buffer's record (all at +0) copied after the submission with what the card
+        // left there: the card's (2, 1, 1), the copied (3, 1, 1), the upload and custom heaps'.
+        let l = crate::rangewatch::record_lines(0);
+        crate::rangewatch::tests::records_on(0);
+        for w in ["[2, 1, 1, 0", "[3, 1, 1, 0", "[1, 2, 1, 0", "[1, 1, 2, 0", "[4, 1, 1, 0"] {
+            assert!(l.iter().any(|x| x.contains("after queue") && x.contains(w)), "{kind:?}: the record {w}..: {l:#?}");
+        }
+        assert!(l.iter().filter(|x| x.contains("the record at +0x0 of")).count() >= 5, "{kind:?}: a block for each argument buffer: {l:#?}");
         crate::passes::collect(false);
         // (Then the stand-in submission is done too, and read no more: its record was read once.)
         unsafe { stuck.Signal(1) }.unwrap();

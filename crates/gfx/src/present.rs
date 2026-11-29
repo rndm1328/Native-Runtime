@@ -175,7 +175,9 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
     } else {
         unsafe { *p.source_rects }
     };
-    if PRESENTS.hit() == 1 {
+    let presents = PRESENTS.hit();
+    crate::pix::at_present(presents);
+    if presents == 1 {
         host::log!("gfx: first present: {n} plane, {} resource, rect {},{} {}x{}, surface {}x{} format {}, color space {}",
             p.resource_count, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, desc.Width, desc.Height, desc.Format.0, p.color_space);
     }

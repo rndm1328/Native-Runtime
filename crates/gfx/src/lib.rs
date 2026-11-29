@@ -34,6 +34,8 @@ mod pending;
 mod places;
 mod writewatch;
 mod present;
+mod output; // lane I1 r3l: VICTORY_OUTPUT
+mod pix; // diag: VICTORY_PIX_CAPTURE
 mod card;
 mod engine;
 mod later;
@@ -88,6 +90,13 @@ static EXPORTS: &[host::Export] = &[
     // exe: X-442. The frame gate's writer hook (sched.rs; its site is the orchestrator's to add).
     host::Export { dll: "site", name: "gfx_gate_written", addr: sched::gate_written as *const c_void },
     host::Export { dll: "site", name: "gfx_chunk_retired", addr: views::chunk_retired as *const c_void },
+    // exe: X-727, X-728 (lane I1 r3l): the output size (the display option at start, the size at an apply) and the render scale.
+    host::Export { dll: "site", name: "gfx_output_option", addr: output::option as *const c_void },
+    host::Export { dll: "site", name: "gfx_output_size", addr: output::size as *const c_void },
+    host::Export { dll: "site", name: "gfx_output_scale", addr: output::render_scale as *const c_void },
+    host::Export { dll: "site", name: "gfx_output_block", addr: output::block as *const c_void },
+    // exe: FUN_1423cf620, the hang handler the main loop sets while it waits for the render thread (X-716).
+    host::Export { dll: "site", name: "gfx_hang_trap", addr: hang_trap as *const c_void },
 ];
 
 static WARP: AtomicBool = AtomicBool::new(false);
@@ -320,6 +329,14 @@ fn panics_stop() {
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             host::log!("gfx: PANIC {info}");
+            // The test harness captures the line above, and the stop below ends the binary before
+            // it prints it: write it past the capture, so an aborted suite names its test.
+            #[cfg(test)]
+            {
+                use std::io::Write;
+                let t = std::thread::current();
+                let _ = writeln!(std::io::stderr(), "gfx: PANIC in {}: {info}", t.name().unwrap_or("?"));
+            }
             before(info);
             host::stop_now("gfx: a panic in our code");
         }));
@@ -516,6 +533,8 @@ pub(crate) fn debug_first() {
 }
 
 fn make_device() -> windows::core::Result<ID3D12Device> {
+    // PIX's capturer must be in the process before the first Direct3D 12 call (debug_first's).
+    pix::before_device();
     let _ = host::STALL_HOOK.set(stall_report);
     #[cfg(test)]
     removal_on_panic();
@@ -2523,22 +2542,39 @@ static ALLOCATION_INFO: host::Counter = host::Counter::new("gfx: resource alloca
 unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATION_INFO, this: *mut c_void, _mask: u32, n: u32, descs: *const D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_ALLOCATION_INFO {
     let _ours = crate::ours_at(18, "dev_allocation_info");
     ALLOCATION_INFO.hit();
+    let given = unsafe { params(descs, n) };
+    unsafe { *out = allocation_answer(typed::<ID3D12Device>(this), &given) };
+    if ALLOCATION_INFO.get() <= 16 {
+        let a = unsafe { *out };
+        let d = given.first().map(|g| GameDesc::of1(&pc_desc1(&desc1_of(g))).0).unwrap_or_default();
+        host::log!("gfx: allocation of dim {} {}x{}x{} levels {} format {} flags {:#x}: {} bytes, alignment {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, a.SizeInBytes, a.Alignment);
+    }
+    out
+}
+
+fn desc1_of(d: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC1 {
+    D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Alignment: d.Alignment, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() }
+}
+
+/// Slot 25's answer for the game's descriptions `given` on `dev` (output.rs asks it too, for the
+/// surfaces the game is about to make).
+pub(crate) fn allocation_answer(dev: &ID3D12Device, given: &[D3D12_RESOURCE_DESC]) -> D3D12_RESOURCE_ALLOCATION_INFO {
+    let (descs, n) = (given.as_ptr(), given.len() as u32);
     let ds1: Vec<D3D12_RESOURCE_DESC1> = unsafe { params(descs, n) }
         .into_iter()
         .map(|d| pc_desc1(&D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Alignment: d.Alignment, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() }))
         .collect();
-    let ds: Vec<D3D12_RESOURCE_DESC> = ds1.iter().map(|d| GameDesc::of1(d).0).collect();
-    unsafe { *out = allocation_of(typed::<ID3D12Device>(this), &ds1) };
+    let mut out = allocation_of(dev, &ds1);
     // The game packs its own fixed pools by these sizes. A texture we make larger than the
     // console's (D16S8 as D32S8, a packed 16-bit target as R8G8B8A8) is still answered at the
     // console's size, or the pool overflows and the game traps (gate5c, +0x2473e88: a 33 MB
     // target past the end of a 712 MB pool). Our real texture is a resource of its own.
     if let ([g], [pc]) = (unsafe { params(descs, n) }.as_slice(), ds1.as_slice()) {
         if let Some(sd) = size_desc(g.Format, pc) {
-            let a = allocation_of(unsafe { typed::<ID3D12Device>(this) }, &[sd]);
-            if a.SizeInBytes != u64::MAX && a.SizeInBytes < unsafe { (*out).SizeInBytes } {
+            let a = allocation_of(dev, &[sd]);
+            if a.SizeInBytes != u64::MAX && a.SizeInBytes < out.SizeInBytes {
                 CONSOLE_SIZED.hit();
-                unsafe { *out = a };
+                out = a;
             }
         }
     }
@@ -2551,13 +2587,8 @@ unsafe extern "system" fn dev_allocation_info(out: *mut D3D12_RESOURCE_ALLOCATIO
         };
         if let Some((bytes, align)) = f(&d1) {
             CONSOLE_SIZES.hit();
-            unsafe { *out = D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: bytes, Alignment: align } };
+            out = D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: bytes, Alignment: align };
         }
-    }
-    if ALLOCATION_INFO.get() <= 16 {
-        let a = unsafe { *out };
-        let d = ds.first().copied().unwrap_or_default();
-        host::log!("gfx: allocation of dim {} {}x{}x{} levels {} format {} flags {:#x}: {} bytes, alignment {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, a.SizeInBytes, a.Alignment);
     }
     out
 }
@@ -4156,6 +4187,26 @@ fn ready(list: *mut c_void) -> bool {
         }
     }
     true
+}
+
+static HANG_TRAPS: host::Counter = host::Counter::new("gfx: the game's hang handler ran and its trap was not taken (the render thread took over 30 s: a first-use pipeline compile; a PC game hitches there, it does not end)");
+
+/// Site `gfx_hang_trap` (the game's hang handler `FUN_1423cf620` at its deliberate write to
+/// address 0, +0x23cf683; run 46: two render workers waited in `ready` for a pipeline the driver
+/// was compiling, 30 s passed and the handler ended the run): the console's hang detector is not
+/// a PC game's; the write is not made, the handler returns and the game goes on waiting.
+/// `VICTORY_HANG_TRAP=1`: the game's own trap.
+///
+/// # Safety
+/// Called by the site only.
+pub(crate) unsafe extern "system" fn hang_trap() {
+    if std::env::var_os("VICTORY_HANG_TRAP").is_some_and(|v| v == "1") {
+        unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u32>(), 0x4d8b_d421) };
+    }
+    HANG_TRAPS.hit();
+    if HANG_TRAPS.get() <= 4 {
+        host::log!("gfx: the game's hang handler ran (draws that waited for a pipeline so far: {}): its trap is not taken", WAITED.get());
+    }
 }
 
 /// A draw waited `t` for pipeline `p` (`queued`: no worker had started it): counted, the longest
@@ -7087,6 +7138,8 @@ fn layout_access(l: u32) -> Option<D3D12_BARRIER_ACCESS> {
 static LEGACY_SIMULTANEOUS: host::Counter = host::Counter::new("gfx layouts: legacy transitions sent as enhanced on a simultaneous-access texture (it no longer decays to COMMON at the submission's end)");
 static LEGACY_TEXTURE: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions (slot 26) sent as enhanced texture barriers, as the console does (error 1350's class)");
 static LEGACY_TEXTURE_BEGINS: host::Counter = host::Counter::new("gfx: the game's legacy texture transitions that only begin a split barrier (the move made at its end)");
+pub(crate) static GLOBAL_ONLY: host::Counter = host::Counter::new("gfx: slot-146 calls whose only barriers are global ones for the game's buffer barriers in PC memory (a sync point the calls did not make before round 3g)");
+pub(crate) static GLOBAL_JOINABLE: host::Counter = host::Counter::new("gfx: global barriers with the same sync and access as their list's last one and no draw, dispatch or indirect call between (what joining them would save; copies are not traced: an upper bound)");
 static BUFFER_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
 pub(crate) static BUFFER_BARRIERS_PC: host::Counter = host::Counter::new("gfx: the game's enhanced buffer barriers on a home in PC memory, sent as global barriers with their sync and access (the home is shared by many game buffers and by gfx's legacy moves)");
 static ENHANCED_BARRIERS: host::Counter =host::Counter::new("gfx: enhanced barriers (list slot 146)");
@@ -7357,6 +7410,15 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
         }
     }
     if !globals.is_empty() {
+        // Diag (lane S, round 3i): the sync points these add, and those joining could save.
+        if lists.is_empty() {
+            GLOBAL_ONLY.hit();
+        }
+        for g in globals.chunks(2) {
+            if trace::global(this, g[0], g[1]) {
+                GLOBAL_JOINABLE.hit();
+            }
+        }
         let k = (globals.len() / 2) as u32;
         lists.push((0, k, globals));
     }

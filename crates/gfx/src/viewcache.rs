@@ -111,7 +111,7 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
     unsafe { dev.CopyDescriptorsSimple(1, dest, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
 }
 
-static OTHER_FAMILY: host::Counter = host::Counter::new("gfx: views in a format of another family than their texture (made null: the texture at the address is not the one the view describes)");
+pub(crate) static OTHER_FAMILY: host::Counter = host::Counter::new("gfx: views in a format of another family than their texture (made null: the texture at the address is not the one the view describes)");
 
 /// Whether a view in format `f` can be made on texture `res`: its own format, none, or one of the
 /// formats the texture was made castable to. A BC1 view of a BC7 texture is the game's new
@@ -395,7 +395,9 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
     let key = (1, res as usize, counter as usize, words(d));
     view(dev, key, res, counter, dest, |at| unsafe {
         MAKING.set(Some((res as usize, "an unordered-access view", words(d))));
-        let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits(res, d.ViewDimension.0)) || (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_uav);
+        // A format outside the texture's cast class is null, as for shader-resource views (w-r3o:
+        // the unordered path made it, an invalid view on the PC).
+        let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits(res, d.ViewDimension.0)) || !format_fits(res, d.Format) || (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_uav);
         let (r, c, d) = match &null { Some(n) => (std::ptr::null_mut(), std::ptr::null_mut(), Some(n)), None => (res, counter, d) };
         (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), r, c, d.map_or(std::ptr::null(), |d| d as *const _), at);
         MAKING.set(None);

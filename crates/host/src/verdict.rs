@@ -21,6 +21,10 @@ const CELLS: &str = "gfx: cells the card waits on or writes (list slots 74, 72),
 const SENDS: &str = "stream: sends converted and copied on a stream worker, outside the pool's lock";
 
 const ROWS: &[Row] = &[
+    // First-use pipeline compiles (P1: zero; the hang-trap stand-in X-731 must not hide them).
+    ("gfx: draws and dispatches that waited for their pipeline (made at first use: neither the prebuild nor the library held it)", DRAWS),
+    ("gfx: the longest one draw or dispatch waited for its pipeline (ms)", DRAWS),
+    ("gfx: the game's hang handler ran and its trap was not taken (the render thread took over 30 s: a first-use pipeline compile; a PC game hitches there, it does not end)", ""),
     // The contract check at engine draws (gfx engine/contract.rs): what a program's .bind says it
     // reads against what gfx bound. Each kind's meaning and false causes: lanes/i1-handback.md.
     ("gfx: contract: a root view the program reads at a place nothing on the list wrote (the sink buffer: reads give 0)", CHECKS),
@@ -33,6 +37,9 @@ const ROWS: &[Row] = &[
     ("gfx: slot truth: entries whose host view is not over the memory the game's record names now (another resource or range, or null)", DRAWS),
     ("gfx: slot truth: entries the engine slot table sends to another host slot than the game slot's, or whose host slot another game slot owns", DRAWS),
     ("gfx: slot truth: watched entries whose host slot was written again between the call and the list's submission", DRAWS),
+    ("gfx: slot truth: entries of the card's last indirect call (stall report) whose host slot was written again after the call", DRAWS),
+    ("gfx: slot truth: watched entries whose game record holds no tag and whose host slot none (made before the switch, or never through the API: not judged)", DRAWS),
+    ("gfx: slot truth: watched entries not kept for the submission check (a list over 16384 between submissions: counted, not judged later)", DRAWS),
     ("gfx: null views given at entries whose game record is not zero but reads as a null descriptor on the console (a buffer of 0 records, or only its first dword set: the game's free-list link)", DRAWS),
     ("gfx: null views given at entries whose game record is a console descriptor gfx never saw made (decoded in the log: a lost view)", DRAWS),
     ("gfx: buffer views off the 16-byte line in a CPU-only heap (the remainder kept by handle; a copy into the view table carries it)", VIEWS),

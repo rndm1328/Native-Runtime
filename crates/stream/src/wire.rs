@@ -1322,24 +1322,27 @@ mod tests {
         let (_, gpu, p) = pool_up().clone();
         let dev: ID3D12Device = crate::testdev::warp();
         let mut card = D3dCard::new(dev, |_, _| {}).unwrap();
+        // The driver is let go with no lock held: if a card call is made under the wire lock (the
+        // class this test fails on), the thread inside it holds the lock until let go, and a guard
+        // that took the lock first would wait for it for good (a hung test binary, not a failure).
+        let let_go = card.submitter().tiles_handle();
         {
             let mut g = wire_lock!();
             let l = live(&mut g).expect("the pool");
             card.make_window(l.gpu, l.window).unwrap();
             assert!(l.card.replace(card).is_none(), "no card in the live wire of a test (no device)");
         }
-        // However the test ends: the driver lets go and the card leaves the live wire (the other
-        // tests of the wire have none).
-        struct Out;
-        impl Drop for Out {
+        // However the test ends: the driver lets go, then the card leaves the live wire (the
+        // other tests of the wire have none).
+        struct Out<F: Fn(bool)>(F);
+        impl<F: Fn(bool)> Drop for Out<F> {
             fn drop(&mut self) {
+                (self.0)(false);
                 let mine = wire_lock!().as_mut().and_then(|l| l.card.take());
-                if let Some(c) = mine {
-                    c.submitter().block_tiles(false);
-                }
+                drop(mine);
             }
         }
-        let _out = Out;
+        let _out = Out(let_go);
         let sub = |f: &dyn Fn(&crate::submit::Submitter)| {
             let g = wire_lock!();
             f(g.as_ref().unwrap().card.as_ref().unwrap().submitter());

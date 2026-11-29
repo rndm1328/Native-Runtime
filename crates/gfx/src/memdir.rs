@@ -384,6 +384,7 @@ mod tests {
     fn the_directory_buffers_are_made_on_warp() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::*;
+        crate::debug_first(); // the debug layer turned on after a device exists removes it (lib.rs)
         let dev: ID3D12Device = unsafe {
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
@@ -407,6 +408,7 @@ mod tests {
         use super::*;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::*;
+        crate::debug_first(); // the debug layer turned on after a device exists removes it (lib.rs)
         let dev: ID3D12Device = unsafe {
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();

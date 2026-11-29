@@ -67,7 +67,7 @@ const TRACES: usize = 60;
 /// an earlier signature's place or another kind's.
 fn shape(st: &ListState, layout: &Layout) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (layout as *const Layout as usize, st.tables.set, st.views.set, st.memory.is_some(), st.carried_bits(), st.other_bits()).hash(&mut h);
+    (layout.id, st.tables.set, st.views.set, st.memory.is_some(), st.carried_bits(), st.other_bits()).hash(&mut h);
     h.finish()
 }
 
@@ -120,7 +120,7 @@ pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64,
         *n += 1;
     }
     CHECKS.hit();
-    let lay = layout as *const Layout as usize;
+    let lay = layout.id as usize;
     if layout.slots.is_some() && super::slot_table().is_none() {
         let c = Ctx { program: st.program, bind: &layout.binds[0], layout: lay, list: st.list };
         c.fail(&SLOTS_UNSET, "t255", "the slot table", "none");
@@ -172,6 +172,7 @@ fn truth(st: &ListState, layout: &Layout) {
     if !crate::views::truth::on() {
         return;
     }
+    crate::views::truth::call_begins(st.list as usize);
     for b in layout.binds.iter().filter(|b| crate::views::truth::watched(&b.key)) {
         for e in &b.expects {
             let Entry::Table(i) = e.entry else { continue };
@@ -422,4 +423,17 @@ fn every_contract_kind_is_a_verdict_row() {
     for k in ALL {
         assert!(host::verdict::has_row(k.name), "host verdict.rs has no row {:?}", k.name);
     }
+}
+
+/// (lane I2, F31) A layout made where a freed one lived is a new shape: its checks run (the key was
+/// the layout's address once; `tests::buffer_views_in_the_programs_form` lost its counts when its
+/// layouts, made and freed in turn, landed on one address).
+#[cfg(test)]
+#[test]
+fn a_layout_at_a_freed_layouts_address_is_a_new_shape() {
+    let st = ListState::default();
+    let mut l = Box::new(Layout { id: 1, ..Layout::default() });
+    let first = shape(&st, &l);
+    *l = Layout { id: 2, ..Layout::default() };
+    assert_ne!(first, shape(&st, &l), "the same address, another layout");
 }

@@ -4,8 +4,8 @@
 //! (references to the descriptor size and the default records), which cannot see a raw store that
 //! uses neither (ledger X-258: "needs a run").
 //!
-//! At the first descriptor table bound in the ring, its whole ring chunk (8,192 records,
-//! 256 KiB) is made read-only; at the first table bound below the ring (a shared block, X-683),
+//! At the first descriptor table bound in the ring, its whole ring chunk (the game's, read: 4,096 records,
+//! 128 KiB) is made read-only; at the first table bound below the ring (a shared block, X-683),
 //! the 4 KiB page holding it. Every write there faults: the writing instruction is recorded,
 //! the page is opened, the instruction runs one step, and the page is closed again (the trap
 //! flag). Every second while anything was recorded, and at the end, one line per writer:
@@ -86,8 +86,8 @@ pub(crate) fn table_bound(h: u64) {
     let Some((lo, hi)) = crate::views::ring_bounds() else { return };
     let h = h as usize;
     if (lo..hi).contains(&h) {
-        let start = lo + (h - lo) / (crate::views::CHUNK * crate::views::RECORD) * (crate::views::CHUNK * crate::views::RECORD);
-        arm(0, start, crate::views::CHUNK * crate::views::RECORD);
+        let start = lo + (h - lo) / (crate::views::chunk() * crate::views::RECORD) * (crate::views::chunk() * crate::views::RECORD);
+        arm(0, start, crate::views::chunk() * crate::views::RECORD);
     } else if crate::views::get().is_some_and(|v| v.game_slot(h).is_some()) {
         arm(1, h & !(PAGE - 1), PAGE);
     }
