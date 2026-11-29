@@ -3839,3 +3839,138 @@ fn a_draw_waits_for_its_pipeline_however_long_and_is_never_skipped() {
     assert!(ready(list), "made: no wait");
     assert_eq!(WAITED.get(), w0 + 1);
 }
+
+/// Row C2 (round 3g): what a device answers for buffer loads that run past a view's end, through
+/// table views (root views have no bounds). The buffer's word i holds 0x100 + i. Views: 0 raw of
+/// 12 bytes; 1 structured, stride 12, one element; 2 typed R32_UINT, three elements. The words
+/// written, in order: raw Load4(0), raw Load4(4), raw Load2(8), raw Load(12), structured Load(0)
+/// (3 words), structured Load(1) (3 words), typed Load(2), typed Load(3).
+fn bounds_probe(dev: &ID3D12Device) -> Vec<u32> {
+    unsafe {
+        let buf = |ty: D3D12_HEAP_TYPE, len: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+            let d = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: flags, ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r).unwrap();
+            r.unwrap()
+        };
+        // The data lives in an upload buffer (readable by shaders in GENERIC_READ).
+        let data = buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let mut p = std::ptr::null_mut();
+        data.Map(0, None, Some(&mut p)).unwrap();
+        for i in 0..64 {
+            *(p as *mut u32).add(i) = 0x100 + i as u32;
+        }
+        let out = buf(D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let rb = buf(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let heap: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 3, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }).unwrap();
+        let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + i * inc };
+        let view = |format, n: u32, stride: u32, flags| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: n, StructureByteStride: stride, Flags: flags } },
+        };
+        dev.CreateShaderResourceView(&data, Some(&view(DXGI_FORMAT_R32_TYPELESS, 3, 0, D3D12_BUFFER_SRV_FLAG_RAW)), at(0));
+        dev.CreateShaderResourceView(&data, Some(&view(DXGI_FORMAT_UNKNOWN, 1, 12, D3D12_BUFFER_SRV_FLAG_NONE)), at(1));
+        dev.CreateShaderResourceView(&data, Some(&view(DXGI_FORMAT_R32_UINT, 3, 0, D3D12_BUFFER_SRV_FLAG_NONE)), at(2));
+        let ps = [D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL }];
+        let rs = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 1, pParameters: ps.as_ptr(), Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, ..Default::default() } } };
+        let mut blob: Option<ID3DBlob> = None;
+        D3D12SerializeVersionedRootSignature(&rs, &mut blob, None).unwrap();
+        let blob = blob.unwrap();
+        let root: ID3D12RootSignature = dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap();
+        const CS: &str = r#"RWByteAddressBuffer o : register(u0);
+            [numthreads(1, 1, 1)] void main() {
+                ByteAddressBuffer r = ResourceDescriptorHeap[0];
+                StructuredBuffer<uint3> s = ResourceDescriptorHeap[1];
+                Buffer<uint> t = ResourceDescriptorHeap[2];
+                o.Store4(0, r.Load4(0)); o.Store4(16, r.Load4(4)); o.Store2(32, r.Load2(8)); o.Store(40, r.Load(12));
+                o.Store3(44, s.Load(0)); o.Store3(56, s.Load(1)); o.Store(68, t.Load(2)); o.Store(72, t.Load(3)); }"#;
+        let cs = shader::dxc::Dxc::new().expect("dxc").compile(CS, "cs_6_6", &[]).unwrap();
+        let cd = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let pipe: ID3D12PipelineState = dev.CreateComputePipelineState(&cd).unwrap();
+        let _ = std::mem::ManuallyDrop::into_inner(cd.pRootSignature);
+        let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+        let tr = |r: &ID3D12Resource, b: D3D12_RESOURCE_STATES, af: D3D12_RESOURCE_STATES| {
+            let w = [0usize, r.as_raw() as usize, 0xffff_ffff | (b.0 as u32 as usize) << 32, af.0 as u32 as usize];
+            l.ResourceBarrier(std::slice::from_raw_parts(w.as_ptr() as *const D3D12_RESOURCE_BARRIER, 1));
+        };
+        tr(&out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        l.SetDescriptorHeaps(&[Some(heap.clone())]);
+        l.SetComputeRootSignature(&root);
+        l.SetPipelineState(&pipe);
+        l.SetComputeRootUnorderedAccessView(0, out.GetGPUVirtualAddress());
+        l.Dispatch(1, 1, 1);
+        tr(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        l.CopyBufferRegion(&rb, 0, &out, 0, 256);
+        l.Close().unwrap();
+        q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+        let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        q.Signal(&f, 1).unwrap();
+        while f.GetCompletedValue() < 1 {
+            std::thread::yield_now();
+        }
+        let mut r = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut r)).unwrap();
+        std::slice::from_raw_parts(r as *const u32, 19).to_vec()
+    }
+}
+
+/// How a device answers loads across a view's end (`bounds_probe`), in words: the in-bounds
+/// dwords kept and the rest 0 ("per dword"), the whole load 0, or something else.
+fn bounds_answer(w: &[u32]) -> String {
+    let raw = match (&w[0..4], &w[4..8], &w[8..10]) {
+        ([0x100, 0x101, 0x102, 0], [0x101, 0x102, 0, 0], [0x102, 0]) => "per dword (in-bounds dwords kept, the rest 0)",
+        ([0, 0, 0, 0], [0, 0, 0, 0], [0, 0]) => "the whole load 0",
+        _ => "other",
+    };
+    format!(
+        "raw Load4/Load2 across the end: {raw}; raw Load wholly past: {:#x}; structured element 0 {:x?}, element 1 (one past) {:x?}; typed element 2 {:#x}, element 3 (one past) {:#x}",
+        w[10], &w[11..14], &w[14..17], w[17], w[18]
+    )
+}
+
+/// Row C2 on WARP (the probe itself checked: in-bounds loads exact, wholly-out loads 0; WARP's
+/// answer for loads across the end printed, not asserted: WARP is not the card).
+#[test]
+fn loads_across_a_views_end_on_warp() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter1 = f.EnumWarpAdapter().unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let w = bounds_probe(&dev);
+    println!("WARP: {}", bounds_answer(&w));
+    println!("WARP words: {w:x?}");
+    assert_eq!((w[10], &w[11..14], w[17]), (0, &[0x100, 0x101, 0x102][..], 0x102), "wholly out reads 0; in-bounds reads are exact: {w:x?}");
+    assert_eq!((&w[14..17], w[18]), (&[0, 0, 0][..], 0), "an element wholly past reads 0: {w:x?}");
+}
+
+/// CARD (`VICTORY_CARD=1`, the orchestrator's alone): `bounds_probe` on the first hardware adapter
+/// (the 3080). Prints whether its driver keeps the in-bounds dwords of a load across a view's end
+/// (the console's raw range check is per dword, OOB_SELECT 3) or zeroes the whole load.
+#[test]
+#[ignore]
+fn card_loads_across_a_views_end() {
+    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+        return;
+    }
+    unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter1 = f.EnumAdapters1(0).unwrap();
+        let name = String::from_utf16_lossy(&a.GetDesc1().unwrap().Description).trim_end_matches('\0').to_string();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut d).unwrap();
+        let w = bounds_probe(&d.unwrap());
+        println!("CARD {name}: {}", bounds_answer(&w));
+        println!("CARD words: {w:x?}");
+    }
+}

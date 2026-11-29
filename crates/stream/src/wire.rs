@@ -33,7 +33,11 @@ static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 /// a second (the meter's line) and held by site at the run's end (`write_holds`).
 macro_rules! wire_lock {
     () => {
-        WireGuard::take(concat!(file!(), ":", line!()))
+        WireGuard::take(concat!(file!(), ":", line!()), false)
+    };
+    // A stream conversion task's take: through the tasks' gate first (`TASK_GATE`).
+    (task) => {
+        WireGuard::take(concat!(file!(), ":", line!()), true)
     };
 }
 
@@ -53,7 +57,19 @@ static HOLDS: Mutex<Vec<(&'static str, u64, u64, u64)>> = Mutex::new(Vec::new())
 /// The guard, its site, since when, and the holder's own priority when it was raised to normal
 /// for the hold (a stream worker runs below normal: preempted while it holds the lock, it would
 /// keep the game's threads waiting behind threads of lower priority than theirs).
-struct WireGuard(std::sync::MutexGuard<'static, Option<Live>>, &'static str, std::time::Instant, Option<i32>);
+struct WireGuard(std::mem::ManuallyDrop<std::sync::MutexGuard<'static, Option<Live>>>, &'static str, std::time::Instant, Option<i32>, Option<std::sync::MutexGuard<'static, ()>>, u64);
+
+/// Stream's conversion tasks (`convert`, `convert_page`: up to half the workers, each taking the
+/// lock twice a job) queue here first, so one of them at a time stands at the wire lock beside the
+/// game's takes (a texture view's description, a DirectStorage arrival, a page map). Run 17: the
+/// four task sites' takers waited 255 s for the lock, the game's sites 63 s. Held only while
+/// waiting for and holding the wire lock, and nothing under the wire lock takes it, so it adds
+/// no wait cycle. Neither lock is fair, so this narrows the game's wait; it does not bound it.
+static TASK_GATE: Mutex<()> = Mutex::new(());
+/// Tasks at the wire lock itself now (past the gate).
+static TASKS_AT_LOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TASKS_AT_LOCK_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 static RAISED: host::Counter = host::Counter::new("stream: wire lock holds by a thread below normal priority, raised to normal for the hold");
 
@@ -68,7 +84,7 @@ fn raise() -> Option<i32> {
 }
 
 impl WireGuard {
-    fn take(site: &'static str) -> WireGuard {
+    fn take(site: &'static str, task: bool) -> WireGuard {
         static WATCH: Once = Once::new();
         WATCH.call_once(|| {
             std::thread::spawn(watch);
@@ -79,12 +95,27 @@ impl WireGuard {
         // A thread below normal priority (a stream worker) lets a waiting normal one (the
         // game's, the converter's) take the lock first (ea1: the converter waited about 15 ms a
         // take behind the workers).
+        let gate = task.then(|| match TASK_GATE.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let g = TASK_GATE.lock().unwrap_or_else(|e| e.into_inner());
+                WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                g
+            }
+        });
         let background = unsafe { windows::Win32::System::Threading::GetThreadPriority(windows::Win32::System::Threading::GetCurrentThread()) } < windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0;
         let background = background && PRIORITY_ON.load(std::sync::atomic::Ordering::Relaxed);
         if background {
             while FOREGROUND_WAITING.load(std::sync::atomic::Ordering::Acquire) > 0 {
                 std::thread::yield_now();
             }
+        }
+        if task {
+            let _n = TASKS_AT_LOCK.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            #[cfg(test)]
+            TASKS_AT_LOCK_PEAK.fetch_max(_n, std::sync::atomic::Ordering::AcqRel);
         }
         let g = match LIVE.try_lock() {
             Ok(x) => x,
@@ -102,42 +133,45 @@ impl WireGuard {
                 g
             }
         };
+        if task {
+            TASKS_AT_LOCK.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
         let now = std::time::Instant::now();
         let waited = (now - start).as_nanos() as u64;
-        host::meter::count("stream: wire lock waited, microseconds", waited / 1000, false);
         {
             let mut h = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
             let n = h.3 + 1;
             *h = (site, unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Some(now), n);
         }
-        if waited > 0 {
-            let mut hs = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
-            match hs.iter_mut().find(|x| x.0 == site) {
-                Some(x) => x.3 += waited,
-                None => hs.push((site, 0, 0, waited)),
-            }
-        }
-        WireGuard(g, site, now, raise())
+        WireGuard(std::mem::ManuallyDrop::new(g), site, now, raise(), gate, waited)
     }
 }
 
 impl Drop for WireGuard {
+    /// The lock and the tasks' gate let go first; the holder's priority and the hold's counts
+    /// after (the meter and the site table take locks of their own, which the next taker's hold
+    /// would wait behind).
     fn drop(&mut self) {
         let held = self.2.elapsed().as_nanos() as u64;
         HOLDER.lock().unwrap_or_else(|e| e.into_inner()).2 = None;
+        // SAFETY: dropped once, here; the field is not used after.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.0) };
+        drop(self.4.take());
         if let Some(old) = self.3 {
             use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
-            // The lock is let go just after this (the guard's field drops after this body).
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(old)) };
         }
+        let waited = self.5;
+        host::meter::count("stream: wire lock waited, microseconds", waited / 1000, false);
         host::meter::count("stream: wire lock held, microseconds", held / 1000, false);
         let mut hs = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
         match hs.iter_mut().find(|x| x.0 == self.1) {
             Some(x) => {
                 x.1 += 1;
                 x.2 += held;
+                x.3 += waited;
             }
-            None => hs.push((self.1, 1, held, 0)),
+            None => hs.push((self.1, 1, held, waited)),
         }
     }
 }
@@ -505,22 +539,24 @@ pub fn console_size(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DES
 /// whatever the game unmaps meanwhile; a range unmapped or sent again is dropped at the finish),
 /// then put on the copy queue under the lock.
 fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
-    let (mut job, pages): (Job, Vec<u32>) = {
-        let mut g = wire_lock!();
+    let (plan, pages): (crate::card::Plan, Vec<u32>) = {
+        let mut g = wire_lock!(task);
         let Some(l) = live(&mut g) else { return };
         if !l.pool.complete(gpu, len) {
             return;
         }
         let (Some(pages), Some(c)) = (l.pool.pages_of(gpu, len), l.card.as_mut()) else { return };
-        let Some(j) = c.begin(range, gpu, len, ticket) else { return };
-        (j, pages)
+        let Some(p) = c.plan(range, gpu, len, ticket) else { return };
+        (p, pages)
     };
+    // The footprints, staging and a buffer's card copy, without the lock.
+    let Some(mut job) = plan.make() else { return };
     let Some(src) = source(&pages, gpu, len) else {
         host::stub!("stream: a pool page with no view of mem's (send dropped)");
         return;
     };
     job.fill(&src);
-    let mut g = wire_lock!();
+    let mut g = wire_lock!(task);
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         c.finish(job);
     }
@@ -529,18 +565,18 @@ fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
 /// A queued window copy, on a stream worker: staging made under the lock, the page's bytes
 /// copied in through mem's own view of the page without it, the copy recorded under it.
 fn convert_page(tile: u32, gen: u64, page: u32, lo: u64, hi: u64) {
-    let job = {
-        let mut g = wire_lock!();
-        live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.begin_page(tile, gen, lo, hi))
+    let plan = {
+        let mut g = wire_lock!(task);
+        live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.plan_page(tile, gen, lo, hi))
     };
-    let Some(mut job) = job else { return };
+    let Some(mut job) = plan.and_then(crate::card::Plan::make) else { return };
     let Some(at) = mem::pool_page_number(page).and_then(mem::page_bytes) else {
         host::stub!("stream: a pool page with no view of mem's (window copy dropped)");
         return;
     };
     // SAFETY: mem's view of the whole 64 KiB page; `hi` is at most the page's end.
     job.fill(unsafe { std::slice::from_raw_parts(at.add(lo as usize), (hi - lo) as usize) });
-    let mut g = wire_lock!();
+    let mut g = wire_lock!(task);
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         c.finish_page(job);
     }
@@ -1319,5 +1355,113 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         mem::unmap_pages(tile, 1);
+    }
+
+    /// Round 3i, by class: a stream worker's staging (an upload chunk's create and map in the
+    /// driver, a test's hold here) is made without the wire lock. While a worker stands inside it
+    /// (a window tile's copy), the game's thread describes a texture and a buffer and returns. Staging made under the wire lock again holds the lock through
+    /// the hold, and the game's thread stands behind it: the test fails.
+    #[test]
+    fn a_texture_described_while_workers_make_their_staging_does_not_wait_for_them() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use std::sync::atomic::Ordering::*;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, gpu, p) = pool_up().clone();
+        let dev: ID3D12Device = crate::testdev::warp();
+        let mut card = D3dCard::new(dev, |_, _| {}).unwrap();
+        {
+            let mut g = wire_lock!();
+            let l = live(&mut g).expect("the pool");
+            card.make_window(l.gpu, l.window).unwrap();
+            assert!(l.card.replace(card).is_none(), "no card in the live wire of a test (no device)");
+        }
+        struct Out;
+        impl Drop for Out {
+            fn drop(&mut self) {
+                crate::card::HOLD_STAGING.store(false, Release);
+                let t = std::time::Instant::now();
+                while crate::card::AT_HELD_STAGING.load(Acquire) > 0 && t.elapsed().as_secs() < 20 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                drop(wire_lock!().as_mut().and_then(|l| l.card.take()));
+            }
+        }
+        let _out = Out;
+        crate::card::HOLD_STAGING.store(true, Release);
+        let tile = gpu + 10 * mem::PAGE;
+        let copied = crate::card::WINDOW_BYTES.get();
+        // Page p[3] enters the GPU view at tile 10 and its bytes arrive: a window copy, a stream
+        // task, stands in its staging.
+        assert!(mem::map_pages(tile, &[p[3]]));
+        arrived_at(tile as u64, 4096);
+        let t = std::time::Instant::now();
+        while crate::card::AT_HELD_STAGING.load(Acquire) < 1 {
+            assert!(t.elapsed().as_secs() < 20, "the window copy never reached its staging");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // The game's thread: a texture's view in the window and another buffer's bind.
+        let (done, seen) = std::sync::mpsc::channel();
+        let game = std::thread::spawn(move || {
+            let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+            let t = std::time::Instant::now();
+            on_gpu_use(gfx::GpuUse::Texture { va: (gpu + 14 * mem::PAGE) as u64, desc });
+            on_gpu_use(gfx::GpuUse::Buffer { va: (gpu + 15 * mem::PAGE) as u64, len: 4096 });
+            done.send(t.elapsed()).unwrap();
+        });
+        let took = seen.recv_timeout(std::time::Duration::from_secs(20)).expect("the game's thread stood behind the workers' staging");
+        game.join().unwrap();
+        eprintln!("the game's describes took {} us while a worker stood in its staging", took.as_micros());
+        assert!(crate::card::AT_HELD_STAGING.load(Acquire) >= 1, "the worker was still in its staging");
+        // Let go: the window copy reaches the card.
+        crate::card::HOLD_STAGING.store(false, Release);
+        let t = std::time::Instant::now();
+        while crate::card::WINDOW_BYTES.get() < copied + 4096 {
+            assert!(t.elapsed().as_secs() < 20, "the window copy never finished after the staging let go");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let t = std::time::Instant::now();
+        loop {
+            let idle = {
+                let mut g = wire_lock!();
+                let c = g.as_mut().unwrap().card.as_mut().unwrap();
+                let _ = c.flush();
+                c.submitter().queued() == 0 && c.idle()
+            };
+            if idle {
+                break;
+            }
+            assert!(t.elapsed().as_secs() < 30, "the copy queue never came idle");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        mem::unmap_pages(tile, 1);
+    }
+
+    /// Eight conversion tasks taking the wire lock back to back: one at a time stands at the lock
+    /// itself (the rest at the tasks' gate), so a game thread's take contends with one task's,
+    /// not eight. The mechanism only: neither lock is fair, so this bounds nothing in time.
+    #[test]
+    fn conversion_tasks_stand_at_the_wire_lock_one_at_a_time() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        TASKS_AT_LOCK_PEAK.store(0, std::sync::atomic::Ordering::Release);
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..50 {
+                        let _g = wire_lock!(task);
+                        let t = std::time::Instant::now();
+                        while t.elapsed() < std::time::Duration::from_micros(100) {}
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..50 {
+            drop(wire_lock!());
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        for t in tasks {
+            t.join().unwrap();
+        }
+        assert_eq!(TASKS_AT_LOCK_PEAK.load(std::sync::atomic::Ordering::Acquire), 1, "one task at a time at the wire lock");
     }
 }

@@ -58,6 +58,7 @@ mod writers;
 mod subchain;
 pub use writers::last_write;
 mod watch; // lane I2 (diag)
+mod worldpasses; // lane I2 (diag)
 pub use roots::CONSTANT_SPACE;
 pub use views::{copy_descriptor, host_slot_of, set_view_ring, FACT_WORDS, REMAINDER_SPACE};
 #[cfg(test)]

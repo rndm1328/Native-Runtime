@@ -583,6 +583,13 @@ pub(crate) fn homes_over(va: usize, len: usize) -> usize {
     set + secs
 }
 
+/// (lane I2) Bytes of PC memory opened as heaps for the card now (each heap's buffer is its
+/// size): mem's part of the card's shared segment.
+pub(crate) fn opened_bytes() -> u64 {
+    let g = OPENED_HEAPS.lock().unwrap();
+    g.as_ref().map_or(0, |h| h.regions.values().chain(h.sections.values()).map(|r| unsafe { r.0.GetDesc() }.Width).sum())
+}
+
 /// The buffer over an opened heap, opening it at the first ask.
 fn opened(
     map: fn(&mut Opened) -> &mut HashMap<usize, Res>,

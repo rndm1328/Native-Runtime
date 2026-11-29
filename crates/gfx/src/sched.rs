@@ -140,6 +140,17 @@ fn report() -> String {
     if out.is_empty() { "gfx: cells: no queue waits on a cell".into() } else { format!("gfx: cells: {}", out.join("; ")) }
 }
 
+/// (lane I2, diag) Who writes the cell at `at` now: the queue that last signalled it, or the
+/// processor (try-lock).
+pub(crate) fn writer(at: usize) -> String {
+    let Ok(g) = CELLS.try_lock() else { return "(the cells' lock is held)".into() };
+    match g.as_ref().and_then(|m| m.get(&at)) {
+        Some(c) if c.gpu => c.last.map_or("a list not yet submitted".into(), |(q, v)| format!("queue {} with {v}", crate::object_name(crate::real_of(q as *mut c_void)))),
+        Some(_) => "the processor".into(),
+        None => "no cell".into(),
+    }
+}
+
 // --- A game list's PC lists. -------------------------------------------------------------------
 
 /// One PC list of a game list's recording: the waits before it, the list (one reference, ours),
@@ -269,13 +280,16 @@ fn set_real(l: *mut c_void, x: usize) {
 pub(crate) unsafe fn wait(l: *mut c_void, at: usize, value: u64) {
     if unsafe { cut(l) } {
         crate::pre(l).sched.lock().unwrap().waits.push((at, value));
+        crate::passes::gate(l, at, value, true); // lane I2 (diag): the gate's cell
     }
 }
 
 /// List slot 72 (flags 0) at its place: the value is the cell's after the work before it.
 pub(crate) unsafe fn write(l: *mut c_void, at: usize, value: u64) {
     crate::pre(l).sched.lock().unwrap().writes.push((at, value));
-    unsafe { cut(l) };
+    if unsafe { cut(l) } {
+        crate::passes::gate(l, at, value, false); // lane I2 (diag): the gate's cell
+    }
 }
 
 // ponytail: every wait and write cuts, also right after another cut (an empty PC list between a

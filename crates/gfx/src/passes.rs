@@ -13,6 +13,8 @@
 //! submission over 100 ms on the card (its eight longest), and summed per pipeline into
 //! `<run>.passes.tsv` at the run's end. The stall report names each unfinished submission's
 //! pipelines in order with their calls (the record has them; the queries have no result yet).
+//! Per frame: `<run>.worldpasses.tsv` (worldpasses.rs), each interval of every present over 100
+//! draws on one timeline, with the gates' cells and each queue's idle time.
 
 use crate::uses::Use;
 use crate::{pre, real_of, List};
@@ -29,7 +31,7 @@ const PER_PAGE: u32 = 512;
 const UNSET: u64 = u64::MAX;
 /// A mark's pipeline from a cut (a memory wait or a value write, sched.rs) to the next draw or
 /// dispatch: the card's wait at a gate is in this interval, not in a pass's.
-const GATE: u64 = u64::MAX - 1;
+pub(crate) const GATE: u64 = u64::MAX - 1;
 
 static PAGES: host::Counter = host::Counter::new("gfx: pass-time query pages made (512 timestamps each; VICTORY_PASS_TIMES)");
 static UNTIMED: host::Counter = host::Counter::new("gfx: pass-time recordings left untimed (a query page could not be made)");
@@ -212,6 +214,8 @@ pub(crate) struct Rec {
     /// arguments' offset in the buffer.
     calls: Vec<(usize, crate::indirect::Shape, usize, u64)>,
     pub(crate) census: crate::argcensus::Copies,
+    /// (lane I2) The cuts' waits and writes: (the gate mark's index, cell, value, a wait).
+    gates: Vec<(usize, usize, u64, bool)>,
 }
 
 impl Drop for Rec {
@@ -351,7 +355,7 @@ pub(crate) fn opened(list: *mut c_void) {
     static HOOKED: std::sync::Once = std::sync::Once::new();
     HOOKED.call_once(|| host::on_write(write));
     ANY.store(true, Relaxed);
-    let mut rec = Rec { times, pages: Vec::new(), marks: vec![Mark { pipeline: UNSET, draws: 0, dispatches: 0, indirect: 0, groups: 0 }], stamps: 0, progress: None, calls: Vec::new(), census: Default::default() };
+    let mut rec = Rec { times, pages: Vec::new(), marks: vec![Mark { pipeline: UNSET, draws: 0, dispatches: 0, indirect: 0, groups: 0 }], stamps: 0, progress: None, calls: Vec::new(), census: Default::default(), gates: Vec::new() };
     if times {
         rec.stamp(v, r);
     }
@@ -365,6 +369,16 @@ pub(crate) fn cut(list: *mut c_void) {
         let (v, r) = unsafe { crate::pc::<List>(list) };
         if rec.times && rec.marks.last().unwrap().pipeline != GATE && rec.stamp(v, r) {
             rec.marks.push(Mark { pipeline: GATE, draws: 0, dispatches: 0, indirect: 0, groups: 0 });
+        }
+    });
+}
+
+/// (lane I2) A cut's memory wait (`wait`) or value write on the cell at `at`, after its `cut`:
+/// named on the record's gate mark.
+pub(crate) fn gate(list: *mut c_void, at: usize, value: u64, wait: bool) {
+    with_open(list, |rec| {
+        if rec.times && rec.marks.last().unwrap().pipeline == GATE {
+            rec.gates.push((rec.marks.len() - 1, at, value, wait));
         }
     });
 }
@@ -447,6 +461,9 @@ struct Sub {
     /// Milliseconds a tick of the queue's timestamps.
     ms: f64,
     lists: Vec<(String, Arc<Rec>)>,
+    /// (lane I2) The present it was submitted in, and the queue's calibration then.
+    present: u64,
+    clock: Option<crate::worldpasses::Clock>,
 }
 unsafe impl Send for Sub {}
 static PENDING: Mutex<Vec<Sub>> = Mutex::new(Vec::new());
@@ -475,8 +492,10 @@ pub(crate) fn submitted(queue: *mut c_void, fence: &ID3D12Fence, value: u64, lis
     for (_, r) in &recs {
         crate::argcensus::submitting(&r.census);
     }
-    let ms = unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) }.and_then(|q| unsafe { q.GetTimestampFrequency() }.ok()).filter(|&f| f != 0).map_or(0.0, |f| 1e3 / f as f64);
-    PENDING.lock().unwrap().push(Sub { fence: fence.clone(), value, queue: crate::object_name(queue), ms, lists: recs });
+    let q = unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) };
+    let ms = q.and_then(|q| unsafe { q.GetTimestampFrequency() }.ok()).filter(|&f| f != 0).map_or(0.0, |f| 1e3 / f as f64);
+    let clock = q.and_then(|q| crate::worldpasses::Clock::of(q, ms));
+    PENDING.lock().unwrap().push(Sub { fence: fence.clone(), value, queue: crate::object_name(queue), ms, lists: recs, present: crate::worldpasses::present_now(), clock });
 }
 
 /// Every submission the card is past: its intervals and census copies read, reported, summed.
@@ -500,6 +519,7 @@ pub(crate) fn collect(quiet: bool) {
 fn report(s: &Sub, quiet: bool) {
     let mut all: Vec<(&str, Mark, f64)> = Vec::new();
     let (mut first, mut last) = (u64::MAX, 0u64);
+    let mut world = Vec::new();
     for (name, rec) in &s.lists {
         crate::argcensus::done(&rec.census, quiet);
         if !rec.times {
@@ -511,6 +531,11 @@ fn report(s: &Sub, quiet: bool) {
             last = last.max(b);
         }
         all.extend(t.windows(2).zip(&rec.marks).map(|(w, m)| (name.as_str(), *m, w[1].saturating_sub(w[0]) as f64 * s.ms)));
+        let gates = rec.gates.iter().map(|&(k, at, v, wait)| (k, if wait { format!("wait {at:#x} >= {v} (written by {})", crate::sched::writer(at)) } else { format!("write {at:#x} = {v}") })).collect();
+        world.push(crate::worldpasses::ListTimes { name: name.as_str(), ticks: t, marks: &rec.marks, gates });
+    }
+    if let Some(c) = s.clock {
+        crate::worldpasses::add(s.present, &s.queue, c, world, quiet);
     }
     if all.is_empty() {
         return;
@@ -539,7 +564,12 @@ fn report(s: &Sub, quiet: bool) {
     }
 }
 
-fn shown(n: u64) -> String {
+/// A pipeline's programs as the census named them ("" if not named; try-lock).
+pub(crate) fn programs_of(n: u64) -> String {
+    NAMES.try_lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&n).cloned())).unwrap_or_default()
+}
+
+pub(crate) fn shown(n: u64) -> String {
     match n {
         UNSET => "(no draw)".into(),
         GATE => "(at a memory wait or value write)".into(),
@@ -613,6 +643,7 @@ pub(crate) fn stall(prefix: &str, fence: Option<&ID3D12Fence>) -> Vec<Vec<u32>> 
 /// `<run>.passes.tsv`: per pipeline, its card time over the run.
 fn write() {
     collect(true);
+    crate::worldpasses::write();
     let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
     let (Ok(t), Ok(n)) = (TOTALS.try_lock(), NAMES.try_lock()) else { return };
     let mut rows: Vec<_> = t.as_ref().map(|t| t.iter().collect()).unwrap_or_default();
@@ -682,6 +713,68 @@ pub(crate) mod tests {
                 std::thread::yield_now();
             }
         }
+    }
+
+    /// (lane I2) A frame of two submissions on one queue, the first cut at a memory wait: its
+    /// rows are the passes in order, the gate with its cell, the idle between the two lists, and
+    /// per queue the passes, gates and idle add to its span.
+    #[test]
+    fn a_world_frame_is_accounted_to_passes_gates_and_idle_on_warp() {
+        let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        crate::use_warp();
+        let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::make_device().unwrap()).unwrap().join().unwrap();
+        let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }) }.unwrap();
+        crate::name_object(&q.cast().unwrap(), "world frame test queue");
+        let f: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let uav = uav_buffer(&dev, 4096);
+        let progs: Vec<_> = (0..3).map(|k| compute(&dev, &format!("RWStructuredBuffer<uint> u : register(u0);\n[numthreads(1,1,1)] void main(uint3 g : SV_GroupID) {{ u[{k} * 16 + g.x] = {k}; }}"))).collect();
+        let game: Vec<_> = progs.iter().zip(201..).map(|((_, p), n)| game_pipeline(p, n)).collect();
+        const PRESENT: u64 = 7_000_001;
+        TEST.set(Some((true, false)));
+        crate::worldpasses::TEST_PRESENT.set(Some(PRESENT));
+        // Two lists, two submissions: [201, cut at a wait, 202] then [203].
+        for (value, which) in [(1u64, &[0usize, 1][..]), (2, &[2][..])] {
+            let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(ty) }.unwrap();
+            let real: List = unsafe { dev.CreateCommandList(0, ty, &alloc, None) }.unwrap();
+            let list = wrap(Kind::List, real.clone()) as *mut c_void;
+            opened(list);
+            unsafe {
+                for (i, &k) in which.iter().enumerate() {
+                    if i > 0 {
+                        cut(list);
+                        gate(list, 0x1000, 5, true);
+                    }
+                    let (rs, pso) = &progs[k];
+                    real.SetComputeRootSignature(rs);
+                    real.SetPipelineState(pso);
+                    real.SetComputeRootUnorderedAccessView(0, uav.GetGPUVirtualAddress());
+                    pre(list).pipeline.store(game[k], Relaxed);
+                    call(list, Use::Dispatch, false);
+                    real.Dispatch(64, 1, 1);
+                }
+                closing(list);
+                real.Close().unwrap();
+                q.ExecuteCommandLists(&[Some(real.cast().unwrap())]);
+            }
+            submitted(q.as_raw(), &f, value, &[list]);
+            wait(&q, &f, value);
+        }
+        collect(false);
+        TEST.set(None);
+        crate::worldpasses::TEST_PRESENT.set(None);
+        let text = crate::worldpasses::take_all(0);
+        let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|r| r[0] == PRESENT.to_string() && (r[1] == "world frame test queue" || r[1] == "all")).collect();
+        assert!(rows.iter().all(|r| r.len() == crate::worldpasses::HEADER.split('\t').count()), "every row has the header's columns: {text}");
+        let kinds: Vec<(&str, &str)> = rows.iter().filter(|r| !r[4].contains(':')).map(|r| (r[4], r[5])).collect();
+        assert_eq!(kinds, [("pass", "201"), ("gate", "(at a memory wait or value write)"), ("pass", "202"), ("idle", "(idle)"), ("pass", "203")], "{text}");
+        let gate = rows.iter().find(|r| r[4] == "gate").unwrap();
+        assert_eq!(gate[12], "wait 0x1000 >= 5 (written by no cell)", "the gate names its cell and its writer");
+        let sum = |k: &str| rows.iter().find(|r| r[4] == k).unwrap_or_else(|| panic!("{k}: {text}"))[8].parse::<f64>().unwrap();
+        let (pass, gates, idle, span) = (sum("sum:pass"), sum("sum:gate"), sum("sum:idle"), sum("sum:span"));
+        assert!(pass > 0.0 && idle > 0.0, "{text}");
+        assert!((pass + gates + idle - span).abs() < 0.01, "passes {pass} + gates {gates} + idle {idle} = span {span}");
+        assert!((sum("frame:span") - span).abs() < 0.01, "one queue: the frame's span is the queue's");
     }
 
     #[test]
