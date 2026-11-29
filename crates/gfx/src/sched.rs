@@ -379,9 +379,10 @@ pub(crate) fn ran_before(parts: &[Part]) {
 /// out (`VICTORY_SUBMITS_UPTO`), the waits and writes still go.
 pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_void>, end: Option<*mut c_void>, run: bool) {
     let queue = unsafe { ID3D12CommandQueue::from_raw_borrowed(&(*(q as *const Obj)).real) }.unwrap();
-    // The layout model's order is the layer's (layouts.rs `ORDER`); the model and the buffer
-    // batch cuts below are on with it (`VICTORY_LAYOUTS=1`).
+    // The layout model's order is the layer's (layouts.rs `ORDER`); the model is on with
+    // `VICTORY_LAYOUTS=1`, the buffer batch cuts below unless `VICTORY_READ_CARRY=0` (states.rs).
     let on = crate::layouts::on();
+    let carry = crate::states::read_carry();
     let _order = on.then(crate::layouts::layout_order);
     let mut batch: Vec<*mut c_void> = begin.into_iter().collect();
     // Buffers the batch's lists left in a read state (states.rs): a list that needs one in COMMON
@@ -404,7 +405,7 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
                 wait_cell(q, queue, at, value);
             }
         }
-        if on && !crate::states::joins(p.list, &mut left) {
+        if carry && !crate::states::joins(p.list, &mut left) {
             if run && !batch.is_empty() {
                 unsafe { execute(q, queue, &batch) };
             }

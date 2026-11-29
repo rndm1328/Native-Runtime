@@ -2152,7 +2152,8 @@ fn world(timing: bool) {
     // (The layout model's cases: only with it on, `VICTORY_LAYOUTS`; off, run 1's.)
     let model_on = crate::layouts::on();
     let (e_u, u0) = (debug_errors(), [UNDEFINED_SYNCED[0].get(), UNDEFINED_SYNCED[1].get()]);
-    if model_on {
+    let synced_on = undefined_synced();
+    if synced_on {
         textures(tex([0, 0x40], [0x8000_0000, 8], [0, 2]));
         clear();
         textures(tex([0x40, 0], [8, 0x8000_0000], [2, u32::MAX])); // the park into undefined
@@ -2160,6 +2161,8 @@ fn world(timing: bool) {
         call!(list, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, { let mut e = tex([0, 0x40], [0x8000_0000, 8], [u32::MAX, 2]); e[7] = D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u64; e }.as_ptr() as u64]);
         clear();
         textures(tex([0x40, 0], [8, 0], [2, 0]));
+    }
+    if model_on {
         // (For the layout model's case 1 below: the target left in the target layout.)
         textures(tex([1, 1], [0, 8], [0, 2]));
     }
@@ -2171,9 +2174,9 @@ fn world(timing: bool) {
     assert_eq!((wf.as_raw(), wv), (q.fence.get().unwrap().as_raw(), q.signalled.load(Relaxed)), "the queue's own fence and the value after it");
     let e_u1 = debug_errors();
     println!("textures 1417 (a park into undefined, a discard out of it, one submission): {} errors {:?}", e_u1 - e_u, crate::states::ERROR_TEXTS.lock().unwrap().iter().map(|t| t.chars().take(240).collect::<String>()).collect::<Vec<_>>());
-    assert_eq!(PARKED_COMMON.get(), parked + if model_on { 6 } else { 5 }, "each no-access side in the common layout (one in the undefined case)");
+    assert_eq!(PARKED_COMMON.get(), parked + if synced_on { 6 } else { 5 }, "each no-access side in the common layout (one in the undefined case)");
     assert_eq!((PARKED_IN_LAYOUT.get(), NO_ACCESS_KEPT.get()), (in_layout + 2, kept), "each no-access side in the target layout given its access");
-    let synced = if model_on { [u0[0] + 1, u0[1] + 1] } else { u0 };
+    let synced = if synced_on { [u0[0] + 1, u0[1] + 1] } else { u0 };
     assert_eq!([UNDEFINED_SYNCED[0].get(), UNDEFINED_SYNCED[1].get()], synced, "each undefined side sent with SYNC_ALL");
     assert_eq!(e_u1, e_u, "no debug-layer errors for the undefined park and discard");
 
@@ -2569,6 +2572,66 @@ fn world(timing: bool) {
 /// typed view and gets a raw twin of the same bytes, at view making (slots 18, 19), carried by
 /// descriptor copies (slot 24) from the table and from a CPU-only heap of the game's; a twin is given
 /// back when its slot's view needs none, and taken again three presents later.
+/// A view made in one of the game's CPU-only heaps (no shader reads there) keeps its remainder,
+/// facts and title address by handle; a copy to another CPU-only heap and then into the view table
+/// carries them all (run 11: 5,252 views off the 16-byte line in CPU-only heaps). A constant-buffer
+/// view's slot gives its address to a view-address word (engine 0x101) like any buffer view's.
+#[test]
+fn a_view_staged_through_cpu_only_heaps_keeps_its_remainder_and_address() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    engine::TEST_ENGINE.set(true);
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let (table, ring, _) = view_table(dev);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 16, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+    };
+    let b = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON);
+    let ty = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    let heap = || {
+        let mut h: P = std::ptr::null_mut();
+        assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 4, 0, 0], &NO_IID, &mut h).is_ok());
+        call!(h, 9, fn() -> usize,)
+    };
+    let (a, c) = (heap(), heap());
+    // An unordered structured view of 28-byte elements from byte 28: 12 bytes past its 16-byte line.
+    let u28 = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN, ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 1, NumElements: 16, StructureByteStride: 28, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_NONE } },
+    };
+    let off16 = OFF16_IN_HEAPS.get();
+    call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), b, std::ptr::null_mut(), &u28, a);
+    assert_eq!(OFF16_IN_HEAPS.get(), off16 + 1, "counted, not a stop");
+    let (rem, facts, addr) = (views::remainder(a), views::facts(a), views::address(a));
+    assert_eq!(rem, 12);
+    assert_ne!(addr, 0, "the view's title address, kept by handle");
+    // CPU-only heap to CPU-only heap, then into the ring.
+    call!(dev, 24, fn(u32, usize, usize, D3D12_DESCRIPTOR_HEAP_TYPE), 1, c, a, ty);
+    assert_eq!((views::remainder(c), views::facts(c), views::address(c)), (rem, facts, addr), "a copy between CPU-only heaps carries them");
+    let slot = ring + 32 * 30_000;
+    call!(dev, 24, fn(u32, usize, usize, D3D12_DESCRIPTOR_HEAP_TYPE), 1, slot, c, ty);
+    assert_eq!((views::remainder(slot), views::facts(slot), views::address(slot)), (rem, facts, addr), "and on into the view table");
+    // A constant-buffer view at an address: its slot gives the address; a null one gives 0.
+    let fake = 0x5200_0000_0000usize;
+    let cbuf = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &D3D12_RESOURCE_DESC { Width: 0x1000, Flags: D3D12_RESOURCE_FLAG_NONE, ..desc }, D3D12_RESOURCE_STATE_GENERIC_READ);
+    mem::set_home(fake, 0x1000, &real_resource(cbuf).unwrap(), 0);
+    let cbv = table + 32 * 40;
+    call!(dev, 17, fn(*const (u64, u32), usize), &((fake + 0x100) as u64, 64u32), cbv);
+    assert_eq!(views::address(cbv), (fake + 0x100) as u64, "a constant-buffer view's address");
+    call!(dev, 24, fn(u32, usize, usize, D3D12_DESCRIPTOR_HEAP_TYPE), 1, slot, cbv, ty);
+    assert_eq!(views::address(slot), (fake + 0x100) as u64, "carried by a copy");
+    call!(dev, 17, fn(*const (u64, u32), usize), std::ptr::null(), cbv);
+    assert_eq!(views::address(cbv), 0, "a null constant-buffer view: none");
+    mem::clear_home(fake, 0x1000);
+    engine::TEST_ENGINE.set(false);
+}
+
 #[test]
 fn buffer_views_in_the_programs_form() {
     let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2947,8 +3010,8 @@ fn states_on_homes(k: StatesKit) {
     //    close (a transition is an access the layer bars while another queue reads the buffer). A
     //    second reading list joins its submission; a list that then writes the home starts an
     //    ExecuteCommandLists of its own (the home still in the read state otherwise: error 538).
-    //    (The layout switch's: only with it on, `VICTORY_LAYOUTS`.)
-    let model_on = crate::layouts::on();
+    //    (Only with its switch on, `VICTORY_READ_CARRY`.)
+    let model_on = crate::states::read_carry();
     let reads = |l: P, at: u64| call!(l, 15, fn(P, u64, P, u64, u64), rb_out, at, w1, 0, 12);
     let second = || {
         assert!(call!(alloc2, 8, fn() -> HRESULT,).is_ok());
@@ -3585,6 +3648,35 @@ fn texture_layouts_across_queues_and_own_moves_on_warp() {
     assert!(c9[8] >= c8[8] + 2, "both fix-ups the model's order asked for not sent: {c8:?} -> {c9:?}");
     assert_eq!((crate::layouts::submitted(real4), crate::layouts::unsure(real4)), (Some(0), false), "sure again after a list in order");
     assert_eq!(e6, errors_before, "no debug-layer errors: {:?}", texts());
+
+    // (g) The 1334 class of the game's own (s-on 16, run 8 6, lanes1 2: "Barrier
+    //     layout(SHADER_RESOURCE) ... expected (DIRECT_QUEUE_GENERIC_READ)", a depth texture's):
+    //     a list moves a texture into DIRECT_QUEUE_GENERIC_READ, and a later list of the same queue,
+    //     behind a cell wait the processor opens, moves it from SHADER_RESOURCE (the console checks
+    //     neither). Only that queue touches the texture, so the layer checks the later list right
+    //     after the earlier one whatever it waits for: its fix-up is sent.
+    let t5 = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC { MipLevels: 1, ..td }, D3D12_RESOURCE_STATE_COMMON);
+    let tb5 = |l: P, access: [u32; 2], layout: [u32; 2]| {
+        call!(l, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, [w([1, 1]), w(access), w(layout), t5 as u64, all as u64, 0, 0, 0].as_ptr() as u64]);
+    };
+    reopen(da, dl);
+    tb5(dl, [0, 0x80], [0, 19]); // common -> direct-queue generic read
+    run(dq, dl, 17);
+    let c10 = crate::layouts::counts();
+    let cell5: &'static std::sync::atomic::AtomicU64 = Box::leak(Box::default());
+    reopen(da, dl);
+    call!(dl, 74, fn(usize, u32, u64, u32), cell5.as_ptr() as usize, 7, 1, 1);
+    tb5(dl, [0x80, 0], [6, 0]); // the game's "shader resource -> common", behind the wait
+    assert!(call!(dl, 9, fn() -> HRESULT,).is_ok());
+    call!(dq, 35, fn(u32, *const P, u64, u32), 1, [dl].as_ptr(), 0, 0);
+    cell5.store(1, std::sync::atomic::Ordering::SeqCst);
+    wait_for(dq, 18);
+    let c11 = crate::layouts::counts();
+    let e7 = debug_errors();
+    println!("layouts: one queue's texture, a list behind a wait from another layout than its queue left (the game's own 1334 class): {} errors {:?}", e7 - e6, texts());
+    assert_eq!((c11[2] - c10[2], c11[10] - c10[10]), (1, 1), "the fix-up sent though its queue waits: {c10:?} -> {c11:?}");
+    assert_eq!(crate::layouts::submitted(crate::real_of(t5)), Some(0));
+    assert_eq!(e7, errors_before, "no debug-layer errors: {:?}", texts());
 }
 
 // exe: X-411, X-413

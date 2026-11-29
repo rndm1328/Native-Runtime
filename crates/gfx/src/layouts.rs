@@ -85,6 +85,7 @@ static UNMOVED: host::Counter = host::Counter::new("gfx layouts: texture subreso
 static UNSURE: host::Counter = host::Counter::new("gfx layouts: fix-ups not sent: the list's queue waits for a fence not yet reached, or another queue touched the texture behind such a wait, or its layout is not known (the layer's order is the card's: run 5's 1334s)");
 static HELD: host::Counter = host::Counter::new("gfx layouts: PC lists submitted behind a queue wait not yet reached (the layer checks them when it is)");
 static OWN_UNSURE: host::Counter = host::Counter::new("gfx layouts: own moves of a texture whose layout the model cannot tell (from its last known layout)");
+static ONE_QUEUE: host::Counter = host::Counter::new("gfx layouts: fix-ups sent before a list behind a queue wait on a texture subresource only its own queue ever touched (its before is the one its queue's earlier lists left)");
 static OWN: host::Counter = host::Counter::new("gfx layouts: texture subresources gfx or stream moved for its own copy and returned (the present, the read-backs)");
 
 /// A texture's subresource shape: index = mip + slice * mips + plane * mips * slices.
@@ -159,6 +160,9 @@ pub(crate) fn made(real: *mut c_void, layout: u32) {
         return;
     }
     this_device();
+    if let Some(m) = QUEUES.lock().unwrap().as_mut() {
+        m.remove(&(real as usize));
+    }
     let s = Shape::of(real as usize);
     SUBMITTED.lock().unwrap().get_or_insert_with(Default::default).insert(real as usize, (s, vec![layout; s.count()]));
 }
@@ -259,6 +263,19 @@ fn held(queue: usize) -> bool {
     !w.is_empty()
 }
 
+/// Per texture, per subresource: the one queue that has touched it since it was made, or
+/// `MANY` once another has. A subresource only one queue touches is checked by the layer in that
+/// queue's order, whatever that queue waits for: the layout its earlier lists left is the one the
+/// layer holds before the next (the 1334 class of the game's own barriers on lists behind a wait:
+/// s-on, runs 1 and 8).
+// ponytail: a texture first touched by a second queue while the first queue's list with a
+// same-queue fix-up is still behind its wait can still meet that fix-up out of order, once per
+// subresource (it is `MANY` from then on); a texture's first touch never takes the rule.
+#[allow(clippy::type_complexity)]
+static QUEUES: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
+const MANY: usize = usize::MAX;
+const NONE_YET: usize = 0;
+
 /// Subresources a held batch touched: its queue and the stamp after which the layer has surely
 /// checked it.
 #[allow(clippy::type_complexity)]
@@ -284,6 +301,21 @@ fn about(real: usize) -> String {
     let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw) }) else { return String::new() };
     let d = unsafe { r.GetDesc() };
     format!("{}x{}x{} mips {} format {} flags {:#x}", d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0)
+}
+
+/// Whether subresource `i` (of `n`) of texture `real` was touched before, and by queue `q` alone
+/// (so the layout the model holds is one `q`'s own earlier list left); `q`'s touch now recorded.
+/// A first touch is not: another queue's list submitted after it may be checked first.
+fn one_queue(real: usize, i: usize, q: usize, n: usize) -> bool {
+    let mut g = QUEUES.lock().unwrap();
+    let v = g.get_or_insert_with(Default::default).entry(real).or_insert_with(|| vec![NONE_YET; n]);
+    if v.len() < n {
+        v.resize(n, NONE_YET);
+    }
+    let slot = &mut v[i];
+    let before = *slot;
+    *slot = if before == NONE_YET || before == q { q } else { MANY };
+    before == q
 }
 
 /// Whether a list of type `ty` may name layout `l` (measured on WARP for compute and copy lists:
@@ -336,8 +368,13 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
                 let Some(have) = t.1.get_mut(i) else { continue };
                 let other = out_of_order(*real, i, qk);
                 let doubt = not_sure(*real, i);
+                // Only this queue has touched it (and so no other queue's touch is pending and it
+                // is not in doubt): its place among this queue's lists is all the layer needs.
+                // A move this list's own type can make (none on gfx's move queue: another queue).
+                let alone = !off && (first.is_some() || last.is_some()) && one_queue(*real, i, qk, subs.len()) && !other && !doubt;
                 if let Some(f) = *first {
-                    if f != UNDEF && f != *have && (held || other || doubt) {
+                    let here = *have == UNDEF || legal(ty, *have) && legal(ty, f) && crate::layout_access(*have).is_some();
+                    if f != UNDEF && f != *have && (held || other || doubt) && !(alone && here) {
                         // The layer may hold another layout here than the model: none sent.
                         if UNSURE.hit() <= 16 {
                             host::log!("gfx layouts: no fix-up before PC list {} (type {}): texture {real:#x} ({}) subresource {i} expected in layout {f}, the model's {have}: {}", crate::object_name(pc), ty.0, about(*real), if held { "its queue waits for a fence not yet reached" } else if other { "another queue touched it behind such a wait" } else { "its layout is not sure" });
@@ -346,6 +383,9 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
                         if *have == UNDEF || legal(ty, *have) && legal(ty, f) && crate::layout_access(*have).is_some() {
                             if FIXED.get() + (moves.len() as u64) < 16 {
                                 host::log!("gfx layouts: fix-up before PC list {} (type {}): texture {real:#x} ({}) subresource {i} from layout {have} to {f}", crate::object_name(pc), ty.0, about(*real));
+                            }
+                            if held {
+                                ONE_QUEUE.hit();
                             }
                             moves.push((*real, i, *have, f));
                         } else if legal(D3D12_COMMAND_LIST_TYPE_DIRECT, *have) && legal(D3D12_COMMAND_LIST_TYPE_DIRECT, f) && crate::layout_access(*have).is_some() {
@@ -563,6 +603,7 @@ fn this_device() {
     *SUBMITTED.lock().unwrap() = None;
     *LISTS.lock().unwrap() = None;
     *NOT_SURE.lock().unwrap() = None;
+    *QUEUES.lock().unwrap() = None;
     *WAITS.lock().unwrap() = None;
     *DEFERRED.lock().unwrap() = None;
     POOL.lock().unwrap().clear();
@@ -664,8 +705,8 @@ fn recording(ty: D3D12_COMMAND_LIST_TYPE, done: (&ID3D12Fence, u64)) -> Option<I
 }
 
 /// Counters for the tests: [list befores, splits, subresources fixed, fix-up lists, cannot,
-/// moves on gfx's direct queue, unmoved, own, unsure, held].
+/// moves on gfx's direct queue, unmoved, own, unsure, held, one queue].
 #[cfg(test)]
-pub(crate) fn counts() -> [u64; 10] {
-    [LIST_BEFORE.get(), SPLIT.get(), FIXED.get(), FIXUPS.get(), CANNOT.get(), ACROSS.get(), UNMOVED.get(), OWN.get(), UNSURE.get(), HELD.get()]
+pub(crate) fn counts() -> [u64; 11] {
+    [LIST_BEFORE.get(), SPLIT.get(), FIXED.get(), FIXUPS.get(), CANNOT.get(), ACROSS.get(), UNMOVED.get(), OWN.get(), UNSURE.get(), HELD.get(), ONE_QUEUE.get()]
 }

@@ -149,12 +149,21 @@ pub(crate) fn game_transition(list: *mut c_void, real: *mut c_void, game_before:
     Some(before)
 }
 
+/// Error 1047's fix (lane S, round 3; on the card in s-on: 1047 at 0): a buffer a list only read is
+/// not returned at its close, and a list that needs one such in COMMON starts a new
+/// ExecuteCommandLists (`joins`, from `sched::run`). On unless `VICTORY_READ_CARRY=0`, which
+/// returns every buffer used at every close and splits no submission (orch before round 3).
+pub(crate) fn read_carry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_READ_CARRY").as_deref() != Ok("0"))
+}
+
 /// At the close of `list`'s PC list (the game's, or a cut): every buffer it wrote or moved goes
 /// back to COMMON (one barrier call); those it only read stay, and are recorded for `joins`.
 pub(crate) fn close(list: *mut c_void) {
     let mut g = crate::pre(list).bufs.lock().unwrap();
-    // Off (`VICTORY_LAYOUTS` not 1): every buffer used goes back, as before.
-    let on = crate::layouts::on();
+    // Off (`VICTORY_READ_CARRY=0`): every buffer used goes back, as before.
+    let on = read_carry();
     let only_read = |b: &Buf| on && !b.moved && b.now != 0 && b.now & WRITES == 0;
     let used: Vec<&Buf> = g.0.iter().filter(|b| b.tracked && (b.moved || b.now != 0)).collect();
     let back: Vec<[usize; 4]> = used.iter().filter(|b| !only_read(b) && b.now != 0).map(|b| [0, b.real, 0xffff_ffff | (b.now as u32 as usize) << 32, 0]).collect();

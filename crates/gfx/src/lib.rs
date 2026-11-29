@@ -1981,6 +1981,9 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     let Some(h) = dest(h) else { return };
     let dev = unsafe { typed::<ID3D12Device>(this) };
     let (addr, bytes) = if desc.is_null() { (0, 0) } else { unsafe { *desc } };
+    // The console's constant-buffer view is a buffer descriptor at the address like any other:
+    // a view-address word read at its slot (engine 0x101, 0x102) gets it.
+    views::set_address(game, addr);
     views::set_owner(game, OWNER_AT | addr as usize, 0);
     let raw = |first: u64, n: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
@@ -2023,8 +2026,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     if rem != 0 {
         CBVS_OFF16.hit();
         if in_heaps(game).is_some() {
-            host::log!("gfx: constant buffer at {addr:#x} off 16 bytes, in an ordinary heap");
-            host::stop!("gfx: a constant buffer off the 16-byte line outside the view table (no remainder slot)", ());
+            OFF16_IN_HEAPS.hit();
         }
     }
     CBVS.hit();
@@ -2364,9 +2366,10 @@ unsafe extern "system" fn dev_copy_descriptors_simple(this: *mut c_void, n: u32,
     let step = game_step(ty, (unsafe { dev.GetDescriptorHandleIncrementSize(ty) }) as usize);
     if !in_table(dst) && !in_table(src) {
         let (Some(d), Some(s)) = (dest(dst), dest(src)) else { return };
-        // Between the game's CPU-only heaps: the raw twins' sources go with the views.
+        // Between the game's CPU-only heaps: what gfx keeps beside each view goes with it (a
+        // later copy into the table carries it on).
         for i in 0..n as usize {
-            views::carry_twin(dst.ptr + i * step, src.ptr + i * step);
+            views::copy_remainder(dst.ptr + i * step, src.ptr + i * step);
         }
         return unsafe { dev.CopyDescriptorsSimple(n, d, s, ty) };
     }
@@ -3195,6 +3198,7 @@ static NULL_TEXTURE_VIEWS: host::Counter = host::Counter::new("gfx: texture view
 
 /// The home of a view at a game address, given the description of what lies there (lane E is
 /// told first for the streaming window).
+static ACROSS_LOGGED: AtomicU32 = AtomicU32::new(0);
 fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     if VIEWS_AT_LOGGED.fetch_add(1, Relaxed) < 16 {
         host::log!("gfx: view at {addr:#x}: resource dim {} {}x{}x{} format {} flags {:#x}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.Format.0, r.Flags.0);
@@ -3204,6 +3208,9 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
         // The home holding the whole buffer first (a smaller resource's home may sit at its start).
         return match mem::home_covering(addr, r.Width, access).or_else(|| mem::home_for(addr, access)) {
             Some(h) => {
+                if h.contiguous < r.Width && ACROSS_LOGGED.fetch_add(1, Relaxed) < 32 {
+                    host::log!("gfx: a buffer of {} bytes at {addr:#x} with no home over all of it: the home at its start holds {} (offset {:#x}, a {} resource); {}", r.Width, h.contiguous, h.offset, if h.is_buffer() { "buffer" } else { "texture" }, mem::describe(addr as usize));
+                }
                 mem::card_reads(&h, r.Width, mem::Use::View);
                 AtHome::Buffer(h)
             }
@@ -4549,11 +4556,13 @@ pub(crate) fn raw_uav(first: u64, n: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: n, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
     }
 }
-/// A buffer view's remainder at its game handle; off 16 bytes it needs a slot of the view table.
+pub(crate) static OFF16_IN_HEAPS: host::Counter = host::Counter::new("gfx: buffer views off the 16-byte line in a CPU-only heap (the remainder kept by handle; a copy into the view table carries it)");
+
+/// A buffer view's remainder at its game handle. In a CPU-only heap (no shader reads there) it
+/// is kept by handle and carried by the copies into the view table.
 fn set_view_remainder(game: usize, rem: u32) {
     if rem != 0 && in_heaps(game).is_some() {
-        host::log!("gfx: a buffer view {rem} bytes off the 16-byte line, in an ordinary heap");
-        host::stop!("gfx: a buffer view off the 16-byte line outside the view table (no remainder slot)", ());
+        OFF16_IN_HEAPS.hit();
     }
     views::set_remainder(game, rem);
 }
@@ -6641,11 +6650,19 @@ static TWIN_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
 static DEPTH_WRITTEN: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write: unordered or target layouts taken as depth-write (the shader writes do not reach them yet)");
 static SYNC_NONE: host::Counter = host::Counter::new("gfx: enhanced barrier sides with sync NONE sent with SYNC_ALL (the PC bars other accesses in the same submission)");
 pub(crate) static PARKED_COMMON: host::Counter = host::Counter::new("gfx: texture barrier sides with no access in the common layout given the common access (the console's PRESENT park, legal on the PC)");
-static NO_ACCESS_KEPT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access and sync NONE kept (a layout with no access of its own, or the undefined one with the layout model off: reused in one submission, error 1417)");
+static NO_ACCESS_KEPT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access and sync NONE kept (a layout with no access of its own, or the undefined one with VICTORY_UNDEFINED_SYNC=0: reused in one submission, error 1417)");
 pub(crate) static UNDEFINED_SYNCED: [host::Counter; 2] = [
     host::Counter::new("gfx: texture barrier before-sides in the undefined layout (a discard) sent with SYNC_ALL and no access (error 1417's class: accessed earlier in the submission)"),
     host::Counter::new("gfx: texture barrier after-sides in the undefined layout (a park) sent with SYNC_ALL and no access (error 1417's class: accessed later in the submission)"),
 ];
+/// Error 1417's fix (lane S, round 3; on the card in s-on: 1417 at 0): a texture barrier side in
+/// the undefined layout with no access and sync NONE takes SYNC_ALL. On unless
+/// `VICTORY_UNDEFINED_SYNC=0`, which keeps NONE there (orch before round 3).
+fn undefined_synced() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_UNDEFINED_SYNC").as_deref() != Ok("0"))
+}
+static DQ_READ: host::Counter = host::Counter::new("gfx: the game's texture barriers into or out of DIRECT_QUEUE_GENERIC_READ (the first 24 logged with their list)");
 static PARKED_IN_LAYOUT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access in a layout other than common given that layout's own access and SYNC_ALL (error 1417's class, gate6a)");
 
 /// The access a texture layout allows by itself (enhanced barriers: each layout's compatible
@@ -6809,6 +6826,14 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 if gb == 31 || ga == 31 {
                     layout31_log(o, &e, gb, ga);
                 }
+                // Diag: both halves of the 1334 class of the game's own (a barrier from
+                // SHADER_RESOURCE where the layer holds DIRECT_QUEUE_GENERIC_READ, a depth texture
+                // with stencil: s-on, runs 1, 8): the game's barriers into and out of that layout.
+                let dq_read = D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32;
+                if (before == dq_read || after == dq_read) && DQ_READ.hit() <= 24 {
+                    let d = unsafe { ID3D12Resource::from_raw_borrowed(&real_of(o)) }.map(|r| unsafe { r.GetDesc() });
+                    host::log!("gfx: a texture barrier with DIRECT_QUEUE_GENERIC_READ on {:p} ({}): game layouts {gb} -> {ga}, sent {before} -> {after}, subresources word {:#x}, on list {}", real_of(o), d.map_or(String::new(), |d| format!("{}x{} format {} flags {:#x}", d.Width, d.Height, d.Format.0, d.Flags.0)), e[4], object_name(real_of(this)));
+                }
             }
             // Sync NONE: on the console the barrier's own; on the PC SyncAfter NONE bars every
             // later access to the resource in the same ExecuteCommandLists, and SyncBefore NONE
@@ -6841,7 +6866,7 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                                 PARKED_IN_LAYOUT.hit();
                             }
                         }
-                        None if layout == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32 && layouts::on() => {
+                        None if layout == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32 && undefined_synced() => {
                             UNDEFINED_SYNCED[side as usize / 32].hit();
                         }
                         None => {

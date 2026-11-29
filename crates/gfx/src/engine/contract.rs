@@ -178,7 +178,8 @@ fn users(c: &Ctx, st: &ListState, views: &[(u8, u32, u8, u64, u64, u32)]) {
                         c.fail(&OTHER_KIND, &at(), "a table at its place", &format!("{h:#x} made of another argument's dwords"));
                     }
                     if matches!(u.kind, UserKind::ViewAddress { high: false }) && crate::views::address(h as usize + u.in_param as usize * 4) == 0 {
-                        c.fail(&VIEW_ADDRESS_ZERO, &at(), "a buffer view's address", &format!("none at {:#x}", h as usize + u.in_param as usize * 4));
+                        let a = h as usize + u.in_param as usize * 4;
+                        c.fail(&VIEW_ADDRESS_ZERO, &at(), "a buffer view's address", &format!("none at {a:#x} (gfx wrote a view there: {:?}; made over {:#x}, view dimension {:?})", crate::views::written(a), crate::views::owner(a), crate::views::dim(a)));
                     }
                 }
             },

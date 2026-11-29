@@ -926,15 +926,15 @@ pub(crate) unsafe extern "system" fn copy_record(src: usize, off: usize, base: u
     unsafe { copy_descriptor(dst, src) };
 }
 
-/// A descriptor copy between game addresses carries the constant remainder.
+/// A descriptor copy between game handles carries what gfx keeps beside the view: its twin, title
+/// address, remainder, facts and owner, wherever either end is (a handle in a CPU-only heap keeps
+/// them in SIDE): a view staged through CPU-only heaps reaches the table with all of them.
 pub(crate) fn copy_remainder(dst: usize, src: usize) {
     carry_twin(dst, src);
     set_address(dst, address(src));
-    if get().is_some_and(|v| v.slot_at(dst).is_some()) {
-        set_remainder(dst, remainder(src));
-        set_facts(dst, facts(src));
-        carry_owner(dst, src);
-    }
+    set_remainder(dst, remainder(src));
+    set_facts(dst, facts(src));
+    carry_owner(dst, src);
 }
 
 // --- Owners (diag builds) ----------------------------------------------------------------------
