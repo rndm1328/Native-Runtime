@@ -2095,7 +2095,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             // Engine runs: the title's own view (typed, structured or raw) where its start lies on
             // its element's line in the real buffer.
-            if engine::on() {
+            if engine::on() && !structured_on_host_raw(pc_format((*desc).Format), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0) {
                     raw_twin(game, real, off, b.NumElements as u64 * elem, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, false);
                     let (f, stride) = title_buffer_form(pc_format((*desc).Format), b.StructureByteStride);
@@ -2181,7 +2181,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             views::set_address(game, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             pool_uav(pre(res).at.load(Relaxed) + b.FirstElement * elem, b.NumElements as u64 * elem);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
-            if engine::on() {
+            if engine::on() && !structured_on_host_raw(pc_format((*desc).Format), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
                     raw_twin(game, real, off, b.NumElements as u64 * elem, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, true);
                     let (f, stride) = title_buffer_form(pc_format((*desc).Format), b.StructureByteStride);
@@ -3259,7 +3259,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             let elem = srv_elem(&v);
             let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
             views::set_address(game, addr + b.FirstElement * elem);
-            if engine::on() {
+            if engine::on() && !structured_on_host_raw(pc_format(v.Format), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0) {
                     raw_twin(game, home.resource.as_raw(), off, b.NumElements as u64 * elem, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, false);
                     let (f, stride) = title_buffer_form(pc_format(v.Format), b.StructureByteStride);
@@ -3310,7 +3310,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             let elem = uav_elem(&v);
             let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
             views::set_address(game, addr + b.FirstElement * elem);
-            if engine::on() {
+            if engine::on() && !structured_on_host_raw(pc_format(v.Format), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
                     raw_twin(game, home.resource.as_raw(), off, b.NumElements as u64 * elem, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, true);
                     let (f, stride) = title_buffer_form(pc_format(v.Format), b.StructureByteStride);
@@ -4364,6 +4364,27 @@ fn title_buffer_form(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, str
     if format_bytes(f.0 as u32) == Some(stride as u64) { (f, 0) } else { (windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN, stride) }
 }
 static BOTH_FORM: host::Counter = host::Counter::new("gfx: engine-run buffer views with both a format and a stride (typed where the stride is the format's size, else structured)");
+
+static STRUCTURED_RAW: host::Counter = host::Counter::new("gfx: engine-run structured buffer views made raw in their own host slot (every reader reads them as bytes: no twin slot)");
+
+/// (lane I2) A title structured buffer view (engine runs): its own host view is the raw view of
+/// its bytes, which is also its twin (no extra host slot). Nothing reads a structured view in
+/// structured form: xlate lowers every untyped access (loads, stores, atomics) of a buffer with
+/// a stride to raw bytes through the slot's twin (emit/lower.rs `buffer`); typed accesses
+/// (`buffer_*_format_*`, `bufferLoad`/`bufferStore`) read the slot's own view and are of typed
+/// views. `VICTORY_STRUCTURED_TWINS=1` keeps the old form (the title's structured view in the
+/// slot, a raw twin beside it).
+/// The title's (format, stride, raw flag): structured where [`title_buffer_form`] makes it so (a
+/// stride that is not the format's size; typed where they agree).
+fn structured_on_host_raw(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, stride: u32, raw: bool) -> bool {
+    static OLD: OnceLock<bool> = OnceLock::new();
+    let structured = !raw && stride != 0 && (f == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN || format_bytes(f.0 as u32) != Some(stride as u64));
+    let on = structured && !*OLD.get_or_init(|| std::env::var("VICTORY_STRUCTURED_TWINS").as_deref() == Ok("1"));
+    if on {
+        STRUCTURED_RAW.hit();
+    }
+    on
+}
 
 fn title_first(off: u64, left: u64, elem: u64, n: u32, raw: bool) -> Option<u64> {
     if !raw && !cfg!(test) && engine::port_cbv() {

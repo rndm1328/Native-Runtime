@@ -2483,10 +2483,12 @@ fn world(timing: bool) {
 /// Buffer views in the form each program reads them (engine runs with the cache's raw twins): the
 /// console's buffer descriptor is an address, a stride, a count and a format, and the instruction
 /// decides how it is read, so one game slot is read raw by one program and structured or typed by
-/// another. The slot's own view keeps the title's form (structured and typed readers read it); a
-/// raw reader reads the slot's raw twin (the slot table's second run), which gfx makes a raw view of
-/// the same bytes wherever the title's view is not raw: at view making (slots 18, 19), and carried by
-/// descriptor copies (slot 24), from the table and from a CPU-only heap of the game's.
+/// another. xlate reads raw and structured buffers as bytes through the slot's twin (the slot
+/// table's second run) and typed ones through the slot's own view. So (lane I2) a structured title
+/// view is raw in its own slot, which is its twin too (no extra host slot); a typed one keeps its
+/// typed view and gets a raw twin of the same bytes, at view making (slots 18, 19), carried by
+/// descriptor copies (slot 24) from the table and from a CPU-only heap of the game's; a twin is given
+/// back when its slot's view needs none, and taken again three presents later.
 #[test]
 fn buffer_views_in_the_programs_form() {
     let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2534,6 +2536,23 @@ fn buffer_views_in_the_programs_form() {
     call!(dev, 24, fn(u32, usize, usize, D3D12_DESCRIPTOR_HEAP_TYPE), 1, at(5), cpu, ty);
     make(&srv(DXGI_FORMAT_UNKNOWN, 3, 10, 16, none), at(6));
     make(&srv(DXGI_FORMAT_R32_TYPELESS, 64, 16, 0, D3D12_BUFFER_SRV_FLAG_RAW), at(6));
+    // 7: an unordered structured view of 28 bytes from byte 28 (12 bytes past a 16-byte line: the
+    // particle bounds' form, run6); 8: typed (a twin), then structured over it (the twin given back).
+    let u28 = D3D12_UNORDERED_ACCESS_VIEW_DESC { Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 1, NumElements: 16, StructureByteStride: 28, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_NONE } }, ..u };
+    call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), b, std::ptr::null_mut(), &u28, at(7));
+    let given = views::TWINS_GIVEN_BACK.get();
+    make(&srv(DXGI_FORMAT_R32_UINT, 8, 4, 0, none), at(8));
+    let typed_twin = engine::slot_entries(views::get().unwrap().game_slot(at(8)).unwrap()).unwrap().1;
+    make(&srv(DXGI_FORMAT_UNKNOWN, 3, 10, 16, none), at(8));
+    assert_eq!(views::TWINS_GIVEN_BACK.get(), given + 1, "a typed view's twin given back when a structured view replaces it");
+    // The given-back slot is taken again only three presents later (lists in flight read it).
+    let taken = views::SPARES_TAKEN.get();
+    make(&srv(DXGI_FORMAT_R32_UINT, 8, 4, 0, none), at(9));
+    assert_eq!(views::SPARES_TAKEN.get(), taken, "not taken within three presents");
+    views::TEST_PRESENTS.fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+    make(&srv(DXGI_FORMAT_R32_UINT, 8, 4, 0, none), at(10));
+    assert_eq!(views::SPARES_TAKEN.get(), taken + 1, "taken three presents later");
+    assert_eq!(engine::slot_entries(views::get().unwrap().game_slot(at(10)).unwrap()).unwrap().1, typed_twin, "the given-back twin slot");
 
     // The contract check: two programs read slot 0, one raw and one structured, and others read
     // the rest in the forms their bind files say; nothing is named. A structured read of another
@@ -2556,22 +2575,18 @@ fn buffer_views_in_the_programs_form() {
     println!("ENTRY_FORM per check (raw readers, the title's form, another element size): {red:?}");
     // The slot table: each slot's own host slot, and the twin a raw reader reads.
     let v = views::get().unwrap();
-    let runs: Vec<(u32, u32)> = (0..7).map(|k| engine::slot_entries(v.game_slot(at(k)).unwrap()).unwrap()).collect();
-    for k in [0, 1, 3, 4, 5] {
-        assert_ne!(runs[k].0, runs[k].1, "slot {k}: a raw twin of its own: {runs:?}");
+    let runs: Vec<(u32, u32)> = (0..9).map(|k| engine::slot_entries(v.game_slot(at(k)).unwrap()).unwrap()).collect();
+    assert_ne!(runs[1].0, runs[1].1, "slot 1, typed: a raw twin of its own: {runs:?}");
+    for k in [0, 2, 3, 4, 5, 6, 7, 8] {
+        assert_eq!(runs[k].0, runs[k].1, "slot {k}: raw or structured, its twin is its own (raw) view: {runs:?}");
     }
-    for k in [2, 6] {
-        assert_eq!(runs[k].0, runs[k].1, "slot {k}: raw, its twin is its own view: {runs:?}");
-    }
-    // The twins' facts: raw over the same bytes (48 bytes in, 160 long: 4-byte words 12.., 40 of
-    // them), an unordered one for the unordered view.
+    // The typed view's twin: raw over the same bytes (160 bytes in, 64 long: 16 words).
     let raw = |n: u32, uav: bool| [1 | (uav as u32) << 8, 4, n, n * 4, 39, 0x1688, 1, 0];
-    assert_eq!(views::twin_facts(at(0)), Some(raw(40, false)));
     assert_eq!(views::twin_facts(at(1)), Some(raw(16, false)));
-    assert_eq!(views::twin_facts(at(3)), Some(raw(64, true)));
-    assert_eq!(views::twin_facts(at(4)), Some(raw(40, false)), "carried by the copy");
-    assert_eq!(views::twin_facts(at(5)), Some(raw(64, false)), "carried from the CPU-only heap");
-    assert_eq!(views::twin_facts(at(6)), None);
+    for k in [0, 3, 4, 5, 6, 7, 8] {
+        assert_eq!(views::twin_facts(at(k)), None, "slot {k}: no twin");
+    }
+    assert_eq!(views::remainder(at(7)), 12, "the 28-byte view 12 bytes past its 16-byte line");
 
     // On the card (WARP): the bytes through both views of slot 0 and the unordered twin of slot 3,
     // read by a program that picks them from the heap as the translated ones do (raw through the
@@ -2592,7 +2607,7 @@ fn buffer_views_in_the_programs_form() {
         let o = mk(D3D12_HEAP_TYPE_DEFAULT, 256, uav, D3D12_RESOURCE_STATE_COMMON);
         let rb = mk(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
         let ps = [
-            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
+            D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 6 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
             D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
         ];
         let rs = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 2, pParameters: ps.as_ptr(), Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, ..Default::default() } } };
@@ -2600,11 +2615,15 @@ fn buffer_views_in_the_programs_form() {
         D3D12SerializeVersionedRootSignature(&rs, &mut blob, None).unwrap();
         let blob = blob.unwrap();
         let root: ID3D12RootSignature = dev12.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap();
-        const CS: &str = r#"cbuffer C : register(b0) { uint mode; uint twin; uint own; uint utwin; } RWByteAddressBuffer o : register(u0);
+        // As the translated programs read: bytes through the twin, at remainder + i x stride + offset.
+        const CS: &str = r#"cbuffer C : register(b0) { uint mode; uint twin; uint own; uint utwin; uint u28; uint rem; } RWByteAddressBuffer o : register(u0);
             [numthreads(1, 1, 1)] void main() {
-                if (mode == 0) { ByteAddressBuffer t = ResourceDescriptorHeap[twin]; StructuredBuffer<uint4> s = ResourceDescriptorHeap[own];
-                    o.Store(0, t.Load(0)); o.Store(4, s[0].x); o.Store(8, t.Load(4)); o.Store(12, s[1].x); }
-                else { RWByteAddressBuffer u = ResourceDescriptorHeap[utwin]; o.Store(16, u.Load(0)); } }"#;
+                if (mode == 0) { ByteAddressBuffer t = ResourceDescriptorHeap[twin]; ByteAddressBuffer s = ResourceDescriptorHeap[own];
+                    o.Store(0, t.Load(0)); o.Store(4, s.Load(0)); o.Store(8, t.Load(4)); o.Store(12, s.Load(16)); }
+                else { RWByteAddressBuffer u = ResourceDescriptorHeap[utwin]; o.Store(16, u.Load(0));
+                    RWByteAddressBuffer w = ResourceDescriptorHeap[u28];
+                    o.Store(20, w.Load(rem + 2 * 28 + 4)); o.Store(24, w.Load(rem));
+                    w.Store(rem + 3 * 28, 0xABCD); o.Store(28, w.Load(rem + 3 * 28)); } }"#;
         let cs = shader::dxc::Dxc::new().expect("dxc").compile(CS, "cs_6_6", &[]).unwrap();
         let cd = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
         let pipe: ID3D12PipelineState = dev12.CreateComputePipelineState(&cd).unwrap();
@@ -2622,8 +2641,8 @@ fn buffer_views_in_the_programs_form() {
         l.SetComputeRootSignature(&root);
         l.SetPipelineState(&pipe);
         l.SetComputeRootUnorderedAccessView(1, o.GetGPUVirtualAddress());
-        let k = [0u32, runs[0].1, runs[0].0, runs[3].1];
-        l.SetComputeRoot32BitConstants(0, 4, k.as_ptr() as _, 0);
+        let k = [0u32, runs[0].1, runs[0].0, runs[3].1, runs[7].1, views::remainder(at(7))];
+        l.SetComputeRoot32BitConstants(0, 6, k.as_ptr() as _, 0);
         l.Dispatch(1, 1, 1);
         tr(&real, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         l.SetComputeRoot32BitConstant(0, 1, 0);
@@ -2640,8 +2659,10 @@ fn buffer_views_in_the_programs_form() {
         }
         let mut r = std::ptr::null_mut();
         rb.Map(0, None, Some(&mut r)).unwrap();
-        let got = std::slice::from_raw_parts(r as *const u32, 5).to_vec();
-        assert_eq!(got, [12, 12, 13, 16, 256], "raw twin and structured view of slot 0 at byte 48; the unordered twin of slot 3 at byte 1024");
+        let got = std::slice::from_raw_parts(r as *const u32, 8).to_vec();
+        // Slot 7: element 2's word 1 at byte 28 + 56 + 4 (word 22), element 0 at byte 28 (word 7),
+        // and element 3 written and read back where the title's element is.
+        assert_eq!(got, [12, 12, 13, 16, 256, 22, 7, 0xABCD], "slot 0 (structured, raw in its own slot) at byte 48; the unordered slot 3 at byte 1024; the 28-byte slot 7 by element");
     }
 
     if on() {
@@ -3169,4 +3190,31 @@ fn slot_67_finds_the_program_by_its_code() {
     assert_eq!(desc_layout(desc.as_ptr() as *const u8, &codes).as_deref(), Some("b"));
     desc[6] = 3;
     assert_eq!(desc_layout(desc.as_ptr() as *const u8, &codes), None, "a code that matches no program");
+}
+
+/// CARD (`VICTORY_CARD=1`, the orchestrator's alone; lane I2): the largest shader-visible view heap
+/// the card's driver makes, against what it says (OPTIONS19's MaxViewDescriptorHeapSize; the
+/// 3080 said 1,000,000 in run7). Each size is tried on the first hardware adapter and printed.
+#[test]
+#[ignore]
+fn card_view_heap_sizes() {
+    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+        return;
+    }
+    unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter1 = f.EnumAdapters1(0).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut d).unwrap();
+        let dev = d.unwrap();
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        let said = dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &mut o as *mut _ as *mut _, std::mem::size_of_val(&o) as u32).is_ok();
+        println!("OPTIONS19 {}: MaxViewDescriptorHeapSize {}", if said { "answered" } else { "not supported" }, o.MaxViewDescriptorHeapSize);
+        for n in [1_000_000u32, 1 << 20, 1_310_720, 1_500_000, 1 << 21] {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: n, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
+            let r = dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc);
+            println!("shader-visible view heap of {n} slots: {}", match &r { Ok(_) => "made".to_string(), Err(e) => format!("refused {e}") });
+        }
+    }
 }

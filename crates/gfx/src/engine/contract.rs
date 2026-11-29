@@ -288,9 +288,12 @@ fn entry(c: &Ctx, table: (usize, u32), i: u32, at: &str, e: Option<&super::Expec
         return;
     }
     let (elem, bytes, flags) = (f[1], f[3], f[6]);
+    // (lane I2) Raw and structured readers read bytes (xlate's `buffer`): a title structured view
+    // is raw in its own host slot (lib.rs `structured_on_host_raw`), and a typed one of the
+    // program's element size is read through its raw twin.
     let form_ok = match e.form {
-        Form::Raw => flags & 1 != 0 || kind == 3,
-        Form::Structured => flags & 2 != 0 && (e.elem == 0 || elem == e.elem),
+        Form::Raw => flags & 1 != 0 || kind == 3 || flags & 2 != 0,
+        Form::Structured => (flags & 2 != 0 || flags & 3 == 0) && (e.elem == 0 || elem == e.elem),
         Form::Typed => flags & 3 == 0 && (e.elem == 0 || elem == e.elem),
         Form::Texture => true,
     };

@@ -2959,11 +2959,13 @@ const SLOW_COMPUTE: [&str; 3] = ["77e8be7372d9290dc5d8d955217b43c9", "9001604c19
 /// zeros), `VICTORY_HOSTILE_SEEDS` seeds (default 2). On WARP.
 ///
 /// Fails: a group that ends WARP's process or loses the device, or one that does not end within
-/// SLOW_GROUP when what it reads is what the title did NOT write (gfx's null views, zeros, a
-/// root view's limit at 0 or 16 bytes long): a loop the missing data does not end, the class a
-/// stalled submission is suspected of. Named only: a group slow on random or all-ones words
-/// alone, a loop whose trip count is the data's (the console's own code loops as long on those
-/// words; 776's N x N tile loops, N from its constant buffer, are one).
+/// SLOW_GROUP when what it reads is what the title did NOT write (every word zero, or no table
+/// views: gfx's null views): a loop the missing data does not end, the class a stalled
+/// submission is suspected of (a program slow on every case, zeros included, fails too: its
+/// size or a loop no data ends; the listing tells which). Named only: a group slow on cases
+/// that still carry random or all-ones words (random bytes, the root limit at 0, a 16-byte root
+/// view, all ones), a loop whose trip count is the data's (the console's own code loops as long
+/// on those words; 776's N x N tile loops, N from its constant buffer, are one).
 #[test]
 fn compute_programs_survive_hostile_data_on_warp() {
     let dir = hostile_cache().join("dxil");
@@ -2984,8 +2986,8 @@ fn compute_programs_survive_hostile_data_on_warp() {
     for (i, ms) in by_time.iter().take(10) {
         eprintln!("  slowest case {ms} ms: {}", forms[*i].1);
     }
-    // (slow on random or all-ones words alone: the data's trip count, named)
-    let by_data = |case: &str, why: &str| why.starts_with("SLOW") && case.split(", ").all(|c| c == HOSTILE[0] || c == HOSTILE[4]);
+    // (slow only where the words are random or all ones: the data's trip count, named)
+    let by_data = |case: &str, why: &str| why.starts_with("SLOW") && !case.split(", ").any(|c| c == HOSTILE[3] || c == HOSTILE[5]);
     for (k, case, why) in &t.fails {
         eprintln!("  {} {k} ({case}): {why}", if by_data(case, why) { "trip count from the data:" } else { "FAILED" });
     }

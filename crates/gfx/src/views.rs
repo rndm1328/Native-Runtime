@@ -98,7 +98,26 @@ pub(crate) struct Views {
     /// Per host slot: the present count when gfx last put a view in it + 1 (0: never). With `by`,
     /// which lap of the game's ring a table entry's view is from (the contract's unwritten line).
     when: Box<[AtomicU32]>,
+    /// (lane I2) Host slots below the ring given back (a twin whose slot's view needs none now),
+    /// each with the present it was given back at: taken again only `SPARE_AFTER` presents later,
+    /// when no list in flight can still read it (X-715: the game reuses a ring chunk once the
+    /// fence of its last submission has passed, about two frames).
+    spare: std::sync::Mutex<std::collections::VecDeque<(u32, u64)>>,
 }
+
+/// Presents a given-back host slot waits before it is taken again (lists in flight: two frames).
+const SPARE_AFTER: u64 = 3;
+/// Tests: presents added to the count (the meter counts none without a window).
+#[cfg(test)]
+pub(crate) static TEST_PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn presents_now() -> u64 {
+    #[cfg(test)]
+    return host::meter::presents() + TEST_PRESENTS.load(Relaxed);
+    #[cfg(not(test))]
+    host::meter::presents()
+}
+pub(crate) static TWINS_GIVEN_BACK: host::Counter = host::Counter::new("gfx: raw twin host slots given back (their slot's view needs no twin now)");
+pub(crate) static SPARES_TAKEN: host::Counter = host::Counter::new("gfx: given-back host slots taken again (three presents later)");
 
 static UNWRITTEN_SOURCES: host::Counter = host::Counter::new("gfx: descriptor copies from a game slot gfx never made a view in (a record the game wrote itself; the card gets a stale or never-made descriptor)");
 
@@ -149,6 +168,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         by: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         twins: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         when: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
+        spare: Default::default(),
     };
     if VIEWS.set(v).is_err() {
         host::stop!("gfx: a second placed view heap (the first kept: the second's handles reach no view)", ());
@@ -232,6 +252,24 @@ impl Views {
             host::log!("gfx: host ring chunk {} taken by game chunk {g} from game chunk {} within two presents (present {now}): a list in flight may read the new views", (s - a) % r / CHUNK, (w >> 40) - 1);
         }
     }
+    /// A host slot below the ring: a given-back one old enough, else the next never used; None
+    /// when both run out.
+    fn take_slot(&self) -> Option<u32> {
+        let now = presents_now();
+        {
+            let mut s = self.spare.lock().unwrap_or_else(|e| e.into_inner());
+            if s.front().is_some_and(|&(_, at)| at + SPARE_AFTER <= now) {
+                SPARES_TAKEN.hit();
+                return s.pop_front().map(|x| x.0);
+            }
+        }
+        let n = self.next.fetch_add(1, Relaxed);
+        (n < self.ring_base()).then_some(n)
+    }
+    /// Host slot `h` (below the ring) is free from now on.
+    fn give_back(&self, h: u32) {
+        self.spare.lock().unwrap_or_else(|e| e.into_inner()).push_back((h, presents_now()));
+    }
     /// The host slot of a game slot, given at its first use.
     fn host_slot(&self, s: usize) -> u32 {
         if let Some(h) = self.in_ring(s) {
@@ -241,13 +279,13 @@ impl Views {
         if m != 0 {
             return m - 1;
         }
-        let n = self.next.fetch_add(1, Relaxed);
         let cap = self.ring_base();
-        if n >= cap {
+        let Some(n) = self.take_slot() else {
             // ponytail: one spill slot past the cap (views there overwrite each other); a second
-            // host heap if the count is ever reached.
+            // host heap if the count is ever reached. Twins are given back (`give_back`), so only
+            // live game slots and live twins count against the cap.
             return host::stop!("gfx: more live game views than the driver's 1,000,000 host slots hold (the last slot shared)", cap.saturating_sub(1));
-        }
+        };
         match self.map[s].compare_exchange(0, n + 1, AcqRel, Acquire) {
             Ok(_) => {
                 PERSISTENT.hit();
@@ -330,13 +368,20 @@ impl Views {
             return None;
         }
         let g = TWIN_SRC.lock().unwrap();
-        let t = g.as_ref()?.get(&game)?;
+        let Some(t) = g.as_ref().and_then(|m| m.get(&game)) else {
+            // (lane I2) This view needs no twin (raw, structured: raw in its own slot, a texture,
+            // null): a twin the slot had is given back.
+            if let Some(th) = self.twins[hs as usize].swap(0, AcqRel).checked_sub(1) {
+                TWINS_GIVEN_BACK.hit();
+                self.give_back(th);
+            }
+            return None;
+        };
         let th = match self.twins[hs as usize].load(Acquire) {
             0 => {
-                let n = self.next.fetch_add(1, Relaxed);
-                if n >= self.ring_base() {
+                let Some(n) = self.take_slot() else {
                     return host::stop!("gfx: no host slot left for a raw twin (the slot's own view read raw)", None);
-                }
+                };
                 TWIN_SLOTS.hit();
                 self.twins[hs as usize].store(n + 1, Release);
                 n
