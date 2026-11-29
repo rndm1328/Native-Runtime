@@ -464,6 +464,8 @@ struct Sub {
     /// (lane I2) The present it was submitted in, and the queue's calibration then.
     present: u64,
     clock: Option<crate::worldpasses::Clock>,
+    /// The game's queue waits issued before it.
+    waits: Vec<String>,
 }
 unsafe impl Send for Sub {}
 static PENDING: Mutex<Vec<Sub>> = Mutex::new(Vec::new());
@@ -471,9 +473,10 @@ static PENDING: Mutex<Vec<Sub>> = Mutex::new(Vec::new());
 /// Per pipeline: (total ms, calls, longest interval ms, intervals).
 static TOTALS: Mutex<Option<HashMap<u64, (f64, u64, f64, u64)>>> = Mutex::new(None);
 
-/// A submission of `lists` to the real queue `queue`, which signals `value` on `fence` after them.
-/// Submissions done by now are read first.
-pub(crate) fn submitted(queue: *mut c_void, fence: &ID3D12Fence, value: u64, lists: &[*mut c_void]) {
+/// A submission of `lists` to the real queue `queue`, which signals `value` on `fence` after them,
+/// after the game's queue waits `waits` (worldpasses.rs's labels). Submissions done by now are
+/// read first.
+pub(crate) fn submitted(queue: *mut c_void, fence: &ID3D12Fence, value: u64, lists: &[*mut c_void], waits: Vec<String>) {
     if !any() {
         return;
     }
@@ -495,7 +498,7 @@ pub(crate) fn submitted(queue: *mut c_void, fence: &ID3D12Fence, value: u64, lis
     let q = unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) };
     let ms = q.and_then(|q| unsafe { q.GetTimestampFrequency() }.ok()).filter(|&f| f != 0).map_or(0.0, |f| 1e3 / f as f64);
     let clock = q.and_then(|q| crate::worldpasses::Clock::of(q, ms));
-    PENDING.lock().unwrap().push(Sub { fence: fence.clone(), value, queue: crate::object_name(queue), ms, lists: recs, present: crate::worldpasses::present_now(), clock });
+    PENDING.lock().unwrap().push(Sub { fence: fence.clone(), value, queue: crate::object_name(queue), ms, lists: recs, present: crate::worldpasses::present_now(), clock, waits });
 }
 
 /// Every submission the card is past: its intervals and census copies read, reported, summed.
@@ -535,7 +538,7 @@ fn report(s: &Sub, quiet: bool) {
         world.push(crate::worldpasses::ListTimes { name: name.as_str(), ticks: t, marks: &rec.marks, gates });
     }
     if let Some(c) = s.clock {
-        crate::worldpasses::add(s.present, &s.queue, c, world, quiet);
+        crate::worldpasses::add(s.present, &s.queue, c, world, &s.waits, quiet);
     }
     if all.is_empty() {
         return;
@@ -757,7 +760,7 @@ pub(crate) mod tests {
                 real.Close().unwrap();
                 q.ExecuteCommandLists(&[Some(real.cast().unwrap())]);
             }
-            submitted(q.as_raw(), &f, value, &[list]);
+            submitted(q.as_raw(), &f, value, &[list], if value == 2 { vec!["the game's wait: test".into()] } else { Vec::new() });
             wait(&q, &f, value);
         }
         collect(false);
@@ -769,6 +772,7 @@ pub(crate) mod tests {
         let kinds: Vec<(&str, &str)> = rows.iter().filter(|r| !r[4].contains(':')).map(|r| (r[4], r[5])).collect();
         assert_eq!(kinds, [("pass", "201"), ("gate", "(at a memory wait or value write)"), ("pass", "202"), ("idle", "(idle)"), ("pass", "203")], "{text}");
         let gate = rows.iter().find(|r| r[4] == "gate").unwrap();
+        assert_eq!(rows.iter().find(|r| r[4] == "idle").unwrap()[12], "the game's wait: test", "the idle before a submission names the game's queue waits before it");
         assert_eq!(gate[12], "wait 0x1000 >= 5 (written by no cell)", "the gate names its cell and its writer");
         let sum = |k: &str| rows.iter().find(|r| r[4] == k).unwrap_or_else(|| panic!("{k}: {text}"))[8].parse::<f64>().unwrap();
         let (pass, gates, idle, span) = (sum("sum:pass"), sum("sum:gate"), sum("sum:idle"), sum("sum:span"));
@@ -833,7 +837,7 @@ pub(crate) mod tests {
                 real.Close().unwrap();
                 q.ExecuteCommandLists(&[Some(real.cast().unwrap())]);
             }
-            submitted(q.as_raw(), &f, 1, &[list]);
+            submitted(q.as_raw(), &f, 1, &[list], Vec::new());
             wait(&q, &f, 1);
             let rec = match LISTS.lock().unwrap().as_ref().unwrap().get(&(list as usize)) {
                 Some(Entry::Closed(r)) => r.clone(),

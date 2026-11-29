@@ -4992,7 +4992,11 @@ fn submit(this: usize, game: &[usize]) {
             let names: Vec<String> = parts.iter().map(|p| object_name(p.list)).collect();
             host::log!("gfx: submit on {} (signal {}, done {}): lists {names:?}, waits {waits:?}", object_name(real_of(this)), q.signalled.load(Relaxed) + 1, fence.GetCompletedValue());
         }
+        let mut waited = Vec::new(); // lane I2 (diag): named on the idle before these lists
         for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
+            if passes::times_on() {
+                waited.push(worldpasses::wait_label(f.as_raw(), value));
+            }
             let hr = (v.Wait)(r, f.as_raw(), value);
             if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&r) {
                 layouts::waited(q, &f, value);
@@ -5008,7 +5012,7 @@ fn submit(this: usize, game: &[usize]) {
         let upto = submits_upto();
         // Lane I2 (diag): these lists' pass records go with the value signalled below; done ones
         // are read first, before a list run again here can write over its last results.
-        passes::submitted(real_of(this), fence, q.signalled.load(Relaxed) + 1, game);
+        passes::submitted(real_of(this), fence, q.signalled.load(Relaxed) + 1, game, waited);
         let run = EXECUTED.fetch_add(1, Relaxed) < upto;
         if !run && first(&EXECUTED_NOT, 8) {
             host::log!("gfx: a submission's lists left out (VICTORY_SUBMITS_UPTO={upto})");
@@ -5154,6 +5158,7 @@ unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, va
             host::log!("gfx: the game signals a fence with all ones on a queue (callers {})", host::callers(6));
         }
         views::signalled(fence, value);
+        worldpasses::signalled(real_of(fence), r); // lane I2 (diag)
         let hr = (v.Signal)(r, real_of(fence), value);
         if hr.is_err() {
             host::log!("gfx: a queue signal failed {hr:?}");
@@ -7313,6 +7318,13 @@ unsafe extern "system" fn list_clear_target(this: *mut c_void, h: D3D12_CPU_DESC
     unsafe {
         let (v, r) = pc::<List>(this);
         let Some(h) = dest(h) else { return };
+        // (orchestrator, run 21) A null target view's writes go nowhere, and Direct3D 12 forbids clearing one
+        // (error 646; the debug layer raises an exception that ends the run). The fault is the null
+        // view, counted where it is made; the clear of it is not sent.
+        if RTV_FORMATS.lock().unwrap().as_ref().and_then(|m| m.get(&h.ptr)) == Some(&0) {
+            NULL_TARGET_CLEARS.hit();
+            return;
+        }
         writers::through(r, &[h.ptr]);
         for (k, at) in clear_rects(n, rects) {
             (v.ClearRenderTargetView)(r, h, colour as *const f32, k, at)
@@ -7320,6 +7332,7 @@ unsafe extern "system" fn list_clear_target(this: *mut c_void, h: D3D12_CPU_DESC
     }
 }
 
+static NULL_TARGET_CLEARS: host::Counter = host::Counter::new("gfx: clears of a null render-target view (not sent: Direct3D 12 forbids them; the null view is the fault)");
 static CLEAR_SPLITS: host::Counter = host::Counter::new("gfx: clears with more than 16 rects, made as several clears of at most 16");
 
 /// A clear's rects in calls of at most 16 (NVIDIA ends the process at 64 or more; the console

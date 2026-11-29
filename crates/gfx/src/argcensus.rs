@@ -479,7 +479,7 @@ mod tests {
         // The stall report on a submission the card has not run (its fence never signalled): every
         // card sample reads zero (fresh pages), the processor's its words; nothing is consumed.
         let stuck: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-        crate::passes::submitted(q.as_raw(), &stuck, 1, &[list]);
+        crate::passes::submitted(q.as_raw(), &stuck, 1, &[list], Vec::new());
         let seen = crate::passes::stall("STALL test", Some(&stuck));
         assert_eq!(seen.len(), 13, "every sample of the unfinished submission");
         assert!(seen.iter().all(|w| *w == [0, 0, 0]), "the card has run none, custom heaps' copies too: {seen:?}");

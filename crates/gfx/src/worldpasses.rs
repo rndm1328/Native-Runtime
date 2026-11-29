@@ -7,7 +7,8 @@
 //! - `gate`: from a cut (a memory wait or value write, sched.rs) to the next call: the card at the
 //!   console's wait, with the cells it waited for and which queue writes each;
 //! - `idle`: a queue with nothing of the game's on it, between two of its lists in the frame (or
-//!   since the frame before's last).
+//!   since the frame before's last); its `cells` name the game's own queue waits on its fences
+//!   issued before the list after it (slot Wait, passed at the submit), and which queue signals each.
 //!
 //! Per present and queue, `sum:pass`, `sum:gate`, `sum:idle` and `sum:span` (first start to last
 //! end), whose first three add to the fourth; and `frame:span` over all queues. A frame is written
@@ -68,8 +69,8 @@ struct Frame {
     /// Its draws and dispatches.
     draws: u64,
     rows: Vec<Row>,
-    /// Each list's (queue, start, end).
-    spans: Vec<(Arc<str>, f64, f64)>,
+    /// Each list's (queue, start, end, the game's queue waits before it).
+    spans: Vec<(Arc<str>, f64, f64, String)>,
 }
 
 #[derive(Default)]
@@ -106,10 +107,10 @@ impl World {
             f.spans.sort_by(|a, b| a.1.total_cmp(&b.1));
             // Idle: each queue's gaps between its lists, from the last list of the frame before.
             let mut idle: Vec<Row> = Vec::new();
-            for (q, s, e) in &f.spans {
+            for (q, s, e, waits) in &f.spans {
                 if let Some(&(lp, le)) = self.last.get(q) {
                     if lp + 1 >= p && *s > le {
-                        idle.push(Row { queue: q.clone(), list: "".into(), mark: 0, kind: "idle", pipeline: "(idle)".into(), start: le, ms: s - le, draws: 0, dispatches: 0, groups: 0, cells: String::new() });
+                        idle.push(Row { queue: q.clone(), list: "".into(), mark: 0, kind: "idle", pipeline: "(idle)".into(), start: le, ms: s - le, draws: 0, dispatches: 0, groups: 0, cells: waits.clone() });
                     }
                 }
                 let end = self.last.get(q).map_or(*e, |&(_, le)| le.max(*e));
@@ -146,8 +147,9 @@ impl World {
 
 pub(crate) const HEADER: &str = "present\tqueue\tlist\tmark\tkind\tpipeline\tprograms\tstart_ms\tms\tdraws\tdispatches\tgroups\tcells\n";
 
-/// A done submission of `present` on `queue`: its lists' intervals. `quiet`: try-lock only.
-pub(crate) fn add(present: u64, queue: &str, clock: Clock, lists: Vec<ListTimes>, quiet: bool) {
+/// A done submission of `present` on `queue`: its lists' intervals, and the game's queue waits
+/// issued before it (`waits`). `quiet`: try-lock only.
+pub(crate) fn add(present: u64, queue: &str, clock: Clock, lists: Vec<ListTimes>, waits: &[String], quiet: bool) {
     let mut g = if quiet {
         match WORLD.try_lock() {
             Ok(g) => g,
@@ -158,13 +160,14 @@ pub(crate) fn add(present: u64, queue: &str, clock: Clock, lists: Vec<ListTimes>
     };
     let w = g.get_or_insert_with(Default::default);
     let q = w.name(queue);
+    let mut before = waits.join("; ");
     for l in lists {
         if l.ticks.len() < 2 {
             continue;
         }
         let name = w.name(l.name);
         let f = w.frames.entry(present).or_default();
-        f.spans.push((q.clone(), clock.at(l.ticks[0]), clock.at(*l.ticks.last().unwrap())));
+        f.spans.push((q.clone(), clock.at(l.ticks[0]), clock.at(*l.ticks.last().unwrap()), std::mem::take(&mut before)));
         for (k, (t, m)) in l.ticks.windows(2).zip(l.marks).enumerate() {
             f.draws += (m.draws + m.dispatches) as u64;
             let gate = m.pipeline == crate::passes::GATE;
@@ -213,6 +216,23 @@ thread_local! {
     pub(crate) static TEST_PRESENT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+/// Fence (real) -> the queue (real) that last signalled it (`VICTORY_PASS_TIMES` only).
+static SIGNALLERS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+/// The game signals `fence` on `queue` (slot 16; both real).
+pub(crate) fn signalled(fence: *mut std::ffi::c_void, queue: *mut std::ffi::c_void) {
+    if crate::passes::times_on() {
+        SIGNALLERS.lock().unwrap().get_or_insert_with(Default::default).insert(fence as usize, queue as usize);
+    }
+}
+
+/// A game queue wait at a submit, as its idle row names it.
+pub(crate) fn wait_label(fence: *mut std::ffi::c_void, value: u64) -> String {
+    let by = SIGNALLERS.lock().unwrap().as_ref().and_then(|m| m.get(&(fence as usize)).copied());
+    let by = by.map_or("no queue yet (the processor, or a signal to come)".to_string(), |q| format!("queue {}", crate::object_name(q as *mut std::ffi::c_void)));
+    format!("the game's wait: fence {} >= {value} (signalled by {by})", crate::object_name(fence))
+}
+
 fn append(text: &str) {
     if text.is_empty() {
         return;
@@ -221,9 +241,12 @@ fn append(text: &str) {
     let mut path = host::paths::logs_dir().join(run);
     path.as_mut_os_string().push(".worldpasses.tsv");
     use std::io::Write;
-    let new = !path.exists();
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        if new {
+    // The process's first write makes the file anew (a file of the same run name before is gone).
+    static MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let first = !MADE.swap(true, std::sync::atomic::Ordering::AcqRel);
+    let file = if first { std::fs::File::create(&path) } else { std::fs::OpenOptions::new().append(true).open(&path) };
+    if let Ok(mut f) = file {
+        if first {
             let _ = f.write_all(HEADER.as_bytes());
         }
         let _ = f.write_all(text.as_bytes());

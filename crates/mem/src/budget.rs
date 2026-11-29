@@ -143,6 +143,11 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
             return;
         }
     };
+    // (lane I2) The card's own memory, beside which "card in use" is read: in use above it is
+    // held off the card at times (Windows pages it per submission).
+    if let Ok(d) = unsafe { adapter.GetDesc() } {
+        host::log!("mem: the card has {} MB of its own memory ({} MB of system memory dedicated, {} MB shared)", d.DedicatedVideoMemory >> 20, d.DedicatedSystemMemory >> 20, d.SharedSystemMemory >> 20);
+    }
     let event: HANDLE = unsafe { CreateEventW(None, false, false, None) }.unwrap();
     let _cookie = unsafe { adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(event) };
     let mut word = Word::default();
