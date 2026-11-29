@@ -4,8 +4,11 @@
 //!
 //! The game submits one Opus packet a command (without its u16 length prefix, at most 0x280
 //! bytes) and wants 960 float samples a channel back in its voice's 0x1e00-byte output buffer:
-//! a mono packet into the 0xf00 half the command names, a stereo one interleaved from the
-//! buffer's start (inferred from the sizes, X-503). The result {3, id, +0x34 bytes written}
+//! from the buffer's start, a stereo packet interleaved. The record names the room there in
+//! bytes at +0x34 (0xf00 for a mono packet, 0x1e00 for a stereo one: 960 frames of float a
+//! channel), beside the rate (48,000.0 at +0x1c) and the frame count (960 at +0x24): read from
+//! the records of run s1 (X-503 took +0x34 for the half a mono packet goes to, and every mono
+//! packet was written 0xf00 bytes in, past what the game's mixer reads). The result {3, id, +0x34 bytes written}
 //! hands the samples to the game's own mixer. A start resets the voice's decoder. The commands
 //! run in order on one worker beside the game's threads; nothing waits on them.
 
@@ -18,10 +21,8 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 
 static DECODED: host::Counter = host::Counter::new("sys: sound: Opus packets decoded (Windows' decoder)");
-static MONO_HALVES: [host::Counter; 2] = [
-    host::Counter::new("sys: sound: mono packets into output half 0"),
-    host::Counter::new("sys: sound: mono packets into output half 1"),
-];
+static MONO: host::Counter = host::Counter::new("sys: sound: mono packets (from the buffer's start)");
+static SHORT_ROOM: host::Counter = host::Counter::new("sys: sound: packets whose record gives less room than a packet's 960 frames (the first logged)");
 static STEREO: host::Counter = host::Counter::new("sys: sound: stereo packets (interleaved from the buffer's start)");
 static FAILED: host::Counter = host::Counter::new("sys: sound: packets not decoded (0 bytes reported; the first of each logged)");
 static RESETS: host::Counter = host::Counter::new("sys: sound: voice decoders reset by a start");
@@ -39,7 +40,8 @@ pub(super) fn on() -> bool {
 
 enum Cmd {
     Start(u32),
-    Submit { id: u32, src: usize, len: usize, out: usize, half: usize },
+    /// `room`: the output buffer's bytes, as the record names them.
+    Submit { id: u32, src: usize, len: usize, out: usize, room: usize },
     Stop(u32),
 }
 
@@ -51,11 +53,20 @@ pub(super) fn enqueue(cmd: *const u8) -> bool {
     let c = match kind {
         1 => Cmd::Start(id),
         3 => unsafe {
+            // Diag: the first submit records as the game wrote them (the fields' places are read
+            // from their sizes: X-503), with the packet's first bytes.
+            static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                let w: Vec<u32> = (0..16).map(|i| std::ptr::read_unaligned(cmd.add(4 * i) as *const u32)).collect();
+                let src = std::ptr::read_unaligned(cmd.add(0x2c) as *const u64) as usize;
+                let head: Vec<u8> = if src != 0 { std::slice::from_raw_parts(src as *const u8, 4).to_vec() } else { Vec::new() };
+                host::log!("sys: sound: submit record {w:x?}; packet starts {head:x?}");
+            }
             Cmd::Submit {
                 id,
                 len: *(cmd.add(0x28) as *const u32) as usize,
                 src: std::ptr::read_unaligned(cmd.add(0x2c) as *const u64) as usize,
-                half: *(cmd.add(0x34) as *const u32) as usize,
+                room: *(cmd.add(0x34) as *const u32) as usize,
                 out: std::ptr::read_unaligned(cmd.add(0x38) as *const u64) as usize,
             }
         },
@@ -100,7 +111,7 @@ fn run(voices: &mut HashMap<u32, Voice>, c: Cmd, post: &mut dyn FnMut(u32, u32, 
             post(5, id, 0);
             post(2, id, 0);
         }
-        Cmd::Submit { id, src, len, out, half } => {
+        Cmd::Submit { id, src, len, out, room } => {
             let bytes = if len == 0 || len > PACKET_MAX || src == 0 || out == 0 {
                 fail(&format!("voice {id}: packet of {len} bytes at {src:#x}, output {out:#x}"));
                 0
@@ -108,15 +119,20 @@ fn run(voices: &mut HashMap<u32, Voice>, c: Cmd, post: &mut dyn FnMut(u32, u32, 
                 // SAFETY: the game's packet copy and output buffer in the unit's memory (X-493).
                 let packet = unsafe { std::slice::from_raw_parts(src as *const u8, len) };
                 let ch = if packet[0] & 4 != 0 { 2 } else { 1 };
-                let at = if ch == 1 { half.min(OUT_BYTES / 2) } else { 0 };
-                let dst = unsafe { std::slice::from_raw_parts_mut((out + at) as *mut f32, (OUT_BYTES - at) / 4) };
+                // From the buffer's start, within the room the record names (never past the
+                // voice's whole buffer).
+                let room = room.min(OUT_BYTES);
+                if room < 960 * 4 * ch as usize && SHORT_ROOM.hit() <= 4 {
+                    host::log!("sys: sound: voice {id}: a {ch}-channel packet with room for {room} bytes");
+                }
+                let dst = unsafe { std::slice::from_raw_parts_mut(out as *mut f32, room / 4) };
                 match voice(voices, id, ch).and_then(|v| v.decode(packet, dst)) {
                     Ok(n) => {
                         DECODED.hit();
                         if ch == 2 {
                             STEREO.hit();
                         } else {
-                            MONO_HALVES[(at != 0) as usize].hit();
+                            MONO.hit();
                         }
                         n * 4
                     }
@@ -246,9 +262,10 @@ mod tests {
 
     /// Real packets from the game's audio (read from the owner's dump at test time; the case
     /// file names the entry): every packet decodes to 960 floats a channel, and the mono
-    /// command writes the half it names with the result bytes the game reads.
+    /// command writes them from the buffer's start, within the room the record names, with the
+    /// result bytes the game reads.
     #[test]
-    fn real_packets_decode_into_the_half_the_command_names() {
+    fn real_packets_decode_from_the_start_of_the_room_the_command_names() {
         let case = host::paths::sites_dir().parent().unwrap().join(r"cases\sys\opus.txt");
         let Ok(text) = std::fs::read_to_string(&case) else {
             eprintln!("no case file at {}: skipped", case.display());
@@ -297,7 +314,7 @@ mod tests {
             energy += out[..n].iter().map(|x| x * x).sum::<f32>();
         }
         assert!(energy > 0.0, "the stream is not silence");
-        // Through the command path: a start, then packet 1 into half 1 (offset 0xf00).
+        // Through the command path: a start, then packet 1 with a mono record's room (0xf00 bytes).
         let unit = vec![0u8; 0x14000 + OUT_BYTES].into_boxed_slice();
         let base = Box::leak(unit).as_mut_ptr() as usize;
         let (src, outb) = (base, base + 0x14000);
@@ -306,10 +323,10 @@ mod tests {
         let mut posted = Vec::new();
         let mut post = |k, i, b| posted.push((k, i, b));
         run(&mut voices, Cmd::Start(9), &mut post);
-        run(&mut voices, Cmd::Submit { id: 9, src, len: packets[1].len(), out: outb, half: 0xf00 }, &mut post);
+        run(&mut voices, Cmd::Submit { id: 9, src, len: packets[1].len(), out: outb, room: 0xf00 }, &mut post);
         let written = unsafe { std::slice::from_raw_parts(outb as *const f32, OUT_BYTES / 4) };
-        assert!(written[..960].iter().all(|&x| x == 0.0), "half 0 untouched");
-        assert!(written[960..].iter().any(|&x| x != 0.0), "half 1 written");
+        assert!(written[..960].iter().any(|&x| x != 0.0), "the samples are at the buffer's start");
+        assert!(written[960..].iter().all(|&x| x == 0.0), "nothing past the room the record names");
         assert_eq!(posted, [(1, 9, 0), (3, 9, 3840)], "start, then submit with 960 floats' bytes");
     }
 }

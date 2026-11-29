@@ -1,5 +1,9 @@
 use windows::Win32::Graphics::{Direct3D::*, Direct3D12::*, Dxgi::*};
 
+// Linked for the Agility SDK's two symbols (host's build.rs, VICTORY_AGILITY_SDK): this test names
+// no crate of ours otherwise, and an unnamed dependency is not linked.
+extern crate host;
+
 #[test]
 fn warp_ray_tracing_tier() {
     unsafe {

@@ -83,10 +83,15 @@ unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
         // Three reports of one stall (8, 20 and 30 s): the game's own watchdog ends a run at 30 s,
         // and a single report then raced it and was lost (gate6l, gate6m).
         let stalled = !moved && if p == 0 { still == 150 } else { matches!(still, 8 | 20 | 30) };
+        // A file `stacks-now` in the logs folder: the same report once, now (beside `still-now` and
+        // `quit-now`: a run that presents but does not go on, looked at while it runs).
+        let asked = crate::paths::logs_dir().join("stacks-now");
+        let asked = asked.exists() && std::fs::remove_file(&asked).is_ok();
         if stalled {
             log!("STALL no present for {still} s after present {p}: every thread's stack follows");
-        } else if at.contains(&secs) {
-            log!("STACKS at second {secs} (VICTORY_STACKS_AT), present {p}: every thread's stack follows");
+        } else if at.contains(&secs) || asked {
+            let why = if asked { "stacks-now" } else { "VICTORY_STACKS_AT" };
+            log!("STACKS at second {secs} ({why}), present {p}: every thread's stack follows");
         } else {
             continue;
         }
@@ -121,7 +126,7 @@ unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
 /// read and the walk (its stack must not move under the unwinder: walking a running thread
 /// faulted in ntdll); the walk allocates nothing, so a lock the thread holds is never needed
 /// while it is held. None if it cannot be opened or read.
-pub(crate) fn thread_stack(tid: u32, n: usize) -> Option<String> {
+pub fn thread_stack(tid: u32, n: usize) -> Option<String> {
     unsafe {
         let h = OpenThread(0x1a, 0, tid); // suspend/resume, get context, query
         if h == 0 {

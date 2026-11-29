@@ -272,7 +272,42 @@ struct Slot {
     value: u64,
 }
 
+/// The fields of a description `texture_premake`'s answer depends on.
+type DescKey = (u64, u32, i32, u16, u16, i32, i32, i32, u32);
+fn desc_key(d: &D3D12_RESOURCE_DESC1) -> DescKey {
+    (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.Flags.0, d.SampleDesc.Count)
+}
+
+/// The descriptions a card answered "the texture is there already" (`Pre::Nothing`), by address,
+/// until the texture at the address changes: read without the wire lock by wire's texture uses
+/// (run ax1: 307,653 takes of the lock at that site, 18.9 s held, most of them for this answer).
+#[derive(Clone, Default)]
+pub(crate) struct Known(std::sync::Arc<std::sync::RwLock<HashMap<u64, Vec<DescKey>>>>);
+
+impl Known {
+    /// Whether description `d` at `va` was answered "there already" and the texture there has
+    /// not changed since.
+    pub(crate) fn has(&self, va: u64, d: &D3D12_RESOURCE_DESC1) -> bool {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).get(&va).is_some_and(|v| v.contains(&desc_key(d)))
+    }
+    fn note(&self, va: u64, d: &D3D12_RESOURCE_DESC1) {
+        let mut g = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let v = g.entry(va).or_default();
+        let k = desc_key(d);
+        // (a texture is described in a few forms: its whole chain, and chains from a resident level)
+        if !v.contains(&k) && v.len() < 16 {
+            v.push(k);
+        }
+    }
+    fn forget(&self, va: u64) {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).remove(&va);
+    }
+}
+
 pub struct D3dCard {
+    /// Descriptions answered "there already" (`Known`), dropped when the texture at their
+    /// address is made, made anew or dropped.
+    known: Known,
     /// The copy queue's calls, made in order by a thread of its own outside the wire lock
     /// (first, so it ends, after the calls queued, before the lists and heaps they name go).
     sub: crate::submit::Submitter,
@@ -387,7 +422,8 @@ type Run = (usize, u64, u64);
 /// size, each registered as mem's outer home over its span: every window address resolves to
 /// `part + offset`, described or not. A window tile gets card memory when bytes that are no
 /// texture's land in it (copied once, on the copy queue), and gives it back when its page leaves
-/// the GPU view. A tile with no card memory reads zeros (counted where binds resolve).
+/// the GPU view. A tile with no card memory of its own reads zeros (counted where binds resolve):
+/// it is mapped to the window's one tile of zeros (`zeros`), not left unmapped.
 struct Window {
     /// Each part's first window tile and tiles (parts overlap: `make_window`).
     spans: Vec<(u64, u64)>,
@@ -398,6 +434,13 @@ struct Window {
     gens: HashMap<u32, u64>,
     /// This window's bits of tiles with card memory (`window_filled`).
     filled: &'static Filled,
+    /// One tile of zeros every tile with no memory of its own is mapped to (None: the old form,
+    /// such tiles unmapped). A reserved buffer's unmapped tile is promised to read zeros, but a
+    /// program's read of one did not come back on an RX 9070 XT: the driver's own report of runs
+    /// x1 and x2 (Radeon GPU Detective) has every wave of the decoration bake's mesh program
+    /// standing at one scalar buffer load through a descriptor of the view table, no page fault,
+    /// until Windows reset the card.
+    zeros: Option<ID3D12Heap>,
 }
 
 impl Window {
@@ -408,6 +451,12 @@ impl Window {
     }
 }
 
+static WINDOW_ZEROED: host::Counter = host::Counter::new("stream: window tiles mapped to the window's tile of zeros (at the window's creation, and when a tile's own memory goes back)");
+/// On unless `VICTORY_WINDOW_ZERO_TILE=0` (a window tile with no memory of its own left unmapped, as before).
+fn zero_tile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WINDOW_ZERO_TILE").as_deref() != Ok("0"))
+}
 static WINDOW_PARTS: host::Counter = host::Counter::new("stream: card buffers over the streaming window (its outer home; parts the card's per-resource size)");
 static WINDOW_TILES: host::Counter = host::Counter::new("stream: window tiles given card memory (bytes that are no texture's arrived in them)");
 static WINDOW_TILES_BACK: host::Counter = host::Counter::new("stream: window tiles whose card memory went back (their page left the GPU view)");
@@ -423,6 +472,14 @@ struct Filled {
     base: u64,
     size: u64,
     bits: Box<[std::sync::atomic::AtomicU64]>,
+    /// Per tile: copies of arrived bytes queued for a worker and not yet recorded on the copy
+    /// queue (until then no queue of the game's waits for them).
+    queued: Box<[std::sync::atomic::AtomicU32]>,
+    /// Diag, per tile: why it has no card memory (pool.rs `WHY_*`).
+    why: Box<[std::sync::atomic::AtomicU8]>,
+    /// Per tile: a bind found it without card memory and asked for it (`WANTED`), until its
+    /// state changes.
+    asked: Box<[std::sync::atomic::AtomicBool]>,
     next: *const Filled,
 }
 // SAFETY: the bits are atomics; `next` is set once, before the node is shared, and never freed.
@@ -433,7 +490,7 @@ static FILLED: std::sync::atomic::AtomicPtr<Filled> = std::sync::atomic::AtomicP
 /// A new window's bits, joined to the list.
 fn new_filled(base: u64, size: u64, words: usize) -> &'static Filled {
     use std::sync::atomic::Ordering::*;
-    let node: &'static mut Filled = Box::leak(Box::new(Filled { base, size, bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(), next: std::ptr::null() }));
+    let node: &'static mut Filled = Box::leak(Box::new(Filled { base, size, bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(), queued: (0..words * 64).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), why: (0..words * 64).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(), asked: (0..words * 64).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(), next: std::ptr::null() }));
     let mut head = FILLED.load(Acquire);
     loop {
         node.next = head;
@@ -458,6 +515,9 @@ fn filled_at(va: u64) -> Option<&'static Filled> {
 }
 
 fn set_filled(f: &Filled, t: u32, on: bool) {
+    if let Some(a) = f.asked.get(t as usize) {
+        a.store(false, std::sync::atomic::Ordering::Release);
+    }
     let (Some(word), b) = (f.bits.get(t as usize / 64), 1u64 << (t % 64)) else { return };
     if on {
         word.fetch_or(b, std::sync::atomic::Ordering::Release);
@@ -470,7 +530,137 @@ fn set_filled(f: &Filled, t: u32, on: bool) {
 pub fn window_filled(va: u64) -> bool {
     let Some(f) = filled_at(va) else { return true };
     let t = (va - f.base) / crate::pool::TILE;
-    f.bits[t as usize / 64].load(std::sync::atomic::Ordering::Acquire) >> (t % 64) & 1 != 0
+    let filled = f.bits[t as usize / 64].load(std::sync::atomic::Ordering::Acquire) >> (t % 64) & 1 != 0;
+    // Asked at every bind into the window (mem's homes): a tile with card memory whose arrived
+    // bytes are still queued for a worker is read by the card as that memory stood before.
+    if filled {
+        let q = f.queued.get(t as usize).map_or(0, |q| q.load(std::sync::atomic::Ordering::Acquire));
+        if q != 0 {
+            SETTLE_ASKED.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if q != 0 && BOUND_UNCOPIED.hit() <= 48 {
+            host::log!("stream: a bind at {va:#x} (window tile {t}) while {q} copies of its arrived bytes are queued and not recorded: the card reads the tile's memory as it stood (present {})", host::meter::presents());
+        }
+    } else {
+        let why = f.why.get(t as usize).map_or(0, |w| w.load(std::sync::atomic::Ordering::Relaxed)) as usize;
+        UNFILLED_WHY[why.min(UNFILLED_WHY.len() - 1)].hit();
+        // Asked once per state of the tile: filled from its page before the next submission
+        // (`take_wanted`, wire's before-submit step).
+        if fill_at_bind() && f.asked.get(t as usize).is_some_and(|a| !a.swap(true, std::sync::atomic::Ordering::AcqRel)) {
+            WANTED.lock().unwrap_or_else(|e| e.into_inner()).push(f.base + t * crate::pool::TILE);
+            WANTED_ASKED.hit();
+        }
+    }
+    filled
+}
+/// Window tiles a bind found without card memory, by address, until wire fills them.
+static WANTED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+static WANTED_ASKED: host::Counter = host::Counter::new("stream: window tiles a bind found with no card memory, asked for before the next submission");
+/// The tiles asked for since the last call.
+pub(crate) fn take_wanted() -> Vec<u64> {
+    std::mem::take(&mut *WANTED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+/// On unless `VICTORY_WINDOW_FILL_AT_BIND=0` (a bind into a window tile with no card memory reads zeros, as before).
+fn fill_at_bind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WINDOW_FILL_AT_BIND").as_deref() != Ok("0"))
+}
+/// Binds into window tiles with no card memory, by why the tile has none (pool.rs `WHY_*`).
+static UNFILLED_WHY: [host::Counter; 6] = [
+    host::Counter::new("stream: binds into a window tile with no card memory: the tile was never mapped"),
+    host::Counter::new("stream: binds into a window tile with no card memory: in the GPU view, no bytes ever arrived in its page (bytes there are the processor's own writes)"),
+    host::Counter::new("stream: binds into a window tile with no card memory: in the GPU view, mapped with a page bytes had arrived in before this mapping (they were not copied at the new mapping)"),
+    host::Counter::new("stream: binds into a window tile with no card memory: its arrived bytes were all described textures'"),
+    host::Counter::new("stream: binds into a window tile with no card memory: the tile left the GPU view"),
+    host::Counter::new("stream: binds into a window tile with no card memory: the tile is mapped for the processor only"),
+];
+static BOUND_UNCOPIED: host::Counter = host::Counter::new("stream: binds into a window tile whose arrived bytes are queued for a worker and not yet recorded on the copy queue (no queue waits for them: the card reads the tile's memory as it stood)");
+/// Window copies queued for a worker since the start, and those a worker has recorded (or found
+/// stale): `settle_window_copies` waits for the second to reach what the first was.
+static COPIES_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COPIES_RECORDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SETTLED: host::Counter = host::Counter::new("stream: game submissions that waited for window copies queued before them to be recorded (the lists read the arrived bytes)");
+static SETTLE_US: host::Counter = host::Counter::new("stream: microseconds game submissions waited for queued window copies to be recorded");
+
+/// gfx's `before_submits`: every window copy queued before this call is recorded on the copy queue
+/// (its fence asked of the game's queues) before the game's lists are submitted. On the console
+/// the bytes of a finished read are in the memory the card reads; here they reach the card by a
+/// worker's copy, which a submission made in between does not wait for (run h3: 6,922 binds into
+/// a tile with such copies queued). A wait of a second or more is named, and goes on.
+pub fn settle_window_copies() {
+    use std::sync::atomic::Ordering::Acquire;
+    // `VICTORY_WINDOW_SETTLE_AT_BINDS=1` (not the default until a card run has shown it: written
+    // with no commit left for a run): the wait only when a bind since the last wait read a tile
+    // whose copy was still queued, or a tile was filled at a bind. Every submission waiting for
+    // every queued copy cost 19 s of a 300 s run in 1,269 waits on the submit path (run be1),
+    // against 1,902 such binds.
+    if !settle_due(SETTLE_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel), settle_at_binds()) {
+        SETTLES_NOT_ASKED.hit();
+        return;
+    }
+    let want = COPIES_QUEUED.load(Acquire);
+    if COPIES_RECORDED.load(Acquire) >= want || !settle_on() {
+        return;
+    }
+    SETTLED.hit();
+    let t = std::time::Instant::now();
+    let mut said = 0;
+    while COPIES_RECORDED.load(Acquire) < want {
+        std::thread::sleep(std::time::Duration::from_micros(50));
+        if t.elapsed().as_secs() > said {
+            said = t.elapsed().as_secs();
+            host::log!("stream: a game submission has waited {said} s for window copies to be recorded ({} of {want})", COPIES_RECORDED.load(Acquire));
+        }
+    }
+    SETTLE_US.add(t.elapsed().as_micros() as u64);
+}
+/// A bind read a window tile whose copy was still queued, or a tile was filled at a bind, since
+/// the last settle.
+static SETTLE_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SETTLES_NOT_ASKED: host::Counter = host::Counter::new("stream: game submissions that did not wait for window copies: no bind since the last wait read a tile with a copy queued (VICTORY_WINDOW_SETTLE_AT_BINDS=1)");
+
+/// A tile was filled at a bind (wire's before-submit step): the submission waits for its copy.
+pub(crate) fn settle_ask() {
+    SETTLE_ASKED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether this submission waits for the queued copies: always in the first form; with the wait
+/// at binds only when one asked.
+fn settle_due(asked: bool, at_binds: bool) -> bool {
+    asked || !at_binds
+}
+
+fn settle_at_binds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WINDOW_SETTLE_AT_BINDS").as_deref() == Ok("1"))
+}
+
+/// A worker's window copy has ended, however it ended (recorded, stale, refused, dropped): held
+/// by the worker for the copy's length (`wire::convert_page`).
+pub(crate) struct CopyEnded;
+impl Drop for CopyEnded {
+    fn drop(&mut self) {
+        COPIES_RECORDED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// On unless `VICTORY_WINDOW_SETTLE=0` (submissions do not wait for queued window copies, as before).
+fn settle_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WINDOW_SETTLE").as_deref() != Ok("0"))
+}
+
+fn queued_change(f: &Filled, t: u32, up: bool) {
+    if up {
+        COPIES_QUEUED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    if let Some(q) = f.queued.get(t as usize) {
+        if up {
+            q.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        } else {
+            let _ = q.fetch_update(std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire, |v| v.checked_sub(1));
+        }
+    }
 }
 
 /// The window buffer is the default; `VICTORY_WINDOW_BUFFER=0` keeps a card copy per bound
@@ -940,15 +1130,104 @@ fn only_ours(r: &ID3D12Resource) -> bool {
 /// the game's memory is not under the wire lock, so asking under it is no safer than outside it.
 pub(crate) fn readable(va: u64, len: u64) -> bool {
     let t = std::time::Instant::now();
+    // In the pool's processor window every tile under the bytes holds a page in the processor's
+    // view (pool.rs keeps the bits at each map and unmap): readable, with no query. Asked of
+    // Windows a 64 KiB mapping at a time, a processor-written texture in the pool cost about
+    // 3 ms a check (run at1: 102 s of 300 s on the game's threads at their unmaps).
+    if let Some((base, size, bits)) = POOL_CPU.get() {
+        if tiles_mapped(bits, *base, *size, va, len) {
+            FROM_POOL.hit();
+            host::meter::count("stream: microseconds checking the game's bytes are readable", t.elapsed().as_micros() as u64, false);
+            return true;
+        }
+    }
     let r = readable_now(va, len);
-    host::meter::count("stream: microseconds checking the game's bytes are readable", t.elapsed().as_micros() as u64, false);
+    let us = t.elapsed().as_micros() as u64;
+    host::meter::count("stream: microseconds checking the game's bytes are readable", us, false);
+    // Diag: what the checks that ask Windows cost (how many, over how many bytes, and the slow ones).
+    ASKED.hit();
+    ASKED_KIB.add(len.div_ceil(1024));
+    if us >= 2000 && SLOW_ASKS.hit() <= 24 {
+        host::log!("stream: a readable check of {len} bytes at {va:#x} took {us} us over {} mappings", QUERIES.with(|q| q.get()));
+    }
     r
 }
+static ASKED: host::Counter = host::Counter::new("stream: readable checks that asked Windows (outside the pool's processor window, or a tile not mapped)");
+static ASKED_KIB: host::Counter = host::Counter::new("stream: KiB those checks covered");
+static ASKED_QUERIES: host::Counter = host::Counter::new("stream: mappings those checks walked (one query each)");
+static SLOW_ASKS: host::Counter = host::Counter::new("stream: readable checks that took 2 ms or more (the first 24 logged)");
+thread_local! {
+    /// The queries of this thread's last check.
+    static QUERIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
+static FROM_POOL: host::Counter = host::Counter::new("stream: readable checks answered from the pool's own map (every tile under the bytes in the processor's view: no query)");
+/// The pool's processor window (base, size) and its tiles' bits (`pool::Pool::cpu_bits`).
+static POOL_CPU: std::sync::OnceLock<(u64, u64, std::sync::Arc<[std::sync::atomic::AtomicU64]>)> = std::sync::OnceLock::new();
+
+/// wire, when the pool is made: where its processor window is and its tiles' bits. A switch,
+/// `VICTORY_READABLE_FROM_POOL=0`: every check asks Windows, as before.
+pub(crate) fn set_pool_cpu(base: u64, size: u64, bits: std::sync::Arc<[std::sync::atomic::AtomicU64]>) {
+    if std::env::var("VICTORY_READABLE_FROM_POOL").as_deref() != Ok("0") {
+        let _ = POOL_CPU.set((base, size, bits));
+    }
+}
+
+/// Whether `[va, va+len)` lies in the window `[base, base+size)` with the bit of every tile under
+/// it set. False for an empty span, one outside the window, or any tile's bit clear.
+fn tiles_mapped(bits: &[std::sync::atomic::AtomicU64], base: u64, size: u64, va: u64, len: u64) -> bool {
+    if len == 0 || va < base || va - base > size || len > size - (va - base) {
+        return false;
+    }
+    let (first, last) = ((va - base) / crate::pool::TILE, (va - base + len - 1) / crate::pool::TILE);
+    (first..=last).all(|t| bits.get(t as usize / 64).is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) >> (t % 64) & 1 != 0))
+}
+
+/// Whether every byte of `[va, va+len)` can be read now: Windows copies them (64 KiB at a
+/// time, into a scratch buffer) and says whether it could. The cost is that of the bytes asked
+/// about. A query of the region instead (`readable_by_query`, `VICTORY_READABLE_COPY=0`) costs
+/// what the whole run of like pages after the address is long: the kernel walks it to give the
+/// region's size, and in the game's title memory, committed in runs of gigabytes, one query of
+/// 4 KiB took 6 to 20 ms (run aw1: 11,455 checks, one query each, 71.7 s of a 240 s run, on the
+/// game's threads at their texture unmaps).
 fn readable_now(va: u64, len: u64) -> bool {
+    static COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*COPY.get_or_init(|| std::env::var("VICTORY_READABLE_COPY").as_deref() != Ok("0")) {
+        return readable_by_query(va, len);
+    }
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    const STEP: u64 = 64 << 10;
+    let Some(end) = va.checked_add(len) else { return false };
+    SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.is_empty() {
+            s.resize(STEP as usize, 0);
+        }
+        let mut at = va;
+        while at < end {
+            let n = (end - at).min(STEP) as usize;
+            let mut got = 0usize;
+            // SAFETY: a copy by the kernel into our own buffer; an unreadable source fails the call.
+            if unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, s.as_mut_ptr() as *mut _, n, Some(&mut got)) }.is_err() || got != n {
+                return false;
+            }
+            at += n as u64;
+        }
+        true
+    })
+}
+
+fn readable_by_query(va: u64, len: u64) -> bool {
     use windows::Win32::System::Memory::*;
     let (mut at, end) = (va as usize, (va + len) as usize);
+    QUERIES.with(|q| q.set(0));
     while at < end {
+        ASKED_QUERIES.hit();
+        QUERIES.with(|q| q.set(q.get() + 1));
         let mut m = MEMORY_BASIC_INFORMATION::default();
         if unsafe { VirtualQuery(Some(at as *const _), &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
             return false;
@@ -1004,7 +1283,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new() })
+        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new(), known: Known::default() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -1205,12 +1484,41 @@ impl D3dCard {
         host::log!("stream: the streaming window is {} card buffer(s) of {} MiB, {} MiB apart (the card's resources hold {bits} address bits)", parts.len(), part >> 20, spans.get(1).map_or(part, |s| s.0) >> 20);
         let homes: Vec<(usize, usize, ID3D12Resource)> = spans.iter().zip(&parts).map(|(&(at, len), r)| {
             WINDOW_PARTS.hit();
+            // (for a page fault's address: which part, if any, it lies in)
+            host::log!("stream: a window part for {:#x}..{:#x} at card address {:#x}", base + at, base + at + len, unsafe { r.GetGPUVirtualAddress() });
             ((base + at) as usize, len as usize, r.clone())
         }).collect();
         mem::set_outer_homes_filled(&homes, window_filled);
         let words = (size / tile).div_ceil(64) as usize;
         let filled = new_filled(base, size, words);
-        self.window = Some(Window { spans: spans.iter().map(|&(at, len)| (at / tile, len / tile)).collect(), parts, runs: HashMap::new(), gens: HashMap::new(), filled });
+        // The tile of zeros: a heap of one tile (a new heap's memory is zero), every tile of every
+        // part mapped to it before anything can bind the window.
+        let zeros: Option<ID3D12Heap> = if zero_tile_on() {
+            let hd = D3D12_HEAP_DESC {
+                SizeInBytes: tile,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
+            };
+            let mut h: Option<ID3D12Heap> = None;
+            match unsafe { self.device.CreateHeap(&hd, &mut h) } {
+                Ok(()) => h,
+                Err(e) => {
+                    host::log!("stream: the window's tile of zeros refused: {e}");
+                    host::stop!("stream: no heap for the window's tile of zeros (tiles with no memory left unmapped)", None)
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(z) = &zeros {
+            for (&(_, len), part) in spans.iter().zip(&parts) {
+                let tiles = (len / tile) as u32;
+                self.sub.push(crate::submit::Op::OneTile { res: part.clone(), at: 0, tiles, heap: z.clone(), start: 0 });
+                WINDOW_ZEROED.add(tiles as u64);
+            }
+        }
+        self.window = Some(Window { spans: spans.iter().map(|&(at, len)| (at / tile, len / tile)).collect(), parts, runs: HashMap::new(), gens: HashMap::new(), filled, zeros });
         Ok(())
     }
 
@@ -1246,6 +1554,7 @@ impl D3dCard {
     pub fn plan_page(&mut self, tile: u32, gen: u64, lo: u64, hi: u64) -> Option<Plan> {
         let w = self.window.as_ref()?;
         if *w.gens.get(&tile).unwrap_or(&0) != gen || !w.runs.contains_key(&tile) {
+            queued_change(w.filled, tile, false);
             self.stale_job();
             return None;
         }
@@ -1258,6 +1567,7 @@ impl D3dCard {
     pub fn finish_page(&mut self, mut j: Job) {
         let What::Page { tile, gen, lo } = j.what else { unreachable!("finish_page on a job that is not a page") };
         let Some(w) = self.window.as_ref() else { return };
+        queued_change(w.filled, tile, false);
         if *w.gens.get(&tile).unwrap_or(&0) != gen || !w.runs.contains_key(&tile) {
             self.stale_job();
             return;
@@ -1666,12 +1976,18 @@ impl D3dCard {
     /// (the texture is there already), a card texture to make without the lock first (`Make`:
     /// its creation, CreateReservedResource or CreateCommittedResource, is what held the lock
     /// in a game thread's description: run 17, 13.8 s at that site), or all of it here.
+    /// This card's `Known` (shared: wire reads it without the lock).
+    pub(crate) fn known(&self) -> Known {
+        self.known.clone()
+    }
+
     pub fn texture_premake(&self, va: u64, d: &D3D12_RESOURCE_DESC1) -> Pre {
         if d.Flags.0 & 7 != 0 {
             return Pre::Here;
         }
         let game = (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1));
         if self.textures.get(&va).is_some_and(|t| same_texture(&t.desc, t.game, game, d) || sub_chain(t, game, d).is_some()) {
+            self.known.note(va, d);
             return Pre::Nothing;
         }
         let desc = card_desc(d);
@@ -1774,10 +2090,14 @@ impl D3dCard {
         }
         let (mips, subs) = (levels.len() as u32, levels.len() as u32 * slices);
         let (mut tiling, mut packed, mut n) = (vec![D3D12_SUBRESOURCE_TILING::default(); subs as usize], D3D12_PACKED_MIP_INFO::default(), subs);
+        let t0 = std::time::Instant::now();
         if reserved {
             unsafe { self.device.GetResourceTiling(&res, None, Some(&mut packed), None, Some(&mut n), 0, tiling.as_mut_ptr()) };
         }
+        let t1 = std::time::Instant::now();
         mem::set_home(va as usize, len as usize, &res, 0);
+        host::meter::count("stream: a texture description under the wire lock, microseconds: of the first, the tiling asked of Direct3D", (t1 - t0).as_micros() as u64, false);
+        host::meter::count("stream: a texture description under the wire lock, microseconds: of the first, the home set (mem, and gfx's views at the address)", t1.elapsed().as_micros() as u64, false);
         let block = pattern.block_bytes() as u64;
         let mut ranges = Vec::new();
         // A volume's mip chain lies in block planes, every level's planes among the others'
@@ -1806,6 +2126,7 @@ impl D3dCard {
         let ids = ranges.iter().map(|r| r.2).collect();
         note_fill(va, MADE_POOL, len);
         crate::ledger::made(va, crate::ledger::Route::Streamed, desc_tuple(d), len, proven);
+        self.known.forget(va);
         self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None, ranges: ids, small: small_run });
         ranges
     }
@@ -1838,6 +2159,7 @@ impl D3dCard {
     /// A texture at `va` replaced by another: its ranges are forgotten (`take_forgotten`), its
     /// memory goes at the next fence.
     fn drop_texture(&mut self, va: u64) {
+        self.known.forget(va);
         let Some(t) = self.textures.remove(&va) else { return };
         crate::ledger::released(va);
         for &id in &t.ranges {
@@ -2134,6 +2456,7 @@ impl D3dCard {
         WRITTEN_MADE.hit();
         crate::ledger::made(va, crate::ledger::Route::ProcessorWritten, desc_tuple(d), len, proof(&shape));
         note_fill(va, MADE_WRITTEN, len);
+        self.known.forget(va);
         self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va), ranges: Vec::new(), small: None });
         let all: Vec<u32> = (0..shape.mips * shape.arrays).collect();
         if !self.convert_source(va, &all) {
@@ -2460,11 +2783,28 @@ impl Card for D3dCard {
             self.on_card += crate::pool::TILE;
         }
         let gen = *self.window.as_ref().unwrap().gens.get(&tile).unwrap_or(&0);
+        queued_change(self.window.as_ref().unwrap().filled, tile, true);
         self.page_queue.push((tile, gen, page, lo, hi));
     }
 
     /// Window tile `tile` left the GPU view: its card memory goes back once the queue passes
     /// the next submission, and copies begun for it are dropped.
+    fn window_holds(&self, tile: u32) -> bool {
+        self.window.as_ref().is_some_and(|w| w.runs.contains_key(&tile))
+    }
+
+    fn window_why(&mut self, tile: u32, why: u8) {
+        if let Some(f) = self.window.as_ref().map(|w| w.filled) {
+            if let Some(c) = f.why.get(tile as usize) {
+                c.store(why, std::sync::atomic::Ordering::Relaxed);
+            }
+            // The tile's state changed: a bind may ask for it again.
+            if let Some(a) = f.asked.get(tile as usize) {
+                a.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
     fn window_out(&mut self, tile: u32) {
         let Some(w) = self.window.as_mut() else { return };
         *w.gens.entry(tile).or_insert(0) += 1;
@@ -2476,8 +2816,17 @@ impl Card for D3dCard {
         }
         let Some(w) = self.window.as_mut() else { return };
         for (part, at) in w.holding(tile) {
-            let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() });
-            self.sub.push(crate::submit::Op::Tiles { res: part.clone(), region: Some((coord, size)), heap: None, start: 0 });
+            match &w.zeros {
+                // Back to the tile of zeros: never unmapped (a read of it must come back).
+                Some(z) => {
+                    self.sub.push(crate::submit::Op::OneTile { res: part.clone(), at, tiles: 1, heap: z.clone(), start: 0 });
+                    WINDOW_ZEROED.hit();
+                }
+                None => {
+                    let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() });
+                    self.sub.push(crate::submit::Op::Tiles { res: part.clone(), region: Some((coord, size)), heap: None, start: 0 });
+                }
+            }
         }
         set_filled(w.filled, tile, false);
         WINDOW_TILES_BACK.hit();
@@ -3454,6 +3803,47 @@ mod tests {
         mem::clear_home(va as usize, 1 << 20);
     }
 
+    /// A description answered "there already" is known at its address, in each form it came in,
+    /// until the texture there changes.
+    #[test]
+    fn a_known_description_lasts_until_its_texture_changes() {
+        let d = |w: u64, mips: u16| D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: w, Height: 256, DepthOrArraySize: 1, MipLevels: mips, Format: DXGI_FORMAT_BC1_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+        let k = Known::default();
+        assert!(!k.has(0x1000, &d(256, 9)));
+        k.note(0x1000, &d(256, 9));
+        k.note(0x1000, &d(128, 8));
+        assert!(k.has(0x1000, &d(256, 9)) && k.has(0x1000, &d(128, 8)), "the whole chain and a chain from a resident level");
+        assert!(!k.has(0x1000, &d(256, 8)) && !k.has(0x2000, &d(256, 9)), "another description, another address");
+        let shared = k.clone();
+        k.forget(0x1000);
+        assert!(!shared.has(0x1000, &d(256, 9)) && !shared.has(0x1000, &d(128, 8)), "forgotten in every clone");
+    }
+
+    /// The wait for queued window copies: at every submission in the first form; with the wait at
+    /// binds, only when a bind asked for it.
+    #[test]
+    fn a_submission_waits_for_window_copies_when_a_bind_asked() {
+        assert!(settle_due(false, false) && settle_due(true, false), "the first form: every submission");
+        assert!(settle_due(true, true), "a bind asked");
+        assert!(!settle_due(false, true), "no bind read a tile with a copy queued: no wait");
+    }
+
+    /// A span is answered from the pool's bits only when it lies in the window and every tile
+    /// under it is mapped for the processor.
+    #[test]
+    fn a_span_is_mapped_when_every_tile_under_it_is() {
+        use std::sync::atomic::AtomicU64;
+        let bits: Vec<AtomicU64> = vec![AtomicU64::new(0b0110), AtomicU64::new(1)];
+        let (base, size, tile) = (0x10_0000_0000u64, 70 * crate::pool::TILE, crate::pool::TILE);
+        assert!(tiles_mapped(&bits, base, size, base + tile, 2 * tile), "tiles 1 and 2");
+        assert!(tiles_mapped(&bits, base, size, base + tile + 5, tile), "inside tiles 1 and 2");
+        assert!(tiles_mapped(&bits, base, size, base + 64 * tile, tile), "tile 64, the second word");
+        assert!(!tiles_mapped(&bits, base, size, base, tile), "tile 0 is not mapped");
+        assert!(!tiles_mapped(&bits, base, size, base + 2 * tile, tile + 1), "tile 3 is not mapped");
+        assert!(!tiles_mapped(&bits, base, size, base - tile, tile) && !tiles_mapped(&bits, base, size, base + 69 * tile, 2 * tile), "outside the window");
+        assert!(!tiles_mapped(&bits, base, size, base + tile, 0) && !tiles_mapped(&bits, base, size, u64::MAX - 4, 8), "empty, or past the end of memory");
+    }
+
     /// What wire's workers do with the queued window copies, here at once (page `p`'s bytes at
     /// `mem[p * TILE..]`).
     fn drain_pages(card: &mut D3dCard, mem: &[u8]) {
@@ -3598,6 +3988,8 @@ mod tests {
         assert!(window_filled(base) && !window_filled(base + 3 * TILE));
         assert!(read_window(&mut card, 0x100, 5000) == bytes[0x100..0x100 + 5000], "arrived bytes at their window offset");
         assert!(read_window(&mut card, 3 * TILE, 4096).iter().all(|&b| b == 0), "a tile with no bytes reads zeros");
+        // (it is mapped to the window's tile of zeros, as every tile was at the window's creation)
+        assert!(card.window.as_ref().unwrap().zeros.is_some() && WINDOW_ZEROED.get() >= 4, "tiles with no memory of their own are mapped to the tile of zeros");
         // Bytes while tile 5 is the processor's only; the GPU view later gets them.
         pool.map(5, &[5], View::Cpu, &view, &mut card);
         pool.arrived_span(5 * TILE, TILE, &view, &mut card);

@@ -1479,7 +1479,24 @@ unsafe extern "system" fn virtual_free(addr: usize, size: usize, kind: u32) -> i
     if let Some(f) = FREE_HOOK.get() {
         f(addr, size, kind);
     }
-    VirtualFree(addr, size, kind)
+    let r = VirtualFree(addr, size, kind);
+    // A free Windows refuses is counted and named, never silent: the game's memory stays where
+    // the game thinks it gave it back (one known way: a Direct3D 12 heap opened over the range
+    // still stands). The game sees Windows' own answer and last error.
+    if r == 0 {
+        #[link(name = "kernel32", kind = "raw-dylib")]
+        extern "system" {
+            fn GetLastError() -> u32;
+            fn SetLastError(e: u32);
+        }
+        let e = GetLastError();
+        static REFUSED: crate::Counter = crate::Counter::new("host: the game's VirtualFree refused by Windows (the range stays as it was; the first 8 logged with the error)");
+        if REFUSED.hit() <= 8 {
+            crate::log!("host: VirtualFree({addr:#x}, {size:#x}, {kind:#x}) refused by Windows: error {e}");
+        }
+        SetLastError(e);
+    }
+    r
 }
 unsafe extern "system" fn get_file_attributes_w(p: *const u16) -> u32 {
     let (pc, _) = pc_path(p);
@@ -1774,5 +1791,24 @@ mod tests {
         };
         assert_eq!(block(), [1, 2, 3]);
         assert_eq!(std::thread::spawn(block).join().unwrap(), [1, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod free_tests {
+    /// A free Windows refuses gives the game Windows' own answer and error (and is counted).
+    #[test]
+    fn a_refused_free_keeps_windows_answer_and_error() {
+        #[link(name = "kernel32", kind = "raw-dylib")]
+        extern "system" {
+            fn GetLastError() -> u32;
+            fn SetLastError(e: u32);
+        }
+        unsafe {
+            SetLastError(0);
+            // No allocation starts at this address: Windows refuses the release.
+            assert_eq!(super::virtual_free(0x10000, 0, 0x8000), 0);
+            assert_ne!(GetLastError(), 0, "the error Windows gave is the game's to read");
+        }
     }
 }

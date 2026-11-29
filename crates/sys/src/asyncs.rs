@@ -44,6 +44,8 @@ pub(crate) const E_PENDING: i32 = 0x8000_000Au32 as i32;
 pub(crate) const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const E_ABORT: i32 = 0x8000_4004u32 as i32;
 const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
+/// HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), as the kit's headers define E_NOT_SUPPORTED.
+const E_NOT_SUPPORTED: i32 = 0x8007_0032u32 as i32;
 
 #[derive(Clone)]
 enum Source {
@@ -58,6 +60,8 @@ struct Call {
     identity: usize,
     status: i32,
     size: usize,
+    /// The provider's Cleanup has run: the call is over (XAsyncProvider.h, Cleanup).
+    cleaned: bool,
 }
 
 static CALLS: Mutex<Option<HashMap<usize, Call>>> = Mutex::new(None);
@@ -75,7 +79,7 @@ unsafe fn call(p: Provider, op: u32, block: *mut Block, ctx: usize, size: usize,
 
 fn start(block: *mut Block, source: Source, identity: usize) {
     BEGUN.hit();
-    with(|c| c.insert(block as usize, Call { source, identity, status: E_PENDING, size: 0 }));
+    with(|c| c.insert(block as usize, Call { source, identity, status: E_PENDING, size: 0, cleaned: false }));
 }
 
 /// Finish one of the runtime's own async calls now: `result` is what its Result returns.
@@ -95,6 +99,17 @@ pub(crate) unsafe fn take(block: *mut Block, identity: *const u8, out: &mut [u8]
     get_result(0, block, identity as *const c_void, out.len(), out.as_mut_ptr() as *mut c_void, &mut used)
 }
 
+/// The provider's Cleanup, once per call, whichever path reaches it first: completion with no
+/// payload and no routine, the end of the completion routine, or XAsyncGetResult (after which,
+/// the kit's header says, the block "is no longer associated with the operation"). A second
+/// Cleanup would free the provider's context twice.
+unsafe fn cleanup_once(p: Provider, block: *mut Block, ctx: usize) {
+    let first = with(|c| c.get_mut(&(block as usize)).map_or(true, |x| !std::mem::replace(&mut x.cleaned, true)));
+    if first {
+        call(p, CLEANUP, block, ctx, 0, std::ptr::null_mut());
+    }
+}
+
 struct Deliver {
     block: *mut Block,
     /// Cleanup to call after the completion routine (no result, or a failure).
@@ -107,7 +122,7 @@ unsafe extern "system" fn deliver(ctx: *mut c_void, _canceled: bool) {
         f(d.block);
     }
     if let Some((p, c)) = d.cleanup {
-        call(p, CLEANUP, d.block, c, 0, std::ptr::null_mut());
+        cleanup_once(p, d.block, c);
     }
 }
 
@@ -225,7 +240,7 @@ pub(crate) unsafe extern "system" fn complete(_this: usize, block: *mut Block, h
     };
     if (*block).callback.is_none() {
         if let Some((p, pc)) = cleanup {
-            call(p, CLEANUP, block, pc, 0, std::ptr::null_mut());
+            cleanup_once(p, block, pc);
         }
         return;
     }
@@ -242,6 +257,8 @@ pub(crate) unsafe extern "system" fn get_result(_this: usize, block: *mut Block,
         Some(x) if x.status != S_OK => Err(x.status),
         Some(x) if !identity.is_null() && identity as usize != x.identity => Err(E_INVALIDARG),
         Some(x) if x.size > size => Err(E_NOT_SUFFICIENT_BUFFER),
+        // A provider's payload, already taken: the block is no longer associated with the call.
+        Some(x) if x.cleaned && x.size > 0 => Err(E_INVALIDARG),
         Some(x) => Ok((x.source.clone(), x.size)),
     });
     let (src, n) = match got {
@@ -257,8 +274,10 @@ pub(crate) unsafe extern "system" fn get_result(_this: usize, block: *mut Block,
             S_OK
         }
         Source::Provider(p, pc) => {
-            let hr = call(p, GET_RESULT, block, pc, size, buf);
-            call(p, CLEANUP, block, pc, 0, std::ptr::null_mut());
+            // No payload: the GDK's XAsyncGetResult page says the call returns E_NOT_SUPPORTED, and
+            // there is nothing to ask the provider for (its context may already be cleaned up).
+            let hr = if n == 0 { E_NOT_SUPPORTED } else { call(p, GET_RESULT, block, pc, size, buf) };
+            cleanup_once(p, block, pc);
             hr
         }
     }
@@ -315,6 +334,74 @@ mod tests {
             let (mut out, mut used) = (0u32, 0);
             assert_eq!(get_result(0, &mut b, std::ptr::null(), 4, &mut out as *mut u32 as *mut c_void, &mut used), S_OK);
             assert_eq!((out, used), (77, 4));
+        }
+    }
+
+    // A provider whose call has no payload (XAsyncComplete with size 0), counting its ops.
+    static EMPTY_RESULTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static EMPTY_CLEANUPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    unsafe extern "system" fn empty_provider(op: u32, d: *const ProviderData) -> i32 {
+        let d = &*d;
+        match op {
+            BEGIN => schedule(0, d.block, 0),
+            DO_WORK => {
+                complete(0, d.block, S_OK, 0);
+                S_OK
+            }
+            GET_RESULT => {
+                EMPTY_RESULTS.fetch_add(1, Ordering::SeqCst);
+                S_OK
+            }
+            CLEANUP => {
+                EMPTY_CLEANUPS.fetch_add(1, Ordering::SeqCst);
+                S_OK
+            }
+            _ => S_OK,
+        }
+    }
+    unsafe extern "system" fn take_in_routine(b: *mut Block) {
+        let mut used = 9;
+        assert_eq!(get_result(0, b, std::ptr::null(), 0, std::ptr::null_mut(), &mut used), E_NOT_SUPPORTED);
+        assert_eq!(used, 0);
+    }
+
+    /// A call with no payload: XAsyncGetResult answers E_NOT_SUPPORTED (the GDK's page), its
+    /// provider's Cleanup runs once whether XAsyncGetResult comes after completion (no routine) or
+    /// inside the completion routine, and the provider is never asked for a payload it does not have.
+    #[test]
+    fn a_call_with_no_payload_is_cleaned_up_once() {
+        unsafe {
+            for routine in [None, Some(take_in_routine as unsafe extern "system" fn(*mut Block))] {
+                let (results, cleanups) = (EMPTY_RESULTS.load(Ordering::SeqCst), EMPTY_CLEANUPS.load(Ordering::SeqCst));
+                let mut q = 0;
+                assert_eq!(tasks::create(0, 0, 3, &mut q), S_OK); // manual work, immediate completion
+                let mut b = Block { callback: routine, ..block(q) };
+                assert_eq!(begin(0, &mut b, std::ptr::null_mut(), &ID as *const u8 as *const c_void, std::ptr::null(), Some(empty_provider)), S_OK);
+                assert!(tasks::dispatch(0, q, 0, 0), "do-work is on the work port");
+                let mut used = 9;
+                assert_eq!(get_status(0, &mut b, false), S_OK);
+                let again = get_result(0, &mut b, std::ptr::null(), 0, std::ptr::null_mut(), &mut used);
+                assert_eq!((again, used), (E_NOT_SUPPORTED, 0), "the GDK's answer for no payload (routine {:?})", routine.is_some());
+                assert_eq!(EMPTY_CLEANUPS.load(Ordering::SeqCst) - cleanups, 1, "one Cleanup (routine {:?})", routine.is_some());
+                assert_eq!(EMPTY_RESULTS.load(Ordering::SeqCst) - results, 0, "no GetResult op for no payload");
+            }
+        }
+    }
+
+    /// A provider's payload is taken once: a second XAsyncGetResult is refused (the block is no
+    /// longer associated with the call) and Cleanup is not run again.
+    #[test]
+    fn a_payload_is_taken_once() {
+        unsafe {
+            let mut q = 0;
+            assert_eq!(tasks::create(0, 0, 3, &mut q), S_OK);
+            let mut b = block(q);
+            assert_eq!(begin(0, &mut b, 5 as *mut c_void, &ID as *const u8 as *const c_void, std::ptr::null(), Some(provider)), S_OK);
+            assert!(tasks::dispatch(0, q, 0, 0));
+            let (mut out, mut used) = (0u32, 0);
+            assert_eq!(get_result(0, &mut b, std::ptr::null(), 4, &mut out as *mut u32 as *mut c_void, &mut used), S_OK);
+            assert_eq!((out, used), (5, 4));
+            assert_eq!(get_result(0, &mut b, std::ptr::null(), 4, &mut out as *mut u32 as *mut c_void, &mut used), E_INVALIDARG);
         }
     }
 

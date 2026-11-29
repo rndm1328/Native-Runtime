@@ -443,8 +443,10 @@ fn the_card_reads_game_addresses_at_their_homes() {
     assert_eq!(a.resource, b.resource, "one buffer over the graphics heap");
     // A heap this small may be placed elsewhere by the driver (WARP: under 32 MiB), which counts
     // as refused; the full move is `resources::probe::warp_graphics_heap_on_card`.
-    assert!(resources::on_card(gh, 4 << 20) || resources::graphics_heap_refused() > 0, "moved at its first map, or the refusal counted");
-    assert!(card::FENCES.get() > 0, "the move raised a fence (the counter the PC-memory form holds at 0)");
+    let moved = resources::on_card(gh, 4 << 20);
+    assert!(moved || resources::graphics_heap_refused() > 0, "moved at its first map, or the refusal counted");
+    // Only a move raises a fence (a refused heap stays in PC memory, where the counter holds at 0).
+    assert!(!moved || card::FENCES.get() > 0, "the move raised a fence (the counter the PC-memory form holds at 0)");
     assert!(resource_spans(gh as u64, 4 << 20).is_none(), "one home: not split");
     assert_eq!((b.offset - a.offset, a.contiguous), (1 << 20, 4 << 20), "at the game's offsets, contiguous to its end");
     // A streamed texture's home over the placeholder's page (PC layout on the card): a copy of the

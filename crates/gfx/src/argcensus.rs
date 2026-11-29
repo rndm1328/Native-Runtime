@@ -86,6 +86,8 @@ struct Sample {
     words: usize,
     at: At,
     late: bool,
+    /// The present of a whole-frame sample (`VICTORY_INDIRECT_FRAMES`), else 0.
+    frame: u64,
     /// Processor samples: the words as the submit found them (the processor's writes are done by
     /// then; the read when done may show a later frame's).
     at_submit: std::sync::OnceLock<Vec<u32>>,
@@ -128,6 +130,17 @@ pub(crate) fn draw_seen() {
     if N.fetch_add(1, Relaxed) == 1000 && !DOOR.swap(true, Relaxed) {
         host::log!("gfx: indirect args: the door: present {p} passed 1,000 draws (8 more samples of each key from here)");
     }
+}
+
+/// The present now if `VICTORY_INDIRECT_FRAMES` names it, else 0.
+fn whole_frame() -> u64 {
+    static FRAMES: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let f = FRAMES.get_or_init(|| std::env::var("VICTORY_INDIRECT_FRAMES").map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default());
+    if f.is_empty() {
+        return 0;
+    }
+    let p = crate::present::PRESENTS.get();
+    if f.contains(&p) { p } else { 0 }
 }
 
 fn state_of(real: *mut c_void) -> State {
@@ -179,7 +192,10 @@ unsafe fn census(list: *mut c_void, sites: [usize; 2], kind: Shape, real: *mut c
     HOOKED.call_once(|| host::on_write(write));
     let key = Key { site: sites[0], from: sites[1], kind, state: state_of(real) };
     let late = DOOR.load(Relaxed);
-    let take = {
+    // `VICTORY_INDIRECT_FRAMES=<present>,...`: every call of those frames is sampled (what the
+    // card consumed in one whole frame: which indirect draws and dispatches ran with a count).
+    let frame = whole_frame();
+    let take = frame != 0 || {
         let mut g = ROWS.lock().unwrap();
         let row = g.get_or_insert_with(Default::default).entry(key).or_default();
         row.calls += 1;
@@ -222,7 +238,7 @@ unsafe fn census(list: *mut c_void, sites: [usize; 2], kind: Shape, real: *mut c
             unsafe { (v.CopyBufferRegion)(r, dst, at, real, off, words as u64 * 4) };
             At::Card(page, at)
         };
-        rec.census.samples.push(Sample { key, words, at, late, at_submit: Default::default() });
+        rec.census.samples.push(Sample { key, words, at, late, frame, at_submit: Default::default() });
         Some(())
     });
     if taken.flatten().is_none() && take {
@@ -286,7 +302,7 @@ fn line(s: &Sample, w: &[u32], big: bool, tail: &str) -> String {
         s.key.kind,
         s.key.state,
         if big { " HUGE" } else { "" },
-        if s.late { " (after the door)" } else { "" },
+        if s.frame != 0 { format!(" (frame {})", s.frame) } else if s.late { " (after the door)".into() } else { String::new() },
     )
 }
 

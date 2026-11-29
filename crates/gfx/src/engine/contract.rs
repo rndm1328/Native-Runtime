@@ -15,6 +15,9 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| cfg!(debug_assertions) && ["VICTORY_CONTRACTS", "VICTORY_CONTRACT"].iter().all(|v| std::env::var(v).as_deref() != Ok("0")))
 }
 
+/// Not one of the kinds (no verdict row): a diagnostic that needs the live-view record.
+static ENTRY_DESTROYED_DIAG: host::Counter = host::Counter::new("gfx: DIAGNOSTIC contract: a table entry the program reads whose view's resource Direct3D has destroyed (the live-view record: VICTORY_DRAW_FACTS set)");
+
 macro_rules! kinds {
     ($($name:ident: $text:literal,)*) => {
         $(pub(crate) static $name: host::Counter = host::Counter::new(concat!("gfx: contract: ", $text));)*
@@ -305,6 +308,15 @@ fn entry(c: &Ctx, table: (usize, u32), i: u32, at: &str, e: Option<&super::Expec
     if crate::views::owner(game) == crate::OWNER_AT {
         c.fail(&ENTRY_AT_ZERO, at, "a view over a resource", "a view made at address 0");
     }
+    // DIAGNOSTIC (the live-view record is kept only with VICTORY_DRAW_FACTS set): the view in the
+    // entry's host slot was made over a resource Direct3D has destroyed since. The card reads the
+    // descriptor's address, which is no resource's any more (run rt1, ray tracing on: a page
+    // fault at such an address in the cascaded-shadow mesh program's buffer loads).
+    if crate::draw_facts_wanted() {
+        if let Some((res, when, true)) = crate::views::get().and_then(|v| v.host_cpu(game)).and_then(|h| crate::viewcache::live::of(h.ptr)) {
+            c.fail(&ENTRY_DESTROYED_DIAG, at, "a view over a live resource", &format!("a view over resource {res:#x}, made at present {when}, that Direct3D has destroyed since ({})", resource_note(game)));
+        }
+    }
     let Some(e) = e else { return };
     // A buffer read as raw bytes (not as a constant buffer) reads the raw twin of its slot where
     // the slot's view has one (engine.rs `raw_twins`).
@@ -328,15 +340,17 @@ fn entry(c: &Ctx, table: (usize, u32), i: u32, at: &str, e: Option<&super::Expec
         Access::Cbv => !uav && kind != 2,
     };
     if !access_ok {
-        c.fail(&ENTRY_ACCESS, at, want_access, found_access);
+        // With the resource behind the view: a twin of the program's access needs a resource
+        // that allows it (a UAV needs ALLOW_UNORDERED_ACCESS, flag 0x4).
+        c.fail(&ENTRY_ACCESS, at, want_access, &format!("{found_access} ({})", resource_note(game)));
     }
     let texture = kind == 2;
     if texture != (e.form == Form::Texture) {
-        return c.fail(&ENTRY_KIND, at, if texture { "a buffer" } else { "a texture" }, if texture { "a texture" } else { "a buffer" });
+        return c.fail(&ENTRY_KIND, at, if texture { "a buffer" } else { "a texture" }, &format!("{} ({})", if texture { "a texture" } else { "a buffer" }, resource_note(game)));
     }
     if texture {
         if let Some(d) = crate::views::dim(game).filter(|&d| d != 0 && d != e.dim) {
-            c.fail(&ENTRY_DIMENSION, at, &format!("view dimension {}", e.dim), &format!("{d}"));
+            c.fail(&ENTRY_DIMENSION, at, &format!("view dimension {}", e.dim), &format!("{d} ({})", resource_note(game)));
         }
         layout_ok(c, game, at, e.access == Access::Uav);
         return;
@@ -374,6 +388,32 @@ fn entry(c: &Ctx, table: (usize, u32), i: u32, at: &str, e: Option<&super::Expec
         }
         let found = format!("{bytes} ({} view{})", form_of(gkind, g[1], gflags), if twin.is_some() { ", read through its raw twin" } else { "" });
         c.fail(&ENTRY_SHORT, at, &format!("{} bytes", e.reach), &found);
+    }
+}
+
+/// The resource behind a table entry, for a log line: the game's object or address, the PC
+/// resource's dimension, size, format and flags, and the game's own 32-byte descriptor record at
+/// the slot (its console words: what the game wrote there, whatever gfx made of it).
+fn resource_note(game: usize) -> String {
+    let words = if crate::readable(game, 32) { format!("; the game's words at {game:#x}: {:08x?}", unsafe { std::ptr::read_unaligned(game as *const [u32; 8]) }) } else { String::new() };
+    format!("{}{words}", owner_note(game))
+}
+
+fn owner_note(game: usize) -> String {
+    let owner = crate::views::owner(game);
+    if owner == 0 {
+        return "no owner recorded".into();
+    }
+    if owner & crate::OWNER_AT != 0 {
+        return format!("a view at game address {:#x}", owner & !crate::OWNER_AT);
+    }
+    let real = crate::real_of(owner as *mut std::ffi::c_void);
+    match unsafe { <ID3D12Resource as windows::core::Interface>::from_raw_borrowed(&real) } {
+        Some(r) => {
+            let d = unsafe { r.GetDesc() };
+            format!("resource {owner:#x}: dimension {} {}x{}x{} mips {} format {} flags {:#x}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0)
+        }
+        None => format!("resource {owner:#x}: no PC resource"),
     }
 }
 

@@ -462,6 +462,7 @@ fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows
     // With pipelines made on workers (later.rs) only workers load: they wait their turn (a miss
     // would compile what the library holds; c-async1: 100,007 busy misses with 16 workers). The
     // prebuild waits too (its first cold build made 154,042 for 56,675 keys).
+    let t_lib = std::time::Instant::now();
     let g = if crate::later::on() || prebuilding() {
         LIB.lock().unwrap()
     } else {
@@ -475,15 +476,81 @@ fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows
     };
     let lib = g.as_ref().filter(|l| l.held.contains(&key)).map(|l| l.lib.clone())?;
     drop(g);
+    let lib_wait = t_lib.elapsed();
     let n = name(key);
-    let r = {
+    let t0 = std::time::Instant::now();
+    let (r, turn) = {
         let _one = ONE_AT_A_TIME.lock().unwrap();
-        f(&lib, PCWSTR(n.as_ptr())).ok()
+        let turn = t0.elapsed();
+        (f(&lib, PCWSTR(n.as_ptr())).ok(), turn)
     };
     if r.is_none() {
         LOAD_MISSES.hit();
     }
+    spent("load", key, lib_wait + turn, t0.elapsed() - turn);
     r
+}
+
+/// Pipelines inside Direct3D's create call now: key, since when, the thread, said already.
+static MAKING: Mutex<Vec<(u128, std::time::Instant, u32, bool)>> = Mutex::new(Vec::new());
+static LONG_MAKES: host::Counter = host::Counter::new("gfx: pipelines over 5 s inside the driver's compiler (each logged with its key and the worker's stack)");
+
+/// A make from its start to its end (dropped): the watcher names one that stays over 5 s.
+struct Making(u128);
+fn making(key: u128) -> Making {
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            for (key, since, tid, said) in MAKING.lock().unwrap().iter_mut() {
+                if !*said && since.elapsed().as_secs() >= 5 {
+                    *said = true;
+                    LONG_MAKES.hit();
+                    host::log!("gfx: pipeline {} has been inside the driver's compiler for 5 s on thread {tid} (its programs: the row of this key in the warm list): {}", hex(*key), host::thread_stack(*tid, 48).unwrap_or_default());
+                }
+            }
+        });
+    });
+    MAKING.lock().unwrap().push((key, std::time::Instant::now(), unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, false));
+    Making(key)
+}
+impl Drop for Making {
+    fn drop(&mut self) {
+        let mut g = MAKING.lock().unwrap();
+        if let Some(i) = g.iter().position(|m| m.0 == self.0) {
+            let (key, since, _, said) = g.swap_remove(i);
+            if said {
+                host::log!("gfx: pipeline {} left the driver's compiler after {:.1} s", hex(key), since.elapsed().as_secs_f64());
+            }
+        }
+    }
+}
+
+static TURN_MS: host::Counter = host::Counter::new("gfx: milliseconds pipeline workers waited their turn at the pipeline library (its lock and the one-at-a-time lock)");
+static LOAD_MS: host::Counter = host::Counter::new("gfx: milliseconds inside the pipeline library's loads (Direct3D and the driver)");
+static MAKE_MS: host::Counter = host::Counter::new("gfx: milliseconds inside pipelines made anew (Direct3D and the driver's compiler)");
+static SLOW: host::Counter = host::Counter::new("gfx: pipeline loads or makes that took over 100 ms, their turn included (the first 96 logged)");
+
+/// Where a pipeline's time went: `turn` waiting for the library, `work` inside Direct3D and the
+/// driver (`what`: a load or a make). Totals in whole milliseconds; the slow ones logged.
+fn spent(what: &str, key: u128, turn: std::time::Duration, work: std::time::Duration) {
+    if prebuilding() {
+        return;
+    }
+    static US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    let add = |i: usize, c: &'static host::Counter, d: std::time::Duration| {
+        let us = d.as_micros() as u64;
+        let before = US[i].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+        c.add((before + us) / 1000 - before / 1000);
+    };
+    add(0, &TURN_MS, turn);
+    add(if what == "load" { 1 } else { 2 }, if what == "load" { &LOAD_MS } else { &MAKE_MS }, work);
+    if (turn + work).as_millis() > 100 {
+        SLOW.hit();
+        if SLOW.get() <= 96 {
+            host::log!("gfx: pipeline {} {what}: {:.0} ms waiting its turn, {:.0} ms in Direct3D and the driver", hex(key), turn.as_secs_f64() * 1000.0, work.as_secs_f64() * 1000.0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -581,7 +648,12 @@ pub(crate) fn graphics(stream: &mut [u8], make: impl FnOnce(&D3D12_PIPELINE_STAT
             p
         }
         _ => {
-            let p = make(&desc)?;
+            let t0 = std::time::Instant::now();
+            let p = {
+                let _m = making(key);
+                make(&desc)?
+            };
+            spent("make", key, std::time::Duration::ZERO, t0.elapsed());
             MADE.hit();
             made_in_prebuild(key);
             store(key, &p);
@@ -616,7 +688,12 @@ pub(crate) fn compute(desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, cs: &[u8], make:
             p
         }
         _ => {
-            let p = make(desc)?;
+            let t0 = std::time::Instant::now();
+            let p = {
+                let _m = making(key);
+                make(desc)?
+            };
+            spent("make", key, std::time::Duration::ZERO, t0.elapsed());
             MADE.hit();
             made_in_prebuild(key);
             store(key, &p);
@@ -1022,6 +1099,14 @@ fn stage_place(name: &str) -> Option<usize> {
 /// cache (`shader/containers/<hash>.dxbc`), checked against the recorded digest. Needs the
 /// engine path (`VICTORY_SHADERS=engine`: the lifter's pipelines take the game's root signature)
 /// and a diag build with `VICTORY_MISSING_PROGRAMS=skip` (a refused description is counted).
+/// Takes a description out of the prebuild's in-flight table when its build ends, however it ends.
+struct Out<'a>(&'a Mutex<HashMap<usize, (std::time::Instant, bool, u32)>>, usize);
+impl Drop for Out<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
 pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
     if !crate::engine::on() {
@@ -1071,7 +1156,20 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
     let (made0, loaded0, unkeyed0, miss0) = (MADE.get(), LOADED.get(), UNKEYED.get(), LOAD_MISSES.get());
     let (built, refused, no_container) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let next = AtomicUsize::new(0);
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // VICTORY_PREBUILD_THREADS=<n>: the builders (default: one per processor). With 1, every
+    // description is named before its build, so the last one named is the one a driver fault or
+    // a build that never ends belongs to.
+    let workers = std::env::var("VICTORY_PREBUILD_THREADS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let name_each = workers == 1;
+    // VICTORY_PREBUILD_SKIP=<file>: program hashes, one a line, whose descriptions are left out
+    // and counted: programs this card's driver faults on or never ends compiling (found with
+    // VICTORY_PREBUILD_THREADS=1; the same programs fault in a run).
+    let skip: HashSet<String> = std::env::var_os("VICTORY_PREBUILD_SKIP").and_then(|f| std::fs::read_to_string(f).ok()).map(|t| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).unwrap_or_default();
+    // VICTORY_PREBUILD_ONLY=<file>: program hashes, one a line: only the descriptions naming one
+    // of them are built (to try a program the driver's compiler faulted on, alone, in a process
+    // of its own).
+    let only: HashSet<String> = std::env::var_os("VICTORY_PREBUILD_ONLY").and_then(|f| std::fs::read_to_string(f).ok()).map(|t| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).unwrap_or_default();
+    let skipped = AtomicU64::new(0);
     let mut marks = Mutex::new(Vec::new());
     // VICTORY_PREBUILD_HOLD=1: every pipeline built is held to the end and the card memory in use
     // is read before and after (what the driver keeps on the card per pipeline the game holds).
@@ -1079,11 +1177,41 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
     let held_now: Mutex<Vec<ID3D12PipelineState>> = Mutex::new(Vec::new());
     let card_before = card_in_use(dev);
     let t1 = std::time::Instant::now();
+    // The descriptions being built now and since when: one whose build has not ended in 10 s is
+    // named once (a compile that never ends holds its worker for good, here and in a run).
+    let in_flight: Mutex<HashMap<usize, (std::time::Instant, bool, u32)>> = Mutex::new(HashMap::new());
+    let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|sc| {
-        for _ in 0..workers {
+        sc.spawn(|| {
+            while !done.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                for (i, (since, said, tid)) in in_flight.lock().unwrap().iter_mut() {
+                    if !*said && since.elapsed().as_secs() >= 10 {
+                        *said = true;
+                        let d = &rows[*i];
+                        host::log!("gfx: prebuild: description {i} not built in 10 s: root key {:016x}, stages {}", d.root_key, d.stages.iter().map(|(n, _, h)| format!("{n}:{h}")).collect::<Vec<_>>().join(" "));
+                        host::log!("gfx: prebuild:   its thread {tid}: {}", host::thread_stack(*tid, 28).unwrap_or_default());
+                    }
+                }
+            }
+        });
+        let work = || {
             sc.spawn(|| loop {
                 let i = next.fetch_add(1, Relaxed);
                 let Some(d) = rows.get(i) else { break };
+                if !only.is_empty() && !d.stages.iter().any(|(_, _, h)| only.contains(h)) {
+                    continue;
+                }
+                if d.stages.iter().any(|(_, _, h)| skip.contains(h)) {
+                    skipped.fetch_add(1, Relaxed);
+                    host::log!("gfx: prebuild: description {i} left out (VICTORY_PREBUILD_SKIP names one of its programs): {}", d.stages.iter().map(|(n, _, h)| format!("{n}:{h}")).collect::<Vec<_>>().join(" "));
+                    continue;
+                }
+                in_flight.lock().unwrap().insert(i, (std::time::Instant::now(), false, unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }));
+                let _out = Out(&in_flight, i);
+                if name_each {
+                    host::log!("gfx: prebuild: building {i}: root key {:016x}, stages {}", d.root_key, d.stages.iter().map(|(n, _, h)| format!("{n}:{h}")).collect::<Vec<_>>().join(" "));
+                }
                 let progs: Option<Vec<(String, std::sync::Arc<Vec<u8>>)>> = d.stages.iter().map(|(n, dg, h)| Some((n.clone(), container(h, dg)?))).collect();
                 let Some(progs) = progs else {
                     no_container.fetch_add(1, Relaxed);
@@ -1122,16 +1250,27 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
                 }
                 if ok {
                     let n = built.fetch_add(1, Relaxed) + 1;
+                    // The library written as the work goes: a driver fault later loses at most
+                    // these (the next prebuild loads what was written).
+                    if n % 200 == 0 {
+                        flush();
+                    }
                     if n % 1000 == 0 {
                         marks.lock().unwrap().push((n, t1.elapsed().as_secs_f64()));
                     }
                 } else {
                     refused.fetch_add(1, Relaxed);
                 }
-            });
+            })
+        };
+        let hs: Vec<_> = (0..workers).map(|_| work()).collect();
+        for h in hs {
+            let _ = h.join();
         }
+        done.store(true, Relaxed);
     });
     let build_s = t1.elapsed().as_secs_f64();
+    host::log!("gfx: prebuild: {} descriptions left out by VICTORY_PREBUILD_SKIP ({} programs named)", skipped.load(Relaxed), skip.len());
     if hold {
         let n = held_now.lock().unwrap().len();
         let after = card_in_use(dev);

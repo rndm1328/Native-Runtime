@@ -62,8 +62,97 @@ fn owned(p: *mut c_void) -> Option<ID3D12Resource> {
     unsafe { ID3D12Resource::from_raw_borrowed(&p) }.cloned()
 }
 
+/// DIAGNOSTIC (with `VICTORY_DRAW_FACTS`): which real resource the view at each descriptor handle
+/// was made over, carried by descriptor copies, and which real resources Direct3D has destroyed
+/// since (a tracker object set as private data on the resource is released when it is). A draw
+/// through a descriptor whose resource is destroyed reads freed card memory.
+pub(crate) mod live {
+    use std::collections::{HashMap, HashSet};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU32, Ordering::AcqRel};
+    use std::sync::Mutex;
+    use windows::core::{Interface, GUID, HRESULT};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    static AT: Mutex<Option<HashMap<usize, (usize, u64)>>> = Mutex::new(None);
+    static GONE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+    static DESTROYED: host::Counter = host::Counter::new("gfx: DIAGNOSTIC resources with views destroyed by Direct3D (tracked with VICTORY_DRAW_FACTS)");
+    const MARK: GUID = GUID::from_u128(0x7b1f6c3a_52d4_4e0b_9a61_0d4c1e7f2a90);
+
+    #[repr(C)]
+    struct Tracker {
+        vtbl: *const windows::core::IUnknown_Vtbl,
+        refs: AtomicU32,
+        res: usize,
+    }
+    unsafe extern "system" fn query(this: *mut c_void, _iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        // (only IUnknown is ever asked of it)
+        unsafe {
+            add_ref(this);
+            *out = this;
+        }
+        HRESULT(0)
+    }
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        unsafe { (*(this as *const Tracker)).refs.fetch_add(1, AcqRel) + 1 }
+    }
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        let left = unsafe { (*(this as *const Tracker)).refs.fetch_sub(1, AcqRel) - 1 };
+        if left == 0 {
+            let t = unsafe { Box::from_raw(this as *mut Tracker) };
+            if let Ok(mut g) = GONE.lock() {
+                g.get_or_insert_with(Default::default).insert(t.res);
+            }
+            DESTROYED.hit();
+        }
+        left
+    }
+    static VTBL: windows::core::IUnknown_Vtbl = windows::core::IUnknown_Vtbl { QueryInterface: query, AddRef: add_ref, Release: release };
+
+    /// A view over `res` (null: a null view) was made at descriptor handle `at`.
+    pub(crate) fn made(at: usize, res: *mut c_void) {
+        if !crate::draw_facts_wanted() {
+            return;
+        }
+        AT.lock().unwrap().get_or_insert_with(Default::default).insert(at, (res as usize, host::meter::presents()));
+        let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }) else { return };
+        // (the address may have held a destroyed resource before: this one is alive)
+        if let Some(g) = GONE.lock().unwrap().as_mut() {
+            g.remove(&(res as usize));
+        }
+        let mut n = 0u32;
+        if unsafe { r.GetPrivateData(&MARK, &mut n, None) }.is_ok() {
+            return;
+        }
+        let t = Box::into_raw(Box::new(Tracker { vtbl: &VTBL, refs: AtomicU32::new(1), res: res as usize }));
+        // SAFETY: a COM object of ours with IUnknown's three methods; the resource takes its own reference.
+        let unk = unsafe { windows::core::IUnknown::from_raw(t as *mut c_void) };
+        let _ = unsafe { r.SetPrivateDataInterface(&MARK, &unk) };
+    }
+    /// The descriptor at `src` was copied to `dst`.
+    pub(crate) fn copied(dst: usize, src: usize) {
+        if !crate::draw_facts_wanted() {
+            return;
+        }
+        let mut g = AT.lock().unwrap();
+        let m = g.get_or_insert_with(Default::default);
+        match m.get(&src).copied() {
+            Some(e) => m.insert(dst, e),
+            None => m.remove(&dst),
+        };
+    }
+    /// What the view at descriptor handle `at` was made over: (the resource, the present it was
+    /// made at, whether Direct3D has destroyed that resource since). None: no view recorded.
+    pub(crate) fn of(at: usize) -> Option<(usize, u64, bool)> {
+        let (res, when) = AT.lock().unwrap().as_ref()?.get(&at).copied()?;
+        let gone = GONE.lock().unwrap().as_ref().is_some_and(|g| g.contains(&res));
+        Some((res, when, gone))
+    }
+}
+
 /// The view at `key` copied to `dest`, made with `make` into the cache the first time.
 fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, dest: D3D12_CPU_DESCRIPTOR_HANDLE, make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE)) {
+    live::made(dest.ptr, res);
     if !on() {
         return make(dest);
     }
@@ -175,6 +264,12 @@ fn texture_view_format(res: *mut c_void, f: DXGI_FORMAT, srv: bool) -> DXGI_FORM
     f
 }
 
+static CUBE_AS_2D: host::Counter = host::Counter::new("gfx: DIAGNOSTIC cube-array views made 2D-array views of their faces (VICTORY_CUBE_ARRAY_AS_2D=1: never a default)");
+fn cube_array_as_2d() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CUBE_ARRAY_AS_2D").as_deref() == Ok("1"))
+}
+
 /// A shader-resource view (None: the resource's default view).
 pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
     // A texture made to deny shader reads (the console's hint) takes no view: a null one.
@@ -190,6 +285,21 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
     let d = d.map(|d| {
         let f = crate::packed_view(res, crate::pcrange::format(d.Format, "a shader-resource view"));
         let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER { f } else { texture_view_format(res, f, true) }, ..*d };
+        // DIAGNOSTIC `VICTORY_CUBE_ARRAY_AS_2D=1`: a cube-array view is made a 2D-array view of the
+        // same faces. The console's light programs (PSPointLight, PSCapsuleLight) read a cube
+        // array as a 2D array of faces (the contract's "another dimension" row: expected 5, found
+        // 10), which the console's hardware allows and the PC does not define. It is a test of
+        // that reading only: a program that reads the same view as cubes then reads it wrong.
+        if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY && cube_array_as_2d() {
+            let c = unsafe { d.Anonymous.TextureCubeArray };
+            let slices = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map_or(0, |r| unsafe { r.GetDesc() }.DepthOrArraySize as u32);
+            let size = if c.NumCubes == u32::MAX { slices.saturating_sub(c.First2DArrayFace) } else { c.NumCubes.saturating_mul(6).min(slices.saturating_sub(c.First2DArrayFace)) };
+            if size != 0 {
+                CUBE_AS_2D.hit();
+                d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                d.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: c.MostDetailedMip, MipLevels: c.MipLevels, FirstArraySlice: c.First2DArrayFace, ArraySize: size, PlaneSlice: 0, ResourceMinLODClamp: c.ResourceMinLODClamp };
+            }
+        }
         // A second plane asked of a texture with one (the console's stencil views: error 344).
         if one_plane(res) {
             unsafe {

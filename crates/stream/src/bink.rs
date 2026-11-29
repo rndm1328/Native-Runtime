@@ -92,25 +92,24 @@ extern "system" fn do_frame(bink: usize) -> usize {
     r
 }
 
-/// The set a decode wrote, from the struct's +0x14 at the decode's return: Bink advances it
-/// when a frame completes (X-586), so the set just written is taken to be the one before it
-/// (inferred; `VICTORY_BINK_SET=0` takes +0x14 itself). The two proof counters say which set
-/// changed in a run.
+/// The set a decode wrote, from the struct's +0x14 at the decode's return: the set AT +0x14.
+/// Measured, not inferred: in runs first1, first2 and menu1 (450 decodes each) the luma of the
+/// set at +0x14 changed on 403 decodes and the set before it on none (the two proof counters
+/// below). X-586's reading (Bink advances +0x14 at completion, so "the one before") did not hold
+/// at the Wait's return. `VICTORY_BINK_SET=before` keeps the earlier reading, for comparison only.
 fn written_set(fb: usize) -> Option<u32> {
-    static AT_INDEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static BEFORE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (count, idx) = unsafe { ((fb as *const u32).read_unaligned(), ((fb + 0x14) as *const u32).read_unaligned()) };
-    if count == 0 {
-        return None;
-    }
-    if *AT_INDEX.get_or_init(|| std::env::var("VICTORY_BINK_SET").is_ok_and(|v| v == "0")) {
-        Some(idx % count)
-    } else {
-        Some((idx + count - 1) % count)
-    }
+    set_for(count, idx, *BEFORE.get_or_init(|| std::env::var("VICTORY_BINK_SET").is_ok_and(|v| v == "before")))
 }
 
-static CHANGED_BEFORE: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set before +0x14 (the set converted, unless VICTORY_BINK_SET=0)");
-static CHANGED_AT: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set at +0x14");
+/// The set of `count` that +0x14 = `idx` names: itself, or (`before`) the one before it.
+fn set_for(count: u32, idx: u32, before: bool) -> Option<u32> {
+    (count != 0).then(|| if before { (idx + count - 1) % count } else { idx % count })
+}
+
+static CHANGED_BEFORE: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set before +0x14 (converted only with VICTORY_BINK_SET=before)");
+static CHANGED_AT: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set at +0x14 (the set converted)");
 
 /// A sample of a set's first plane (256 words across pitch x height bytes): for the proof
 /// counters only.
@@ -200,11 +199,13 @@ mod tests {
         REGISTER.store(real_register as *const () as usize, Ordering::Release);
         assert_eq!(register(0xb1, at), 7, "the real function's answer");
         assert!(is_plane(0x1000_1000, 1) && is_plane(0x100f_0000, 0x2000_0000) && !is_plane(0x1000_3000, 0x1000), "every registered plane, and only those");
-        // +0x14 has advanced past the set written (X-586): set 0 named, set 1 written; and the
-        // other way round.
-        assert_eq!(written_set(at), Some(1));
+        // The set converted is the one +0x14 names (the runs' proof counters: it is the set whose
+        // luma changes); set 0, then set 1.
+        assert_eq!(written_set(at), Some(0));
         fb[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(written_set(fb.as_ptr() as usize), Some(0));
+        assert_eq!(written_set(fb.as_ptr() as usize), Some(1));
+        // The earlier reading, kept behind VICTORY_BINK_SET=before: the set before +0x14.
+        assert_eq!((set_for(2, 0, true), set_for(3, 1, true), set_for(3, 4, false), set_for(0, 1, false)), (Some(1), Some(0), Some(1), None));
         // A decode of a video never registered converts nothing, counted.
         let before = UNREGISTERED.get();
         decoded(0xdead);

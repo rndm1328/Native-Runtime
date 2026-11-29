@@ -1264,7 +1264,7 @@ fn floor(what: &str, checked: usize, floor: usize, unchecked: &[(String, String)
 /// outside the tree: they name programs). Each must still disagree, so an entry is removed the
 /// moment its fix lands. Returns the remaining disagreements.
 fn without_known(mut bad: Vec<String>, checked: Option<&std::collections::BTreeSet<String>>) -> Vec<String> {
-    let known_at = host::paths::cache_dir().join("..").join("..").join("scratch").join("port").join("lane-f-known-disagreements.txt");
+    let known_at = host::paths::sites_dir().parent().unwrap().join("lane-f-known-disagreements.txt");
     let known: Vec<String> = std::fs::read_to_string(&known_at).unwrap_or_default().lines().filter(|l| !l.trim().is_empty()).map(String::from).collect();
     // Fixed: its program was checked and the line no longer appears. Unchecked: nothing known.
     let fixed: Vec<&String> = known.iter().filter(|k| checked.is_some_and(|c| c.contains(k.split(' ').next().unwrap_or(""))) && !bad.contains(k)).collect();

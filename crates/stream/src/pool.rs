@@ -25,7 +25,22 @@ pub trait Card {
     fn window_bytes(&mut self, _tile: u32, _page: u32, _lo: u64, _hi: u64) {}
     /// Window tile `tile` left the GPU view, or got another page.
     fn window_out(&mut self, _tile: u32) {}
+    /// Whether window tile `tile` has card memory of its own now.
+    fn window_holds(&self, _tile: u32) -> bool {
+        false
+    }
+    /// Diag: why window tile `tile` has no card memory now (the `WHY_*` codes), for the count of
+    /// binds into such tiles.
+    fn window_why(&mut self, _tile: u32, _why: u8) {}
 }
+
+/// Why a window tile has no card memory (diag, `Card::window_why`).
+pub const WHY_NEVER: u8 = 0;
+pub const WHY_NO_ARRIVAL: u8 = 1;
+pub const WHY_PAGE_HELD_BYTES: u8 = 2;
+pub const WHY_TEXTURES: u8 = 3;
+pub const WHY_LEFT_GPU_VIEW: u8 = 4;
+pub const WHY_PROCESSOR_ONLY: u8 = 5;
 
 static WINDOW_SKIPPED: host::Counter = host::Counter::new("stream: arrived spans not copied into the window buffer (all described textures' bytes: they have card copies of their own)");
 
@@ -66,6 +81,12 @@ pub struct Pool {
     tiles: Vec<Tile>,
     /// The tile each page backs, or NONE.
     page_tile: Vec<u32>,
+    /// One bit a tile, set while the tile holds a page in the processor's view: read without the
+    /// wire lock by `card::readable` (the processor window's bytes there can be read).
+    cpu_bits: std::sync::Arc<[std::sync::atomic::AtomicU64]>,
+    /// Diag: the blocks of each page bytes ever arrived in (kept across mappings: the page's
+    /// memory keeps them when the game maps it at another tile).
+    page_bits: Vec<u16>,
     ranges: HashMap<u64, Range>,
     /// Ranges by each tile they cover.
     by_tile: HashMap<u32, Vec<u64>>,
@@ -87,6 +108,8 @@ impl Pool {
             gpu_base,
             tiles: vec![blank; (window / TILE) as usize],
             page_tile: vec![NONE; pages as usize],
+            cpu_bits: (0..(window / TILE).div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            page_bits: vec![0; pages as usize],
             ranges: HashMap::new(),
             by_tile: HashMap::new(),
             system_pages: 0,
@@ -94,6 +117,22 @@ impl Pool {
             sends: 0,
             sent_bytes: 0,
             sent_pages: Vec::new(),
+        }
+    }
+
+    /// The bits of tiles mapped for the processor (shared: `card::set_pool_cpu`).
+    pub fn cpu_bits(&self) -> std::sync::Arc<[std::sync::atomic::AtomicU64]> {
+        self.cpu_bits.clone()
+    }
+
+    /// Tile `i` is as `t` now: its processor bit follows.
+    fn set_tile(&mut self, i: usize, t: Tile) {
+        self.tiles[i] = t;
+        let (word, bit) = (&self.cpu_bits[i / 64], 1u64 << (i % 64));
+        if t.cpu && t.page != NONE {
+            word.fetch_or(bit, std::sync::atomic::Ordering::Release);
+        } else {
+            word.fetch_and(!bit, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -142,13 +181,16 @@ impl Pool {
                 View::Cpu => t.cpu = true,
                 View::Gpu => t.gpu = true,
             }
-            self.tiles[i] = t;
+            self.set_tile(i, t);
             self.count(t, 1);
             // Into the GPU view with bytes already there (they came while it was the
             // processor's only): the card's window gets them now.
             if t.gpu && !(old.gpu && old.page == page) && t.arrived != 0 {
                 self.window_span(i as u32, 0, TILE, card);
                 entered.push(i as u32);
+            } else if t.arrived == 0 {
+                let held = self.page_bits.get(page as usize).is_some_and(|&b| b != 0);
+                card.window_why(i as u32, if !t.gpu { WHY_PROCESSOR_ONLY } else if held { WHY_PAGE_HELD_BYTES } else { WHY_NO_ARRIVAL });
             }
         }
         let mut ids: Vec<u64> = entered.iter().flat_map(|t| self.by_tile.get(t).into_iter().flatten().copied()).collect();
@@ -189,11 +231,36 @@ impl Pool {
             }
             covered = covered.max(b);
         }
-        if covered >= hi {
+        // A tile that already has card memory keeps getting its bytes: a bind read it as a
+        // buffer (`window_fill`), so the textures described over it no longer speak for all of it.
+        if covered >= hi && !card.window_holds(t) {
             WINDOW_SKIPPED.hit();
+            card.window_why(t, WHY_TEXTURES);
             return;
         }
         card.window_bytes(t, tile.page, lo, hi);
+    }
+
+    /// A bind read the window at `gpu` where its tile has no card memory: the tile gets its
+    /// page's bytes as they are now, whatever is described over it. The console's card reads
+    /// the page itself, so what the game's memory holds there is what a buffer bound there must
+    /// read (run as1: 837,263 binds into tiles whose arrived bytes had all been taken for
+    /// described textures' and never reached the window; the game's memory held buffers' bytes
+    /// there, the card read zeros). False: the tile is not in the GPU view, or holds no page.
+    pub fn window_fill(&mut self, gpu: u64, card: &mut impl Card) -> bool {
+        if gpu < self.gpu_base {
+            return false;
+        }
+        let t = ((gpu - self.gpu_base) / TILE) as u32;
+        match self.tiles.get(t as usize) {
+            Some(tile) if tile.gpu && tile.page != NONE => {
+                if !card.window_holds(t) {
+                    card.window_bytes(t, tile.page, 0, TILE);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The card has just come: the window gets every arrived tile in the GPU view, and every
@@ -225,6 +292,7 @@ impl Pool {
             if old.gpu && !t.gpu {
                 self.drop_ranges(i as u32, card);
                 card.window_out(i as u32);
+                card.window_why(i as u32, if t.cpu { WHY_PROCESSOR_ONLY } else { WHY_LEFT_GPU_VIEW });
             }
             if !t.cpu && !t.gpu {
                 if t.page != NONE {
@@ -232,7 +300,7 @@ impl Pool {
                 }
                 t = Tile { page: NONE, cpu: false, gpu: false, arrived: 0 };
             }
-            self.tiles[i] = t;
+            self.set_tile(i, t);
             self.count(t, 1);
         }
     }
@@ -295,6 +363,9 @@ impl Pool {
                 continue;
             };
             tile.arrived |= blocks;
+            if let Some(b) = self.page_bits.get_mut(tile.page as usize) {
+                *b |= blocks;
+            }
             let at = self.gpu_base + t as u64 * TILE;
             for &id in self.by_tile.get(&t).into_iter().flatten() {
                 // Only a new arrival clears the sent mark, and only on the ranges it lands in.
@@ -439,6 +510,75 @@ mod tests {
         assert!(!pool.complete(base + TILE, 4 * TILE) && !pool.complete(base - TILE, TILE));
         assert!(pool.pages_of(base + 3 * TILE, TILE).is_some_and(|p| p.is_empty()));
         assert!(PAST_WINDOW.get() > past);
+    }
+
+    /// The processor bits follow the maps: set while a tile holds a page in the processor's view.
+    #[test]
+    fn the_processor_bits_follow_the_maps() {
+        let base = 0x7_0000_0000u64;
+        let mem = vec![0u8; TILE as usize];
+        let view = |_: u64| -> *const u8 { mem.as_ptr() };
+        let mut pool = Pool::new(base, 70 * TILE, 8);
+        let mut card = Win::default();
+        let bits = pool.cpu_bits();
+        let on = |t: usize| bits[t / 64].load(std::sync::atomic::Ordering::Acquire) >> (t % 64) & 1 != 0;
+        pool.map(1, &[3], View::Cpu, &view, &mut card);
+        pool.map(2, &[4], View::Gpu, &view, &mut card);
+        pool.map(65, &[5], View::Both, &view, &mut card);
+        assert!(on(1) && !on(2) && on(65) && !on(0));
+        pool.unmap(65, 1, View::Cpu, &mut card);
+        assert!(!on(65), "out of the processor's view, still in the GPU's");
+        pool.map(2, &[4], View::Cpu, &view, &mut card);
+        assert!(on(2), "the same page, now in the processor's view too");
+        pool.unmap(1, 2, View::Both, &mut card);
+        assert!(!on(1) && !on(2));
+    }
+
+    /// A bind into a tile whose arrived bytes were all a described texture's: the tile is filled
+    /// from its page at the bind (`window_fill`), and bytes arriving later in a tile that has
+    /// card memory reach it too, texture described over them or not.
+    #[test]
+    fn a_bound_tile_is_filled_whatever_is_described_over_it() {
+        #[derive(Default)]
+        struct Held(Vec<String>, std::collections::HashSet<u32>);
+        impl Card for Held {
+            fn send(&mut self, _: u64, _: u64, _: &[u8]) {}
+            fn free(&mut self, _: u64) {}
+            fn is_texture(&self, range: u64) -> bool {
+                range >= 100
+            }
+            fn window_bytes(&mut self, tile: u32, page: u32, lo: u64, hi: u64) {
+                self.1.insert(tile);
+                self.0.push(format!("bytes {tile} page {page} {lo:#x}..{hi:#x}"));
+            }
+            fn window_out(&mut self, tile: u32) {
+                self.1.remove(&tile);
+                self.0.push(format!("out {tile}"));
+            }
+            fn window_holds(&self, tile: u32) -> bool {
+                self.1.contains(&tile)
+            }
+        }
+        let base = 0x7_0000_0000u64;
+        let mem = vec![0u8; 4 * TILE as usize];
+        let view = |gpu: u64| -> *const u8 { mem[(gpu - base) as usize..].as_ptr() };
+        let mut pool = Pool::new(base, 4 * TILE, 8);
+        let mut card = Held::default();
+        pool.map(1, &[5], View::Gpu, &view, &mut card);
+        // A texture over the whole tile, then its bytes: not the window's.
+        pool.describe(100, base + TILE, TILE, &view, &mut card);
+        pool.arrived(&[5], 0, TILE, &view, &mut card);
+        assert!(card.0.is_empty(), "a described texture's bytes are not copied into the window: {:?}", card.0);
+        // A buffer bind reads the tile: filled from its page, once.
+        assert!(pool.window_fill(base + TILE + 0x400, &mut card));
+        assert!(pool.window_fill(base + TILE + 0x800, &mut card));
+        assert_eq!(card.0, [format!("bytes 1 page 5 0x0..{TILE:#x}")]);
+        // Later bytes in the tile reach the window too.
+        pool.arrived(&[5], 0x1000, 0x2000, &view, &mut card);
+        assert_eq!(card.0.last().unwrap(), "bytes 1 page 5 0x1000..0x3000");
+        // A tile out of the GPU view, or with no page, cannot be filled.
+        pool.map(2, &[6], View::Cpu, &view, &mut card);
+        assert!(!pool.window_fill(base + 2 * TILE, &mut card) && !pool.window_fill(base + 3 * TILE, &mut card) && !pool.window_fill(base - TILE, &mut card));
     }
 
     /// The window gets arrived bytes unless every byte is a described texture's; a page leaving

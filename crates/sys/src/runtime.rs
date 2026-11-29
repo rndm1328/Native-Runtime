@@ -567,15 +567,16 @@ fn title_in(config: &str) -> Option<u32> {
 
 /// XLaunchNewGame(exe path, arguments, user): as on PC, the current game closes and the new one
 /// starts. Here the game is this process, so this executable starts again with the same command
-/// line (the game's exe path names itself) and this one exits. Void, as the GDK declares it: a
-/// failure to start is logged and the game goes on.
+/// line (the game's exe path names itself) and this one exits. The kit's XGame.h: "This function
+/// will always terminate the current game; it will never return." So a failure to start the new
+/// process is a stop (the run ends, named), never a return into code that does not expect one.
 pub(crate) unsafe extern "system" fn launch_new_game(_this: usize, exe: *const i8, args: *const i8, _user: usize) {
     let s = |p: *const i8| if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() };
     host::log!("sys: XLaunchNewGame({:?}, {:?}): this process starts again and exits", s(exe), s(args));
     let me = std::env::current_exe().expect("this executable");
     if let Err(e) = std::process::Command::new(me).args(std::env::args_os().skip(1)).spawn() {
         host::log!("sys: XLaunchNewGame: the new process did not start: {e}");
-        return;
+        host::stop!("sys: XLaunchNewGame: the new process did not start (the call never returns)");
     }
     std::process::exit(0)
 }

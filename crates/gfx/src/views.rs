@@ -1037,6 +1037,7 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
         }
     }
     unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    crate::viewcache::live::copied(d.ptr, s.ptr);
     carry_twin(dst, src);
     truth::copied(dst, src);
     v.publish(&dev, dst);

@@ -157,6 +157,7 @@ struct Plane {
 // exe: X-124
 /// Queue slot 32: (plane count, planes, parameters).
 pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes: *const u8, _params: *const c_void) -> HRESULT {
+    crate::drain_debug_messages();
     let _ours = crate::ours_at(109, "present");
     if n == 0 {
         EMPTY_PRESENTS.hit();

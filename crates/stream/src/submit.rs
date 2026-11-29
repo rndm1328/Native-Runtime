@@ -22,6 +22,9 @@ pub(crate) enum Op {
     /// UpdateTileMappings of a region of `res` (None: the whole resource) to `heap` from its
     /// tile `start` (no heap: to NULL).
     Tiles { res: ID3D12Resource, region: Option<(D3D12_TILED_RESOURCE_COORDINATE, D3D12_TILE_REGION_SIZE)>, heap: Option<ID3D12Heap>, start: u32 },
+    /// `tiles` tiles of `res` from tile `at`, every one mapped to the one tile `start` of `heap`
+    /// (a shared tile of zeros: tiles with no memory of their own read it).
+    OneTile { res: ID3D12Resource, at: u32, tiles: u32, heap: ID3D12Heap, start: u32 },
     /// ExecuteCommandLists of `list`, then Signal(`fence`, `value`): the copy fence's value.
     Run { list: ID3D12CommandList, fence: ID3D12Fence, value: u64 },
     /// Signal(`fence`, `value`) after everything queued before (the converter's gate). A
@@ -32,7 +35,7 @@ pub(crate) enum Op {
 impl Op {
     fn kind(&self) -> u8 {
         match self {
-            Op::Tiles { .. } => 1,
+            Op::Tiles { .. } | Op::OneTile { .. } => 1,
             Op::Run { .. } => 2,
             Op::Signal { .. } => 3,
         }
@@ -159,6 +162,27 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
     }
 }
 
+static FOREIGN_HEAP: host::Counter = host::Counter::new("stream: tile mappings into a heap that is not card memory of ours (not sent)");
+
+/// Whether tiles may be mapped into `heap`: only a card heap of the default type that is not
+/// shared across adapters, which is what every heap stream makes for tiles is. A heap opened
+/// over PC memory (an address or a section) is a custom cross-adapter heap; another project
+/// reports that mapping tiles into one removes the device (its measurement on its own card, not
+/// reproduced here), so no such mapping is ever sent from this one place they all pass.
+pub(crate) fn tile_heap_admitted(heap: &ID3D12Heap) -> bool {
+    let d = unsafe { heap.GetDesc() };
+    d.Properties.Type == D3D12_HEAP_TYPE_DEFAULT && d.Flags.0 & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0 == 0
+}
+
+/// A mapping into a heap `tile_heap_admitted` refuses: counted, named, not sent.
+fn foreign(heap: &ID3D12Heap) -> bool {
+    if tile_heap_admitted(heap) {
+        return false;
+    }
+    FOREIGN_HEAP.hit();
+    host::stop!("stream: a tile mapping into a heap that is not card memory of ours (not sent)", true)
+}
+
 fn make(q: &ID3D12CommandQueue, op: Op, _s: &Shared) {
     match op {
         Op::Tiles { res, region, heap, start } => {
@@ -171,6 +195,9 @@ fn make(q: &ID3D12CommandQueue, op: Op, _s: &Shared) {
                 }
                 b.1 = false;
             }
+            if heap.as_ref().is_some_and(foreign) {
+                return;
+            }
             let flag = if heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
             match region {
                 Some((at, size)) => {
@@ -179,6 +206,14 @@ fn make(q: &ID3D12CommandQueue, op: Op, _s: &Shared) {
                 }
                 None => unsafe { q.UpdateTileMappings(&res, 1, None, None, None::<&ID3D12Heap>, 1, Some(&flag), None, None, D3D12_TILE_MAPPING_FLAG_NONE) },
             }
+        }
+        Op::OneTile { res, at, tiles, heap, start } => {
+            let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: tiles, ..Default::default() });
+            if foreign(&heap) {
+                return;
+            }
+            let flag = D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE;
+            unsafe { q.UpdateTileMappings(&res, 1, Some(&coord), Some(&size), &heap, 1, Some(&flag), Some(&start), Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE) }
         }
         Op::Run { list, fence, value } => unsafe {
             q.ExecuteCommandLists(&[Some(list)]);
@@ -203,4 +238,29 @@ fn make(q: &ID3D12CommandQueue, op: Op, _s: &Shared) {
 /// For a hang or removal report, taking no lock: the calls queued and what the submitter is in.
 pub(crate) fn report() -> String {
     format!("{} calls queued for the card submitter, it is in {}", QUEUED.load(Ordering::Relaxed), KINDS[IN.load(Ordering::Relaxed) as usize % KINDS.len()])
+}
+
+#[cfg(test)]
+mod heap_tests {
+    use super::*;
+
+    /// Tiles go only into a default card heap: an upload heap and a custom heap in system memory
+    /// are refused (the form a heap opened over PC memory has).
+    #[test]
+    fn tiles_are_mapped_only_into_a_default_card_heap() {
+        let dev = crate::testdev::warp();
+        let heap = |props: D3D12_HEAP_PROPERTIES| -> Option<ID3D12Heap> {
+            let d = D3D12_HEAP_DESC { SizeInBytes: 64 << 10, Properties: props, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
+            let mut h: Option<ID3D12Heap> = None;
+            unsafe { dev.CreateHeap(&d, &mut h) }.ok().and(h)
+        };
+        let default = heap(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }).expect("a default heap");
+        assert!(tile_heap_admitted(&default));
+        let upload = heap(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }).expect("an upload heap");
+        assert!(!tile_heap_admitted(&upload));
+        // A custom heap in system memory, if this device makes one (the software renderer does).
+        if let Some(custom) = heap(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, MemoryPoolPreference: D3D12_MEMORY_POOL_L0, ..Default::default() }) {
+            assert!(!tile_heap_admitted(&custom));
+        }
+    }
 }

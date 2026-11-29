@@ -48,7 +48,7 @@ mod viewed;
 
 pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
-pub use homes::{buffer_home, buffer_homes, card_reads, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
+pub use homes::{outer_filled, buffer_home, buffer_homes, card_reads, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{buffer_made, live_resource_at, resource_made, resource_released, resource_spans, ResourceHome, Span};
 pub use residue::graphics_page_sent;
@@ -167,6 +167,8 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State { regions: Vec::new(), pages: pages::Pages::new() });
 static LISTENERS: RwLock<Vec<fn(&MapEvent)>> = RwLock::new(Vec::new());
+/// Called with (address, bytes) after every decommit or release the game makes (`freed`).
+static FREE_LISTENERS: RwLock<Vec<fn(usize, usize)>> = RwLock::new(Vec::new());
 static HOOKS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
 pub(crate) static GROWTH: host::Counter = host::Counter::new("mem: table growth");
@@ -193,23 +195,36 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
     }
     // The state lock and the homes' locks are taken one after the other, never nested (the
     // homes' lookups take the state lock under theirs).
-    let (len, regions_gone) = {
-        let mut s = state();
-        let len = match (kind & RELEASE != 0, size) {
-            (true, 0) => s.regions.iter().filter(|r| r.base == addr).map(|r| r.size).max().unwrap_or(0),
-            _ => size,
-        };
-        let before = s.regions.len();
-        if kind & RELEASE != 0 && len != 0 {
-            s.regions.retain(|o| o.base + o.size <= addr || o.base >= addr + len);
+    let (len, regions_gone) = freed_range(addr, size, kind & RELEASE != 0);
+    // Free listeners: every decommit or release, with no lock of mem's held (a copy of the list).
+    if len != 0 {
+        let l: Vec<fn(usize, usize)> = FREE_LISTENERS.read().unwrap_or_else(|e| e.into_inner()).clone();
+        for f in l {
+            f(addr, len);
         }
-        (len, before - s.regions.len())
-    };
+    }
     if len == 0 || (regions_gone == 0 && !homes::any_over(addr, len)) {
         return;
     }
     FREED.hit();
     FREED_HOMES.add(homes::forget_range(addr, len) as u64);
+}
+
+/// The bytes a free covers (a release of size 0 is the whole region at `addr`) and the regions
+/// it removed from the table.
+fn freed_range(addr: usize, size: usize, release: bool) -> (usize, usize) {
+    {
+        let mut s = state();
+        let len = match (release, size) {
+            (true, 0) => s.regions.iter().filter(|r| r.base == addr).map(|r| r.size).max().unwrap_or(0),
+            _ => size,
+        };
+        let before = s.regions.len();
+        if release && len != 0 {
+            s.regions.retain(|o| o.base + o.size <= addr || o.base >= addr + len);
+        }
+        (len, before - s.regions.len())
+    }
 }
 static PAGE_SIZE_ASKED: host::Counter = host::Counter::new("mem: commits asked on large or 64 KiB pages, served on 4 KiB pages");
 static MAP_CALLS: host::Counter = host::Counter::new("mem: XMemMapPhysicalPages calls");
@@ -842,6 +857,12 @@ pub fn xmem_free(p: *mut c_void, attrs: u64) {
 /// Call `f` after every map and unmap, outside our lock (lane E: the streaming pool's windows).
 pub fn on_map(f: fn(&MapEvent)) {
     LISTENERS.write().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
+/// Call `f(address, bytes)` after every decommit or release the game makes, outside our lock
+/// (`stream`'s cache of ranges known readable).
+pub fn on_free(f: fn(usize, usize)) {
+    FREE_LISTENERS.write().unwrap_or_else(|e| e.into_inner()).push(f);
 }
 
 /// Map `pages` (numbers from XMemAllocatePhysicalPages) at `va`, as the game's own call does.
