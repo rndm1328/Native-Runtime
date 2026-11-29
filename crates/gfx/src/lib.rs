@@ -982,8 +982,16 @@ struct Held {
     then: Option<Box<dyn FnOnce() + Send>>,
 }
 
+/// Deferred releases let go, and card marks passed: set beside `HELD` and the marks made, they
+/// show whether held memory comes back (a list made or reset and never submitted holds every
+/// release and mark made while it is open).
+pub static RELEASED: host::Counter = host::Counter::new("gfx: resources released at a fence (of those held for release)");
+pub static MARKS_MADE: host::Counter = host::Counter::new("gfx: card marks made (stream's tile and window runs wait for them)");
+pub static MARKS_PASSED: host::Counter = host::Counter::new("gfx: card marks passed (every list and queue before them has run)");
+
 impl Drop for Held {
     fn drop(&mut self) {
+        RELEASED.add(self.objs.len() as u64);
         self.objs.clear();
         if let Some(f) = self.then.take() {
             f();
@@ -1004,10 +1012,23 @@ impl CardMark {
 /// A mark now: for memory a list may reach through something other than a held object (tile
 /// runs remapped to another texture).
 pub fn card_mark() -> CardMark {
+    MARKS_MADE.hit();
     let done = Arc::new(AtomicBool::new(false));
     let d = done.clone();
-    release_later(Vec::new(), Some(Box::new(move || d.store(true, Release))));
+    release_later(Vec::new(), Some(Box::new(move || {
+        MARKS_PASSED.hit();
+        d.store(true, Release)
+    })));
     CardMark(done)
+}
+
+/// A mark that passes when its passer is called: for tests of what waits for marks (stream's
+/// retire queues), with no list of the game's to hold it.
+#[doc(hidden)]
+pub fn card_mark_until() -> (CardMark, impl FnOnce()) {
+    let done = Arc::new(AtomicBool::new(false));
+    let d = done.clone();
+    (CardMark(done), move || d.store(true, Release))
 }
 
 static OPEN_LISTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -5015,6 +5036,9 @@ fn submit(this: usize, game: &[usize]) {
         let mut waiting = q.waiting.lock().unwrap();
         for &l in game {
             open.retain(|&o| o != l as usize);
+        }
+        host::meter::gauge("gfx: lists open (made or reset, not yet submitted: each holds every release and card mark made meanwhile)", open.len() as f64);
+        for &l in game {
             waiting.extend(std::mem::take(&mut *pre(l).held.lock().unwrap()).into_iter().map(|h| (value, h)));
             let moved: Vec<(u64, StampPage)> = std::mem::take(&mut *pre(l).stamp_pages.lock().unwrap()).into_iter().map(|(_, s)| (value, s)).collect();
             static NV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

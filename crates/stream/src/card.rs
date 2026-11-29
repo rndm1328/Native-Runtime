@@ -143,6 +143,18 @@ static HEAPS_AHEAD: host::Counter = host::Counter::new("stream: tile heaps made 
 /// A take left the tiles low: wire's flusher makes a heap ahead.
 pub static HEAPS_LOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The gauge name for figure `what` of heap kind `kind` (made once each).
+fn heap_gauge(kind: &'static str, what: &'static str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<(&'static str, &'static str, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut n = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, _, g)) = n.iter().find(|x| x.0 == kind && x.1 == what) {
+        return g;
+    }
+    let g: &'static str = Box::leak(format!("stream: card heaps for {kind}: {what} MB").into_boxed_str());
+    n.push((kind, what, g));
+    g
+}
+
 /// A card heap of `tiles` 64 KiB tiles, in mem's ledger as stream's.
 pub fn make_heap(device: &ID3D12Device, tiles: u64, flags: D3D12_HEAP_FLAGS) -> windows::core::Result<ID3D12Heap> {
     let d = D3D12_HEAP_DESC {
@@ -296,9 +308,8 @@ pub struct D3dCard {
     staging: SharedStaging,
     /// Runs given back once the copy queue passes a value: (value, tiles or uploads, run).
     retire: VecDeque<(u64, gfx::CardMark, bool, Run)>,
-    /// (orchestrator, run 20) Staging runs given back once the copy queue passes a value: (value,
-    /// run). Only our own copy on the copy queue reads a staging run, so it waits for that copy's
-    /// fence alone, never for the game's lists (`retire`'s mark) or a tile run before it.
+    /// Staging runs given back once the copy queue passes a value: (value, run). Only stream's
+    /// copy lists read staging, so no card mark (the game's lists) is waited for.
     retire_uploads: VecDeque<(u64, Run)>,
     /// Staging runs of uploads dropped unsubmitted.
     orphans: Orphans,
@@ -455,7 +466,6 @@ static SPARES_GIVEN: host::Counter = host::Counter::new("stream: bytes of wholly
 /// for 2 s after.
 pub static OVER_BUDGET: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static HEAPS_GIVEN_UP: host::Counter = host::Counter::new("stream: card tile heaps released once wholly free (one spare kept)");
-static STAGING_BACK: host::Counter = host::Counter::new("stream: staging runs given back at their copy's fence");
 static UPLOAD_CHUNKS: host::Counter = host::Counter::new("stream: upload buffers made for staging (64 MiB, more as needed)");
 
 /// A texture the processor maps: its resource (gfx's), the game's description, and where the
@@ -1129,12 +1139,9 @@ impl D3dCard {
             let (_, _, (c, s, n)) = self.retire_pages.pop_front().unwrap();
             self.page_tiles.give(c, s, n);
         }
-        // Run 20: staging runs stood in `retire` behind the game's lists and were never free in time, so
-        // a 64 MiB chunk was made for nearly every send (173 chunks, 11 GB, the machine out of commit).
         while self.retire_uploads.front().is_some_and(|r| r.0 <= done) {
             let (_, (c, s, n)) = self.retire_uploads.pop_front().unwrap();
             staging.uploads.give(c, s, n);
-            STAGING_BACK.hit();
         }
         while self.retire.front().is_some_and(|r| r.0 <= done && r.1.passed()) {
             let (_, _, tile, (c, s, n)) = self.retire.pop_front().unwrap();
@@ -1214,12 +1221,16 @@ impl D3dCard {
     /// A run given back once the copy queue's next submission has passed (a staging run's copy
     /// is the one just submitted) and the card is past every list of the game's recorded so far
     /// (it may still read the tiles through them).
+    /// A run given back after the copy queue's next value; a tile run also after every list of
+    /// the game's recorded so far has run (they may read the tiles). Staging waits for the copy
+    /// queue only: run 19 made 188 staging chunks of 64 MiB (12 GB of upload memory, the
+    /// machine's commit) while its runs waited behind card marks in one queue with the tiles'.
     fn retire_run(&mut self, tile: bool, run: Run) {
-        if !tile {
+        if tile {
+            self.retire.push_back((self.value + 1, gfx::card_mark(), tile, run));
+        } else {
             self.retire_uploads.push_back((self.value + 1, run));
-            return;
         }
-        self.retire.push_back((self.value + 1, gfx::card_mark(), tile, run));
     }
 
     /// A card resource of ours let go: kept to the copy queue's next fence (`dropped`) and until
@@ -1723,6 +1734,31 @@ impl D3dCard {
         }
         SPARES_GIVEN.add(bytes);
         bytes
+    }
+
+    /// Once a second (wire's flusher, the lock tried, never waited for): card memory held against
+    /// used, by heap kind, and the runs waiting to come back, split by what they wait for.
+    pub fn gauge_heaps(&self) {
+        let done = unsafe { self.fence.GetCompletedValue() };
+        let mb = |units: u64, unit: u64| (units * unit >> 20) as f64;
+        let tile = crate::pool::TILE;
+        // (held, free) of a kind; (waiting, of them past the copy fence: on a card mark) of its queue.
+        let staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        let kinds: [(&'static str, &Runs, u64, (u64, u64)); 4] = [
+            ("textures", &self.tiles, tile, self.retire.iter().fold((0, 0), |a, r| (a.0 + r.3 .2, a.1 + if r.0 <= done && !r.1.passed() { r.3 .2 } else { 0 }))),
+            ("window", &self.page_tiles, tile, self.retire_pages.iter().fold((0, 0), |a, r| (a.0 + r.2 .2, a.1 + if r.0 <= done && !r.1.passed() { r.2 .2 } else { 0 }))),
+            ("small textures", &self.small_tiles, 4096, self.retire_small.iter().fold((0, 0), |a, r| (a.0 + r.2 .2, a.1 + if r.0 <= done && !r.1.passed() { r.2 .2 } else { 0 }))),
+            ("staging", &staging.uploads, 1, (self.retire_uploads.iter().map(|r| r.1 .2).sum(), 0)),
+        ];
+        for (kind, runs, unit, (waiting, on_mark)) in kinds {
+            let (held, free) = (runs.held(), runs.free_now());
+            let used = held.saturating_sub(free + waiting);
+            host::meter::gauge(heap_gauge(kind, "held"), mb(held, unit));
+            host::meter::gauge(heap_gauge(kind, "in use"), mb(used, unit));
+            host::meter::gauge(heap_gauge(kind, "free"), mb(free, unit));
+            host::meter::gauge(heap_gauge(kind, "coming back"), mb(waiting, unit));
+            host::meter::gauge(heap_gauge(kind, "coming back, past the copy fence, waiting for a card mark"), mb(on_mark, unit));
+        }
     }
 
     /// A heap made ahead joins the tile heaps (`pages`: the window's).
@@ -2345,6 +2381,31 @@ mod tests {
         }
     }
 
+    /// Row B (run 19): staging comes back when the copy queue passes its value, though a tile
+    /// run ahead of it waits for a card mark that has not passed (a list of the game's still open).
+    /// In one queue with the tiles, the staging stood behind the mark: 188 chunks of 64 MiB.
+    #[test]
+    fn staging_comes_back_at_the_copy_fence_while_tiles_wait_for_their_card_mark() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let tile = card.tile_run(1).unwrap()[0];
+        let (mark, pass) = gfx::card_mark_until();
+        card.retire.push_back((0, mark, true, tile));
+        let mut up = card.upload_buffer(4096, Vec::new(), Vec::new()).unwrap();
+        up.submitted();
+        card.retire_run(false, up.run);
+        drop(up);
+        card.value += 1;
+        card.signal_after(&card.fence.clone(), card.value);
+        wait_idle(&mut card);
+        card.reclaim();
+        { let s = card.staging.lock().unwrap(); assert_eq!(s.uploads.free_units(), s.uploads.total(), "the staging is back at the copy fence"); }
+        assert!(card.tiles.free_units() < card.tiles.total(), "the tile waits for its card mark");
+        card.gauge_heaps();
+        pass();
+        card.reclaim();
+        assert_eq!(card.tiles.free_units(), card.tiles.total(), "the tile is back once the mark passed");
+    }
+
     /// What wire's workers do with the queued sends, here at once (each range's bytes at `view`).
     fn drain(card: &mut D3dCard, view: &dyn Fn(u64) -> *const u8) {
         for (range, gpu, len, ticket) in card.take_queued() {
@@ -2734,33 +2795,6 @@ mod tests {
     /// card's lock and added serves the next takes with no heap made inline.
     /// Over budget: a heap holding one live tile is never released, nor one whose last tile
     /// waits for a copy in flight; once that copy's fence passes, the heap goes, the spare too.
-    /// (orchestrator, run 20) A staging run goes back at its own copy's fence: 200 sends of 48 MiB
-    /// in sequence hold one 64 MiB chunk, and a tile run retired before them (which waits for the
-    /// game's lists too) does not stand in their way. Before the fence the run is not free.
-    #[test]
-    fn a_staging_run_goes_back_at_its_copys_fence_and_the_chunks_do_not_grow() {
-        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
-        let chunks = |c: &D3dCard| c.staging.lock().unwrap().chunks.len();
-        let tile = card.tile_run(1).unwrap();
-        card.retire_run(true, tile[0]);
-        let mut send = |card: &mut D3dCard| {
-            let mut up = stage(&card.device, &card.staging, &card.orphans, 48 << 20, Vec::new(), Vec::new()).unwrap();
-            up.submitted();
-            card.retire_run(false, up.run);
-        };
-        send(&mut card);
-        card.reclaim();
-        send(&mut card);
-        assert_eq!(chunks(&card), 2, "before its copy's fence a staging run is not free: the second send takes a second chunk");
-        unsafe { card.fence.Signal(card.value + 1) }.unwrap();
-        for _ in 0..200 {
-            card.reclaim();
-            send(&mut card);
-        }
-        assert_eq!(chunks(&card), 2, "200 sends in sequence, each given back at its fence, make no chunk");
-        assert!(card.retire_uploads.len() <= 1, "nothing waits behind the tile run: {}", card.retire_uploads.len());
-    }
-
     #[test]
     fn over_budget_only_wholly_free_heaps_are_released() {
         let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();

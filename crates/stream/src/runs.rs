@@ -99,6 +99,11 @@ impl Runs {
         }
     }
 
+    /// Units in the chunks not given up.
+    pub fn held(&self) -> u64 {
+        self.sizes.iter().sum()
+    }
+
     /// Units free in all chunks (tests).
     #[cfg(test)]
     pub fn free_units(&self) -> u64 {

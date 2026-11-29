@@ -327,8 +327,14 @@ fn watch_holds() {
             host::log!("{m}");
         }
     };
+    static GAUGED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     if let Ok(mut g) = LIVE.try_lock() {
         if let Some(c) = g.as_mut().and_then(|l| l.card.as_mut()) {
+            let mut at = GAUGED.lock().unwrap_or_else(|e| e.into_inner());
+            if at.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+                *at = Some(std::time::Instant::now());
+                c.gauge_heaps();
+            }
             if let Some((v, age, n, done)) = c.open_batch().filter(|b| b.1 > std::time::Duration::from_millis(50)) {
                 LONG_BATCHES.hit();
                 line(format!("stream: copy batch {v} open {} ms with {n} copies (the queue has passed {done}; flusher flag {})", age.as_millis(), crate::card::BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire)));
