@@ -199,6 +199,9 @@ fn gauges(f: &crate::Figures, streamed_on_card: u64, info: &DXGI_QUERY_VIDEO_MEM
     let mut g = vec![
         ("mem: card in use MB", mb(info.CurrentUsage)),
         ("mem: card budget MB", mb(info.Budget)),
+        // (orchestrator, run 19) The machine's free commit: the run's process ended with no crash line while
+        // three compilers died of out-of-memory in the same second. A run that ends near 0 here died of it.
+        ("mem: system commit free MB", mb(crate::status().ullAvailPageFile)),
         ("mem: 1 static assets PC MB", mb(f.pc[0] as u64)),
         ("mem: 1 static assets card copies MB", mb(streamed_on_card)),
         ("mem: 2 per-frame PC MB", mb(f.pc[1] as u64)),
