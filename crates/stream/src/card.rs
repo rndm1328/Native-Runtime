@@ -296,6 +296,10 @@ pub struct D3dCard {
     staging: SharedStaging,
     /// Runs given back once the copy queue passes a value: (value, tiles or uploads, run).
     retire: VecDeque<(u64, gfx::CardMark, bool, Run)>,
+    /// (orchestrator, run 20) Staging runs given back once the copy queue passes a value: (value,
+    /// run). Only our own copy on the copy queue reads a staging run, so it waits for that copy's
+    /// fence alone, never for the game's lists (`retire`'s mark) or a tile run before it.
+    retire_uploads: VecDeque<(u64, Run)>,
     /// Staging runs of uploads dropped unsubmitted.
     orphans: Orphans,
     /// The streaming GPU window as one card buffer (audit A4), once made.
@@ -451,6 +455,7 @@ static SPARES_GIVEN: host::Counter = host::Counter::new("stream: bytes of wholly
 /// for 2 s after.
 pub static OVER_BUDGET: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static HEAPS_GIVEN_UP: host::Counter = host::Counter::new("stream: card tile heaps released once wholly free (one spare kept)");
+static STAGING_BACK: host::Counter = host::Counter::new("stream: staging runs given back at their copy's fence");
 static UPLOAD_CHUNKS: host::Counter = host::Counter::new("stream: upload buffers made for staging (64 MiB, more as needed)");
 
 /// A texture the processor maps: its resource (gfx's), the game's description, and where the
@@ -834,7 +839,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new() })
+        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -1124,6 +1129,13 @@ impl D3dCard {
             let (_, _, (c, s, n)) = self.retire_pages.pop_front().unwrap();
             self.page_tiles.give(c, s, n);
         }
+        // Run 20: staging runs stood in `retire` behind the game's lists and were never free in time, so
+        // a 64 MiB chunk was made for nearly every send (173 chunks, 11 GB, the machine out of commit).
+        while self.retire_uploads.front().is_some_and(|r| r.0 <= done) {
+            let (_, (c, s, n)) = self.retire_uploads.pop_front().unwrap();
+            staging.uploads.give(c, s, n);
+            STAGING_BACK.hit();
+        }
         while self.retire.front().is_some_and(|r| r.0 <= done && r.1.passed()) {
             let (_, _, tile, (c, s, n)) = self.retire.pop_front().unwrap();
             if tile {
@@ -1203,6 +1215,10 @@ impl D3dCard {
     /// is the one just submitted) and the card is past every list of the game's recorded so far
     /// (it may still read the tiles through them).
     fn retire_run(&mut self, tile: bool, run: Run) {
+        if !tile {
+            self.retire_uploads.push_back((self.value + 1, run));
+            return;
+        }
         self.retire.push_back((self.value + 1, gfx::card_mark(), tile, run));
     }
 
@@ -2718,6 +2734,33 @@ mod tests {
     /// card's lock and added serves the next takes with no heap made inline.
     /// Over budget: a heap holding one live tile is never released, nor one whose last tile
     /// waits for a copy in flight; once that copy's fence passes, the heap goes, the spare too.
+    /// (orchestrator, run 20) A staging run goes back at its own copy's fence: 200 sends of 48 MiB
+    /// in sequence hold one 64 MiB chunk, and a tile run retired before them (which waits for the
+    /// game's lists too) does not stand in their way. Before the fence the run is not free.
+    #[test]
+    fn a_staging_run_goes_back_at_its_copys_fence_and_the_chunks_do_not_grow() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let chunks = |c: &D3dCard| c.staging.lock().unwrap().chunks.len();
+        let tile = card.tile_run(1).unwrap();
+        card.retire_run(true, tile[0]);
+        let mut send = |card: &mut D3dCard| {
+            let mut up = stage(&card.device, &card.staging, &card.orphans, 48 << 20, Vec::new(), Vec::new()).unwrap();
+            up.submitted();
+            card.retire_run(false, up.run);
+        };
+        send(&mut card);
+        card.reclaim();
+        send(&mut card);
+        assert_eq!(chunks(&card), 2, "before its copy's fence a staging run is not free: the second send takes a second chunk");
+        unsafe { card.fence.Signal(card.value + 1) }.unwrap();
+        for _ in 0..200 {
+            card.reclaim();
+            send(&mut card);
+        }
+        assert_eq!(chunks(&card), 2, "200 sends in sequence, each given back at its fence, make no chunk");
+        assert!(card.retire_uploads.len() <= 1, "nothing waits behind the tile run: {}", card.retire_uploads.len());
+    }
+
     #[test]
     fn over_budget_only_wholly_free_heaps_are_released() {
         let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
