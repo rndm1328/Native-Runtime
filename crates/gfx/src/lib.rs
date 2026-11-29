@@ -32,6 +32,7 @@ mod indirect;
 mod pipelib;
 mod pending;
 mod places;
+mod writewatch;
 mod present;
 mod card;
 mod engine;
@@ -3707,6 +3708,10 @@ static CACHED_GRAPHICS: host::Counter = host::Counter::new("gfx: graphics pipeli
 
 // exe: X-420, X-421 (a failure skips the pre-warm only; the pipeline is made at first use, slot 86)
 /// Slot 57: slot 67's graphics twin, (device, the game's cached console description, IID, out).
+/// Answered failed (the game makes the pipeline through slot 86, by its programs' bytes). Its
+/// record id at +0x138 names the store record after the one whose code it carries, as slot 67's
+/// does (lanes1: the code sizes at +0x30/+0x50 were the previous record's in 6 of 6): a pipeline
+/// made here must find its programs by that code, never by the record id.
 unsafe extern "system" fn dev_cached_graphics(_this: *mut c_void, desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(34, "dev_cached_graphics");
     CACHED_GRAPHICS.hit();
@@ -6831,6 +6836,7 @@ fn table_start(s: *mut c_void, root: u32, h: u64) -> Option<(u32, u32, u32)> {
 unsafe extern "system" fn list_compute_table(this: *mut c_void, root: u32, h: u64) {
     let _ours = crate::ours_at(92, "list_compute_table");
     trace::note(this, trace::What::Table { compute: true }, root as u64, h, 0);
+    writewatch::table_bound(h);
     if engine::on() {
         return pre(this).ceng.lock().unwrap().table(root, h);
     }
@@ -6845,6 +6851,7 @@ unsafe extern "system" fn list_compute_table(this: *mut c_void, root: u32, h: u6
 unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u64) {
     let _ours = crate::ours_at(93, "list_graphics_table");
     trace::note(this, trace::What::Table { compute: false }, root as u64, h, 0);
+    writewatch::table_bound(h);
     unsafe {
         let (v, r) = pc::<List>(this);
         if let Some(t) = pre(this).tables.get(root as usize) {

@@ -119,6 +119,14 @@ impl Entry {
 static INNER: RwLock<BTreeMap<usize, Entry>> = RwLock::new(BTreeMap::new());
 /// Enclosing homes (`set_outer_home`), few: (va, home).
 static OUTER: RwLock<Vec<(usize, Entry)>> = RwLock::new(Vec::new());
+/// Texture homes by their exact base, beside INNER. The console's GFX10 layout places a
+/// texture's smallest levels at its base and level 0 last, and the game packs its partially
+/// resident textures so that one texture's larger levels run over the next ones' bases (lanes1:
+/// textures at +0, +32 KiB, +48 KiB of 92, 44 and 684 KiB, each with only its small levels
+/// there). INNER keeps one home per range, so each texture made took its neighbours' homes; a
+/// lookup at a texture's own base answers with that texture here, whichever took the range.
+/// Removed by a release at that base (`clear_home`), by a buffer home set over it, or by an unmap.
+static TEXTURE_BASES: RwLock<BTreeMap<usize, Entry>> = RwLock::new(BTreeMap::new());
 
 #[derive(Default)]
 struct Opened {
@@ -257,6 +265,17 @@ pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
     let e = Entry::new(va, len, resource, offset);
     let mut gone = Vec::new();
     {
+        let texture = unsafe { resource.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+        let mut t = TEXTURE_BASES.write().unwrap();
+        if texture && offset == 0 {
+            gone.extend(t.insert(va, Entry::new(va, len, resource, 0)).map(|x| (va, x)));
+        } else {
+            // A buffer (or a texture at an offset of its resource) placed over textures' bases.
+            let keys: Vec<usize> = t.range(va..va.saturating_add(len)).map(|(&k, _)| k).collect();
+            gone.extend(keys.into_iter().filter_map(|k| t.remove(&k).map(|x| (k, x))));
+        }
+    }
+    {
         let mut g = INNER.write().unwrap();
         let over: Vec<usize> = g.range(..va + len).rev().take_while(|(&b, x)| b + x.len > va || b >= va).filter(|(&b, x)| b + x.len > va).map(|(&b, _)| b).collect();
         gone.extend(over.into_iter().filter_map(|b| g.remove(&b).map(|x| (b, x))));
@@ -322,7 +341,10 @@ pub fn clear_home(va: usize, len: usize) {
     let gone: Vec<(usize, Entry)> = {
         let mut g = INNER.write().unwrap();
         let keys: Vec<usize> = g.range(va..va.saturating_add(len)).map(|(&b, _)| b).collect();
-        keys.into_iter().filter_map(|b| g.remove(&b).map(|e| (b, e))).collect()
+        let mut gone: Vec<(usize, Entry)> = keys.into_iter().filter_map(|b| g.remove(&b).map(|e| (b, e))).collect();
+        // Only the texture released at `va`: the textures whose bases its range runs over stay.
+        gone.extend(TEXTURE_BASES.write().unwrap().remove(&va).map(|e| (va, e)));
+        gone
     };
     let ranges: Vec<(usize, usize)> = gone.iter().map(|(b, e)| (*b, e.len)).collect();
     drop(gone);
@@ -350,7 +372,11 @@ pub(crate) fn forget_range(va: usize, len: usize) -> usize {
     let inner: Vec<(usize, Entry)> = {
         let mut g = INNER.write().unwrap();
         let keys: Vec<usize> = g.range(..end).filter(|(&b, e)| b + e.len > va).map(|(&b, _)| b).collect();
-        keys.into_iter().filter_map(|b| g.remove(&b).map(|e| (b, e))).collect()
+        let mut gone: Vec<(usize, Entry)> = keys.into_iter().filter_map(|b| g.remove(&b).map(|e| (b, e))).collect();
+        let mut t = TEXTURE_BASES.write().unwrap();
+        let tk: Vec<usize> = t.range(va..end).map(|(&k, _)| k).collect();
+        gone.extend(tk.into_iter().filter_map(|k| t.remove(&k).map(|e| (k, e))));
+        gone
     };
     let outer: Vec<(usize, Entry)> = {
         let mut g = OUTER.write().unwrap();
@@ -447,6 +473,9 @@ fn at(r: &ID3D12Resource, offset: u64, contiguous: u64, pc: u8) -> GpuHome {
 }
 
 fn find(va: usize, access: Access) -> Option<GpuHome> {
+    if let Some(e) = TEXTURE_BASES.read().unwrap().get(&va) {
+        return Some(e.at(va, va));
+    }
     if let Some((&b, e)) = INNER.read().unwrap().range(..=va).next_back() {
         if va < b + e.len {
             return Some(e.at(b, va));
@@ -641,5 +670,49 @@ mod tests {
         assert_eq!(UNFILLED.get(), before + 1);
         clear_outer_home(a);
         assert!(OUTER.read().unwrap().iter().all(|(b, _)| *b != a));
+    }
+
+    fn texture(dev: &ID3D12Device, w: u64) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: w as u32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    }
+
+    /// Textures packed as the game packs partially resident ones (lanes1: bases at +0, +32 KiB and
+    /// +48 KiB, each texture's range running over the next bases): each base answers with its own
+    /// texture, whichever was made last; releasing one leaves the others; a buffer placed over
+    /// them, or an unmap, takes them.
+    #[test]
+    fn overlapping_textures_keep_their_own_bases() {
+        let _serial = crate::serial();
+        let dev = crate::card::probe::device(true);
+        let (t1, t2, t3, buf) = (texture(&dev, 16), texture(&dev, 8), texture(&dev, 32), buffer(&dev, 1 << 20));
+        let a = 0x7ff1_0000_0000usize; // an address no other test uses
+        set_home(a, 0x17000, &t1, 0);
+        set_home(a + 0x8000, 0xb000, &t2, 0);
+        set_home(a + 0xc000, 0xab000, &t3, 0);
+        let at = |va: usize| home(va as u64).map(|h| (h.resource, h.offset));
+        assert_eq!(at(a), Some((t1.clone(), 0)), "the first texture's base, though the later ones took its range");
+        assert_eq!(at(a + 0x8000), Some((t2.clone(), 0)));
+        assert_eq!(at(a + 0xc000), Some((t3.clone(), 0)));
+        assert_eq!(at(a + 0xd000), Some((t3.clone(), 0x1000)), "inside a range: the one home INNER keeps there");
+        clear_home(a, 0x17000);
+        assert_eq!(at(a + 0x8000), Some((t2.clone(), 0)), "releasing the first leaves the bases its range runs over");
+        assert!(at(a).map_or(true, |x| x.0 != t1), "the released one answers no more");
+        set_home(a + 0x4000, 0x10000, &buf, 0);
+        assert_eq!(at(a + 0x8000).map(|x| x.0 == buf), Some(true), "a buffer placed over a texture's base takes it");
+        assert_eq!(at(a + 0xc000).map(|x| x.0 == buf), Some(true), "every base inside it");
+        forget_range(a, 1 << 20);
+        assert!(TEXTURE_BASES.read().unwrap().range(a..a + (1 << 20)).next().is_none(), "an unmap takes every base in it");
     }
 }

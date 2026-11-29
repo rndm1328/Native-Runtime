@@ -179,7 +179,14 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
 
 /// The game's ring chunk (X-715): 256 KiB of 32-byte records; tables are cut inside one, and a
 /// chunk is used again only once the fence of its last submission has passed.
-const CHUNK: usize = 8192;
+pub(crate) const CHUNK: usize = 8192;
+
+/// The ring's game addresses: [start, end) (None before it is named).
+pub(crate) fn ring_bounds() -> Option<(usize, usize)> {
+    let v = get()?;
+    let &(a, b) = v.ring.get()?;
+    Some((v.base + a * RECORD, v.base + b * RECORD))
+}
 /// Host slots kept beside the game's own for gfx's views (directory, null, ray tracing, twins).
 const OWN_RESERVE: usize = 65_536;
 

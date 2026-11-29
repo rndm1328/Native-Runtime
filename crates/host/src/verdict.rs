@@ -35,6 +35,7 @@ const ROWS: &[Row] = &[
     ("gfx: contract: a view-address word with no buffer view's address behind it (0 given)", CHECKS),
     ("gfx: contract: a table entry the program reads outside the view table", CHECKS),
     ("gfx: contract: a table entry the program reads that gfx never put a view in (a stale or never-made descriptor)", CHECKS),
+    ("gfx: contract: a table entry the program reads holding a view made at address 0 (no texture placed: the console's descriptor names address 0 too)", CHECKS),
     ("gfx: contract: a table entry of another access than the program's (SRV, UAV, constant buffer)", CHECKS),
     ("gfx: contract: a table entry of another kind than the program's (buffer or texture)", CHECKS),
     ("gfx: contract: a buffer entry of another form than the program's (raw, typed, structured, element size)", CHECKS),

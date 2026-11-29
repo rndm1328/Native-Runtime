@@ -2454,6 +2454,26 @@ fn world(timing: bool) {
     engine::before_draw(&mut st9, &rs9, &l9);
     assert_eq!(pending::REMADE.get(), remade9 + 1, "once");
     mem::clear_home(uav_va, 0x10000);
+    // A texture view made at address 0 (its texture not placed yet) in an entry a program
+    // reads: the contract names the read.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SrvZ(D3D12_SHADER_RESOURCE_VIEW_DESC, u64);
+    let bind0 = engine::parse("stage\tCs\nuser_dwords\t1\nuser\t0\t2\tTable\t0\nview\t2\t0\tsrv\ttex2d\t0\t0\ntable\t2\t1\n").unwrap();
+    let (rs0, l0) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind0)]).unwrap();
+    let tz = ring + 32 * 6200;
+    let srv0 = SrvZ(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: t2.Format, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+    }, 0);
+    call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvZ, usize), &t2, &srv0, tz);
+    let mut st0 = engine::ListState::default();
+    st0.table(2, tz as u64);
+    let z0 = ENTRY_AT_ZERO.get();
+    engine::before_draw(&mut st0, &rs0, &l0);
+    if on() {
+        assert_eq!(ENTRY_AT_ZERO.get(), z0 + 1, "a view made at address 0 that the program reads is named");
+    }
     engine::before_draw(&mut st9, &rs9, &l9);
     assert_eq!(views::NULLS_FILLED.get(), filled + 4, "filled once");
 

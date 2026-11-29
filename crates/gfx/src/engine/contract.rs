@@ -36,6 +36,7 @@ kinds! {
     VIEW_ADDRESS_ZERO: "a view-address word with no buffer view's address behind it (0 given)",
     ENTRY_OUTSIDE: "a table entry the program reads outside the view table",
     ENTRY_UNWRITTEN: "a table entry the program reads that gfx never put a view in (a stale or never-made descriptor)",
+    ENTRY_AT_ZERO: "a table entry the program reads holding a view made at address 0 (no texture placed: the console's descriptor names address 0 too)",
     ENTRY_ACCESS: "a table entry of another access than the program's (SRV, UAV, constant buffer)",
     ENTRY_KIND: "a table entry of another kind than the program's (buffer or texture)",
     ENTRY_FORM: "a buffer entry of another form than the program's (raw, typed, structured, element size)",
@@ -250,6 +251,12 @@ fn entry(c: &Ctx, table: (usize, u32), i: u32, at: &str, e: Option<&super::Expec
     // holds that slot's view and facts, not this entry's (R9 fills it null after this check).
     if crate::views::holds_own(game) == Some(false) {
         return c.fail(&ENTRY_UNWRITTEN, at, "a view (real or null)", &format!("its host slot another game slot's since (the folded ring) at {game:#x}"));
+    }
+    // exe: X-335. A view the game made at address 0 (slots 70, 71): its texture object had no
+    // placement yet (the view maker takes the address from the object, 0 before it is placed).
+    // Whether a program reads one is the question; gfx's view there is null.
+    if crate::views::owner(game) == crate::OWNER_AT {
+        c.fail(&ENTRY_AT_ZERO, at, "a view over a resource", "a view made at address 0");
     }
     let Some(e) = e else { return };
     // A buffer read as raw bytes (not as a constant buffer) reads the raw twin of its slot where
