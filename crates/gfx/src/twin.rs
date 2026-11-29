@@ -102,6 +102,10 @@ pub(crate) fn make(dev: &ID3D12Device10, d: &D3D12_RESOURCE_DESC1) -> Option<Twi
         let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let mut r = std::ptr::null_mut();
         let hr = unsafe { (Interface::vtable(dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &td, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut r) };
+        if hr.is_ok() && !r.is_null() {
+            // The twin's layout in the texture layout model (layouts.rs).
+            crate::layouts::made(r, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32);
+        }
         if hr.is_err() {
             host::log!("gfx: a depth twin {}x{}x{} format {} failed {hr:?}", td.Width, td.Height, td.DepthOrArraySize, td.Format.0);
             return None;

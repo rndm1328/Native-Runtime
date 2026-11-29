@@ -647,7 +647,7 @@ fn texture_mapped_now(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D1
         }
     };
     drop(g);
-    fill_and_finish(job.into_iter().collect());
+    fill_and_finish(job.into_iter().collect(), false);
 }
 
 /// Once a frame (gfx, after a present; None: released ones dropped, nothing converted) and at a
@@ -676,26 +676,45 @@ fn mapped_frame_now(only: Option<u64>) {
         }
         jobs
     };
-    fill_and_finish(jobs);
+    fill_and_finish(jobs, only.is_some());
 }
+
+static NOT_READABLE: host::Counter = host::Counter::new("stream: processor-written textures whose bytes were not all readable when converted (not converted; checked outside the wire lock)");
 
 /// Whole-texture conversions begun under the lock: filled from the game's bytes without it (on
 /// the calling thread: the console's card sees a processor write at once, so the game's next
 /// submit must find it converted), then copied in under it.
-fn fill_and_finish(jobs: Vec<(Job, u64, usize)>) {
+fn fill_and_finish(jobs: Vec<(Job, u64, usize)>, at_unmap: bool) {
     if jobs.is_empty() {
         return;
     }
+    // Readable checked here, outside the wire lock, just before the read (the game's memory is
+    // not under that lock). An unreadable one's job is dropped (its staging goes back).
+    let mut gone = Vec::new();
     let filled: Vec<Job> = jobs
         .into_iter()
-        .map(|(mut j, at, len)| {
-            // SAFETY: checked readable at begin; the game's own bytes.
+        .filter_map(|(mut j, at, len)| {
+            if !crate::card::readable(at, len as u64) {
+                NOT_READABLE.hit();
+                host::log!("stream: a texture the processor wrote: its {len} bytes are not all readable at {at:#x} (not converted)");
+                host::stub!("stream: a processor-written texture whose bytes are not all readable (not converted)");
+                // At an unmap the mapped texture is converted no more (as when this was asked
+                // under the lock); at a first map or a Bink decode it is kept, as before.
+                if at_unmap {
+                    gone.push(at);
+                }
+                return None;
+            }
+            // SAFETY: readable just now; the game's own bytes.
             j.fill(unsafe { std::slice::from_raw_parts(at as *const u8, len) });
-            j
+            Some(j)
         })
         .collect();
     let mut g = wire_lock!();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        for at in gone {
+            c.not_readable(at);
+        }
         for j in filled {
             c.finish_whole(j);
         }
@@ -718,7 +737,7 @@ fn bink_decoded_now(planes: &[u64]) {
             None => return,
         }
     };
-    fill_and_finish(jobs);
+    fill_and_finish(jobs, false);
 }
 
 /// A DirectStorage completion wrote `len` bytes at `va`.
@@ -984,16 +1003,8 @@ mod tests {
     fn handed_conversions_pass_the_gate_in_order() {
         // Not beside the other test of the wire lock's timing (both hold the one lock).
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::*;
-        let dev: ID3D12Device = unsafe {
-            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
-            let mut d: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
-            d.unwrap()
-        };
+        let dev: ID3D12Device = crate::testdev::warp();
         let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         let gate = Gate(fence.clone());
         assert!(GATE.set(gate).is_ok(), "the gate is this test's");
@@ -1217,19 +1228,11 @@ mod tests {
     /// would hold the lock inside the blocked call, or never reach the submitter: either fails.
     #[test]
     fn a_blocked_card_call_leaves_the_wire_lock_free() {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
-        use windows::Win32::Graphics::Dxgi::*;
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (_, gpu, p) = pool_up().clone();
-        let dev: ID3D12Device = unsafe {
-            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
-            let mut d: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
-            d.unwrap()
-        };
+        let dev: ID3D12Device = crate::testdev::warp();
         let mut card = D3dCard::new(dev, |_, _| {}).unwrap();
         {
             let mut g = wire_lock!();

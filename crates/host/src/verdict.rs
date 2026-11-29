@@ -79,9 +79,9 @@ const ROWS: &[Row] = &[
     // Skipped or cut work: draws and dispatches the console would have run.
     ("gfx: draws skipped (program missing)", DRAWS),
     ("gfx: dispatches skipped (program missing)", DISPATCHES),
-    ("gfx: draws and dispatches skipped at once: their pipeline was not made in time before and is still not made", DRAWS),
-    ("gfx: draws and dispatches skipped waiting for a pipeline being made (theory: 0; only a pipeline not made in 10 s)", DRAWS),
-    ("WENT ON gfx: a cold pipeline (its draws skipped until it is made)", DRAWS),
+    ("gfx: draws and dispatches that waited for their pipeline (made at first use: neither the prebuild nor the library held it)", DRAWS),
+    ("gfx: milliseconds draws and dispatches waited for their pipeline, in all", DRAWS),
+    ("gfx: the longest one draw or dispatch waited for its pipeline (ms)", DRAWS),
     ("gfx: mesh dispatches over the PC's group limits (65,535 a side, 2^22 in all: left out)", MESHES),
     ("gfx: DIAGNOSTIC mesh dispatches left out by VICTORY_LEAVE_OUT (a dropped pass: never a default)", MESHES),
     ("gfx: dispatches past the PC's 65,535 groups in a dimension it cannot run in parts (cut there)", DISPATCHES),

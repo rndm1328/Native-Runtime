@@ -100,6 +100,7 @@ impl Ctx<'_> {
 /// The check at one draw (before_draw's resolved root views: title parameter, our parameter,
 /// kind, title address, card address, bytes behind it).
 pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64, u64, u32)]) {
+    watch(st, layout);
     if !on() {
         return;
     }
@@ -134,6 +135,27 @@ pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64,
         users(&c, st, views);
         roots(&c, st, b, views);
         entries(&c, st, b);
+    }
+}
+
+/// (lane I2) `VICTORY_WATCH_PROGRAM` (watch.rs): a watched program's table entries (title address
+/// and bytes of each view its bind file says it reads) and root constants, kept at every use.
+fn watch(st: &ListState, layout: &Layout) {
+    if crate::watch::keys().is_empty() {
+        return;
+    }
+    for b in layout.binds.iter().filter(|b| crate::watch::watched(&b.key)) {
+        let entries = b
+            .expects
+            .iter()
+            .filter_map(|e| {
+                let Entry::Table(i) = e.entry else { return None };
+                let game = get(&st.tables, e.param as u32)? as usize + i as usize * crate::views::RECORD;
+                let f = crate::views::facts(game);
+                Some(crate::watch::Seen { at: format!("table {} entry {i} ({:?} {:?} of {})", e.param, e.access, e.form, e.elem), va: crate::views::address(game), bytes: f[3] as u64 })
+            })
+            .collect();
+        crate::watch::keep(&b.key, st.program, entries, st.consts.clone());
     }
 }
 
@@ -306,6 +328,9 @@ fn entry(c: &Ctx, table: (usize, u32), i: u32, at: &str, e: Option<&super::Expec
     };
     if !form_ok && e.access != Access::Cbv {
         let found = if flags & 1 != 0 { "raw".to_string() } else if flags & 2 != 0 { format!("structured of {elem} bytes") } else { format!("typed of {elem} bytes") };
+        // Where the view starts (its element line decides whether the program's form can be made
+        // over the same bytes) and whether its slot has a raw twin's source and a twin (lane S).
+        let found = format!("{found} (view at {:#x}, twin source {}, twin {})", crate::views::address(game), crate::views::twin_src(game), twin.is_some());
         c.fail(&ENTRY_FORM, at, &format!("{:?} of {} bytes", e.form, e.elem), &found);
     }
     if e.reach != 0 && bytes < e.reach {
@@ -319,7 +344,10 @@ fn layout_ok(c: &Ctx, game: usize, at: &str, uav: bool) {
     if owner == 0 || owner & crate::OWNER_AT != 0 {
         return;
     }
-    let Some(l) = crate::texture_layout(owner as *mut _) else { return };
+    // The layout at the draw's place: the list's own last barrier on it, else the submitted one
+    // (layouts.rs; a list not yet submitted after others recorded later: inexact there).
+    let here = crate::layouts::at(c.list as *mut _, crate::real_of(owner as *mut _)).filter(|&l| l != u32::MAX);
+    let Some(l) = here.or_else(|| crate::texture_layout(owner as *mut _)) else { return };
     let l = D3D12_BARRIER_LAYOUT(l as i32);
     let ok = if uav {
         [D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS].contains(&l)

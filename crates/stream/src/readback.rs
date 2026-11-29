@@ -11,13 +11,14 @@ use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
 use crate::layout;
 
 static READ_BACKS: host::Counter = host::Counter::new("stream: read-backs of textures the card writes, into the game's memory in the console layout");
 static FAILED: host::Counter = host::Counter::new("stream: read-backs that failed (the game reads its memory's old bytes)");
 static CARD_US: host::Counter = host::Counter::new("stream: read-back microseconds waiting on the card (copy recorded to bytes in the readback buffer)");
+static NO_WRITER: host::Counter = host::Counter::new("stream: read-backs of textures no submission gfx saw wrote or moved (copied as the card has them, nothing waited for)");
 static CONVERT_US: host::Counter = host::Counter::new("stream: read-back microseconds converting into the console layout");
 
 /// One copy list, its fence and the readback buffer (grown to the largest texture read).
@@ -73,7 +74,7 @@ pub fn texture_read(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, a
         WRITE_LOCKS.hit();
         return true;
     }
-    let (Some(dev), Some(queue)) = (gfx::device(), gfx::direct_queue()) else {
+    let Some(dev) = gfx::device() else {
         FAILED.hit();
         return false;
     };
@@ -86,7 +87,15 @@ pub fn texture_read(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, a
     };
     // The game's own memory at its texture's address: the console bytes the map points at.
     let console = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, size as usize) };
-    match read_into(&dev, &queue, res, &d, at_layout, console) {
+    // exe: X-723, lane W round 3b (the read lock follows a render recorded and not yet submitted,
+    // with no fence: the game reads what the card has finished). The copy waits for the last
+    // submission that wrote or moved the texture (gfx's writers.rs), on a queue of stream's own,
+    // and for nothing the game submitted after it.
+    let after = gfx::last_write(res);
+    if after.is_none() {
+        NO_WRITER.hit();
+    }
+    match read_into(&dev, res, &d, at_layout, after.as_ref().map(|(f, v)| (f, *v)), console) {
         Ok((card, convert)) => {
             let n = READ_BACKS.hit();
             CARD_US.add(card);
@@ -195,21 +204,19 @@ fn write_from(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resour
     unsafe {
         kit.alloc.Reset().map_err(e)?;
         kit.list.Reset(&kit.alloc, None).map_err(e)?;
-        let from = D3D12_BARRIER_LAYOUT(at_layout as i32);
-        let moves = from != D3D12_BARRIER_LAYOUT_COPY_DEST;
-        if moves {
-            barrier(&kit.list, res, from, D3D12_BARRIER_LAYOUT_COPY_DEST);
-        }
+        // Every subresource from the layout the game's submitted lists left it in (gfx's layout
+        // model; `at_layout`: the one it was made in, for one gfx has not seen), and back. Off
+        // (`VICTORY_LAYOUTS` not 1), as before: all of it from `at_layout`.
+        let (order, moved) = own_or_old(&kit.list, res, D3D12_BARRIER_LAYOUT_COPY_DEST, at_layout);
         for (sub, fp) in fps.iter().enumerate() {
             let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub as u32 } };
             let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&up), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp } };
             kit.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
         }
-        if moves {
-            barrier(&kit.list, res, D3D12_BARRIER_LAYOUT_COPY_DEST, from);
-        }
+        moved.back(&kit.list);
         kit.list.Close().map_err(e)?;
         queue.ExecuteCommandLists(&[Some(kit.list.cast().map_err(e)?)]);
+        drop(order);
         kit.value += 1;
         queue.Signal(&kit.fence, kit.value).map_err(e)?;
     }
@@ -257,7 +264,28 @@ fn console_layout(d: &D3D12_RESOURCE_DESC1) -> u32 {
 /// Every subresource of `res` copied to the readback buffer on `queue`, waited for, and written
 /// into `console` (the whole texture in the console layout of `game`). Microseconds on the card
 /// and converting.
-fn read_into(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC1, at_layout: u32, console: &mut [u8]) -> Result<(u64, u64), String> {
+/// stream's own direct queue for read-backs (one per device; a run has one). A direct queue:
+/// it names every layout the game's direct queue does.
+fn read_queue(dev: &ID3D12Device) -> Result<ID3D12CommandQueue, String> {
+    static Q: Mutex<Option<(usize, ID3D12CommandQueue)>> = Mutex::new(None);
+    let mut g = Q.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((d, q)) = g.as_ref().filter(|(d, _)| *d == dev.as_raw() as usize) {
+        let _ = d;
+        return Ok(q.clone());
+    }
+    let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.map_err(|e| e.to_string())?;
+    let _ = unsafe { q.SetName(windows::core::w!("stream read-back queue")) };
+    *g = Some((dev.as_raw() as usize, q.clone()));
+    Ok(q)
+}
+
+/// Every subresource of `res` copied to the readback buffer on stream's own queue, which first
+/// waits for `after` (the texture's last writing submission: its queue's fence and value) and
+/// for nothing else; the processor then waits for the copy, with no time limit: the wait is
+/// bounded by that submission and the copy alone. Written into `console` (the whole texture in
+/// the console layout of `game`). Microseconds on the card and converting.
+fn read_into(dev: &ID3D12Device, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC1, at_layout: u32, after: Option<(&ID3D12Fence, u64)>, console: &mut [u8]) -> Result<(u64, u64), String> {
+    let queue = read_queue(dev)?;
     known(at_layout)?;
     let e = |e: windows::core::Error| e.to_string();
     let t0 = Instant::now();
@@ -279,28 +307,26 @@ fn read_into(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resourc
     unsafe {
         kit.alloc.Reset().map_err(e)?;
         kit.list.Reset(&kit.alloc, None).map_err(e)?;
-        let from = D3D12_BARRIER_LAYOUT(at_layout as i32);
-        let moves = from != D3D12_BARRIER_LAYOUT_COPY_SOURCE;
-        if moves {
-            barrier(&kit.list, res, from, D3D12_BARRIER_LAYOUT_COPY_SOURCE);
-        }
+        let (order, moved) = own_or_old(&kit.list, res, D3D12_BARRIER_LAYOUT_COPY_SOURCE, at_layout);
         for (sub, fp) in fps.iter().enumerate() {
             let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&buf), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp } };
             let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub as u32 } };
             kit.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
         }
-        if moves {
-            barrier(&kit.list, res, D3D12_BARRIER_LAYOUT_COPY_SOURCE, from);
-        }
+        moved.back(&kit.list);
         kit.list.Close().map_err(e)?;
+        if let Some((f, v)) = after.filter(|(f, v)| f.GetCompletedValue() < *v) {
+            queue.Wait(f, v).map_err(e)?;
+        }
         queue.ExecuteCommandLists(&[Some(kit.list.cast().map_err(e)?)]);
+        drop(order);
         kit.value += 1;
         queue.Signal(&kit.fence, kit.value).map_err(e)?;
         if kit.fence.GetCompletedValue() < kit.value {
             kit.fence.SetEventOnCompletion(kit.value, kit.event).map_err(e)?;
             let _wait = host::meter::waiting();
-            if WaitForSingleObject(kit.event, 10_000) != WAIT_OBJECT_0 {
-                return Err("the card did not finish the copy in 10 s".into());
+            if WaitForSingleObject(kit.event, INFINITE) != WAIT_OBJECT_0 {
+                return Err("the wait for the read-back's copy failed".into());
             }
         }
     }
@@ -321,6 +347,37 @@ fn read_into(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resourc
         return Err(format!("a subresource's console layout is not read (layout {:#x} format {})", game.Layout.0, game.Format.0));
     }
     Ok(((t1 - t0).as_micros() as u64, (t2 - t1).as_micros() as u64))
+}
+
+/// The texture moved into `to` for a copy of stream's own: through gfx's layout model when it is
+/// on, else (off, as before it) all of it from `at_layout`; `Back::back` returns it.
+unsafe fn own_or_old(list: &ID3D12GraphicsCommandList7, res: &ID3D12Resource, to: D3D12_BARRIER_LAYOUT, at_layout: u32) -> (Option<std::sync::MutexGuard<'static, ()>>, Back) {
+    if gfx::layouts_on() {
+        let order = gfx::layout_order();
+        return (Some(order), Back::Own(gfx::own_move(list, res, None, to, at_layout)));
+    }
+    let from = D3D12_BARRIER_LAYOUT(at_layout as i32);
+    if from == to {
+        return (None, Back::None);
+    }
+    unsafe { barrier(list, res, from, to) };
+    (None, Back::Old(res.clone(), to, from))
+}
+
+enum Back {
+    Own(gfx::OwnMove),
+    Old(ID3D12Resource, D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT),
+    None,
+}
+
+impl Back {
+    fn back(self, list: &ID3D12GraphicsCommandList7) {
+        match self {
+            Back::Own(m) => m.back(list),
+            Back::Old(res, from, to) => unsafe { barrier(list, &res, from, to) },
+            Back::None => {}
+        }
+    }
 }
 
 /// The texture moved between `from` and `to` (all of it), the copy's sync and access on the
@@ -351,9 +408,7 @@ unsafe fn barrier(list: &ID3D12GraphicsCommandList7, res: &ID3D12Resource, from:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::Common::*;
-    use windows::Win32::Graphics::Dxgi::*;
 
     /// lanes1's door: the light grid's write lock (mode 2) of a texture the card writes gets its
     /// address at once, with the game's memory as it was: nothing read back, nothing waited for
@@ -361,13 +416,7 @@ mod tests {
     /// bytes marked to go back at the unmap.
     #[test]
     fn a_write_lock_reads_nothing_back_and_waits_for_nothing() {
-        let dev: ID3D12Device = unsafe {
-            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
-            let mut d: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
-            d.unwrap()
-        };
+        let dev: ID3D12Device = crate::testdev::warp();
         let pc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, Width: 32, Height: 32, DepthOrArraySize: 36, MipLevels: 1, Format: DXGI_FORMAT_R32_UINT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
         let mut tex: Option<ID3D12Resource> = None;
         unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &pc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex) }.unwrap();
@@ -382,6 +431,8 @@ mod tests {
         let mut w = WRITING.lock().unwrap();
         let k = w.iter().position(|&a| a == at).expect("its bytes go back at the unmap");
         w.swap_remove(k);
+        let e = crate::testdev::errors(&dev);
+        assert!(e.is_empty(), "the debug layer: {e:#?}");
     }
 
     #[test]
@@ -391,19 +442,82 @@ mod tests {
         assert!(known(D3D12_BARRIER_LAYOUT_COMMON.0 as u32).is_ok());
     }
 
+    /// lanes1's door, by class: a read lock of a texture the card writes, while the game's direct
+    /// queue holds later work that has not finished (a list behind a wait no one has signalled
+    /// yet): the read waits for the texture's writer only, on stream's own queue, and returns its
+    /// bytes while the later work is still unfinished. Under the debug layer.
+    #[test]
+    fn a_read_lock_waits_for_its_writer_not_for_later_work() {
+        let dev: ID3D12Device = crate::testdev::warp();
+        let game: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
+        let (wf, hold): (ID3D12Fence, ID3D12Fence) = unsafe { (dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(), dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()) };
+        // 32x32 R32_UINT with the unordered flag, written by a copy on the game's queue (value 1).
+        let pc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 32, Height: 32, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32_UINT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+        let gdesc = D3D12_RESOURCE_DESC1 { Layout: D3D12_TEXTURE_LAYOUT(0x100), ..desc1(&pc) };
+        let dev10: ID3D12Device10 = dev.cast().unwrap();
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe { dev10.CreateCommittedResource3(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC1 { Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..desc1(&pc) }, D3D12_BARRIER_LAYOUT_COPY_DEST, None, None, None, &mut tex) }.unwrap();
+        let tex = tex.unwrap();
+        let (mut fp, mut total, mut nrows) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), 0u64, 0u32);
+        unsafe { dev.GetCopyableFootprints(&pc, 0, 1, 0, Some(&mut fp), Some(&mut nrows), None, Some(&mut total)) };
+        let ud = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: total, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut up: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &ud, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut up) }.unwrap();
+        let up = up.unwrap();
+        let src: Vec<u8> = (0..total as usize).map(|i| (i * 7 + 3) as u8).collect();
+        let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let later_alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping(src.as_ptr(), p as *mut u8, src.len());
+            up.Unmap(0, None);
+            let list: ID3D12GraphicsCommandList7 = dev.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap().cast().unwrap();
+            let d = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&tex), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+            let s = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&up), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+            list.CopyTextureRegion(&d, 0, 0, 0, &s, None);
+            barrier(&list, &tex, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
+            list.Close().unwrap();
+            game.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            game.Signal(&wf, 1).unwrap();
+            // Later work on the game's queue, unfinished: behind a wait for `hold`.
+            game.Wait(&hold, 1).unwrap();
+            let later: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &later_alloc, None).unwrap();
+            later.Close().unwrap();
+            game.ExecuteCommandLists(&[Some(later.cast().unwrap())]);
+            game.Signal(&wf, 2).unwrap();
+        }
+        let (size, _) = layout::console_size(3, 32, 32, 1, 1, DXGI_FORMAT_R32_UINT.0 as u32, 0x100, 1).unwrap();
+        let mut want = vec![0u8; size as usize];
+        let plane = fp.Footprint.RowPitch as usize * nrows as usize;
+        assert!(layout::rows_to_console(&gdesc, 0, &src[..plane.min(src.len())], fp.Footprint.RowPitch as usize, plane, &mut want));
+        let mut got = vec![0u8; size as usize];
+        let t = Instant::now();
+        read_into(&dev, &tex, &gdesc, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, Some((&wf, 1)), &mut got).unwrap();
+        assert!(got == want, "the writer's bytes");
+        assert!(unsafe { wf.GetCompletedValue() } < 2, "returned while the later work is unfinished ({} ms)", t.elapsed().as_millis());
+        // The later work goes; nothing is left on the card when the test ends.
+        unsafe { hold.Signal(1) }.unwrap();
+        let t = Instant::now();
+        while unsafe { wf.GetCompletedValue() } < 2 {
+            assert!(t.elapsed().as_secs() < 20);
+            std::thread::yield_now();
+        }
+        let e = crate::testdev::errors(&dev);
+        assert!(e.is_empty(), "the debug layer: {e:#?}");
+    }
+
     /// On WARP (no card, no game): an unordered-access texture with mips, filled from known rows,
     /// read back through `read_into` from the unordered layout, gives the console bytes
     /// layout::rows_to_console makes from the same rows; and the time of a 294,912-byte one.
     #[test]
     fn read_back_gives_the_console_bytes() {
-        let dev: ID3D12Device = unsafe {
-            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
-            let mut d: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
-            d.unwrap()
-        };
+        let dev: ID3D12Device = crate::testdev::warp();
+        assert!(crate::testdev::layer_on(&dev), "the debug layer is on (VICTORY_DEBUG_LAYER=0 turns it off)");
         let queue: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
+        // The writers' fence on the game's queue (a read waits for its writer's value only).
+        let wf: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut wv = 0u64;
         // 384x192 RGBA8 is 294,912 bytes at level 0 (the gate5f texture's read range).
         // The volume is gate5m's: 32x32x36 R32_UINT, rows of 128 bytes at a 256-byte pitch (the
         // footprints' total leaves the last row's padding out).
@@ -427,12 +541,13 @@ mod tests {
             unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &ud, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut up) }.unwrap();
             let up = up.unwrap();
             let src: Vec<u8> = (0..total as usize).map(|i| ((i * 131) ^ (i >> 7)) as u8).collect();
+            // Kept until the read-back below has waited past its list (debug layer, error 552).
+            let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
             unsafe {
                 let mut p = std::ptr::null_mut();
                 up.Map(0, None, Some(&mut p)).unwrap();
                 std::ptr::copy_nonoverlapping(src.as_ptr(), p as *mut u8, src.len());
                 up.Unmap(0, None);
-                let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
                 let list: ID3D12GraphicsCommandList7 = dev.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap().cast().unwrap();
                 for (sub, fp) in fps.iter().enumerate() {
                     let d = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&tex), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub as u32 } };
@@ -454,6 +569,8 @@ mod tests {
                 drop(b.into_iter().map(|b| std::mem::ManuallyDrop::into_inner(b.pResource)).collect::<Vec<_>>());
                 list.Close().unwrap();
                 queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                wv += 1;
+                queue.Signal(&wf, wv).unwrap();
             }
             let (size, _) = layout::console_size(dim.0, w, h, depth, mips, fmt.0 as u32, 0x100 | mode, 1).unwrap();
             let mut want = vec![0u8; size as usize];
@@ -464,10 +581,10 @@ mod tests {
                 assert!(layout::rows_to_console(&game, sub as u32, &src[fp.Offset as usize..end], pitch, plane, &mut want));
             }
             let mut got = vec![0u8; size as usize];
-            let (card, convert) = read_into(&dev, &queue, &tex, &game, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, &mut got).unwrap();
+            let (card, convert) = read_into(&dev, &tex, &game, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, Some((&wf, wv)), &mut got).unwrap();
             assert!(got == want, "{w}x{h} format {} mode {mode}: the read-back's console bytes differ", fmt.0);
             // Again: the kit (list, fence, buffer) is made once; this is the per-read cost.
-            let (card2, convert2) = read_into(&dev, &queue, &tex, &game, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, &mut got).unwrap();
+            let (card2, convert2) = read_into(&dev, &tex, &game, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, Some((&wf, wv)), &mut got).unwrap();
             assert!(got == want);
             eprintln!("read-back {w}x{h}x{depth} format {} mode {mode} levels {mips}, {size} bytes: first {card} us card + {convert} us convert; again {card2} us card + {convert2} us convert (WARP)", fmt.0);
             // A write through the map: other console bytes back onto the card (from the
@@ -480,9 +597,13 @@ mod tests {
                 assert!(layout::rows_to_console(&game, sub as u32, &rows, pitch, plane, &mut other));
             }
             write_from(&dev, &queue, &tex, &game, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, &other).unwrap();
+            wv += 1;
+            unsafe { queue.Signal(&wf, wv) }.unwrap();
             let mut back = vec![0u8; size as usize];
-            read_into(&dev, &queue, &tex, &game, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, &mut back).unwrap();
+            read_into(&dev, &tex, &game, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, Some((&wf, wv)), &mut back).unwrap();
             assert!(back == other, "{w}x{h}x{depth}: the written bytes came back");
+            let e = crate::testdev::errors(&dev);
+            assert!(e.is_empty(), "{w}x{h}x{depth}: the debug layer: {e:#?}");
         }
     }
 }

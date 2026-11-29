@@ -474,6 +474,19 @@ fn card_reads_of_pc_memory_are_counted_by_class() {
     assert!(slow_line().contains(", views "), "{}", slow_line());
     clear_home(c + (1 << 20), 1 << 16);
     clear_home(c + (2 << 20), 1 << 16);
+    // Errors 725 and 726 (runs 5, 7 and s-on; gate6i-v2): an index or vertex buffer the game binds
+    // inside a texture's home. A texture has no card address, so the draw path's lookup answered
+    // 0 and IASetIndexBuffer got BufferLocation 0 with a size. As `home_covering` does, a texture's
+    // home is no buffer's: the lookup answers the memory under it (here the region's).
+    let tdesc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..desc };
+    let mut t: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &tdesc, D3D12_RESOURCE_STATE_COMMON, None, &mut t) }.unwrap();
+    let at = c + (3 << 20);
+    set_home(at, 1 << 18, t.as_ref().unwrap(), 0);
+    let g = gpu_at((at + 0x100) as u64, Access::Read, 64);
+    assert!(g.is_some_and(|g| g.0 != 0), "a buffer bound inside a texture's home gets a card address: {g:?}");
+    assert_eq!(g.map(|g| g.1), Some(((1 << 20) - 0x100) as u64), "the memory under the texture: the region's, to its end");
+    clear_home(at, 1 << 18);
 }
 
 /// The GPU window shares only the processor window its own thread made just before (the boot's

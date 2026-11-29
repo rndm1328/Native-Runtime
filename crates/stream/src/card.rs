@@ -193,7 +193,34 @@ fn same_texture(old: &D3D12_RESOURCE_DESC, game: (u64, u32, i32, u16), new_game:
     game == new_game && family && (d.MipLevels == 0 || d.MipLevels <= old.MipLevels)
 }
 
-static REMADE: host::Counter = host::Counter::new("stream: textures made anew at an address whose texture was of another format family or fewer levels (the old one dropped)");
+/// The level m from which description `d` (game size `new_game`) is the chain of the 2D texture
+/// already made there (`t`; lane I1: the game's view maker describes a partially resident
+/// texture from its most-detailed resident level m: width >> m, height >> m, levels - m, at the
+/// same base), when its levels are the very bytes of the texture's levels m and on (a chain
+/// whose first level is in the mip tail is laid out otherwise, `layout.rs`: not the same).
+fn sub_chain(t: &Tex, new_game: (u64, u32, i32, u16), d: &D3D12_RESOURCE_DESC1) -> Option<u32> {
+    let (w, h, dim, slices) = t.game;
+    if dim != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 || new_game.2 != dim || new_game.3 != slices {
+        return None;
+    }
+    let family = d.Format == t.desc.Format || gfx::castable_formats(t.desc.Format, false).contains(&d.Format);
+    let m = (1..t.desc.MipLevels as u32).find(|&m| (w >> m).max(1) == new_game.0 && (h >> m).max(1) == new_game.1)?;
+    let n = if d.MipLevels == 0 { t.desc.MipLevels as u32 - m } else { d.MipLevels as u32 };
+    if !family || n + m > t.desc.MipLevels as u32 {
+        return None;
+    }
+    let layout = if d.Layout.0 == 0 { 0x105 } else { d.Layout.0 as u32 };
+    let sub = layout::Shape::of(d.Dimension.0, d.Width, d.Height, slices, n as u16, d.Format.0 as u32, layout, d.SampleDesc.Count)?;
+    let same = sub.levels.iter().zip(&t.levels[m as usize..]).all(|(l, f)| (l.w, l.h, l.start, l.len, l.tail) == (f.w, f.h, f.start, f.len, f.tail));
+    if !same {
+        SUB_CHAIN_OTHER.hit();
+    }
+    same.then_some(m)
+}
+
+static SUB_CHAINS: host::Counter = host::Counter::new("stream: descriptions of the chain from a most-detailed resident level, answered by the texture already made (gfx's view starts that many levels in)");
+static SUB_CHAIN_OTHER: host::Counter = host::Counter::new("stream: descriptions of a chain from a level in the mip tail (laid out otherwise: made anew)");
+static REMADE: host::Counter =host::Counter::new("stream: textures made anew at an address whose texture was of another format family or fewer levels (the old one dropped)");
 static EVICTED_WRITES: host::Counter = host::Counter::new("stream: processor writes to a streamed texture whose levels are all evicted (nothing converted)");
 static STREAMED_WRITES: host::Counter = host::Counter::new("stream: streamed textures the processor wrote, converted again from the pool's bytes at the unmap (the files' levels and the game's writes)");
 static CONVERTED_AT_MAP: host::Counter = host::Counter::new("stream: mapped textures converted at their first map (bytes written before it)");
@@ -221,6 +248,8 @@ pub struct D3dCard {
     /// This card's own share of MAPPED_FRAMES, NOT_BINK and MAPPED_WRITES (the counters are the
     /// process's; tests read these beside other tests' cards).
     mapped_seen: [u64; 3],
+    /// This card's own share of STALE_JOBS (tests read it beside other tests' cards).
+    stale_jobs: u64,
     retire_small: VecDeque<(u64, gfx::CardMark, Run)>,
     /// The batch being recorded (its value already taken: `value`), submitted by `flush`.
     open: Option<Slot>,
@@ -282,6 +311,36 @@ pub struct D3dCard {
     retire_pages: VecDeque<(u64, gfx::CardMark, Run)>,
 }
 
+/// In tests: the debug layer said nothing against this card's calls (checked when the card
+/// goes, after its queued calls are made; not while a test is already failing).
+/// The card goes once its queue has run every call made for it: a queue, its lists and their
+/// allocators are not released while the card still runs them (debug layer, errors 921 and
+/// 552). The wait is for this card's own copies only. In tests, the debug layer then said
+/// nothing (not checked while a test is already failing).
+impl Drop for D3dCard {
+    fn drop(&mut self) {
+        let _ = self.flush();
+        // One more value, after every call queued (tile mappings queued after the last batch too).
+        self.value += 1;
+        self.signal_after(&self.fence.clone(), self.value);
+        if unsafe { self.fence.GetCompletedValue() } < self.value {
+            if let Ok(e) = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) } {
+                if unsafe { self.fence.SetEventOnCompletion(self.value, e) }.is_ok() {
+                    unsafe { windows::Win32::System::Threading::WaitForSingleObject(e, windows::Win32::System::Threading::INFINITE) };
+                }
+                let _ = unsafe { windows::Win32::Foundation::CloseHandle(e) };
+            }
+        }
+        #[cfg(test)]
+        {
+            let e = crate::testdev::errors(&self.device);
+            if !std::thread::panicking() {
+                assert!(e.is_empty(), "the debug layer: {e:#?}");
+            }
+        }
+    }
+}
+
 /// A run of a `Runs`: (chunk, start, length).
 type Run = (usize, u64, u64);
 
@@ -298,6 +357,8 @@ struct Window {
     runs: HashMap<u32, Run>,
     /// Each tile's generation: a copy begun for an older one is dropped.
     gens: HashMap<u32, u64>,
+    /// This window's bits of tiles with card memory (`window_filled`).
+    filled: &'static Filled,
 }
 
 impl Window {
@@ -314,34 +375,63 @@ static WINDOW_TILES_BACK: host::Counter = host::Counter::new("stream: window til
 pub(crate) static WINDOW_BYTES: host::Counter = host::Counter::new("stream: bytes copied into the window buffer");
 static BUFFER_BY_WINDOW: host::Counter = host::Counter::new("stream: buffer ranges answered by the window buffer (no copy of their own)");
 
-/// Whether window tile `t` has card memory: one bit a tile, read by binds without a lock.
-/// The newest window's (one a run; a test process makes several): (base, size, bits), leaked.
-static FILLED: std::sync::atomic::AtomicPtr<(u64, u64, Box<[std::sync::atomic::AtomicU64]>)> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-
-fn filled_bits() -> Option<&'static (u64, u64, Box<[std::sync::atomic::AtomicU64]>)> {
-    // SAFETY: set once per window from a leaked box, never freed.
-    unsafe { FILLED.load(std::sync::atomic::Ordering::Acquire).as_ref() }
+/// Whether each window tile has card memory: one bit a tile, read by binds without a lock. One
+/// per window, leaked, in a list newest first (a run makes one window; a test process several,
+/// each card setting its own window's bits: one shared map let one card's tiles show in
+/// another's window, which failed `the_window_is_one_card_buffer_filled_at_arrival` beside the
+/// wire test's window).
+struct Filled {
+    base: u64,
+    size: u64,
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    next: *const Filled,
 }
+// SAFETY: the bits are atomics; `next` is set once, before the node is shared, and never freed.
+unsafe impl Sync for Filled {}
 
-fn set_filled(t: u32, on: bool) {
-    if let Some((_, _, bits)) = filled_bits() {
-        let (Some(word), b) = (bits.get(t as usize / 64), 1u64 << (t % 64)) else { return };
-        if on {
-            word.fetch_or(b, std::sync::atomic::Ordering::Release);
-        } else {
-            word.fetch_and(!b, std::sync::atomic::Ordering::Release);
+static FILLED: std::sync::atomic::AtomicPtr<Filled> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// A new window's bits, joined to the list.
+fn new_filled(base: u64, size: u64, words: usize) -> &'static Filled {
+    use std::sync::atomic::Ordering::*;
+    let node: &'static mut Filled = Box::leak(Box::new(Filled { base, size, bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(), next: std::ptr::null() }));
+    let mut head = FILLED.load(Acquire);
+    loop {
+        node.next = head;
+        match FILLED.compare_exchange(head, node as *mut Filled, AcqRel, Acquire) {
+            Ok(_) => return node,
+            Err(h) => head = h,
         }
     }
 }
 
-/// Whether the window address `va` has card memory behind it (true outside the window).
-pub fn window_filled(va: u64) -> bool {
-    let Some((base, size, bits)) = filled_bits() else { return true };
-    if va < *base || va >= base + size {
-        return true;
+/// The newest window holding `va`.
+fn filled_at(va: u64) -> Option<&'static Filled> {
+    // SAFETY: nodes are leaked and never freed.
+    let mut at = unsafe { FILLED.load(std::sync::atomic::Ordering::Acquire).as_ref() };
+    while let Some(f) = at {
+        if va >= f.base && va < f.base + f.size {
+            return Some(f);
+        }
+        at = unsafe { f.next.as_ref() };
     }
-    let t = (va - base) / crate::pool::TILE;
-    bits[t as usize / 64].load(std::sync::atomic::Ordering::Acquire) >> (t % 64) & 1 != 0
+    None
+}
+
+fn set_filled(f: &Filled, t: u32, on: bool) {
+    let (Some(word), b) = (f.bits.get(t as usize / 64), 1u64 << (t % 64)) else { return };
+    if on {
+        word.fetch_or(b, std::sync::atomic::Ordering::Release);
+    } else {
+        word.fetch_and(!b, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether the window address `va` has card memory behind it (true outside every window).
+pub fn window_filled(va: u64) -> bool {
+    let Some(f) = filled_at(va) else { return true };
+    let t = (va - f.base) / crate::pool::TILE;
+    f.bits[t as usize / 64].load(std::sync::atomic::Ordering::Acquire) >> (t % 64) & 1 != 0
 }
 
 /// The window buffer is the default; `VICTORY_WINDOW_BUFFER=0` keeps a card copy per bound
@@ -543,8 +633,9 @@ fn only_ours(r: &ID3D12Resource) -> bool {
     }
 }
 
-/// Every byte of `[va, va+len)` is committed and readable by the processor.
-fn readable(va: u64, len: u64) -> bool {
+/// Every byte of `[va, va+len)` is committed and readable by the processor. A moment's answer:
+/// the game's memory is not under the wire lock, so asking under it is no safer than outside it.
+pub(crate) fn readable(va: u64, len: u64) -> bool {
     let t = std::time::Instant::now();
     let r = readable_now(va, len);
     host::meter::count("stream: microseconds checking the game's bytes are readable", t.elapsed().as_micros() as u64, false);
@@ -610,7 +701,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], retire_small: VecDeque::new() })
+        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), uploads: Runs::new(UPLOAD_CHUNK), upload_chunks: Vec::new(), retire: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -845,8 +936,8 @@ impl D3dCard {
         }).collect();
         mem::set_outer_homes_filled(&homes, window_filled);
         let words = (size / tile).div_ceil(64) as usize;
-        FILLED.store(Box::leak(Box::new((base, size, (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()))), std::sync::atomic::Ordering::Release);
-        self.window = Some(Window { spans: spans.iter().map(|&(at, len)| (at / tile, len / tile)).collect(), parts, runs: HashMap::new(), gens: HashMap::new() });
+        let filled = new_filled(base, size, words);
+        self.window = Some(Window { spans: spans.iter().map(|&(at, len)| (at / tile, len / tile)).collect(), parts, runs: HashMap::new(), gens: HashMap::new(), filled });
         Ok(())
     }
 
@@ -876,7 +967,7 @@ impl D3dCard {
     pub fn begin_page(&mut self, tile: u32, gen: u64, lo: u64, hi: u64) -> Option<Job> {
         let w = self.window.as_ref()?;
         if *w.gens.get(&tile).unwrap_or(&0) != gen || !w.runs.contains_key(&tile) {
-            STALE_JOBS.hit();
+            self.stale_job();
             return None;
         }
         match self.upload_buffer(hi - lo, Vec::new(), Vec::new()) {
@@ -896,7 +987,7 @@ impl D3dCard {
         let What::Page { tile, gen, lo } = j.what else { unreachable!("finish_page on a job that is not a page") };
         let Some(w) = self.window.as_ref() else { return };
         if *w.gens.get(&tile).unwrap_or(&0) != gen || !w.runs.contains_key(&tile) {
-            STALE_JOBS.hit();
+            self.stale_job();
             return;
         }
         let (part, at) = w.holding(tile).first().map(|&(p, k)| (p.clone(), k as u64 * crate::pool::TILE + lo)).expect("every window tile is in a part");
@@ -1022,7 +1113,7 @@ impl D3dCard {
     /// was sent again since (the later send's job has it), or Direct3D 12 refused.
     pub fn begin(&mut self, range: u64, gpu: u64, len: u64, ticket: u64) -> Option<Job> {
         if self.tickets.get(&range) != Some(&ticket) {
-            STALE_JOBS.hit();
+            self.stale_job();
             return None;
         }
         let made = match self.tex_ranges.get(&range) {
@@ -1048,7 +1139,7 @@ impl D3dCard {
     /// freed or sent again meanwhile (then it is dropped: nothing of it reached the card).
     pub fn finish(&mut self, j: Job) {
         if self.tickets.get(&j.range) != Some(&j.ticket) {
-            STALE_JOBS.hit();
+            self.stale_job();
             return;
         }
         let r = match j.what {
@@ -1077,10 +1168,6 @@ impl D3dCard {
                 continue;
             }
             let (res, d, cpu, len) = (m.res.clone(), m.desc, m.cpu, m.len);
-            if !readable(cpu, len as u64) {
-                host::stub!("stream: a Bink plane whose bytes are not readable (not converted)");
-                continue;
-            }
             if self.textures.contains_key(&va) {
                 OWN_PLANES.hit();
                 jobs.extend(self.begin_wrote(va, cpu, &res, &d));
@@ -1103,10 +1190,21 @@ impl D3dCard {
     }
 
     /// The pool's lock held again: a filled plane copied in, unless gfx released it meanwhile.
+    /// The bytes at processor address `at` were not readable when a conversion went to read
+    /// them: the mapped texture there is converted no more (as when the check was made under the
+    /// lock).
+    pub fn not_readable(&mut self, at: u64) {
+        let vas: Vec<u64> = self.mapped.iter().filter(|(_, m)| m.cpu == at).map(|(&va, _)| va).collect();
+        for va in vas {
+            self.mapped.remove(&va);
+            crate::ledger::note(va, "the processor wrote it; its bytes are not all readable (not converted)");
+        }
+    }
+
     pub fn finish_whole(&mut self, j: Job) -> bool {
         let What::Whole { va, res, subs, .. } = j.what else { unreachable!("finish_whole on a job that is not a whole texture") };
         if !self.mapped.get(&va).is_some_and(|m| m.res == res) && !self.textures.get(&va).is_some_and(|t| t.res == res) {
-            STALE_JOBS.hit();
+            self.stale_job();
             return false;
         }
         let len = j.len;
@@ -1196,7 +1294,7 @@ impl D3dCard {
     pub fn finish_rows(&mut self, j: Job) {
         let What::Rows { va, sub, res, .. } = j.what else { unreachable!("finish_rows on a job that is not rows") };
         if !self.textures.get(&va).is_some_and(|t| t.res == res) {
-            STALE_JOBS.hit();
+            self.stale_job();
             return;
         }
         let len = j.len;
@@ -1261,6 +1359,10 @@ impl D3dCard {
         }
         let game = (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1));
         if self.textures.get(&va).is_some_and(|t| same_texture(&t.desc, t.game, game, d)) {
+            return Vec::new();
+        }
+        if self.textures.get(&va).and_then(|t| sub_chain(t, game, d)).is_some() {
+            SUB_CHAINS.hit();
             return Vec::new();
         }
         if self.textures.contains_key(&va) {
@@ -1706,12 +1808,8 @@ impl D3dCard {
                 (res.clone(), pdesc, shape.pattern, shape.levels, shape.slice * shape.arrays as usize, cpu, false)
             }
         };
-        if !readable(at, len as u64) {
-            host::log!("stream: the processor wrote the texture at {va:#x}: its {len} bytes are not all readable at {at:#x}");
-            host::stub!("stream: a processor-written texture whose bytes are not all readable (not converted)");
-            crate::ledger::note(va, "the processor wrote it; its bytes are not all readable (not converted)");
-            return None;
-        }
+        // Readable or not is asked where the bytes are read, outside the wire lock
+        // (`wire::fill_and_finish`).
         let arrays = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { desc.DepthOrArraySize.max(1) as u32 };
         let mut subs: Vec<u32> = (0..desc.MipLevels as u32 * arrays).collect();
         if reserved {
@@ -1814,12 +1912,8 @@ impl D3dCard {
                 }
                 continue;
             }
-            if !readable(m.cpu, m.len as u64) {
-                host::log!("stream: mapped texture at {va:#x}: its bytes are no longer readable at {:#x}", m.cpu);
-                host::stub!("stream: a mapped texture whose bytes are no longer readable (no longer converted)");
-                self.mapped.remove(&va);
-                continue;
-            }
+            // Its bytes' readability is checked where they are read, outside the wire lock
+            // (`wire::fill_and_finish`; lanes2: up to 721 ms a second of these checks under it).
             let (res, desc, cpu) = (m.res.clone(), m.desc, m.cpu);
             jobs.extend(self.begin_wrote(va, cpu, &res, &desc));
         }
@@ -1933,6 +2027,11 @@ impl D3dCard {
         &self.sub
     }
 
+    fn stale_job(&mut self) {
+        STALE_JOBS.hit();
+        self.stale_jobs += 1;
+    }
+
     pub fn idle(&self) -> bool {
         self.open.is_none() && unsafe { self.fence.GetCompletedValue() >= self.value }
     }
@@ -1982,7 +2081,7 @@ impl Card for D3dCard {
                 self.sub.push(crate::submit::Op::Tiles { res: part.clone(), region: Some((coord, size)), heap: Some(heap.clone()), start: offset });
             }
             w.runs.insert(tile, run);
-            set_filled(tile, true);
+            set_filled(w.filled, tile, true);
             WINDOW_TILES.hit();
             self.on_card += crate::pool::TILE;
         }
@@ -2006,7 +2105,7 @@ impl Card for D3dCard {
             let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() });
             self.sub.push(crate::submit::Op::Tiles { res: part.clone(), region: Some((coord, size)), heap: None, start: 0 });
         }
-        set_filled(tile, false);
+        set_filled(w.filled, tile, false);
         WINDOW_TILES_BACK.hit();
         self.on_card -= crate::pool::TILE;
         self.retire_pages.push_back((self.value + 1, gfx::card_mark(), run));
@@ -2053,19 +2152,62 @@ mod tests {
         assert!(!same_texture(&old, g, g, &d(99, 11)), "more levels than were made");
         assert!(!same_texture(&old, g, (1024, 1024, 3, 1), &d(99, 10)));
     }
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-    use windows::Win32::Graphics::Dxgi::*;
+
+    /// The game's half of the sub-chain view (lane I1, GFX10's order from the base: the tail,
+    /// then the smallest levels, level 0 last), by stream's GFX10 model (`layout.rs`): the chain
+    /// from a level m outside the full chain's mip tail has its levels at the very bytes of the
+    /// full chain's levels m and on (one card texture answers both); a chain whose first level
+    /// is in the tail packs that tail otherwise (other places in the tail block).
+    #[test]
+    fn a_sub_chain_at_the_same_base_is_the_full_chains_levels_above_the_tail() {
+        // BC1 1024 and 512 (the commonest views in lanes1), BC7, RGBA8, 4KB_S and 64KB_S.
+        let mut differ = Vec::new();
+        for (w, h, mips, fmt, layout) in [(1024u64, 1024u32, 11u16, 71u32, 0x105u32), (512, 512, 10, 71, 0x105), (2048, 2048, 12, 98, 0x105), (256, 128, 9, 28, 0x105), (1024, 1024, 11, 71, 0x109)] {
+            let full = layout::Shape::of(3, w, h, 1, mips, fmt, layout, 1).unwrap();
+            for m in 1..mips as u32 {
+                let sub = layout::Shape::of(3, (w >> m).max(1), (h >> m).max(1), 1, mips - m as u16, fmt, layout, 1).unwrap();
+                let same = sub.levels.iter().enumerate().all(|(j, l)| {
+                    let f = &full.levels[j + m as usize];
+                    (l.w, l.h, l.start, l.len, l.tail) == (f.w, f.h, f.start, f.len, f.tail)
+                });
+                let in_tail = full.levels[m as usize].tail.is_some();
+                if !in_tail {
+                    assert!(same, "{w}x{h} format {fmt} layout {layout:#x}: the chain from {m}, above the tail");
+                }
+                if !same {
+                    differ.push((w, fmt, layout, m));
+                }
+            }
+        }
+        // 1024² BC1 4KB_S from level 5 (32²) is one such (stream's model: its tail block packs
+        // the chain's levels at other places); sub_chain compares level by level, not by this.
+        assert!(differ.contains(&(1024, 71, 0x105, 5)), "{differ:?}");
+    }
+
+    /// The sub-chain view at the card (lane I1's 3,022 "made anew" in lanes1): a 1024² BC1
+    /// texture described again from level 2 (256², 9 levels) and from every level it has there
+    /// keeps its card texture; from a level in the mip tail (32², level 5) it is made anew.
+    #[test]
+    fn a_view_of_the_chain_from_a_resident_level_keeps_the_texture() {
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let (_mem, va) = game_memory();
+        let d = |w: u64, mips| D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: w, Height: w as u32, DepthOrArraySize: 1, MipLevels: mips, Format: DXGI_FORMAT(71), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
+        let mut ids = 0u64;
+        assert!(!card.texture(va, &d(1024, 11), &mut |_, _| { ids += 1; ids }).is_empty());
+        let res = card.textures[&va].res.clone();
+        for (w, mips) in [(256, 9), (256, 0), (512, 10)] {
+            assert!(card.texture(va, &d(w, mips), &mut |_, _| unreachable!("kept: nothing to describe")).is_empty(), "{w} from its level");
+            assert_eq!(card.textures[&va].res, res, "{w}: the full texture kept");
+        }
+        assert!(!card.texture(va, &d(32, 6), &mut |_, _| { ids += 1; ids }).is_empty(), "from a level in the tail: made anew");
+        assert_eq!(card.textures[&va].desc.Width, 32);
+        mem::clear_home(va as usize, 1 << 20);
+    }
 
     use crate::pool::{Pool, View, TILE};
 
     fn warp() -> ID3D12Device {
-        unsafe {
-            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let warp: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
-            let mut d: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
-            d.unwrap()
-        }
+        crate::testdev::warp()
     }
 
     /// Memory of this process standing in for the game's write-only pool: the game's bytes at
@@ -2266,12 +2408,13 @@ mod tests {
         pool.unmap(0, 16, View::Gpu, &mut card);
         card.take_queued();
         // Bytes before the description: the description converts nothing on its own thread;
-        // the ranges are queued for a worker, which converts them. (A texture of another size at
-        // the same address is a new one.)
+        // the ranges are queued for a worker, which converts them. (A texture of another shape at
+        // the same address is a new one; the chain from a level of the old one is not, see
+        // `a_view_of_the_chain_from_a_resident_level_keeps_the_texture`.)
         let (name, va, len, w, h, fmt, mips, _) = &texs[0];
         pool.map(0, &(0..16).collect::<Vec<u32>>(), View::Gpu, &mut card);
         pool.arrived_span(va - base, *len as u64, &view, &mut card);
-        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: *w / 2, Height: *h / 2, DepthOrArraySize: 1, MipLevels: *mips - 1, Format: DXGI_FORMAT(*fmt), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0), ..Default::default() };
+        let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: *w / 2, Height: *h, DepthOrArraySize: 1, MipLevels: *mips - 1, Format: DXGI_FORMAT(*fmt), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0), ..Default::default() };
         let (unknown, sent) = (UNKNOWN_AS_4KB_S.get(), LEVELS_SENT.get());
         let (described, old_ranges) = (pool.ranges(), all_ranges[0].len());
         let ranges = card.texture(*va, &d, &mut |_, _| {
@@ -2357,6 +2500,32 @@ mod tests {
         drop(res);
         assert!(card.mapped_frame(None, &|_, _| true).is_empty());
         assert!(card.mapped.is_empty(), "released by gfx: dropped");
+    }
+
+    /// lanes2's `:665` site: nothing asks whether the game's bytes are readable where the wire
+    /// lock is held. An unmap of a mapped texture whose bytes are gone (made unreadable here)
+    /// still begins its conversion; the check where the bytes are read (wire's fill, outside the
+    /// lock) finds it, and the mapped texture is converted no more.
+    #[test]
+    fn an_unreadable_mapped_texture_is_found_where_its_bytes_are_read() {
+        use windows::Win32::System::Memory::*;
+        let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
+        let at = unsafe { VirtualAlloc(None, 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert!(at != 0);
+        let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 300, Height: 5, DepthOrArraySize: 1, MipLevels: 3, Format: DXGI_FORMAT_A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x100), Flags: D3D12_RESOURCE_FLAGS(0x300000), ..Default::default() };
+        let pdesc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: D3D12_RESOURCE_FLAG_NONE, ..d };
+        let res = card.committed(&pdesc).unwrap();
+        drop(card.texture_mapped(at, at, &res, &d));
+        let mut was = PAGE_PROTECTION_FLAGS(0);
+        unsafe { VirtualProtect(at as *const _, 1 << 16, PAGE_NOACCESS, &mut was) }.unwrap();
+        let jobs = card.mapped_frame(Some(at), &|_, _| false);
+        assert_eq!(jobs.len(), 1, "begun with no readability asked under the lock");
+        let (cpu, len) = (jobs[0].1, jobs[0].2);
+        assert!(!readable(cpu, len as u64), "found where the bytes are read");
+        drop(jobs);
+        card.not_readable(cpu);
+        assert!(card.mapped.is_empty() && card.mapped_frame(Some(at), &|_, _| false).is_empty(), "converted no more");
+        unsafe { VirtualProtect(at as *const _, 1 << 16, PAGE_READWRITE, &mut was) }.unwrap();
     }
 
     /// gate5h: a streamed (reserved) texture the game described in the pool but no file fills,
@@ -2755,8 +2924,34 @@ mod tests {
         }
     }
 
-    /// The window tests one at a time: the filled bits are the newest window's.
+    /// The window tests one at a time (they share mem's homes at their window bases).
     static WINDOW_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Two cards' windows at once (the wire test's beside a card test's, orch 4622301's failure
+    /// of `the_window_is_one_card_buffer_filled_at_arrival`): a tile given card memory in the
+    /// older window shows there and not in the newer one, which has none. One map for the newest
+    /// window let the older card's tile show in the newer window and read the older one as
+    /// filled everywhere.
+    #[test]
+    fn each_window_keeps_its_own_filled_tiles() {
+        let (a_base, b_base, window) = (0x6_1000_0000u64, 0x6_3000_0000u64, 4 * TILE);
+        let mut a = D3dCard::new(warp(), |_, _| {}).unwrap();
+        a.make_window(a_base, window).unwrap();
+        let mut b = D3dCard::new(warp(), |_, _| {}).unwrap();
+        b.make_window(b_base, window).unwrap();
+        let bytes = vec![7u8; window as usize];
+        let view = |g: u64| -> *const u8 { bytes[(g - a_base) as usize..].as_ptr() };
+        let mut pool = Pool::new(a_base, window, 4);
+        pool.map(0, &[0], View::Gpu, &mut a);
+        pool.arrived_span(0x100, 100, &view, &mut a);
+        assert!(window_filled(a_base), "the older window's tile has card memory");
+        assert!(!window_filled(b_base), "the newer window has none");
+        assert!(!window_filled(a_base + TILE), "nor the older window's other tiles");
+        pool.unmap(0, 1, View::Both, &mut a);
+        assert!(!window_filled(a_base));
+        mem::clear_outer_home(a_base as usize);
+        mem::clear_outer_home(b_base as usize);
+    }
 
     /// A window larger than a part (the software renderer's parts are 2 GiB: its resources hold
     /// 32 address bits) is parts that overlap by an eighth: a buffer across the first part's end
@@ -2794,6 +2989,9 @@ mod tests {
     /// `len` bytes of window part `part` from byte `off`, read back.
     fn read_part(card: &mut D3dCard, part: &ID3D12Resource, off: u64, len: u64) -> Vec<u8> {
         let back = buffer(&card.device, D3D12_HEAP_TYPE_READBACK, len, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+        // A list of its own: the part was a copy's destination in the open batch, and a buffer
+        // stays in that state to the list's end (debug layer, error 538).
+        card.flush().unwrap();
         let s = card.slot().unwrap();
         unsafe { s.list.CopyBufferRegion(&back, 0, part, off, len) };
         card.submit(s, back.clone(), true).unwrap();
@@ -2813,6 +3011,7 @@ mod tests {
         let (part, at) = w.holding((off / TILE) as u32)[0];
         let (part, part_off) = (part.clone(), at as u64 * TILE + off % TILE);
         let back = buffer(&card.device, D3D12_HEAP_TYPE_READBACK, len, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+        card.flush().unwrap();
         let s = card.slot().unwrap();
         unsafe { s.list.CopyBufferRegion(&back, 0, &part, part_off, len) };
         card.submit(s, back.clone(), true).unwrap();
@@ -2868,11 +3067,11 @@ mod tests {
         pool.arrived_span(2 * TILE, 4096, &view, &mut card);
         let (tile, gen, _, lo, hi) = card.take_page_queue()[0];
         let mut j = card.begin_page(tile, gen, lo, hi).unwrap();
-        let stale = STALE_JOBS.get();
+        let stale = card.stale_jobs;
         pool.unmap(2, 1, View::Gpu, &mut card);
         j.fill(&bytes[2 * TILE as usize..][..4096]);
         card.finish_page(j);
-        assert_eq!(STALE_JOBS.get(), stale + 1);
+        assert_eq!(card.stale_jobs, stale + 1);
         assert!(!window_filled(base + 2 * TILE));
         // A clear of homes at the window's base keeps its outer home (mem's clears are inner).
         mem::clear_home(base as usize, 4096);
@@ -2886,13 +3085,7 @@ mod tests {
     /// freeing clears the home. Read back through a copy to a read-back buffer.
     #[test]
     fn a_range_lands_on_the_card_and_becomes_its_home() {
-        let device = unsafe {
-            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let warp: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
-            let mut d: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
-            d.unwrap()
-        };
+        let device = crate::testdev::warp();
         static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut card = D3dCard::new(device.clone(), |_, v| WAITS.store(v, std::sync::atomic::Ordering::Relaxed)).unwrap();
         let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
@@ -2937,17 +3130,17 @@ mod tests {
         let mut old = card.begin(range, gpu, len, ticket).unwrap();
         card.send(7, va, &bytes[..1000]);
         drain(&mut card, &view);
-        let stale = STALE_JOBS.get();
+        let stale = card.stale_jobs;
         old.fill(&bytes[..1000]);
         card.finish(old);
-        assert_eq!(STALE_JOBS.get(), stale + 1, "a job begun before a newer send is dropped at its finish");
+        assert_eq!(card.stale_jobs, stale + 1, "a job begun before a newer send is dropped at its finish");
         assert_ne!(card.copy_of(7).unwrap().as_raw(), copy.as_raw());
         assert_eq!(card.on_card, 1000);
         // Two sends queued before either begins: only the later one is copied.
         card.send(7, va, &bytes[..1000]);
         card.send(7, va, &bytes[..1000]);
         drain(&mut card, &view);
-        assert_eq!(STALE_JOBS.get(), stale + 2, "the earlier of two queued sends begins nothing");
+        assert_eq!(card.stale_jobs, stale + 2, "the earlier of two queued sends begins nothing");
         assert!(card.copy_of(7).is_some());
         assert_eq!(card.on_card, 1000);
         card.free(7);

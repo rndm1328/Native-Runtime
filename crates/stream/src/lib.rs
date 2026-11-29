@@ -35,6 +35,8 @@ pub mod pool;
 pub mod readback;
 mod runs;
 mod submit;
+#[cfg(test)]
+mod testdev;
 pub mod wire;
 mod watchdog;
 mod xg;

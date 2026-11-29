@@ -17,6 +17,8 @@ use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+mod ring; // lane I2: host ring chunks given per game chunk, freed by the card
+
 /// The console's descriptor record (X-241): game slots are this far apart.
 pub(crate) const RECORD: usize = 32;
 /// The host heap's slots: what the card allows a shader-visible view heap (OPTIONS19), at most
@@ -79,8 +81,11 @@ pub(crate) struct Views {
     /// The host ring's slots (a whole number of the game's chunks; the game ring's size where
     /// it fits): game ring slot i is host ring slot i mod this.
     host_ring: OnceLock<usize>,
-    /// Per host ring chunk: the game chunk last written there + 1, and the present it was.
+    /// Per host ring chunk: the game chunk last written there + 1, and the present it was (the
+    /// fixed fold, `VICTORY_RING_FOLD=1`).
     chunk_owner: OnceLock<Box<[std::sync::atomic::AtomicU64]>>,
+    /// (lane I2) A folded ring's host chunks, given per game chunk at its first use (ring.rs).
+    chunks: OnceLock<ring::Chunks>,
     /// The slot table (t2 in REMAINDER_SPACE, agreed with lane D): one u32 per game slot, the host
     /// slot behind it (u32::MAX: none yet), for programs that index the view heap directly.
     slot_table: ID3D12Resource,
@@ -162,6 +167,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         ring: OnceLock::new(),
         host_ring: OnceLock::new(),
         chunk_owner: OnceLock::new(),
+        chunks: OnceLock::new(),
         slot_table,
         slot_ptr: slot_ptr as usize,
         written: (0..host_slots().div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
@@ -221,8 +227,15 @@ pub fn set_view_ring(lo: usize, bytes: usize) {
     }
     let _ = v.host_ring.set(r);
     let _ = v.chunk_owner.set((0..r.div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect());
-    for s in a..b {
-        unsafe { *(v.slot_ptr as *mut u32).add(s) = v.in_ring(s).unwrap() };
+    // (lane I2) A folded ring: host chunks given per game chunk as it is used (its slot-table
+    // entries then); the fixed fold with VICTORY_RING_FOLD=1.
+    if r < n && std::env::var("VICTORY_RING_FOLD").as_deref() != Ok("1") {
+        let _ = v.chunks.set(ring::Chunks::new(n / CHUNK, r / CHUNK));
+        host::log!("gfx: view ring host chunks given per game chunk at its first use, taken back once no list in flight bound them");
+    } else {
+        for s in a..b {
+            unsafe { *(v.slot_ptr as *mut u32).add(s) = v.in_ring(s).unwrap() };
+        }
     }
     host::log!("gfx: view ring = game slots [{a}, {b}) -> host slots [{}, {}) ({} game chunks on {} host chunks)", host_slots() as usize - r, host_slots(), n / CHUNK, r / CHUNK);
     mem::census::range("gfx: the game's view table ring", lo, bytes);
@@ -234,7 +247,24 @@ impl Views {
     }
     fn in_ring(&self, s: usize) -> Option<u32> {
         let r = *self.host_ring.get()?;
-        self.ring.get().filter(|(a, b)| (*a..*b).contains(&s)).map(|(a, _)| (host_slots() as usize - r + (s - a) % r) as u32)
+        let &(a, _) = self.ring.get().filter(|(a, b)| (*a..*b).contains(&s))?;
+        let i = s - a;
+        match self.chunks.get() {
+            None => Some((host_slots() as usize - r + i % r) as u32),
+            Some(c) => Some((host_slots() as usize - r + self.host_chunk(c, i / CHUNK) * CHUNK + i % CHUNK) as u32),
+        }
+    }
+    /// (lane I2) The host chunk of game ring chunk `g`, given at its first use: the slot table's
+    /// entries for its slots are written then (before anyone else sees the chunk).
+    fn host_chunk(&self, c: &ring::Chunks, g: usize) -> usize {
+        let wait = ring::Wait { drain: &crate::drain, limit: std::time::Duration::from_secs(10) };
+        let (a, r) = (self.ring.get().unwrap().0, *self.host_ring.get().unwrap());
+        c.host_of(g, host::meter::presents(), &wait, &|g, h| {
+            let first = host_slots() as usize - r + h * CHUNK;
+            for i in 0..CHUNK {
+                unsafe { *(self.slot_ptr as *mut u32).add(a + g * CHUNK + i) = (first + i) as u32 };
+            }
+        })
     }
     /// The first host slot of the ring (the persistent slots and gfx's own end below it).
     fn ring_base(&self) -> u32 {
@@ -246,6 +276,9 @@ impl Views {
         let (Some(&(a, b)), Some(&r), Some(owners)) = (self.ring.get(), self.host_ring.get(), self.chunk_owner.get()) else { return };
         if r == b - a || !(a..b).contains(&s) {
             return;
+        }
+        if let Some(c) = self.chunks.get() {
+            return c.written((s - a) / CHUNK);
         }
         let g = ((s - a) / CHUNK) as u64;
         let o = &owners[(s - a) % r / CHUNK];
@@ -513,9 +546,71 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
     }
 }
 
+/// Whether a raw twin's source is recorded for game handle `game` (diag: the contract's form line).
+pub(crate) fn twin_src(game: usize) -> bool {
+    TWIN_SRC.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&game))
+}
+
+/// (lane I2) A table bound at game handle `game` on game list `list`: in a folded ring, the list
+/// holds the table's host chunk until its submission completes or it is reset, so the chunk is
+/// not given to another game chunk while the card may read it.
+pub(crate) fn bound(list: *mut std::ffi::c_void, game: u64) {
+    let Some(v) = get() else { return };
+    let (Some(c), Some(&(a, b))) = (v.chunks.get(), v.ring.get()) else { return };
+    let Some(s) = v.slot_of(game as usize).filter(|s| (a..b).contains(s)) else { return };
+    let g = (s - a) / CHUNK;
+    let h = v.host_chunk(c, g);
+    if c.lost(g) && ring::LOST_BOUND.hit() <= 8 {
+        host::log!("gfx: a table bound at game slot {s} (game ring chunk {g}) whose host chunk was taken since its views were written");
+    }
+    let l = list as usize;
+    let mut h = h;
+    // A take between the lookup and the hold: let that hold go and hold the chunk g has now.
+    for _ in 0..4 {
+        if !c.bound(h, l) {
+            break;
+        }
+        HOLDS.hit();
+        if !c.owns(h, g) {
+            c.done(h, l);
+            HOLDS_GONE.hit();
+            h = v.host_chunk(c, g);
+            continue;
+        }
+        crate::pre(list).held.lock().unwrap().push(std::sync::Arc::new(crate::Held {
+            objs: Vec::new(),
+            then: Some(Box::new(move || {
+                c.done(h, l);
+                HOLDS_GONE.hit();
+            })),
+        }));
+        break;
+    }
+}
+static HOLDS: host::Counter = host::Counter::new("gfx: host ring chunk holds taken by lists (a table bound in a folded ring)");
+static HOLDS_GONE: host::Counter = host::Counter::new("gfx: host ring chunk holds let go (the list's submission completed, or it was reset)");
+
+/// (lane I2) Game list `list` reset: its next recording holds its tables' host chunks anew.
+pub(crate) fn list_reset(list: *mut std::ffi::c_void) {
+    if let Some(c) = get().and_then(|v| v.chunks.get()) {
+        c.list_reset(list as usize);
+    }
+}
+
 /// The facts of the raw twin behind game handle `game`, for the contract check (None: none).
 pub(crate) fn twin_facts(game: usize) -> Option<[u32; FACT_WORDS]> {
     get()?.twin_facts(game)
+}
+
+/// The remainder of the raw twin behind game handle `game` (what a program reading the twin's
+/// host slot adds), for the tests.
+#[cfg(test)]
+pub(crate) fn twin_remainder(game: usize) -> Option<u32> {
+    let v = get()?;
+    let s = v.slot_of(game)?;
+    let h = v.in_ring(s).or_else(|| v.map[s].load(Acquire).checked_sub(1))?;
+    let th = v.twins[h as usize].load(Acquire).checked_sub(1)?;
+    REMAINDERS.get().map(|r| unsafe { *(r.ptr as *const u32).add(th as usize) })
 }
 
 /// A view of gfx's own in a persistent host slot (lane D's heap-indexed programs read it): its

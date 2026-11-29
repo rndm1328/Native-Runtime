@@ -437,24 +437,38 @@ pub fn home_for(game: u64, access: Access) -> Option<GpuHome> {
 
 /// The draw path's lookup (vertex and index buffers, root views): the card address of game
 /// address `game` and the bytes contiguous from it, with no resource taken and no call into
-/// Direct3D 12 for a registered home (its address is kept at registration). 0 for a texture's
-/// home. The slow form (PC memory opened for the card) goes through `home_for`, counted there.
+/// Direct3D 12 for a registered home (its address is kept at registration). The slow form (PC
+/// memory opened for the card) goes through `home_for`, counted there. A texture's home is no
+/// buffer's (as `covering`): a buffer view the game places inside one reads the memory under it,
+/// never card address 0 (errors 725 and 726: IASetIndexBuffer and IASetVertexBuffers given a
+/// zero address with a size).
 pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
     let va = game as usize;
+    let mut texture = false;
     if let Some((&b, e)) = INNER.read().unwrap().range(..=va).next_back() {
         if va < b + e.len {
-            return Some(e.gpu_at(b, va, bytes));
+            if e.gpu != 0 {
+                return Some(e.gpu_at(b, va, bytes));
+            }
+            texture = true;
         }
     }
-    if let Some(h) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len).map(|(b, e)| {
+    if let Some((b, e)) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len) {
         if e.filled.is_some_and(|f| !f(va as u64)) {
             UNFILLED.hit();
         }
-        e.gpu_at(*b, va, bytes)
-    }) {
-        return Some(h);
+        if e.gpu != 0 {
+            return Some(e.gpu_at(*b, va, bytes));
+        }
+        texture = true;
     }
-    home_for(game, access).map(|h| {
+    let h = if texture {
+        TEXTURE_UNDER_BUFFER.hit();
+        region_home(va, access)
+    } else {
+        home_for(game, access)
+    };
+    h.filter(GpuHome::is_buffer).map(|h| {
         card_reads(&h, bytes, Use::Bind);
         (h.gpu, h.contiguous)
     })

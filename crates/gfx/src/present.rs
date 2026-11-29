@@ -106,8 +106,8 @@ fn make_presenter(queue: *mut c_void, surface: &D3D12_RESOURCE_DESC) -> windows:
     }
 }
 
-/// The presented surface moved between `from` and `to` with an enhanced barrier (all of it, the
-/// copy's sync and access on the copy side).
+/// Off (`VICTORY_LAYOUTS` not 1): the presented surface moved between `from` and `to` with an
+/// enhanced barrier (all of it, the copy's sync and access on the copy side).
 fn src_barrier(list: &ID3D12GraphicsCommandList, src: &ID3D12Resource, from: D3D12_BARRIER_LAYOUT, to: D3D12_BARRIER_LAYOUT) -> windows::core::Result<()> {
     let copy = |l: D3D12_BARRIER_LAYOUT| l == D3D12_BARRIER_LAYOUT_COPY_SOURCE;
     let b = [D3D12_TEXTURE_BARRIER {
@@ -232,15 +232,26 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         let back: ID3D12Resource = pr.swap.GetBuffer(pr.swap.GetCurrentBackBufferIndex())?;
         alloc.Reset()?;
         list.Reset(alloc, None)?;
-        // ponytail: the game's surface is taken to be in the common state at its present (theory; the debug layer checks).
-        // The surface's layout is the one gfx last put it in (COMMON: the legacy states interoperate).
+        // The surface's subresource 0 (the one copied) from the layout the lists submitted so far
+        // left it in (layouts.rs; `layout`: the one it was made in, for one not seen), and back.
+        // Off (`VICTORY_LAYOUTS` not 1), as before: the layout gfx last put it in (COMMON: the
+        // legacy states interoperate).
+        let l7: ID3D12GraphicsCommandList7 = list.cast()?;
+        let on = crate::layouts::on();
+        let order = on.then(crate::layouts::layout_order);
         let enhanced = layout != 0;
-        if enhanced {
+        let moved = if on {
+            let m = crate::layouts::own_move(&l7, src, Some(0), D3D12_BARRIER_LAYOUT_COPY_SOURCE, layout);
+            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            Some(m)
+        } else if enhanced {
             src_barrier(list, src, D3D12_BARRIER_LAYOUT(layout as i32), D3D12_BARRIER_LAYOUT_COPY_SOURCE)?;
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            None
         } else {
             list.ResourceBarrier(&[transition(src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE), transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        }
+            None
+        };
         let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&back), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
         let from = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(src), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
         let bx = D3D12_BOX { left: rect.left as u32, top: rect.top as u32, front: 0, right: rect.right as u32, bottom: rect.bottom as u32, back: 1 };
@@ -262,11 +273,16 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
                 Err(e) => host::log!("gfx: no read-back for the still at present {n}: {e}"),
             }
         }
-        if enhanced {
-            src_barrier(list, src, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT(layout as i32))?;
-            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
-        } else {
-            list.ResourceBarrier(&[transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON), transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+        match moved {
+            Some(m) => {
+                m.back(&l7);
+                list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            }
+            None if enhanced => {
+                src_barrier(list, src, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT(layout as i32))?;
+                list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            }
+            None => list.ResourceBarrier(&[transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON), transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]),
         }
         list.Close()?;
         let q = typed::<ID3D12CommandQueue>(pr.queue);
@@ -275,6 +291,7 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         if runs {
             q.ExecuteCommandLists(&[Some(list.cast()?)]);
         }
+        drop(order);
         // The system scales the shown part of the buffer to the window.
         let shown = ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
         if shown != pr.shown {

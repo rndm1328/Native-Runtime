@@ -602,6 +602,11 @@ pub(crate) fn stall(prefix: &str, fence: Option<&ID3D12Fence>) -> Vec<Vec<u32>> 
             seen.extend(crate::argcensus::peek(prefix, &rec.census));
         }
     }
+    // (lane I2) The watched programs' last inputs (VICTORY_WATCH_PROGRAM), once a present.
+    static PRINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    if PRINTED.swap(host::meter::presents(), Relaxed) != host::meter::presents() {
+        crate::watch::report(prefix);
+    }
     seen
 }
 

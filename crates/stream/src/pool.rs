@@ -457,6 +457,8 @@ mod tests {
 
     #[test]
     fn bytes_go_once_at_the_later_of_arrival_and_description() {
+        // The process's counter: other tests' stale sends before this one are theirs.
+        let stale = STALE_SENDS.get();
         let base = 0x7_0000_0000u64;
         let mut mem = vec![0u8; 8 * TILE as usize];
         let view = |gpu: u64| -> *const u8 { mem[(gpu - base) as usize..].as_ptr() };
@@ -507,7 +509,7 @@ mod tests {
         assert_eq!((pool.system_pages, pool.graphics_pages), (0, 1));
         assert_eq!((pool.sends, pool.sent_bytes), (5, 2 * TILE + 400));
         // Range 2 was sent once after tile 4 got page 11 with no new description.
-        assert_eq!(STALE_SENDS.get(), 1);
+        assert_eq!(STALE_SENDS.get(), stale + 1);
     }
 
     /// Two ranges share a tile, a block apart; bytes for one do not make the other complete,
