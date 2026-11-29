@@ -127,6 +127,7 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     unsafe {
         let (v, r) = crate::pc::<crate::List>(this);
         crate::argcensus::before(this, shape, a, a_off); // lane I2 (diag)
+        crate::rangewatch::record(a, a_off, !shape.draws()); // lane I2 (diag)
         (v.ExecuteIndirect)(r, crate::real_of(sig), max, a, a_off, c, c_off);
     }
 }

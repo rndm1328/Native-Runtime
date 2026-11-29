@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D12::*;
 
 mod ring; // lane I2: host ring chunks given per game chunk, freed by the card
+pub(crate) mod truth; // lane I1 r3k: VICTORY_SLOT_TRUTH, the game's record against the host slot
 
 /// The console's descriptor record (X-241): game slots are this far apart.
 pub(crate) const RECORD: usize = 32;
@@ -402,6 +403,7 @@ impl Views {
             let h = hs as usize * self.incr;
             let (to, from) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
             unsafe { dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            truth::published(game, hs, twin);
         }
     }
     /// The raw twin of the view just written at game handle `game` (host slot `hs`, game slot `s`):
@@ -887,6 +889,9 @@ pub(crate) fn fill_null(dev: &ID3D12Device, game: usize, uav: bool, dim: u32) {
         }
     }
     v.publish(dev, game);
+    if let Some(hs) = v.slot_at(game) {
+        truth::own(hs);
+    }
     set_remainder(game, 0);
     set_facts(game, [0; FACT_WORDS]);
     set_address(game, 0);
@@ -929,6 +934,7 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
     }
     unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     carry_twin(dst, src);
+    truth::copied(dst, src);
     v.publish(&dev, dst);
     set_remainder(dst, remainder(src));
     set_facts(dst, facts(src));

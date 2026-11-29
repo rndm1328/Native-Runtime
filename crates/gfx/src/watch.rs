@@ -246,7 +246,12 @@ mod tests {
         assert_eq!(words(data.as_ptr() as u64, 1 << 20).map(|w| w.len()), Some(WORDS), "at most 512 words");
         assert_eq!(words(data.as_ptr() as u64, 1024 * 4).map(|w| w.len()), Some(WORDS));
         assert_eq!(words(0, 64), None);
-        assert!(report("test") >= 1);
+        // (The report takes the lock only if it is free, so a stall never waits; another test
+        // keeping a use holds it a moment: tried until it is free.)
+        assert!((0..10_000).any(|_| report("test") >= 1 || {
+            std::thread::yield_now();
+            false
+        }));
     }
 
     /// The card's copy of a card-memory buffer, in the list before a later write to it: the bytes

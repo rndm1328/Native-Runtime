@@ -388,6 +388,43 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(!pending::kept(ring + 6 * 32) && pending::kept(table + 15 * 32), "the slot made again is done; the other still waits");
     call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), std::ptr::null_mut(), &srv, table + 15 * 32);
     assert!(!pending::kept(table + 15 * 32), "a view made at the slot replaces it");
+    // w-r3n: the view made over the texture is noted by its address; a copy is noted with it. The
+    // texture there replaced (stream drops it, the home goes): both are kept, made again null at
+    // the next check (never left naming the old texture), and over the new one once it is there.
+    assert!(pending::noted(ring + 6 * 32), "made over the texture at its address: noted");
+    call!(dev, 24, fn(u32, usize, usize, u32), 1, table + 16 * 32, ring + 6 * 32, 0);
+    assert!(pending::noted(table + 16 * 32), "a copy of it: noted too");
+    let replaced0 = pending::REPLACED.get();
+    mem::clear_home(tex_va, 0x10000);
+    assert_eq!(pending::REPLACED.get(), replaced0 + 2, "the home at the address changed: both views");
+    assert!(pending::kept(ring + 6 * 32) && pending::kept(table + 16 * 32) && !pending::noted(ring + 6 * 32));
+    let (null1, remade1) = (NULL_TEXTURE_VIEWS.get(), pending::REMADE.get());
+    assert!(remake_pending(table + 16 * 32, now + 2), "no texture there now: made again, null");
+    assert_eq!((NULL_TEXTURE_VIEWS.get(), pending::REMADE.get()), (null1 + 1, remade1 + 1));
+    assert!(pending::kept(table + 16 * 32), "null: kept for the texture to come");
+    let real4b = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &t4, D3D12_RESOURCE_STATE_COMMON);
+    mem::set_home(tex_va, 0x10000, &real_resource(real4b).unwrap(), 0);
+    assert!(remake_pending(table + 16 * 32, now + 3) && remake_pending(ring + 6 * 32, now + 3), "the new texture there: both made over it");
+    assert_eq!(NULL_TEXTURE_VIEWS.get(), null1 + 1, "over the new texture, not null");
+    assert!(pending::noted(table + 16 * 32) && pending::noted(ring + 6 * 32) && !pending::kept(ring + 6 * 32));
+    // Lane I1 (r3j section 3): replaced by a texture of another format family, the old view's
+    // format (R8G8B8A8_UNORM_SRGB, 32 bits) outside the new texture's cast class (R16_FLOAT, 16
+    // bits): made null and kept, not made with the stale format (an invalid view on the PC).
+    let e_family = debug_errors();
+    mem::clear_home(tex_va, 0x10000);
+    let t4f = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16_FLOAT, Flags: D3D12_RESOURCE_FLAG_NONE, ..t4 };
+    let real4f = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &t4f, D3D12_RESOURCE_STATE_COMMON);
+    let fmt = |o: P| unsafe { real_resource(o).unwrap().GetDesc() }.Format.0;
+    assert!(viewcache::in_class(real_of(real4b), t4.Format, true), "the same family: in class ({} over {})", t4.Format.0, fmt(real4b));
+    assert!(!viewcache::in_class(real_of(real4f), t4.Format, true), "another family: out of class ({} over {})", t4.Format.0, fmt(real4f));
+    mem::set_home(tex_va, 0x10000, &real_resource(real4f).unwrap(), 0);
+    let (null2, outside2) = (pending::MADE_NULL.get(), REMADE_OUTSIDE.get());
+    assert!(remake_pending(table + 16 * 32, now + 4), "made again");
+    assert_eq!((pending::MADE_NULL.get(), REMADE_OUTSIDE.get()), (null2 + 1, outside2 + 1), "outside the new texture's class: null, kept");
+    assert!(pending::kept(table + 16 * 32) && !pending::noted(table + 16 * 32), "kept for a texture it fits");
+    if debug_layer_on() {
+        assert_eq!(debug_errors(), e_family, "no debug-layer error from the view made again over another format family");
+    }
     mem::clear_home(tex_va, 0x10000);
     // Slot 61 (X-350..X-352): the console's sampler description, as the WARP run's first one:
     // linear everywhere, wrap, LOD 0..12, anisotropy 1, no comparison.
@@ -2500,12 +2537,16 @@ fn world(timing: bool) {
     // dword (the game's free-list link, run 32): a null descriptor on the console, as the zeros.
     unsafe { std::ptr::write_unaligned(holes[3] as *mut [u64; 4], [0x1234_5600, 0x2403c, 0, 0]) };
     unsafe { std::ptr::write_unaligned(holes[2] as *mut [u64; 4], [0x1f40, 0, 0, 0]) };
-    let counts = || [engine::NULLS_ZERO_RECORD.get(), engine::NULLS_READS_ZERO.get(), engine::NULLS_GAME_RECORD.get()];
+    // Entry 1: a slot the game made a view at through the API (its handle has one on record) whose
+    // host slot holds none now: the console reads that view there, so a lost view, its zero bytes
+    // notwithstanding (r3k).
+    views::set_owner(holes[1], 0x1000, 1);
+    let counts = || [engine::NULLS_ZERO_RECORD.get(), engine::NULLS_READS_ZERO.get(), engine::NULLS_GAME_RECORD.get(), engine::NULLS_MADE_HERE.get()];
     let c0 = counts();
     let filled = views::NULLS_FILLED.get();
     let a9 = engine::before_draw(&mut st9, &rs9, &l9);
     let c1 = counts();
-    assert_eq!([c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]], [2, 1, 1], "two zero records, a free-list link, one descriptor the game wrote");
+    assert_eq!([c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2], c1[3] - c0[3]], [1, 1, 1, 1], "a zero record, a free-list link, one descriptor the game wrote, one view the game made there");
     // The console's rules: a buffer of 0 records reads 0 whatever its base; an image with a
     // format and size does not.
     assert_eq!(engine::console_record([0x1234_5600, 0, 0, 0], true), 1);
@@ -3198,7 +3239,50 @@ fn states_on_homes(k: StatesKit) {
     let e6 = debug_errors();
     println!("states 6 (the game's barrier on a home a legacy move left explicit; another window's from no access after the home was used, across lists): {} errors {:?}", e6 - e5, texts());
     mem::clear_home(home_va, 1);
-    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3, e5 - e4, e6 - e5), (0, 0, 0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
+
+    // 7. w-r3n, row G: a buffer over two pages that are one home (the area's record once its pages
+    //    are one run, site mem_area_pages): the game's object over it is one part, and an indirect
+    //    call through that object reads the record a compute pass wrote through the address past
+    //    the first page (where a home cut at the page ended: the old cut).
+    let len2 = 2usize << 16;
+    let mem2 = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, len2, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) };
+    let heap2: ID3D12Heap = unsafe { dev12.cast::<ID3D12Device3>().unwrap().OpenExistingHeapFromAddress(mem2) }.expect("two pages opened as a heap");
+    let home2: ID3D12Resource = {
+        let d = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | uav, ..buf(len2 as u64, uav) };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev12.CreatePlacedResource(&heap2, 0, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let home2_va = 0x5310_0000_0000usize;
+    mem::set_home(home2_va, len2, &home2, 0);
+    let record = {
+        let d = buf(len2 as u64, uav);
+        let d1 = D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Width: d.Width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() };
+        let mut o: P = std::ptr::null_mut();
+        assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, home2_va as u64, &d1, -1, std::ptr::null(), &NO_IID, &mut o).is_ok());
+        assert_eq!(real_of(o), home2.as_raw(), "the record over both pages: the home's one buffer");
+        assert_eq!(pre(o).parts.get().map_or(1, |p| p.len()), 1, "one part, not one per page");
+        o
+    };
+    let at = 0x10010u64;
+    open();
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+    compute_binds(0);
+    // The compute pass: dst.Store(t * 4, 1 + t) at the record's byte 0x10010, through the address:
+    // the dispatch record (1, 2, 3).
+    call!(list, 45, fn(u32, u64), 2, home2_va as u64 + at);
+    set(0, 1);
+    call!(list, 14, fn(u32, u32, u32), 1, 1, 1);
+    compute_binds(0);
+    set(40, 3000);
+    call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, record, at, std::ptr::null_mut(), 0);
+    out_back(list);
+    run(&[list], 26);
+    assert_eq!(read(rb_out, 44)[40..44], [3000, 3001, 3002, 3003], "dispatched from the record the compute pass wrote past the first page");
+    let e7 = debug_errors();
+    println!("states 7 (a compute write past the first page, read by an indirect call through the object): {} errors {:?}", e7 - e6, texts());
+    mem::clear_home(home2_va, 1);
+    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3, e5 - e4, e6 - e5, e7 - e6), (0, 0, 0, 0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
 }
 
 /// Run 16's screen-door draws drawn solid (139, every one with a fade form made later) and the
@@ -4342,4 +4426,87 @@ fn a_release_waits_only_for_lists_that_recorded() {
     for &a in &allocs {
         call!(a, 2, fn() -> u32,);
     }
+}
+
+/// r3k, `VICTORY_SLOT_TRUTH` (views/truth.rs) on WARP. Views at an address over two homes, and an
+/// API copy, check clean; then a raw 32-byte copy the game makes behind gfx's back and a free-list
+/// link written over a record are found by the serial leg, the copied record's other memory by the
+/// home leg, a home replaced after its view by the home leg, and a host slot written again before
+/// the list's submission by the later leg. With the switch off the game's records are untouched.
+#[test]
+fn the_slot_truth_finds_a_game_slot_rewritten_behind_gfx() {
+    use views::truth;
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    engine::TEST_ENGINE.set(true);
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+    let (_, ring, _) = view_table(dev);
+    let at = |k: usize| ring + 32 * (26_000 + k);
+    let buf = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 16, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+    };
+    let (a, b, c) = (0x5600_0000_0000usize, 0x5600_0010_0000usize, committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ));
+    for (va, r) in [(a, committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ)), (b, committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ))] {
+        mem::set_home(va, 1 << 16, &real_resource(r).unwrap(), 0);
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SrvAt(D3D12_SHADER_RESOURCE_VIEW_DESC, u64, u32, u64, u32);
+    let view_at = |va: usize, h: usize| {
+        let d = SrvAt(D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 64, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+        }, va as u64, 0x40, 0, 0);
+        call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvAt, usize), &D3D12_RESOURCE_DESC { Width: 256, ..buf }, &d, h);
+    };
+    let record = |h: usize| unsafe { std::ptr::read_unaligned(h as *const [u32; 8]) };
+    // Off: the game's record is not touched.
+    let before = record(at(0));
+    view_at(a + 0x100, at(0));
+    assert_eq!(record(at(0)), before, "with the switch off gfx writes nothing into the game's record");
+    truth::TEST_ON.with(|t| t.set(true));
+    view_at(a + 0x100, at(1));
+    view_at(a + 0x200, at(2));
+    view_at(b + 0x100, at(3));
+    call!(dev, 24, fn(u32, usize, usize, u32), 1, at(4), at(1), 0);
+    assert_eq!(record(at(1))[7], truth::MAGIC, "a view made through the API leaves its tag");
+    assert_eq!(record(at(4)), record(at(1)), "an API copy carries the record");
+    let check = |entries: &[u32]| {
+        let views: String = entries.iter().map(|e| format!("view\t1\t{e}\tsrv\traw\t0\t0\n")).collect();
+        let bind = engine::parse(&format!("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\n{views}")).unwrap();
+        let (rs, l) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
+        let mut st = engine::ListState::default();
+        st.table(1, at(0) as u64);
+        let n = || [truth::CHECKED.get(), truth::SERIAL_OFF.get(), truth::HOME_OFF.get(), truth::TABLE_OFF.get()];
+        let n0 = n();
+        engine::before_draw(&mut st, &rs, &l);
+        let n1 = n();
+        [n1[0] - n0[0], n1[1] - n0[1], n1[2] - n0[2], n1[3] - n0[3]]
+    };
+    assert_eq!(check(&[1, 2, 3, 4]), [4, 0, 0, 0], "views at an address and an API copy: the records and the host slots agree");
+    // Behind gfx's back: the game copies record 3 over record 2 with a plain 32-byte copy (no
+    // patched site), and a free-list link lands over record 1.
+    unsafe { std::ptr::copy_nonoverlapping(at(3) as *const u8, at(2) as *mut u8, 32) };
+    unsafe { std::ptr::write_unaligned(at(1) as *mut [u64; 4], [0x1f40, 0, 0, 0]) };
+    assert_eq!(check(&[1, 2]), [2, 2, 1, 0], "both found by their serial, the copied record's other memory by its home");
+    // A home replaced after its view: the record still names the address, the host view is over
+    // the old resource.
+    mem::set_home(a, 1 << 16, &real_resource(c).unwrap(), 0);
+    assert_eq!(check(&[3, 4]), [2, 0, 1, 0], "the home replaced under entry 4's view");
+    // A host slot written again between the call and the submission.
+    truth::reset(0);
+    let seen = truth::LATER_OFF.get();
+    check(&[3]);
+    view_at(b + 0x100, at(3));
+    truth::submitted(0);
+    assert_eq!(truth::LATER_OFF.get(), seen + 1, "written again before the submission");
+    truth::TEST_ON.with(|t| t.set(false));
+    engine::TEST_ENGINE.set(false);
 }

@@ -131,6 +131,14 @@ pub(crate) fn format_fits(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::C
     ok
 }
 
+/// Whether a view in the game's format `f` over texture `res` can be made, the format taken as
+/// the view paths take it (`format_fits`). For a view made again over a texture replaced at its
+/// address (w-r3n): the unordered path does not check the format itself.
+pub(crate) fn in_class(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, srv: bool) -> bool {
+    let f = crate::packed_view(res, crate::pcrange::format(f, if srv { "a shader-resource view" } else { "an unordered-access view" }));
+    format_fits(res, texture_view_format(res, f, srv))
+}
+
 /// Whether real resource `res` is a texture with a single plane, or no resource at all (a null
 /// view has one plane: the game's stencil-plane view of a texture gfx answers null).
 fn one_plane(res: *mut c_void) -> bool {
@@ -211,6 +219,15 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
     }
     let d = d.as_ref();
     let res = if denied && d.is_some() { std::ptr::null_mut() } else { res };
+    if crate::views::truth::on() {
+        let null = d.is_some_and(|d| !fits(res, d.ViewDimension.0) || !format_fits(res, d.Format) || (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && unsafe { d.Anonymous.Buffer.NumElements } == 0));
+        let (first, bytes) = d.filter(|d| d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER).map_or((0, 0), |d| {
+            let b = unsafe { d.Anonymous.Buffer };
+            let elem = if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { crate::format_bytes(d.Format.0 as u32).unwrap_or(0) };
+            (b.FirstElement * elem, b.NumElements as u64 * elem)
+        });
+        crate::views::truth::host_view(dest.ptr, if null { 0 } else { res as usize }, first, bytes);
+    }
     let key = (0, res as usize, 0, words(d));
     view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe {
         MAKING.set(Some((res as usize, "a shader-resource view", words(d))));
@@ -366,6 +383,15 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
         crate::pcrange::buffer_view_flags(unsafe { v.Anonymous.Buffer }.Flags.0, "an unordered-access view");
     }
     let d = d.as_ref();
+    if crate::views::truth::on() {
+        let null = d.is_some_and(|d| !(d.ViewDimension.0 <= 8 && fits(res, d.ViewDimension.0)) || (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && unsafe { d.Anonymous.Buffer.NumElements } == 0));
+        let (first, bytes) = d.filter(|d| d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER).map_or((0, 0), |d| {
+            let b = unsafe { d.Anonymous.Buffer };
+            let elem = if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { crate::format_bytes(d.Format.0 as u32).unwrap_or(0) };
+            (b.FirstElement * elem, b.NumElements as u64 * elem)
+        });
+        crate::views::truth::host_view(dest.ptr, if null { 0 } else { res as usize }, first, bytes);
+    }
     let key = (1, res as usize, counter as usize, words(d));
     view(dev, key, res, counter, dest, |at| unsafe {
         MAKING.set(Some((res as usize, "an unordered-access view", words(d))));
@@ -390,6 +416,11 @@ pub(crate) fn cbv(dev: &ID3D12Device, res: *mut c_void, gpu: u64, bytes: u32, de
     } else {
         d
     };
+    if crate::views::truth::on() {
+        let base = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map_or(0, |r| unsafe { r.GetGPUVirtualAddress() });
+        let live = d.BufferLocation != 0 && base != 0;
+        crate::views::truth::host_view(dest.ptr, if live { res as usize } else { 0 }, if live { d.BufferLocation - base } else { 0 }, d.SizeInBytes as u64);
+    }
     view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe { (Interface::vtable(dev).CreateConstantBufferView)(dev.as_raw(), &d, at) });
 }
 

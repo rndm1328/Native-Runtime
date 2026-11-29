@@ -1906,6 +1906,13 @@ static HEAPS: std::sync::RwLock<Vec<Range>> = std::sync::RwLock::new(Vec::new())
 pub(crate) fn in_heaps(h: usize) -> Option<usize> {
     HEAPS.read().unwrap().iter().find(|r| (r.start..r.end).contains(&h)).map(|r| r.real_start + (h - r.start) / r.step * r.real)
 }
+/// The game handle behind a real handle in one of our ordinary heaps (`in_heaps` the other way).
+pub(crate) fn game_handle_of(real: usize) -> Option<usize> {
+    HEAPS.read().unwrap().iter().find_map(|r| {
+        let n = (r.end - r.start) / r.step;
+        (real >= r.real_start && real < r.real_start + n * r.real).then(|| r.start + (real - r.real_start) / r.real * r.step)
+    })
+}
 
 // exe: C-01#8
 /// A descriptor handle must be inside one of our heaps. The game's big view table is its own
@@ -1925,14 +1932,27 @@ fn dest(h: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     None
 }
 
-/// A write at a game handle in the view table, shown to the card when the writing call ends.
+/// A view made at a game handle, shown to the card when the writing call ends (with
+/// VICTORY_SLOT_TRUTH its record takes a tag first: views/truth.rs).
 struct Shown(usize);
 impl Drop for Shown {
     fn drop(&mut self) {
-        if in_heaps(self.0).is_none() {
-            if let (Some(v), Some(dev)) = (views::get(), device()) {
-                v.publish(&dev, self.0);
-            }
+        views::truth::made(self.0);
+        show(self.0);
+    }
+}
+/// A descriptor copy into game handle `.0` from `.1`, shown when it ends (the record goes with it).
+struct Copied(usize, usize);
+impl Drop for Copied {
+    fn drop(&mut self) {
+        views::truth::copied(self.0, self.1);
+        show(self.0);
+    }
+}
+fn show(game: usize) {
+    if in_heaps(game).is_none() {
+        if let (Some(v), Some(dev)) = (views::get(), device()) {
+            v.publish(&dev, game);
         }
     }
 }
@@ -2448,12 +2468,13 @@ unsafe extern "system" fn dev_copy_descriptors_simple(this: *mut c_void, n: u32,
         // later copy into the table carries it on).
         for i in 0..n as usize {
             views::copy_remainder(dst.ptr + i * step, src.ptr + i * step);
+            views::truth::copied(dst.ptr + i * step, src.ptr + i * step);
         }
         return unsafe { dev.CopyDescriptorsSimple(n, d, s, ty) };
     }
     let (sd, ss) = (step, step);
     for i in 0..n as usize {
-        let _shown = Shown(dst.ptr + i * sd);
+        let _shown = Copied(dst.ptr + i * sd, src.ptr + i * ss);
         let _rem = CopyRemainder(dst.ptr + i * sd, src.ptr + i * ss);
         let (Some(d), Some(s)) = (dest(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst.ptr + i * sd }), dest(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src.ptr + i * ss })) else { continue };
         unsafe { dev.CopyDescriptorsSimple(1, d, s, ty) };
@@ -3410,7 +3431,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
         return title_structure_view(dev, game, if va != 0 { va } else { addr }, h);
     }
     zero_watch(game, addr, r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
-    let at = home_at(&r, addr, mem::Access::Read);
+    let at = outside_class_at_remake(home_at(&r, addr, mem::Access::Read), v.Format, true);
     // A texture not there yet: the null view made below is kept, to be made again once one is
     // (pending.rs). Address 0 is no texture on the console either.
     if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -3449,7 +3470,8 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
                 }
                 _ => v,
             };
-            viewcache::srv(dev, t.as_raw(), Some(&v), h)
+            viewcache::srv(dev, t.as_raw(), Some(&v), h);
+            pending::made_over(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, false);
         }
         _ => viewcache::srv(dev, std::ptr::null_mut(), Some(&null_srv(&v)), h),
     }
@@ -3493,7 +3515,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
     views::set_owner(game, OWNER_AT | unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) } as usize, v.ViewDimension.0 as u32);
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
-    let at = home_at(&r, addr, mem::Access::Write);
+    let at = outside_class_at_remake(home_at(&r, addr, mem::Access::Write), v.Format, false);
     if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         pending::keep(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
     }
@@ -3523,10 +3545,13 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             set_view_remainder(game, rem);
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
-        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => match uav_on_dropped(t.as_raw(), Some(&v)) {
-            Some((r, v)) => viewcache::uav(dev, r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()), std::ptr::null_mut(), Some(&v), h),
-            None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
-        },
+        AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, true, addr) => {
+            match uav_on_dropped(t.as_raw(), Some(&v)) {
+                Some((r, v)) => viewcache::uav(dev, r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()), std::ptr::null_mut(), Some(&v), h),
+                None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
+            }
+            pending::made_over(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
+        }
         _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(&v)), h),
     }
 }
@@ -3535,14 +3560,39 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
 /// A texture view kept at game handle `game` (pending.rs), made again at its slot once a texture's
 /// home starts at its address; checked once a present (`now`). Called where every draw's table
 /// entries pass (engine.rs `fill_holes`).
+thread_local! {
+    /// A kept view is being made again (`remake_pending`).
+    static REMAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+static REMADE_OUTSIDE: host::Counter = host::Counter::new("gfx: views made again over a texture whose format family is not the view's (made null and kept: the PC refuses the view)");
+
+/// A view made again (`remake_pending`) over a texture whose cast class does not hold the view's
+/// format: as no texture there (a null view, kept). Stream makes a texture anew at an address
+/// for another format family, so the old view's format is outside the new one's class as a rule
+/// (lane I1, r3j section 3). A first making keeps today's path (counted in the view cache).
+fn outside_class_at_remake(at: AtHome, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, srv: bool) -> AtHome {
+    match at {
+        AtHome::Texture(t) if REMAKING.get() && !viewcache::in_class(t.as_raw(), f, srv) => {
+            if REMADE_OUTSIDE.hit() <= 16 {
+                host::log!("gfx: a {} view in format {} made again over a texture in format {}: null, kept", if srv { "shader-resource" } else { "unordered-access" }, f.0, unsafe { t.GetDesc() }.Format.0);
+            }
+            AtHome::NoTexture
+        }
+        at => at,
+    }
+}
+
 pub(crate) fn remake_pending(game: usize, now: u64) -> bool {
     let Some(p) = pending::due(game, now) else { return false };
     let access = if p.uav { mem::Access::Write } else { mem::Access::Read };
     let there = mem::home_for(p.addr(), access).is_some_and(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == p.res.Dimension);
     let dev = DEVICE.load(Acquire);
-    if !there || dev.is_null() {
+    // A view over a texture replaced at its address is made again whatever lies there now: over
+    // the new texture, or null (and kept) until one is there, never left naming the old one.
+    if !(there || p.replaced) || dev.is_null() {
         return false;
     }
+    REMAKING.set(true);
     let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: game };
     unsafe {
         if p.uav {
@@ -3551,6 +3601,7 @@ pub(crate) fn remake_pending(game: usize, now: u64) -> bool {
             dev_view_at(dev as *mut c_void, &p.res, p.view.as_ptr() as *const D3D12_SHADER_RESOURCE_VIEW_DESC, h);
         }
     }
+    REMAKING.set(false);
     pending::REMADE.hit();
     true
 }
@@ -5038,6 +5089,7 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     // Measured (gate6q): the game runs one closed list again once a frame without a reset.
     static RUN_TWICE: host::Counter = host::Counter::new("gfx: lists executed again without a reset since their last execute (the same recording run twice)");
     for &l in &game {
+        views::truth::submitted(l);
         if pre(l as *mut c_void).submitted_once.swap(true, Relaxed) {
             pre(l as *mut c_void).reruns.store(true, Relaxed);
             if RUN_TWICE.hit() <= 8 {
@@ -5566,6 +5618,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     let _ours = crate::ours_at(58, "list_reset");
     host::frames::issuing();
     states::reset(this);
+    views::truth::reset(this as usize);
     writers::reset(&sched::parts(this).iter().map(|p| p.list).collect::<Vec<_>>());
     // A new recording: the last one's PC lists to the pool; nothing waits for the card (sched.rs).
     unsafe { sched::reset(this, alloc) };

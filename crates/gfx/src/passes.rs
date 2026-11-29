@@ -639,6 +639,9 @@ pub(crate) fn stall(prefix: &str, fence: Option<&ID3D12Fence>) -> Vec<Vec<u32>> 
                             crate::argcensus::place(from),
                             if crate::argcensus::huge(kind, &w) { " HUGE" } else { "" }
                         );
+                        if i == 0 {
+                            crate::rangewatch::record_report(prefix, off);
+                        }
                     }
                 }
             }

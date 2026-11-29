@@ -107,6 +107,7 @@ impl Ctx<'_> {
 /// kind, title address, card address, bytes behind it).
 pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64, u64, u32)]) {
     watch(st, layout);
+    truth(st, layout);
     if !on() {
         return;
     }
@@ -162,6 +163,22 @@ fn watch(st: &ListState, layout: &Layout) {
             })
             .collect();
         crate::watch::keep(&b.key, st.program, entries, st.consts.clone(), st.list);
+    }
+}
+
+/// (lane I1, r3k) `VICTORY_SLOT_TRUTH` (views/truth.rs): each table entry a checked program's bind
+/// file names, the game's record against the host slot behind it, at the call.
+fn truth(st: &ListState, layout: &Layout) {
+    if !crate::views::truth::on() {
+        return;
+    }
+    for b in layout.binds.iter().filter(|b| crate::views::truth::watched(&b.key)) {
+        for e in &b.expects {
+            let Entry::Table(i) = e.entry else { continue };
+            let Some(t) = get(&st.tables, e.param as u32) else { continue };
+            let game = t as usize + i as usize * crate::views::RECORD;
+            crate::views::truth::check(st.list as usize, &b.key, e.param, i, game, e.form == Form::Raw && e.access != Access::Cbv);
+        }
     }
 }
 

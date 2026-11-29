@@ -28,6 +28,14 @@
 //! between. A cell signal after that submission waits for the copy too (a short delay, no order
 //! changed). The per-call copies are then off.
 //!
+//! `VICTORY_WATCH_RECORDS=dispatch` (or `=all`): the light form over every indirect call's
+//! argument record instead of one block. Each dispatch's (or, with `all`, every indirect call's)
+//! record names its `BLOCK`-byte block of its argument buffer at recording (indirect.rs); after
+//! each submission, every block used in the last `LIVE_PRESENTS` presents is copied once, as
+//! above. At a stall, the last indirect call the card began gets its record's 8 words as each copy
+//! after a submission saw them, where they changed, with queue, value and lists: after which
+//! submission of which queue the record took the words the card read.
+//!
 //! The home is the game's own memory under the address, opened for the card if it is not yet
 //! (`mem::home_covering`, for a read), so a range in the write-only pool kept in PC memory
 //! (`VICTORY_MEM_POOL_IN_PC=1`) is copied too. One line at the first resolution says where.
@@ -64,9 +72,17 @@ const LINES: usize = 160;
 const SHOWN: usize = 12;
 /// The light form's lists in flight a queue (more: that copy is left out, counted).
 const LIGHT_LISTS: usize = 256;
+/// `VICTORY_WATCH_RECORDS`: a record's block (bytes), how long a block is copied after its last
+/// use (presents), and at most this many blocks a run (ids are not reused).
+const BLOCK: u64 = 256;
+const LIVE_PRESENTS: u64 = 8;
+const MAX_BLOCKS: usize = 4096;
+/// At most this many lines a record in one stall report (the last ones).
+const RECORD_LINES: usize = 48;
 
 static SNAPS: host::Counter = host::Counter::new("gfx: watched ranges copied by the card (VICTORY_WATCH_RANGE)");
 static LIGHT_SKIPPED: host::Counter = host::Counter::new("gfx: watch range light copies left out (256 of ours in flight on the queue)");
+static BLOCKS_LEFT: host::Counter = host::Counter::new("gfx: watch records: record blocks not watched (4,096 a run already)");
 
 /// The ranges: (title address, bytes).
 fn ranges() -> &'static [(u64, u64)] {
@@ -82,6 +98,24 @@ fn ranges() -> &'static [(u64, u64)] {
 static TEST: Mutex<Option<Vec<(u64, u64)>>> = Mutex::new(None);
 #[cfg(test)]
 static TEST_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+static TEST_RECORDS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `VICTORY_WATCH_RECORDS`: 0 off, 1 every indirect call's record, 2 dispatches' only.
+fn records_mode() -> u8 {
+    #[cfg(test)]
+    return TEST_RECORDS.load(Relaxed);
+    #[cfg(not(test))]
+    {
+        static M: OnceLock<u8> = OnceLock::new();
+        *M.get_or_init(|| match std::env::var("VICTORY_WATCH_RECORDS").as_deref() {
+            Ok("all") | Ok("1") => 1,
+            Ok("dispatch") => 2,
+            _ => 0,
+        })
+    }
+}
 
 /// `VICTORY_WATCH_RANGE_LIGHT=1`: one copy after each submission, none inside game lists.
 fn light() -> bool {
@@ -133,6 +167,14 @@ struct Snap {
     note: String,
 }
 
+/// A record block of an argument buffer, and the present it was last used in.
+struct Block {
+    res: ID3D12Resource,
+    base: u64,
+    len: u64,
+    last: u64,
+}
+
 /// A recording's (last) submission.
 struct Sub {
     queue: String,
@@ -169,6 +211,9 @@ struct State {
     subs: HashMap<(usize, u64), Sub>,
     subseq: u64,
     queues: HashMap<usize, LightQ>,
+    /// (argument buffer, block start) -> its id in `block_info` (`range` MAX_RANGES + id).
+    blocks: HashMap<(usize, u64), usize>,
+    block_info: Vec<Block>,
 }
 unsafe impl Send for State {}
 
@@ -233,6 +278,37 @@ pub(crate) fn submitted(queue: *mut c_void, value: u64, lists: &[*mut c_void]) {
         let Some(&serial) = s.closed.get(&(l as usize)) else { continue };
         let runs = s.subs.get(&(l as usize, serial)).map_or(0, |x| x.runs) + 1;
         s.subs.insert((l as usize, serial), Sub { queue: name.clone(), value, seq, pos, runs });
+    }
+}
+
+/// An indirect call's record at byte `off` of real argument buffer `real` (indirect.rs, at
+/// recording): its block (and the next, if the record's 32 bytes reach it) is watched.
+pub(crate) fn record(real: *mut c_void, off: u64, dispatch: bool) {
+    let m = records_mode();
+    if m == 0 || m == 2 && !dispatch || real.is_null() {
+        return;
+    }
+    let now = host::meter::presents();
+    let mut g = STATE.lock().unwrap();
+    let s = g.get_or_insert_with(Default::default);
+    for base in [off & !(BLOCK - 1), (off + 31) & !(BLOCK - 1)] {
+        if let Some(&id) = s.blocks.get(&(real as usize, base)) {
+            s.block_info[id].last = now;
+            continue;
+        }
+        if s.block_info.len() >= MAX_BLOCKS {
+            BLOCKS_LEFT.hit();
+            continue;
+        }
+        let Some(res) = (unsafe { ID3D12Resource::from_raw_borrowed(&real) }).cloned() else { return };
+        let width = unsafe { res.GetDesc() }.Width;
+        if base >= width {
+            continue;
+        }
+        // ponytail: a block holds its buffer alive for the run (a released record buffer is still
+        // copied, harmlessly); a weak hold if a run ever shows the memory.
+        s.blocks.insert((real as usize, base), s.block_info.len());
+        s.block_info.push(Block { res, base, len: BLOCK.min(width - base) & !3, last: now });
     }
 }
 
@@ -332,7 +408,8 @@ fn snap(list: *mut c_void, what: &'static str) {
 /// `queue`, whose game fence is signalled `value` after them, one copy of each range in a list
 /// of ours on the same queue.
 pub(crate) fn executed(queue: &ID3D12CommandQueue, value: u64, lists: &[*mut c_void]) {
-    if ranges().is_empty() || !light() {
+    let fixed = light() && !ranges().is_empty();
+    if !fixed && records_mode() == 0 {
         return;
     }
     let mut dev: Option<ID3D12Device> = None;
@@ -343,7 +420,9 @@ pub(crate) fn executed(queue: &ID3D12CommandQueue, value: u64, lists: &[*mut c_v
     let ty = unsafe { queue.GetDesc() }.Type;
     let mut g = STATE.lock().unwrap();
     let s = g.get_or_insert_with(Default::default);
-    let plan = resolve(s, ranges());
+    let mut plan = if fixed { resolve(s, ranges()) } else { Vec::new() };
+    let now = host::meter::presents();
+    plan.extend(s.block_info.iter().enumerate().filter(|(_, b)| b.last + LIVE_PRESENTS >= now && b.len > 0).map(|(id, b)| (MAX_RANGES + id, b.res.clone(), b.base, b.len)));
     if plan.is_empty() {
         return;
     }
@@ -518,6 +597,53 @@ pub(crate) fn lines() -> Vec<String> {
     out
 }
 
+/// `VICTORY_WATCH_RECORDS`: the record at byte `off` of its argument buffer (the stall's last
+/// begun call): its 8 words as each copy after a submission saw them, where they changed.
+pub(crate) fn record_lines(off: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    if records_mode() == 0 {
+        return out;
+    }
+    let Ok(g) = STATE.try_lock() else { return out };
+    let Some(s) = g.as_ref() else { return out };
+    for (id, b) in s.block_info.iter().enumerate().filter(|(_, b)| off >= b.base && off < b.base + b.len) {
+        let at = ((off - b.base) / 4) as usize;
+        let k = (8usize).min(((b.len - (off - b.base)) / 4) as usize);
+        let (mut lines, mut prev, mut copies, mut stopped) = (Vec::new(), None::<Vec<u32>>, 0u64, false);
+        for sn in s.snaps.iter().filter(|x| x.range == MAX_RANGES + id) {
+            match words(s, sn, b.len) {
+                None if !stopped => {
+                    stopped = true;
+                    lines.push(format!("not copied yet by the card after queue {}'s submission up to value {} (lists {}) at present {}", sn.name, sn.value, sn.note, sn.present));
+                }
+                None => {}
+                Some(w) => {
+                    copies += 1;
+                    let r = w[at..at + k].to_vec();
+                    if prev.as_ref() != Some(&r) {
+                        lines.push(format!("after queue {}'s submission up to value {} (lists {}) at present {}: {:x?}", sn.name, sn.value, sn.note, sn.present, r));
+                    }
+                    prev = Some(r);
+                }
+            }
+        }
+        out.push(format!("gfx: watch records: the record at +{off:#x} of {:p} (block +{:#x}): {copies} copies after submissions in the ring, {} lines where its words changed{}", b.res.as_raw(), b.base, lines.len(), if lines.len() > RECORD_LINES { format!(" (the last {RECORD_LINES} shown)") } else { String::new() }));
+        let skip = lines.len().saturating_sub(RECORD_LINES);
+        out.extend(lines.into_iter().skip(skip).map(|l| format!("gfx: watch records: +{off:#x}: {l}")));
+    }
+    if out.is_empty() {
+        out.push(format!("gfx: watch records: no watched block holds +{off:#x} (not a watched call's record, or past the run's {MAX_BLOCKS} blocks)"));
+    }
+    out
+}
+
+/// At the stall report, for its last begun indirect call's record.
+pub(crate) fn record_report(prefix: &str, off: u64) {
+    for l in record_lines(off) {
+        host::log!("{prefix}:   {l}");
+    }
+}
+
 /// At the stall report.
 pub(crate) fn report(prefix: &str) {
     for l in lines() {
@@ -647,6 +773,57 @@ mod tests {
         assert!(l.iter().any(|x| x.contains("changed BETWEEN LISTS on queue") && x.contains("value 8]") && x.contains("value 7) call") && x.contains("w2 0x1->0x55")), "the processor's write between the two submissions: {l:#?}");
         assert!(l.iter().any(|x| x.contains("last words") && x.contains("[0, 3e701fc0, 55, 77]")), "{l:#?}");
         assert!(l.iter().any(|x| x.contains("watch range 0x10 (4 bytes): 0 copies")), "the range with no home: {l:#?}");
+        if crate::debug_layer_on() {
+            assert_eq!(errors(), was, "no Direct3D error: {:?}", crate::d3d_ledger::rows_with(""));
+        }
+        drop(heap);
+    }
+
+    /// `VICTORY_WATCH_RECORDS=dispatch`: a dispatch's record block copied after each submission;
+    /// the record's words as each copy saw them, where they changed, with queue and value; a draw's
+    /// record (not a dispatch) not watched.
+    #[test]
+    fn every_dispatch_record_is_copied_after_each_submission_on_warp() {
+        let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        crate::use_warp();
+        let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::make_device().unwrap()).unwrap().join().unwrap();
+        *STATE.lock().unwrap() = None;
+        TEST_RECORDS.store(2, Relaxed);
+        let was = errors();
+        let (mem_at, heap, home) = pc_home(&dev, 0x5700_0000_0000);
+        record(home.as_raw(), 0x100, true);
+        record(home.as_raw(), 0x400, false);
+        let queue = |ty| -> ID3D12CommandQueue { unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }) }.unwrap() };
+        let (qd, qc) = (queue(D3D12_COMMAND_LIST_TYPE_DIRECT), queue(D3D12_COMMAND_LIST_TYPE_COMPUTE));
+        let (fd, fc): (ID3D12Fence, ID3D12Fence) = unsafe { (dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(), dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()) };
+        let (rs, writer) = compute(&dev, "RWByteAddressBuffer b : register(u0);\n[numthreads(1,1,1)] void main() { b.Store3(0x100, uint3(2, 1, 1)); }");
+        let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let real: List = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+        unsafe {
+            real.SetComputeRootSignature(&rs);
+            real.SetComputeRootUnorderedAccessView(0, home.GetGPUVirtualAddress());
+            real.SetPipelineState(&writer);
+            real.Dispatch(1, 1, 1);
+            real.Close().unwrap();
+            qd.ExecuteCommandLists(&[Some(real.cast().unwrap())]);
+        }
+        executed(&qd, 3, &[real.as_raw()]);
+        crate::passes::tests::wait(&qd, &fd, 1);
+        // The processor writes the float into the record's x, then the compute queue's copy, then
+        // the direct queue's (no change).
+        unsafe { std::ptr::write_volatile((mem_at + 0x100) as *mut u32, 0x3E70_2000) };
+        executed(&qc, 9, &[]);
+        crate::passes::tests::wait(&qc, &fc, 1);
+        executed(&qd, 4, &[]);
+        crate::passes::tests::wait(&qd, &fd, 2);
+        let l = record_lines(0x100);
+        let none = record_lines(0x400);
+        TEST_RECORDS.store(0, Relaxed);
+        assert!(l[0].contains("3 copies after submissions") && l[0].contains("2 lines where its words changed"), "{l:#?}");
+        assert!(l.iter().any(|x| x.contains("up to value 3") && x.contains("[2, 1, 1, 0, 0, 0, 0, 0]")), "{l:#?}");
+        assert!(l.iter().any(|x| x.contains("up to value 9") && x.contains("[3e702000, 1, 1, 0")), "the first copy with the float names the compute queue's submission: {l:#?}");
+        assert!(!l.iter().any(|x| x.contains("up to value 4")), "no change after the direct queue's second: {l:#?}");
+        assert!(none[0].contains("no watched block holds +0x400"), "a draw's record is not watched in dispatch mode: {none:#?}");
         if crate::debug_layer_on() {
             assert_eq!(errors(), was, "no Direct3D error: {:?}", crate::d3d_ledger::rows_with(""));
         }
