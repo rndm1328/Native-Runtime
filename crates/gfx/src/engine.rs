@@ -1462,6 +1462,11 @@ fn fill_holes(st: &ListState, layout: &Layout) {
             // A texture view made null before its texture was there, made again once it is.
             crate::remake_pending(game, now);
             if crate::views::holds_own(game) == Some(false) {
+                // Which programs and entries (the next run names the passes): the first 32.
+                static NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                    host::log!("gfx: a null view given at table {param} entry {i} ({}) of program {}", if crate::views::written(game) == Some(true) { "its host slot taken by another game slot" } else { "never written" }, b.key);
+                }
                 crate::views::fill_null(&dev, game, uav, dim);
                 filled = true;
             }

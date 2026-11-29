@@ -25,6 +25,7 @@ const ROWS: &[Row] = &[
     // reads against what gfx bound. Each kind's meaning and false causes: lanes/i1-handback.md.
     ("gfx: contract: a root view the program reads at a place nothing on the list wrote (the sink buffer: reads give 0)", CHECKS),
     ("gfx: contract: a root view with no home or under 16 bytes behind it (limit 0: reads give 0)", CHECKS),
+    ("gfx: view slots holding a texture view at address 0 made again with an address (the game's streamer placed it, or the slot was reused)", VIEWS),
     ("gfx: buffer views off the 16-byte line in a CPU-only heap (the remainder kept by handle; a copy into the view table carries it)", VIEWS),
     ("gfx: contract: a root view with fewer bytes behind it than the program reads", CHECKS),
     ("gfx: contract: a program reading a texture through a root view (a root view is a buffer)", CHECKS),

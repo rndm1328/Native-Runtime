@@ -2510,6 +2510,52 @@ mod tests {
         assert_ne!(features & 0x200, 0, "SFI0 {features:#x}: no StencilRef");
     }
 
+    /// A console pixel program that tests depth before it runs
+    /// (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`, bit 12) is `[earlydepthstencil]` on the host:
+    /// ShaderFlags bit 3 in the entry's properties, which the validator accepts; one without it
+    /// is not.
+    #[test]
+    fn a_depth_before_shader_program_is_early_depth_stencil() {
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0xF800_180F,
+            0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
+            0xBF81_0000,
+        ];
+        let native = |db: u32| NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 1,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: db, patches: vec![] },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        assert!(lower::early_depth(&native(0x1050).io), "0x1050 (the kit listings' most common early form)");
+        assert!(!lower::early_depth(&native(0x50).io), "0x50: early-then-late Z order, depth after");
+        let el = SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 0xF, half: false };
+        let osg1 = container::signature(&[el], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let module = |db: u32| {
+            let n = native(db);
+            let p = ir::build(&n.patched_code(), n.wave64, n.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &n.layout, n.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &n).unwrap();
+            emit(&c, &n, &p, &st, &io, &res).unwrap().dxil
+        };
+        let (early, late) = (module(0x1010), module(0x10));
+        assert_ne!(early, late, "the early form differs from the late one");
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut early.clone()).unwrap();
+            v.validate(&mut late.clone()).unwrap();
+        }
+    }
+
     /// A level query (`image_get_lod`) of a 2D array passes no array slice:
     /// DXIL's `CalculateLOD` takes the spatial coordinates only and the
     /// validator refuses a defined third one ("out of bound coord must be

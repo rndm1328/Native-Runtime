@@ -2431,6 +2431,15 @@ fn packed_half(
     })
 }
 
+/// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` (bit 12; GFX10): the console program tests and writes
+/// depth and stencil before it runs, the hardware form of HLSL's `[earlydepthstencil]` (3,004 of
+/// the game's 12,046 pixel programs, the kit compiler's listings: lane S, round 3d). On the host
+/// that is the DXIL shader flag; without it the host tests after the program, and a program that
+/// writes views or kills pixels does so for pixels the console's early test rejected.
+pub(crate) fn early_depth(io: &StageIo) -> bool {
+    matches!(io, StageIo::Ps { db_shader_control, .. } if db_shader_control & (1 << 12) != 0)
+}
+
 /// The pixel inputs packing two 16-bit rows per dword, as (first row,
 /// second row) ([`packed_layout`]).
 fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
@@ -2534,6 +2543,9 @@ impl<'a> Lower<'a> {
             }
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        if early_depth(&x.native.io) {
+            s.flags |= super::shader::flags::EARLY_DEPTH_STENCIL;
+        }
         // The structure builder's root views: other groups write what it
         // reads (`builder_root_coherent`). Known before any handle is made.
         s.root_uavs_coherent = crate::spill::is_spilled(x.native) && super::builder_root_coherent();

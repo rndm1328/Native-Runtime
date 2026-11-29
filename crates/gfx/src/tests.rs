@@ -2572,6 +2572,24 @@ fn world(timing: bool) {
 /// typed view and gets a raw twin of the same bytes, at view making (slots 18, 19), carried by
 /// descriptor copies (slot 24) from the table and from a CPU-only heap of the game's; a twin is given
 /// back when its slot's view needs none, and taken again three presents later.
+/// A slot holding a texture view at address 0 (an unplaced streaming texture) made again with an
+/// address is counted; one made again at 0, a buffer view, or a slot never at 0 is not.
+#[test]
+fn a_view_slot_at_address_0_made_again_with_an_address_is_counted() {
+    let n = AT_ZERO_PLACED.get();
+    let (a, b) = (0x7000_0000usize, 0x7000_0020usize);
+    zero_watch(a, 0, true);
+    zero_watch(a, 0, true);
+    assert_eq!(AT_ZERO_PLACED.get(), n, "made again at 0: still unplaced");
+    zero_watch(b, 0x1234_0000, true);
+    zero_watch(a, 0x1f90_0000, true);
+    assert_eq!(AT_ZERO_PLACED.get(), n + 1, "made again with an address");
+    zero_watch(a, 0x1f90_0000, true);
+    zero_watch(b, 0, false);
+    zero_watch(b, 0x10, false);
+    assert_eq!(AT_ZERO_PLACED.get(), n + 1, "once only; buffers and slots never at 0 not counted");
+}
+
 /// A view made in one of the game's CPU-only heaps (no shader reads there) keeps its remainder,
 /// facts and title address by handle; a copy to another CPU-only heap and then into the view table
 /// carries them all (run 11: 5,252 views off the 16-byte line in CPU-only heaps). A constant-buffer

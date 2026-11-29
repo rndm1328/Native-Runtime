@@ -30,6 +30,9 @@ pub(crate) enum What {
     Mesh,
     /// a: the argument shape (indirect.rs's Shape, by its order), b: at most this many commands.
     Indirect,
+    /// a: the game's texture, b: the layouts sent (before | after << 32), c: its subresources
+    /// word (a contract line on a texture's layout then shows whether the list moved it first).
+    TextureBarrier,
     Reset,
 }
 
@@ -83,6 +86,7 @@ fn line(e: &(What, u64, u64, u64)) -> String {
         What::Dispatch => format!("dispatch {a}x{}x{c}{}", b & 0xffff_ffff, if b >> 32 != 0 { format!(" flags {:#x}", b >> 32) } else { String::new() }),
         What::Mesh => format!("mesh dispatch {a}x{b}x{c}"),
         What::Indirect => format!("ExecuteIndirect {}, at most {b}", ["Draw", "DrawIndexed", "Dispatch", "Mesh", "Console69"].get(a as usize).unwrap_or(&"?")),
+        What::TextureBarrier => format!("texture barrier on {a:#x}: layout {} -> {}, subresources {c:#x}", b as u32 as i32, (b >> 32) as u32 as i32),
         What::Reset => "reset".into(),
     }
 }

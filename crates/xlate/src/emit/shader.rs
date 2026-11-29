@@ -645,6 +645,9 @@ pub const TABLE_UAVS_ALL: (u8, u32) = (u8::MAX, u32::MAX);
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    /// `[earlydepthstencil]`: the depth and stencil test (and write) before the pixel program.
+    /// No feature bit of its own in SFI0.
+    pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.

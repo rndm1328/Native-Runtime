@@ -3199,6 +3199,26 @@ static NULL_TEXTURE_VIEWS: host::Counter = host::Counter::new("gfx: texture view
 
 /// The home of a view at a game address, given the description of what lies there (lane E is
 /// told first for the streaming window).
+pub(crate) static AT_ZERO_PLACED: host::Counter = host::Counter::new("gfx: view slots holding a texture view at address 0 made again with an address (the game's streamer placed it, or the slot was reused)");
+
+// exe: FUN_14555eb70, FUN_144ecc8f0 (round 3e)
+/// Slot 70's texture views at address 0 (a streaming texture the game has not placed: the console
+/// driver composes a descriptor at base 0, only -1 is "no address"): when the same slot is made
+/// again with an address, counted, the first 16 logged with how many presents it took.
+fn zero_watch(game: usize, addr: u64, texture: bool) {
+    static AT: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
+    let now = host::meter::presents();
+    let mut g = AT.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    if texture && addr == 0 {
+        m.entry(game).or_insert(now);
+    } else if let Some(then) = m.remove(&game) {
+        if addr != 0 && AT_ZERO_PLACED.hit() <= 16 {
+            host::log!("gfx: a view slot at address 0 since present {then} made again at {addr:#x}, present {now}");
+        }
+    }
+}
+
 static ACROSS_LOGGED: AtomicU32 = AtomicU32::new(0);
 fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     if VIEWS_AT_LOGGED.fetch_add(1, Relaxed) < 16 {
@@ -3292,6 +3312,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     views::set_owner(game, OWNER_AT | addr as usize, v.ViewDimension.0 as u32);
+    zero_watch(game, addr, r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
     let at = home_at(&r, addr, mem::Access::Read);
     // A texture not there yet: the null view made below is kept, to be made again once one is
     // (pending.rs). Address 0 is no texture on the console either.
@@ -5516,8 +5537,12 @@ fn engine_apply(list: *mut c_void, compute: bool) {
             (&f.root, &f.layout)
         }
         None => {
-            if fade != 0 {
-                FADED_SOLID.hit();
+            if fade != 0 && FADED_SOLID.hit() <= 16 {
+                // Which passes: their programs (the next run names them from the cache index).
+                host::log!("gfx: a screen-door draw drawn solid: pipeline {p:p} ({}): {}", pre(p).programs.get().map_or("-", |s| s.as_str()), if pre(p).fade_form.get().is_some() { "its fade form has no pipeline" } else { "its pixel program has no fade form" });
+                // Why (lane S, round 3d): no fade form at all (the translator refused the pixel
+                // program's, e.g. one without SV_Position: quadmask.tsv), or one Direct3D 12 refused.
+                host::log!("gfx: a draw with screen-door mask {fade:#x} drawn solid: pipeline {p:p} (game key {:?}), {}", pre(p).game_key.get(), if pre(p).fade_form.get().is_some() { "its fade form was refused" } else { "it has no fade form" });
             }
             if pre(list).fade_on.swap(false, Relaxed) {
                 // Back to the pipeline, or its variant in the bound target formats.
@@ -6220,14 +6245,19 @@ static QUAD_MASKS: host::Counter = host::Counter::new("gfx: per-quad sample mask
 /// List slot 75: the console's SetPixelShaderDepthForceZOrderX(BOOL), from bit 46 of the pixel
 /// program object's flags. 0 (the default order) needs nothing; 1 forces the late-Z order, which
 /// Direct3D 12 does not offer per draw: a named stop until seen.
-unsafe extern "system" fn list_slot75(_this: *mut c_void, flag: u32) {
+unsafe extern "system" fn list_slot75(this: *mut c_void, flag: u32) {
     SLOT75.hit();
     if flag & 0xff != 0 {
-        if host::go_on("gfx: a pixel program forcing its Z order (list slot 75 = 1; the default order kept)") {
-            host::log!("gfx: list slot 75 (force Z order) with {flag:#x}");
+        // The console's driver writes DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER (lane S, round 3d):
+        // the depth unit takes the pixel program's own Z order. Named with the pipeline bound now
+        // (the game sends it when the bound pixel program's flag changes, X-528).
+        let p = pre(this).pipeline.load(Relaxed);
+        if host::go_on("gfx: a pixel program forcing its Z order (list slot 75 = 1; the default order kept)") && FORCED_Z.hit() <= 32 {
+            host::log!("gfx: list slot 75 (force Z order) with {flag:#x} on list {}, pipeline {p:p} (game key {:?})", object_name(real_of(this)), (!p.is_null()).then(|| pre(p).game_key.get()).flatten());
         }
     }
 }
+static FORCED_Z: host::Counter = host::Counter::new("gfx: list slot 75 calls with 1 (the first 32 logged with their pipeline)");
 // exe: X-529
 /// List slot 101: (2, 1) before and (2, 0) after a batch of three or more clears: the console's
 /// bracket; Direct3D 12 needs nothing.
@@ -6819,6 +6849,7 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                     }
                 }
                 e[2] = before as u64 | (after as u64) << 32;
+                trace::note(this, trace::What::TextureBarrier, o as u64, e[2], e[4]);
                 // Subresources word 4: IndexOrFirstMipLevel u32::MAX with no count is the whole texture.
                 if !layouts::on() && e[4] as u32 == u32::MAX && kind_of(o) == Some(Kind::Resource) {
                     // An undefined layout after (u32::MAX) is recorded as not known (0): gate4z panicked here.
