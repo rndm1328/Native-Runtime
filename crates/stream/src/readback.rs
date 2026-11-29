@@ -207,7 +207,7 @@ fn write_from(dev: &ID3D12Device, queue: &ID3D12CommandQueue, res: &ID3D12Resour
         kit.list.Reset(&kit.alloc, None).map_err(e)?;
         // Every subresource from the layout the game's submitted lists left it in (gfx's layout
         // model; `at_layout`: the one it was made in, for one gfx has not seen), and back. Off
-        // (`VICTORY_LAYOUTS` not 1), as before: all of it from `at_layout`.
+        // (`VICTORY_LAYOUTS=0`), as before: all of it from `at_layout`.
         let (order, moved) = own_or_old(&kit.list, res, D3D12_BARRIER_LAYOUT_COPY_DEST, at_layout);
         for (sub, fp) in fps.iter().enumerate() {
             let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub as u32 } };

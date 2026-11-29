@@ -106,7 +106,7 @@ fn make_presenter(queue: *mut c_void, surface: &D3D12_RESOURCE_DESC) -> windows:
     }
 }
 
-/// Off (`VICTORY_LAYOUTS` not 1): the presented surface moved between `from` and `to` with an
+/// Off (`VICTORY_LAYOUTS=0`): the presented surface moved between `from` and `to` with an
 /// enhanced barrier (all of it, the copy's sync and access on the copy side).
 fn src_barrier(list: &ID3D12GraphicsCommandList, src: &ID3D12Resource, from: D3D12_BARRIER_LAYOUT, to: D3D12_BARRIER_LAYOUT) -> windows::core::Result<()> {
     let copy = |l: D3D12_BARRIER_LAYOUT| l == D3D12_BARRIER_LAYOUT_COPY_SOURCE;
@@ -234,7 +234,7 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         list.Reset(alloc, None)?;
         // The surface's subresource 0 (the one copied) from the layout the lists submitted so far
         // left it in (layouts.rs; `layout`: the one it was made in, for one not seen), and back.
-        // Off (`VICTORY_LAYOUTS` not 1), as before: the layout gfx last put it in (COMMON: the
+        // Off (`VICTORY_LAYOUTS=0`), as before: the layout gfx last put it in (COMMON: the
         // legacy states interoperate).
         let l7: ID3D12GraphicsCommandList7 = list.cast()?;
         let on = crate::layouts::on();

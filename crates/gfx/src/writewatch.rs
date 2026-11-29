@@ -249,10 +249,15 @@ fn start_seconds() {
 mod tests {
     use super::*;
 
+    /// The tests share the write count and the handler: one at a time (a write in one test's range
+    /// is counted while the other counts its own).
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The watch fires: a write into an armed range is recorded once per write, from our image,
     /// and the page closes again after it; a read is not recorded.
     #[test]
     fn writes_into_a_watched_range_are_recorded_by_instruction() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let va = unsafe { VirtualAlloc(None, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(va, 0);
         arm(1, va, 2 * PAGE);
@@ -275,6 +280,7 @@ mod tests {
     /// and a sample with its address; the page keeps its cache bits (here none).
     #[test]
     fn the_address_range_records_its_writes_with_their_place() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(parse_at("0x1ff6718800,4096"), Some((0x1ff6718000, 2 * PAGE)));
         assert_eq!(parse_at("1000,1"), Some((0x1000, PAGE)));
         assert_eq!(parse_at("nonsense"), None);

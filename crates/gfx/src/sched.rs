@@ -393,8 +393,8 @@ pub(crate) fn ran_before(parts: &[Part]) {
 /// out (`VICTORY_SUBMITS_UPTO`), the waits and writes still go.
 pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_void>, end: Option<*mut c_void>, run: bool) {
     let queue = unsafe { ID3D12CommandQueue::from_raw_borrowed(&(*(q as *const Obj)).real) }.unwrap();
-    // The layout model's order is the layer's (layouts.rs `ORDER`); the model is on with
-    // `VICTORY_LAYOUTS=1`, the buffer batch cuts below unless `VICTORY_READ_CARRY=0` (states.rs).
+    // The layout model's order is the layer's (layouts.rs `ORDER`); the model is on unless
+    // `VICTORY_LAYOUTS=0`, the buffer batch cuts below unless `VICTORY_READ_CARRY=0` (states.rs).
     let on = crate::layouts::on();
     let carry = crate::states::read_carry();
     let _order = on.then(crate::layouts::layout_order);
@@ -459,6 +459,7 @@ unsafe fn execute(_q: *mut c_void, queue: &ID3D12CommandQueue, lists: &[*mut c_v
     let _part = crate::part(206, "part the driver's execute");
     unsafe { (Interface::vtable(queue).ExecuteCommandLists)(queue.as_raw(), lists.len() as u32, lists.as_ptr()) };
     crate::layouts::executed(queue);
+    crate::rangewatch::executed(queue, crate::pre(_q).signalled.load(Relaxed) + 1, lists); // lane I2 (diag)
 }
 
 fn wait_cell(q: *mut c_void, queue: &ID3D12CommandQueue, at: usize, value: u64) {

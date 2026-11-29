@@ -3173,8 +3173,32 @@ fn states_on_homes(k: StatesKit) {
     assert_eq!(read(rb_out, 32)[28..32], [2200, 2201, 2202, 2203], "dispatched from the copied records after the game's barriers");
     let e5 = debug_errors();
     println!("states 5 (the game's enhanced buffer barriers on two windows of one home, beside gfx's legacy moves): {} errors {:?}", e5 - e4, texts());
+
+    // 6. Lane S, round 3h, run 33's three new classes from round 3g's barriers on the home:
+    //    (a) the home moved by gfx's legacy transition (a copy into a window, then an
+    //        ExecuteIndirect from it: COPY_DEST, then INDIRECT_ARGUMENT, explicit) and then named
+    //        by the game's enhanced barrier on that window (6 -> 5): 1351 on the home;
+    //    (b) across two lists of one submission, the home accessed through one window, then the
+    //        game's barrier on another window from its state 0x16 (sync NONE, no access) to 5:
+    //        1417 on the home ("accessed before, a barrier that specifies SyncBefore NONE").
+    //    Sent as global barriers with the game's sync and access, the layer takes both.
+    open();
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)].as_ptr());
+    compute_binds(0);
+    copy_in(list, w1);
+    ei(w1, 32, 2300);
+    call!(list, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, bb(w1, [0x800, 0x1000], [0x200, 0x10]).as_ptr() as u64]);
+    out_back(list);
+    assert!(call!(alloc2, 8, fn() -> HRESULT,).is_ok());
+    assert!(call!(list2, 10, fn(P, P) -> HRESULT, alloc2, std::ptr::null_mut()).is_ok());
+    call!(list2, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, bb(w3, [0, 0x1000], [0x8000_0000, 0x10]).as_ptr() as u64]);
+    copy_in(list2, w1);
+    run(&[list, list2], 27);
+    assert_eq!(read(rb_out, 36)[32..36], [2300, 2301, 2302, 2303], "dispatched from the copied records");
+    let e6 = debug_errors();
+    println!("states 6 (the game's barrier on a home a legacy move left explicit; another window's from no access after the home was used, across lists): {} errors {:?}", e6 - e5, texts());
     mem::clear_home(home_va, 1);
-    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3, e5 - e4), (0, 0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
+    assert_eq!((e1 - e0, e2 - e1, e3 - e2, e4 - e3, e5 - e4, e6 - e5), (0, 0, 0, 0, 0, 0), "debug-layer errors in the state cases: {:?}", texts());
 }
 
 /// Run 16's screen-door draws drawn solid (139, every one with a fade form made later) and the
@@ -3593,8 +3617,23 @@ fn a_buffer_barrier_on_a_home_in_pc_memory_reaches_the_card_on_warp() {
     let sent = crate::BUFFER_BARRIERS_PC.get();
     let e = [0x1000u64 | 0x800 << 32, 0x10u64 | 0x200 << 32, w as u64, 0, u64::MAX];
     call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e.as_ptr() as u64]);
+    assert_eq!(crate::BUFFER_BARRIERS_PC.get(), sent + 1, "the game's barrier reached the card (a global barrier for a home in PC memory)");
+    // A reserved buffer as a home (stream's window is one): the game's barrier on a window of it
+    // asks nothing of its heap (901: GetHeapProperties on a reserved resource, run 33).
+    let reserved: ID3D12Resource = {
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev12.CreateReservedResource(&buf(len as u64, uav), D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let reserved_va = 0x5320_0000_0000usize;
+    // Registered as stream registers its window's reserved parts (an outer home over tiles).
+    mem::set_outer_home_filled(reserved_va, len, &reserved, 0, |_| true);
+    let mut wr: P = std::ptr::null_mut();
+    assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, (reserved_va + 0x100) as u64, &d1, -1, std::ptr::null(), &NO_IID, &mut wr).is_ok());
+    assert_eq!(real_of(wr), reserved.as_raw(), "a window of the reserved home");
+    let e2 = [0x1000u64 | 0x80 << 32, 0x10u64 | 0x80 << 32, wr as u64, 0, u64::MAX];
+    call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | 1 << 32, e2.as_ptr() as u64]);
     assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
-    assert_eq!(crate::BUFFER_BARRIERS_PC.get(), sent + 1, "the game's barrier reached the home in PC memory");
     call!(q, 35, fn(u32, *const P, u64, u32), 1, [l].as_ptr(), 0, 0);
     let mut f: P = std::ptr::null_mut();
     assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut f).is_ok());

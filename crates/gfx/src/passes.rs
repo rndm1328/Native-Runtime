@@ -486,6 +486,7 @@ static TOTALS: Mutex<Option<HashMap<u64, (f64, u64, f64, u64)>>> = Mutex::new(No
 /// after the game's queue waits `waits` (worldpasses.rs's labels). Submissions done by now are
 /// read first.
 pub(crate) fn submitted(queue: *mut c_void, fence: &ID3D12Fence, value: u64, lists: &[*mut c_void], waits: Vec<String>) {
+    crate::rangewatch::submitted(queue, value, lists);
     if !any() {
         return;
     }

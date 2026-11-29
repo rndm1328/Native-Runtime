@@ -8,27 +8,41 @@
 //! only by the call between them, and between a list's last slot and the next list's first only
 //! by another list (another queue's), the processor, or a copy of ours that is not a game call.
 //!
-//! The stall report (once a present) walks the slots in recording order and prints every change:
-//! the list (its name, as the stall lines print it), its type, the call index, the call's kind,
-//! pipeline and programs (as the pass records name them, `VICTORY_PASS_TIMES`), the present, and
-//! the words that changed (old -> new). Then where the card stopped copying (the first slot still
+//! Each list's submission is kept (queue, the fence value signalled after it, its place there).
+//! The stall report (once a present) walks the lists in submission order and prints every change:
+//! the list (its name, as the stall lines print it), its type, queue and value, the call index,
+//! the call's kind, pipeline and programs (as the pass records name them, `VICTORY_PASS_TIMES`),
+//! the present, and the words that changed (old -> new). A list's first words are compared with
+//! the last words of the list before it on the same queue: a change there is another queue's
+//! list, the processor, or ours. Then where the card stopped copying (the first slot still
 //! holding the sentinel) and the last words it copied. Our own timestamp writes into game memory
 //! at a list's close have a slot of their own; our other deliveries (copy outs, stream
 //! write-backs) are not in a game list, so they show as a change between lists.
+//!
+//! `VICTORY_WATCH_RANGE_LIGHT=1`: the light form, which adds no sync inside any game list. After
+//! each ExecuteCommandLists of a game submission (sched.rs `execute`), a list of ours on the same
+//! queue, in an ExecuteCommandLists of its own, copies each range once: the words as that queue
+//! left them after its submission's lists (an ExecuteCommandLists' end orders what follows on its
+//! queue). The report prints, per queue, each copy whose words differ from that queue's copy
+//! before, with the value, the submission's lists, and the other queues' submissions copied in
+//! between. A cell signal after that submission waits for the copy too (a short delay, no order
+//! changed). The per-call copies are then off.
 //!
 //! The home is the game's own memory under the address, opened for the card if it is not yet
 //! (`mem::home_covering`, for a read), so a range in the write-only pool kept in PC memory
 //! (`VICTORY_MEM_POOL_IN_PC=1`) is copied too. One line at the first resolution says where.
 //!
-//! What it changes: the barriers order every call of every list it watches, and the copies read
-//! the home as a copy source (states.rs), so a list that only reads the home may end a batch
-//! early (`BATCH_CUTS`). A family that does not come with the bisect on is a result too: a
-//! missing sync between the writer and the reader.
+//! What it changes: the per-call barriers order every call of every list it watches, and the
+//! copies read the home as a copy source (states.rs), so a list that only reads the home may end
+//! a batch early (`BATCH_CUTS`). A family that does not come with the bisect on is a result too:
+//! a missing sync between the writer and the reader. The light form's copies read the home in an
+//! ExecuteCommandLists of their own (promoted from COMMON there); while another queue writes it,
+//! the debug layer may name that (error 1047), as the per-call copies did in run 32.
 //!
 //! ponytail: the read-back ring (`RING` bytes) is reused oldest first; a stall later than the
 //! ring's reach reports only what is left of it. Size it from a run if that ever happens.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
@@ -48,8 +62,11 @@ const RING: usize = 16;
 const LINES: usize = 160;
 /// At most this many changed words shown a line.
 const SHOWN: usize = 12;
+/// The light form's lists in flight a queue (more: that copy is left out, counted).
+const LIGHT_LISTS: usize = 256;
 
 static SNAPS: host::Counter = host::Counter::new("gfx: watched ranges copied by the card (VICTORY_WATCH_RANGE)");
+static LIGHT_SKIPPED: host::Counter = host::Counter::new("gfx: watch range light copies left out (256 of ours in flight on the queue)");
 
 /// The ranges: (title address, bytes).
 fn ranges() -> &'static [(u64, u64)] {
@@ -63,6 +80,19 @@ fn ranges() -> &'static [(u64, u64)] {
 
 #[cfg(test)]
 static TEST: Mutex<Option<Vec<(u64, u64)>>> = Mutex::new(None);
+#[cfg(test)]
+static TEST_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VICTORY_WATCH_RANGE_LIGHT=1`: one copy after each submission, none inside game lists.
+fn light() -> bool {
+    #[cfg(test)]
+    return TEST_LIGHT.load(Relaxed);
+    #[cfg(not(test))]
+    {
+        static L: OnceLock<bool> = OnceLock::new();
+        *L.get_or_init(|| std::env::var("VICTORY_WATCH_RANGE_LIGHT").as_deref() == Ok("1"))
+    }
+}
 
 fn parse(v: &str) -> Vec<(u64, u64)> {
     v.split(';')
@@ -84,7 +114,9 @@ struct Chunk {
 }
 unsafe impl Send for Chunk {}
 
-/// One copy: which range, where, before which call of which list.
+/// One copy: which range, where, before which call of which list (the light form: after which
+/// submission of which queue: `list` 0, `name` the queue, `value` its fence value, `note` the
+/// submission's lists).
 struct Snap {
     range: usize,
     chunk: usize,
@@ -97,6 +129,26 @@ struct Snap {
     what: &'static str,
     pipeline: u64,
     present: u64,
+    value: u64,
+    note: String,
+}
+
+/// A recording's (last) submission.
+struct Sub {
+    queue: String,
+    value: u64,
+    /// The submission's place among all submissions (processor order), and the list's in it.
+    seq: u64,
+    pos: usize,
+    runs: u32,
+}
+
+/// The light form's lists on one queue: our fence, its last value, the lists (with the value
+/// after which their allocator is free again).
+struct LightQ {
+    fence: ID3D12Fence,
+    next: u64,
+    pool: VecDeque<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
 }
 
 #[derive(Default)]
@@ -109,15 +161,22 @@ struct State {
     cursor: (usize, u64),
     snaps: VecDeque<Snap>,
     /// Game list -> (its recording's serial, calls so far).
-    lists: std::collections::HashMap<usize, (u64, u32)>,
+    lists: HashMap<usize, (u64, u32)>,
     serial: u64,
+    /// Game list -> the serial of its last closed recording.
+    closed: HashMap<usize, u64>,
+    /// (list, serial) -> its last submission.
+    subs: HashMap<(usize, u64), Sub>,
+    subseq: u64,
+    queues: HashMap<usize, LightQ>,
 }
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// The per-call form is on.
 fn on() -> bool {
-    !ranges().is_empty()
+    !ranges().is_empty() && !light()
 }
 
 fn ty_of(list: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
@@ -152,9 +211,80 @@ pub(crate) fn closing(list: *mut c_void) {
     if on() {
         snap(list, "close");
         if let Some(s) = STATE.lock().unwrap().as_mut() {
-            s.lists.remove(&(list as usize));
+            if let Some((serial, _)) = s.lists.remove(&(list as usize)) {
+                s.closed.insert(list as usize, serial);
+            }
         }
     }
+}
+
+/// A game submission on real queue `queue` (passes.rs, before its lists run): each list's last
+/// recording gets the queue, the value signalled after it, and its place.
+pub(crate) fn submitted(queue: *mut c_void, value: u64, lists: &[*mut c_void]) {
+    if !on() {
+        return;
+    }
+    let name = crate::object_name(queue);
+    let mut g = STATE.lock().unwrap();
+    let s = g.get_or_insert_with(Default::default);
+    s.subseq += 1;
+    let seq = s.subseq;
+    for (pos, &l) in lists.iter().enumerate() {
+        let Some(&serial) = s.closed.get(&(l as usize)) else { continue };
+        let runs = s.subs.get(&(l as usize, serial)).map_or(0, |x| x.runs) + 1;
+        s.subs.insert((l as usize, serial), Sub { queue: name.clone(), value, seq, pos, runs });
+    }
+}
+
+/// Each range's home, looked up until found (named once either way).
+fn resolve(s: &mut State, rs: &[(u64, u64)]) -> Vec<(usize, ID3D12Resource, u64, u64)> {
+    s.homes.resize_with(rs.len(), || None);
+    s.told.resize(rs.len(), false);
+    for (i, &(va, n)) in rs.iter().enumerate() {
+        if s.homes[i].is_none() {
+            let h = mem::home_covering(va, n, mem::Access::Read).filter(|h| h.is_buffer() && h.contiguous >= n);
+            let h = h.filter(|h| {
+                let mut hp = D3D12_HEAP_PROPERTIES::default();
+                !(unsafe { h.resource.GetHeapProperties(Some(&mut hp), None) }.is_ok() && hp.Type == D3D12_HEAP_TYPE_READBACK)
+            });
+            if !s.told[i] || h.is_some() {
+                let when = if light() { "after every submission (light form)" } else { "before every call" };
+                match &h {
+                    Some(h) => host::log!("gfx: watch range {va:#x} ({n} bytes): home {} +{:#x} of {:p}, copied by the card {when}", if h.pc == 0 { "in card memory" } else { "in PC memory" }, h.offset, h.resource.as_raw()),
+                    None => host::log!("gfx: watch range {va:#x} ({n} bytes): NO HOME yet, nothing copied (asked again at every copy)"),
+                }
+                s.told[i] = true;
+            }
+            s.homes[i] = h.map(|h| (h.resource, h.offset));
+        }
+    }
+    rs.iter().enumerate().filter_map(|(i, &(_, n))| s.homes[i].as_ref().map(|(r, o)| (i, r.clone(), *o, n))).collect()
+}
+
+/// The next ring slot for `n` bytes, filled with the sentinel: (chunk, offset, its read-back).
+fn slot(s: &mut State, dev: &ID3D12Device, n: u64) -> Option<(usize, u64, ID3D12Resource)> {
+    let size = n.div_ceil(256) * 256;
+    if s.cursor.1 + size > CHUNK {
+        s.cursor = ((s.cursor.0 + 1) % RING, 0);
+    }
+    let (c, o) = s.cursor;
+    if o == 0 {
+        // Reusing a chunk: its old slots go.
+        while s.snaps.front().is_some_and(|f| f.chunk == c) {
+            s.snaps.pop_front();
+        }
+    }
+    while s.chunks.len() <= c {
+        let back = crate::passes::readback(dev, CHUNK)?;
+        let mut at = std::ptr::null_mut();
+        unsafe { back.Map(0, None, Some(&mut at)) }.ok()?;
+        s.chunks.push(Chunk { back, at: at as usize });
+    }
+    s.cursor.1 = o + size;
+    let ch = &s.chunks[c];
+    unsafe { std::slice::from_raw_parts_mut((ch.at + o as usize) as *mut u32, n as usize / 4) }.fill(SENTINEL);
+    SNAPS.hit();
+    Some((c, o, ch.back.clone()))
 }
 
 fn global(sync_before: D3D12_BARRIER_SYNC, sync_after: D3D12_BARRIER_SYNC, before: D3D12_BARRIER_ACCESS, after: D3D12_BARRIER_ACCESS) -> D3D12_GLOBAL_BARRIER {
@@ -174,26 +304,7 @@ fn snap(list: *mut c_void, what: &'static str) {
     let call = *calls;
     *calls += 1;
     let Some(dev) = crate::passes::device_of(crate::real_of(list)) else { return };
-    s.homes.resize_with(rs.len(), || None);
-    s.told.resize(rs.len(), false);
-    for (i, &(va, n)) in rs.iter().enumerate() {
-        if s.homes[i].is_none() {
-            let h = mem::home_covering(va, n, mem::Access::Read).filter(|h| h.is_buffer() && h.contiguous >= n);
-            let h = h.filter(|h| {
-                let mut hp = D3D12_HEAP_PROPERTIES::default();
-                !(unsafe { h.resource.GetHeapProperties(Some(&mut hp), None) }.is_ok() && hp.Type == D3D12_HEAP_TYPE_READBACK)
-            });
-            if !s.told[i] || h.is_some() {
-                match &h {
-                    Some(h) => host::log!("gfx: watch range {va:#x} ({n} bytes): home {} +{:#x} of {:p}, copied by the card before every call", if h.pc == 0 { "in card memory" } else { "in PC memory" }, h.offset, h.resource.as_raw()),
-                    None => host::log!("gfx: watch range {va:#x} ({n} bytes): NO HOME yet, nothing copied (asked again at every call)"),
-                }
-                s.told[i] = true;
-            }
-            s.homes[i] = h.map(|h| (h.resource, h.offset));
-        }
-    }
-    let plan: Vec<(usize, ID3D12Resource, u64, u64)> = rs.iter().enumerate().filter_map(|(i, &(_, n))| s.homes[i].as_ref().map(|(r, o)| (i, r.clone(), *o, n))).collect();
+    let plan = resolve(s, rs);
     if plan.is_empty() {
         return;
     }
@@ -209,34 +320,79 @@ fn snap(list: *mut c_void, what: &'static str) {
     unsafe { barrier(&l7, &global(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, writes, D3D12_BARRIER_ACCESS_COPY_SOURCE)) };
     let (v, r) = unsafe { crate::pc::<crate::List>(list) };
     for (i, res, off, n) in plan {
-        let slot = n.div_ceil(256) * 256;
-        if s.cursor.1 + slot > CHUNK {
-            s.cursor = ((s.cursor.0 + 1) % RING, 0);
-        }
-        let (c, o) = s.cursor;
-        if o == 0 {
-            // Reusing a chunk: its old slots go.
-            while s.snaps.front().is_some_and(|f| f.chunk == c) {
-                s.snaps.pop_front();
-            }
-        }
-        while s.chunks.len() <= c {
-            let Some(back) = crate::passes::readback(&dev, CHUNK) else { return };
-            let mut at = std::ptr::null_mut();
-            if unsafe { back.Map(0, None, Some(&mut at)) }.is_err() {
-                return;
-            }
-            s.chunks.push(Chunk { back, at: at as usize });
-        }
-        s.cursor.1 = o + slot;
-        let ch = &s.chunks[c];
-        unsafe { std::slice::from_raw_parts_mut((ch.at + o as usize) as *mut u32, n as usize / 4) }.fill(SENTINEL);
+        let Some((c, o, back)) = slot(s, &dev, n) else { break };
         crate::states::read(list, res.as_raw(), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
-        unsafe { (v.CopyBufferRegion)(r, ch.back.as_raw(), o, res.as_raw(), off, n) };
-        SNAPS.hit();
-        s.snaps.push_back(Snap { range: i, chunk: c, off: o, list: list as usize, serial, name: name.clone(), ty, call, what, pipeline, present: host::meter::presents() });
+        unsafe { (v.CopyBufferRegion)(r, back.as_raw(), o, res.as_raw(), off, n) };
+        s.snaps.push_back(Snap { range: i, chunk: c, off: o, list: list as usize, serial, name: name.clone(), ty, call, what, pipeline, present: host::meter::presents(), value: 0, note: String::new() });
     }
     unsafe { barrier(&l7, &global(D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_SOURCE, writes | D3D12_BARRIER_ACCESS_COPY_SOURCE)) };
+}
+
+/// The light form: after an ExecuteCommandLists of a game submission's `lists` (real lists) on
+/// `queue`, whose game fence is signalled `value` after them, one copy of each range in a list
+/// of ours on the same queue.
+pub(crate) fn executed(queue: &ID3D12CommandQueue, value: u64, lists: &[*mut c_void]) {
+    if ranges().is_empty() || !light() {
+        return;
+    }
+    let mut dev: Option<ID3D12Device> = None;
+    if unsafe { queue.GetDevice(&mut dev) }.is_err() {
+        return;
+    }
+    let Some(dev) = dev else { return };
+    let ty = unsafe { queue.GetDesc() }.Type;
+    let mut g = STATE.lock().unwrap();
+    let s = g.get_or_insert_with(Default::default);
+    let plan = resolve(s, ranges());
+    if plan.is_empty() {
+        return;
+    }
+    let key = queue.as_raw() as usize;
+    let mut lq = match s.queues.remove(&key) {
+        Some(q) => q,
+        None => {
+            let Ok(fence) = (unsafe { dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }) else { return };
+            LightQ { fence, next: 0, pool: VecDeque::new() }
+        }
+    };
+    let done = unsafe { lq.fence.GetCompletedValue() };
+    let reuse = lq.pool.front().is_some_and(|f| f.2 <= done);
+    let made = if reuse {
+        let (a, l, _) = lq.pool.pop_front().unwrap();
+        (unsafe { a.Reset() }.is_ok() && unsafe { l.Reset(&a, None) }.is_ok()).then_some((a, l))
+    } else if lq.pool.len() < LIGHT_LISTS {
+        let a: Option<ID3D12CommandAllocator> = unsafe { dev.CreateCommandAllocator(ty) }.ok();
+        a.and_then(|a| {
+            let l: Option<ID3D12GraphicsCommandList> = unsafe { dev.CreateCommandList(0, ty, &a, None) }.ok();
+            l.map(|l| (a, l))
+        })
+    } else {
+        LIGHT_SKIPPED.hit();
+        None
+    };
+    let Some((alloc, list)) = made else {
+        s.queues.insert(key, lq);
+        return;
+    };
+    let name = crate::object_name(queue.as_raw());
+    let names: Vec<String> = lists.iter().take(8).map(|&l| crate::object_name(l)).collect();
+    let note = format!("{}{}", names.join(", "), if lists.len() > 8 { format!(" and {} more", lists.len() - 8) } else { String::new() });
+    s.subseq += 1;
+    let seq = s.subseq;
+    for (i, res, off, n) in plan {
+        let Some((c, o, back)) = slot(s, &dev, n) else { break };
+        unsafe { list.CopyBufferRegion(&back, o, &res, off, n) };
+        s.snaps.push_back(Snap { range: i, chunk: c, off: o, list: 0, serial: seq, name: name.clone(), ty: ty.0, call: 0, what: "after its submission", pipeline: 0, present: host::meter::presents(), value, note: note.clone() });
+    }
+    if unsafe { list.Close() }.is_ok() {
+        if let Ok(cl) = list.cast::<ID3D12CommandList>() {
+            unsafe { queue.ExecuteCommandLists(&[Some(cl)]) };
+        }
+    }
+    lq.next += 1;
+    let _ = unsafe { queue.Signal(&lq.fence, lq.next) };
+    lq.pool.push_back((alloc, list, lq.next));
+    s.queues.insert(key, lq);
 }
 
 /// The words of a slot, `None` while the card has not copied it (all sentinel).
@@ -252,58 +408,111 @@ fn diff(a: &[u32], b: &[u32]) -> String {
     format!("{} word(s): {}{}", d.len(), d[..d.len().min(SHOWN)].join(", "), if more > 0 { format!(" and {more} more") } else { String::new() })
 }
 
+/// The per-call copies of range `i`: changes in submission order (`changes`), where the card
+/// stopped (`stopped`), and the last copied words with the copy's place.
+#[allow(clippy::type_complexity)]
+fn per_call(s: &State, i: usize, n: u64) -> (Vec<String>, Vec<String>, Option<(Vec<u32>, String)>, u64) {
+    // The recordings, in first-copy order, then by their submission (unsubmitted ones last).
+    let mut order: Vec<(usize, u64)> = Vec::new();
+    let mut by: HashMap<(usize, u64), Vec<&Snap>> = HashMap::new();
+    for sn in s.snaps.iter().filter(|x| x.range == i && x.list != 0) {
+        let k = (sn.list, sn.serial);
+        by.entry(k).or_insert_with(|| {
+            order.push(k);
+            Vec::new()
+        }).push(sn);
+    }
+    let first: HashMap<(usize, u64), usize> = order.iter().enumerate().map(|(j, &k)| (k, j)).collect();
+    order.sort_by_key(|k| match s.subs.get(k) {
+        Some(x) => (0, x.seq, x.pos),
+        None => (1, first[k] as u64, 0),
+    });
+    let (mut changes, mut stopped, mut copied) = (Vec::new(), Vec::new(), 0u64);
+    let mut last_on: HashMap<String, (Vec<u32>, String)> = HashMap::new();
+    let mut last = None;
+    for k in order {
+        let sub = s.subs.get(&k);
+        let queue = sub.map_or("(not submitted)".to_string(), |x| x.queue.clone());
+        let tag = sub.map_or(" [not submitted]".to_string(), |x| format!(" [queue {} value {}{}]", x.queue, x.value, if x.runs > 1 { format!(", run {} times", x.runs) } else { String::new() }));
+        let mut prev: Option<(Vec<u32>, &Snap)> = None;
+        for sn in &by[&k] {
+            let Some(w) = words(s, sn, n) else {
+                stopped.push(format!("NOT COPIED YET by the card: list {}{tag} (type {}, recording {}) from call {} ({}, pipeline {}) at present {}", sn.name, sn.ty, sn.serial, sn.call, sn.what, sn.pipeline, sn.present));
+                break;
+            };
+            copied += 1;
+            match &prev {
+                Some((pw, p)) if *pw != w => changes.push(if p.what == "start" {
+                    format!("changed after list {}{tag} (type {}, recording {}) began, before its first call, at present {} (another queue's list, the processor, or ours): {}", p.name, p.ty, p.serial, p.present, diff(pw, &w))
+                } else {
+                    // A game list cut at a memory wait (sched.rs) is several PC lists: between
+                    // them the lists it waited for on other queues run.
+                    let cut = if p.name != sn.name { format!(" (across the cut to {}: the lists it waited for on other queues may have written it)", sn.name) } else { String::new() };
+                    format!("changed by call {} ({}, pipeline {} [{}]) of list {}{tag} (type {}, recording {}) at present {}{cut}: {}", p.call, p.what, p.pipeline, crate::passes::programs_of(p.pipeline), p.name, p.ty, p.serial, p.present, diff(pw, &w))
+                }),
+                None => {
+                    if let Some((pw, at)) = last_on.get(&queue) {
+                        if *pw != w {
+                            changes.push(format!("changed BETWEEN LISTS on queue {queue}, before list {}{tag} (type {}, recording {}) began, after {at} (another queue's list, the processor, or ours): {}", sn.name, sn.ty, sn.serial, diff(pw, &w)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let at = format!("list {} (recording {}{}) call {}", sn.name, sn.serial, sub.map_or(String::new(), |x| format!(", value {}", x.value)), sn.call);
+            last_on.insert(queue.clone(), (w.clone(), at.clone()));
+            last = Some((w.clone(), format!("before call {} of list {}{tag}", sn.call, sn.name)));
+            prev = Some((w, sn));
+        }
+    }
+    (changes, stopped, last, copied)
+}
+
+/// The light form's copies of range `i`, per queue in submission order.
+#[allow(clippy::type_complexity)]
+fn per_submission(s: &State, i: usize, n: u64) -> (Vec<String>, Vec<String>, Option<(Vec<u32>, String)>, u64) {
+    let snaps: Vec<&Snap> = s.snaps.iter().filter(|x| x.range == i && x.list == 0).collect();
+    let (mut changes, mut stopped, mut copied) = (Vec::new(), Vec::new(), 0u64);
+    let mut last_on: HashMap<String, (Vec<u32>, usize)> = HashMap::new();
+    let mut stopped_on: Vec<String> = Vec::new();
+    let mut last = None;
+    for (j, sn) in snaps.iter().enumerate() {
+        let Some(w) = words(s, sn, n) else {
+            if !stopped_on.contains(&sn.name) {
+                stopped_on.push(sn.name.clone());
+                stopped.push(format!("NOT COPIED YET by the card: the copy after queue {}'s submission (value {}, lists {}) at present {}", sn.name, sn.value, sn.note, sn.present));
+            }
+            continue;
+        };
+        copied += 1;
+        if let Some((pw, pj)) = last_on.get(&sn.name) {
+            if *pw != w {
+                let between: Vec<String> = snaps[pj + 1..j].iter().filter(|x| x.name != sn.name).map(|x| format!("{} value {}", x.name, x.value)).collect();
+                changes.push(format!(
+                    "changed on queue {} by its submission up to value {} (lists {}) at present {}, since its copy after value {}; other queues' submissions copied in between: [{}]: {}",
+                    sn.name, sn.value, sn.note, sn.present, snaps[*pj].value, between.iter().take(8).cloned().collect::<Vec<_>>().join(", ") + if between.len() > 8 { " ..." } else { "" }, diff(pw, &w)
+                ));
+            }
+        }
+        last_on.insert(sn.name.clone(), (w.clone(), j));
+        last = Some((w, format!("after queue {}'s submission up to value {}", sn.name, sn.value)));
+    }
+    (changes, stopped, last, copied)
+}
+
 /// The report's lines for every range (try-lock: the stall report never waits).
 pub(crate) fn lines() -> Vec<String> {
     let mut out = Vec::new();
     let Ok(g) = STATE.try_lock() else { return out };
     let Some(s) = g.as_ref() else { return out };
     for (i, &(va, n)) in ranges().iter().enumerate() {
-        let mut changes = Vec::new();
-        let mut last: Option<(Vec<u32>, &Snap)> = None;
-        let mut by_list: std::collections::HashMap<(usize, u64), (Vec<u32>, &Snap)> = Default::default();
-        let mut not_reached: Vec<&Snap> = Vec::new();
-        let mut copied = 0u64;
-        for sn in s.snaps.iter().filter(|x| x.range == i) {
-            let key = (sn.list, sn.serial);
-            let Some(w) = words(s, sn, n) else {
-                if !not_reached.iter().any(|x| (x.list, x.serial) == key) {
-                    not_reached.push(sn);
-                }
-                continue;
-            };
-            copied += 1;
-            match by_list.get(&key) {
-                Some((pw, p)) if *pw != w => changes.push(if p.what == "start" {
-                    format!("changed after list {} (type {}, recording {}) began, before its first call, at present {} (another queue's list, the processor, or ours): {}", p.name, p.ty, p.serial, p.present, diff(pw, &w))
-                } else {
-                    // A game list cut at a memory wait (sched.rs) is several PC lists: between
-                    // them the lists it waited for on other queues run.
-                    let cut = if p.name != sn.name { format!(" (across the cut to {}: the lists it waited for on other queues may have written it)", sn.name) } else { String::new() };
-                    format!("changed by call {} ({}, pipeline {} [{}]) of list {} (type {}, recording {}) at present {}{cut}: {}", p.call, p.what, p.pipeline, crate::passes::programs_of(p.pipeline), p.name, p.ty, p.serial, p.present, diff(pw, &w))
-                }),
-                None => {
-                    if let Some((pw, p)) = &last {
-                        if *pw != w {
-                            changes.push(format!(
-                                "changed BETWEEN LISTS, before list {} (type {}, recording {}) began, after list {} (recording {}) call {} at present {} (another queue's list, the processor, or ours): {}",
-                                sn.name, sn.ty, sn.serial, p.name, p.serial, p.call, sn.present, diff(pw, &w)
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            by_list.insert(key, (w.clone(), sn));
-            last = Some((w, sn));
-        }
-        out.push(format!("gfx: watch range {va:#x} ({n} bytes): {copied} copies by the card in the ring, {} changes{}", changes.len(), if changes.len() > LINES { format!(" (the last {LINES} shown)") } else { String::new() }));
+        let (changes, stopped, last, copied) = if light() { per_submission(s, i, n) } else { per_call(s, i, n) };
+        out.push(format!("gfx: watch range {va:#x} ({n} bytes): {copied} copies by the card in the ring{}, {} changes{}", if light() { " (light form)" } else { "" }, changes.len(), if changes.len() > LINES { format!(" (the last {LINES} shown)") } else { String::new() }));
         let skip = changes.len().saturating_sub(LINES);
         out.extend(changes.into_iter().skip(skip).map(|c| format!("gfx: watch range {va:#x}: {c}")));
-        for sn in not_reached {
-            out.push(format!("gfx: watch range {va:#x}: NOT COPIED YET by the card: list {} (type {}, recording {}) from call {} ({}, pipeline {}) at present {}", sn.name, sn.ty, sn.serial, sn.call, sn.what, sn.pipeline, sn.present));
-        }
-        if let Some((w, p)) = last {
-            out.push(format!("gfx: watch range {va:#x}: last words the card copied (before call {} of list {}): {:x?}", p.call, p.name, &w[..w.len().min(256)]));
+        out.extend(stopped.into_iter().map(|c| format!("gfx: watch range {va:#x}: {c}")));
+        if let Some((w, at)) = last {
+            out.push(format!("gfx: watch range {va:#x}: last words the card copied ({at}): {:x?}", &w[..w.len().min(256)]));
         }
     }
     out
@@ -320,7 +529,10 @@ pub(crate) fn report(prefix: &str) {
 mod tests {
     //! On WARP with the debug layer, through gfx's wrapped list and its close: a record block in
     //! game memory opened for the card (as the write-only pool kept in PC memory is), written by
-    //! two dispatches and one copy, each change named by its call, and no Direct3D error.
+    //! two dispatches and one copy, each change named by its call, a processor write between two
+    //! submissions on one queue named between them, and no Direct3D error. The light form: one
+    //! copy after each submission, a change named by its queue and value, the other queues'
+    //! submissions in between listed.
     use super::*;
     use crate::passes::tests::compute;
     use crate::{wrap, Kind, List};
@@ -330,6 +542,30 @@ mod tests {
         assert_eq!(parse("0x1fc2cdfc30,800"), vec![(0x1fc2cdfc30, 800)]);
         assert_eq!(parse("1000,6; 0x2000,4;bad"), vec![(0x1000, 8), (0x2000, 4)]);
         assert!(parse("").is_empty());
+    }
+
+    /// Game memory opened as a heap with one buffer over it (mem's form for PC memory), set as
+    /// the home of `home_va`: (its memory, the heap, the buffer).
+    fn pc_home(dev: &ID3D12Device, home_va: u64) -> (usize, ID3D12Heap, ID3D12Resource) {
+        let len = 1usize << 16;
+        let mem_at = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, len, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) };
+        let heap: ID3D12Heap = unsafe { dev.cast::<ID3D12Device3>().unwrap().OpenExistingHeapFromAddress(mem_at) }.unwrap();
+        let home: ID3D12Resource = unsafe {
+            let d = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreatePlacedResource(&heap, 0, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+            r.unwrap()
+        };
+        mem::set_home(home_va as usize, len, &home, 0);
+        (mem_at as usize, heap, home)
+    }
+
+    fn errors() -> u64 {
+        crate::d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>()
     }
 
     /// On a direct list (the stopped lists are direct: its barriers carry the render-target,
@@ -346,26 +582,12 @@ mod tests {
     fn body(dev: &ID3D12Device, ty: D3D12_COMMAND_LIST_TYPE, home_va: u64) {
         let dev = dev.clone();
         *STATE.lock().unwrap() = None;
-        let errors = || crate::d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
+        TEST_LIGHT.store(false, Relaxed);
         let was = errors();
         let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }) }.unwrap();
         let f: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(ty) }.unwrap();
-        // The home: game memory opened as a heap with one buffer over it (mem's form for PC memory).
-        let len = 1usize << 16;
-        let mem_at = unsafe { windows::Win32::System::Memory::VirtualAlloc(None, len, windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT, windows::Win32::System::Memory::PAGE_READWRITE) };
-        let heap: ID3D12Heap = unsafe { dev.cast::<ID3D12Device3>().unwrap().OpenExistingHeapFromAddress(mem_at) }.unwrap();
-        let home: ID3D12Resource = unsafe {
-            let d = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
-                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
-            };
-            let mut r: Option<ID3D12Resource> = None;
-            dev.CreatePlacedResource(&heap, 0, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
-            r.unwrap()
-        };
-        mem::set_home(home_va as usize, len, &home, 0);
+        let (mem_at, heap, home) = pc_home(&dev, home_va);
         // The block: 16 bytes at +0x100 (words 0..3), and one range with no home.
         *TEST.lock().unwrap() = Some(vec![(home_va + 0x100, 16), (0x10, 4)]);
         let (rs, writer) = compute(&dev, "RWByteAddressBuffer b : register(u0);\n[numthreads(1,1,1)] void main() { b.Store3(0x100, uint3(0, 1, 1)); }");
@@ -397,20 +619,89 @@ mod tests {
             crate::states::write(list, home.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0);
             real.CopyBufferRegion(&home, 0x10c, &up, 12, 4); // call 3: word 3 = 0x77
             assert!(crate::list_close(list).is_ok());
+            submitted(q.as_raw(), 7, &[list]);
             q.ExecuteCommandLists(&[Some(real.cast().unwrap())]);
         }
         crate::passes::tests::wait(&q, &f, 1);
+        // The processor writes word 2 between this submission and the next on the same queue.
+        unsafe { std::ptr::write_volatile((mem_at + 0x108) as *mut u32, 0x55) };
+        let alloc2: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(ty) }.unwrap();
+        let real2: List = unsafe { dev.CreateCommandList(0, ty, &alloc2, None) }.unwrap();
+        let list2 = wrap(Kind::List, real2.clone()) as *mut c_void;
+        opened(list2);
+        unsafe {
+            assert!(crate::list_close(list2).is_ok());
+            submitted(q.as_raw(), 8, &[list2]);
+            q.ExecuteCommandLists(&[Some(real2.cast().unwrap())]);
+        }
+        crate::passes::tests::wait(&q, &f, 2);
         let l = lines();
         *TEST.lock().unwrap() = None;
         let at = |s: &str| l.iter().filter(|x| x.contains(s)).count();
-        assert!(l[0].contains("6 copies by the card") && l[0].contains("3 changes"), "{ty:?} {l:#?}");
+        assert!(l[0].contains("9 copies by the card") && l[0].contains("4 changes"), "{ty:?} {l:#?}");
         assert!(l.iter().any(|x| x.contains(&format!("type {}", ty.0))), "{l:#?}");
-        assert_eq!(at("changed by call 1 (dispatch") , 1, "{l:#?}");
-        assert!(l.iter().any(|x| x.contains("changed by call 1 (dispatch") && x.contains("w1 0x0->0x1") && x.contains("w2 0x0->0x1")), "{l:#?}");
+        assert_eq!(at("changed by call 1 (dispatch"), 1, "{l:#?}");
+        assert!(l.iter().any(|x| x.contains("changed by call 1 (dispatch") && x.contains("value 7]") && x.contains("w1 0x0->0x1") && x.contains("w2 0x0->0x1")), "{l:#?}");
         assert!(l.iter().any(|x| x.contains("changed by call 2 (dispatch") && x.contains("w1 0x1->0x3e701fc0")), "{l:#?}");
         assert!(l.iter().any(|x| x.contains("changed by call 3 (copy") && x.contains("w3 0x0->0x77")), "{l:#?}");
-        assert!(l.iter().any(|x| x.contains("last words") && x.contains("[0, 3e701fc0, 1, 77]")), "{l:#?}");
+        assert!(l.iter().any(|x| x.contains("changed BETWEEN LISTS on queue") && x.contains("value 8]") && x.contains("value 7) call") && x.contains("w2 0x1->0x55")), "the processor's write between the two submissions: {l:#?}");
+        assert!(l.iter().any(|x| x.contains("last words") && x.contains("[0, 3e701fc0, 55, 77]")), "{l:#?}");
         assert!(l.iter().any(|x| x.contains("watch range 0x10 (4 bytes): 0 copies")), "the range with no home: {l:#?}");
+        if crate::debug_layer_on() {
+            assert_eq!(errors(), was, "no Direct3D error: {:?}", crate::d3d_ledger::rows_with(""));
+        }
+        drop(heap);
+    }
+
+    /// The light form on a direct and a compute queue: no copy inside a game list; one after
+    /// each submission; the change named by its queue and value, the other queue's submission in
+    /// between listed.
+    #[test]
+    fn the_light_form_names_the_submission_after_which_the_words_changed_on_warp() {
+        let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        crate::use_warp();
+        let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::make_device().unwrap()).unwrap().join().unwrap();
+        *STATE.lock().unwrap() = None;
+        TEST_LIGHT.store(true, Relaxed);
+        let was = errors();
+        let home_va = 0x5600_0000_0000u64;
+        let (mem_at, heap, home) = pc_home(&dev, home_va);
+        *TEST.lock().unwrap() = Some(vec![(home_va + 0x100, 16)]);
+        let queue = |ty| -> ID3D12CommandQueue { unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }) }.unwrap() };
+        let (qd, qc) = (queue(D3D12_COMMAND_LIST_TYPE_DIRECT), queue(D3D12_COMMAND_LIST_TYPE_COMPUTE));
+        let (fd, fc): (ID3D12Fence, ID3D12Fence) = unsafe { (dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap(), dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()) };
+        // A game list on the direct queue writes (0, 1, 1); the per-call form is off, so the
+        // wrapped list takes no copy of ours.
+        let (rs, writer) = compute(&dev, "RWByteAddressBuffer b : register(u0);\n[numthreads(1,1,1)] void main() { b.Store3(0x100, uint3(0, 1, 1)); }");
+        let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let real: List = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+        let list = wrap(Kind::List, real.clone()) as *mut c_void;
+        opened(list);
+        unsafe {
+            real.SetComputeRootSignature(&rs);
+            real.SetComputeRootUnorderedAccessView(0, home.GetGPUVirtualAddress());
+            before(list, "dispatch");
+            real.SetPipelineState(&writer);
+            real.Dispatch(1, 1, 1);
+            closing(list);
+            real.Close().unwrap();
+            qd.ExecuteCommandLists(&[Some(real.cast().unwrap())]);
+        }
+        executed(&qd, 3, &[real.as_raw()]);
+        crate::passes::tests::wait(&qd, &fd, 1);
+        // The compute queue's submission (no change), then the processor writes word 2, then the
+        // direct queue's next submission.
+        executed(&qc, 11, &[]);
+        crate::passes::tests::wait(&qc, &fc, 1);
+        unsafe { std::ptr::write_volatile((mem_at + 0x108) as *mut u32, 0x55) };
+        executed(&qd, 4, &[]);
+        crate::passes::tests::wait(&qd, &fd, 2);
+        let l = lines();
+        TEST_LIGHT.store(false, Relaxed);
+        *TEST.lock().unwrap() = None;
+        assert!(l[0].contains("3 copies by the card in the ring (light form), 1 changes"), "only the three after the submissions: {l:#?}");
+        assert!(l.iter().any(|x| x.contains("changed on queue") && x.contains("up to value 4") && x.contains("since its copy after value 3") && x.contains("value 11") && x.contains("w2 0x1->0x55")), "{l:#?}");
+        assert!(l.iter().any(|x| x.contains("last words") && x.contains("[0, 1, 55, 0]")), "{l:#?}");
         if crate::debug_layer_on() {
             assert_eq!(errors(), was, "no Direct3D error: {:?}", crate::d3d_ledger::rows_with(""));
         }

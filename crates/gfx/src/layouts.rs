@@ -36,8 +36,10 @@
 //! their before-layouts per subresource from the submitted layouts and return each one; one out of
 //! the undefined layout comes back in the common layout, recorded.
 //!
-//! The whole model is behind one switch, `VICTORY_LAYOUTS=1` (`on`); off, the default, gfx and
-//! stream send what they sent before it (run 1): no fix-ups or moves, the game's legacy texture
+//! The whole model is behind one switch, `VICTORY_LAYOUTS` (`on`), **on by default** since lane
+//! S's round 3h (runs 25, 26, 29, 30 with it on: no Direct3D error; run 24 off: 1334 x20, the
+//! game's own depth class). `VICTORY_LAYOUTS=0` is the fallback: gfx and stream send what they
+//! sent before it (run 1): no fix-ups or moves, the game's legacy texture
 //! transitions legacy, textures made by slot 27 in their legacy state, the whole-texture layout
 //! of the game's last barrier recorded at record time, the old present and read-back barriers,
 //! buffers returned to COMMON at every close.
@@ -52,14 +54,10 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 const UNDEF: u32 = u32::MAX;
 
-/// Whether the model is on: `VICTORY_LAYOUTS=1` (read once). The crate's own tests: on unless
-/// `VICTORY_LAYOUTS=0`.
+/// Whether the model is on: unless `VICTORY_LAYOUTS=0` (read once).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let v = std::env::var("VICTORY_LAYOUTS");
-        if cfg!(test) { v.as_deref() != Ok("0") } else { v.as_deref() == Ok("1") }
-    })
+    *ON.get_or_init(|| std::env::var("VICTORY_LAYOUTS").as_deref() != Ok("0"))
 }
 /// Subresources whose layout in the layer the model cannot tell (touched by two queues in an order
 /// the layer may take otherwise): no fix-up for them.
