@@ -562,3 +562,62 @@ pub(crate) fn frame_done() {
     FREED.add(gone.len() as u64);
     c.free.extend(gone);
 }
+
+/// A probe, not a test of ours: one raw buffer view on the software renderer under the debug
+/// layer, sized by PROBE_WIDTH / PROBE_FIRST / PROBE_N (hex), and what Direct3D says of it. A
+/// refused view removes the process's one WARP device, so it is run alone, one process a shape:
+/// `cargo test --profile diag -p gfx -- --ignored --nocapture view_end_probe`.
+#[cfg(test)]
+mod view_end_probe {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+
+    #[test]
+    #[ignore = "a probe: its view may remove the device; run alone"]
+    fn view_end_probe() {
+        let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(d);
+        let (width, first, n) = (get("PROBE_WIDTH", 1 << 32), get("PROBE_FIRST", 0x3fff_ff80), get("PROBE_N", 0x7f) as u32);
+        crate::debug_first();
+        unsafe {
+            let x: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            // The software renderer only. On 2026-11-29 a variant of this probe on the real card froze the
+            // whole PC within seconds (hard restart needed). Never point this at the card.
+            let a: IDXGIAdapter = x.EnumWarpAdapter().unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            let d = d.unwrap();
+            let q: ID3D12InfoQueue = d.cast().unwrap();
+            let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+            let mut r: Option<ID3D12Resource> = None;
+            let how = match d.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) {
+                Ok(()) => "reserved".to_string(),
+                Err(e) => {
+                    d.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+                    format!("committed (reserved refused: {e})")
+                }
+            };
+            let r = r.unwrap();
+            let h: ID3D12DescriptorHeap = d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, ..Default::default() }).unwrap();
+            let v = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: 0x1688,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+            };
+            let before = q.GetNumStoredMessages();
+            d.CreateShaderResourceView(&r, Some(&v), h.GetCPUDescriptorHandleForHeapStart());
+            let mut said = Vec::new();
+            for i in before..q.GetNumStoredMessages() {
+                let mut len = 0;
+                let _ = q.GetMessage(i, None, &mut len);
+                let mut b = vec![0u64; len.div_ceil(8)];
+                let m = b.as_mut_ptr() as *mut D3D12_MESSAGE;
+                if q.GetMessage(i, Some(m), &mut len).is_ok() {
+                    said.push(format!("{} {}: {}", (*m).Severity.0, (*m).ID.0, String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength)).chars().take(160).collect::<String>()));
+                }
+            }
+            eprintln!("PROBE width {width:#x} ({how}) first {first:#x} n {n:#x} last byte {:#x}: removed {:?}; messages {}", first * 4 + n as u64 * 4 - 1, d.GetDeviceRemovedReason().err().map(|e| e.code().0 as u32), if said.is_empty() { "none".into() } else { said.join(" | ") });
+        }
+    }
+}

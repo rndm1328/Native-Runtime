@@ -1442,7 +1442,13 @@ impl D3dCard {
         // 4 GiB, not 8: the card's limit is the view's first BYTE in 32 bits, whatever the element
         // (gate4x: a structured view, stride 16, first element 293,625,856 = byte 4.7 GiB of an
         // 8 GiB part: error 31, 279 times, then the device was removed).
-        let mut part = (size.min(1u64 << (bits - 1)).min(4 << 30) / tile).max(1) * tile;
+        // One tile under 4 GiB, not 4 GiB: a raw view of 127 elements ending 4 bytes below the top of a
+        // part of exactly 2^32 bytes was refused (error 31, present 2163 of run base3-d3ddebug, then
+        // the device removed), though it starts and ends inside 32 bits. On the software renderer
+        // views at the very end of buffers one and two tiles under 4 GiB are accepted (the probe in
+        // gfx's viewcache.rs). Seen on the card on 2026-11-29: two runs with the debug layer on drew 215 and 160 world
+        // frames with no error 31.
+        let mut part = (size.min(1u64 << (bits - 1)).min((4 << 30) - tile) / tile).max(1) * tile;
         let spans = |part: u64| -> Vec<(u64, u64)> {
             if size <= part {
                 return vec![(0, size)];
