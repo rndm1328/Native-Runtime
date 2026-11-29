@@ -618,13 +618,17 @@ fn stage(device: &ID3D12Device, staging: &SharedStaging, orphans: &Orphans, len:
         let c = s.uploads.add(size);
         debug_assert_eq!(c + 1, s.chunks.len(), "a chunk's run index is its place in the chunks");
         // Taken in the same hold: a reclaim between would find the new chunk wholly free and give
-        // it back.
-        let (_, start) = s.uploads.take(n, align).filter(|r| r.0 == c).expect("a new chunk holds the run");
+        // it back. (orchestrator, run 23: the run may come from ANOTHER chunk, one whose run came
+        // back while this chunk was being made: `take` gives the first that fits. It is as good;
+        // the new chunk then stays free for the next taker or goes back at a reclaim.)
+        let _ = c;
+        let (c, start) = s.uploads.take(n, align).expect("a new chunk holds the run");
+        let (buf, p) = s.chunks[c].clone().expect("a run's chunk is held while the run is");
         drop(s);
         for fp in &mut fps {
             fp.Offset += start;
         }
-        return Ok(Upload { buf, run: (c, start, n), at: (p as usize + start as usize) as *mut u8, len: len as usize, fps, rows, back: Some(orphans.clone()) });
+        return Ok(Upload { buf, run: (c, start, n), at: (p + start as usize) as *mut u8, len: len as usize, fps, rows, back: Some(orphans.clone()) });
     }
 }
 
