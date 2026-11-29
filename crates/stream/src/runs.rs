@@ -99,6 +99,13 @@ impl Runs {
         }
     }
 
+    /// Chunks not given up, and of them wholly free.
+    pub fn chunk_counts(&self) -> (usize, usize) {
+        let held = self.sizes.iter().filter(|&&n| n > 0).count();
+        let empty = self.free.iter().filter(|&&(c, s, l)| s == 0 && l > 0 && l == self.sizes[c]).count();
+        (held, empty)
+    }
+
     /// Units in the chunks not given up.
     pub fn held(&self) -> u64 {
         self.sizes.iter().sum()

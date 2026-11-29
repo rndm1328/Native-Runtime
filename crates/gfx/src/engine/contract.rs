@@ -156,7 +156,7 @@ fn watch(st: &ListState, layout: &Layout) {
                 Some(crate::watch::Seen { at: format!("table {} entry {i} ({:?} {:?} of {})", e.param, e.access, e.form, e.elem), va: crate::views::address(game), bytes: f[3] as u64 })
             })
             .collect();
-        crate::watch::keep(&b.key, st.program, entries, st.consts.clone());
+        crate::watch::keep(&b.key, st.program, entries, st.consts.clone(), st.list);
     }
 }
 

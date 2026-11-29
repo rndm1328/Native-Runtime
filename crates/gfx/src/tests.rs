@@ -476,8 +476,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     // A raw view over its first part; a typed view's
     // start off the 16-byte line keeps the difference as its remainder.
     let (real0, off0, left0) = part_at(split, 0);
-    assert_eq!((real0, raw_span(off0, left0, 4096)), (parts[0].as_raw(), (0, 1024, 0)));
-    assert_eq!(raw_span(4100, 4092, 64), (1024, 17, 4));
+    assert_eq!((real0, raw_span(off0, left0, 4096, 0)), (parts[0].as_raw(), (0, 1024, 0)));
+    assert_eq!(raw_span(4100, 4092, 64, 0), (1024, 17, 4));
     // A resource over two in-place parts (lane B from acd8b66: every graphics-heap part in place).
     let made_inplace = wrap(Kind::Resource, parts[0].clone()) as P;
     pre(made_inplace).at.store(0x5300_0000_0000, Relaxed);
@@ -740,7 +740,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
 
     // The heap-wide view watch (X-506..508) fires on a view of 256 MiB or more.
     let before = HEAP_WIDE_VIEWS.get();
-    let _ = raw_span(0, 1 << 30, 1 << 28);
+    let _ = raw_span(0, 1 << 30, 1 << 28, 0);
     assert_eq!(HEAP_WIDE_VIEWS.get(), before + 1);
 
     // Prove the zero: no debug-layer error so far, and the counter fires on a real one.
@@ -3973,4 +3973,18 @@ fn card_loads_across_a_views_end() {
         println!("CARD {name}: {}", bounds_answer(&w));
         println!("CARD words: {w:x?}");
     }
+}
+
+/// Run 21: a render target made at an address does not take stream's texture of its shape there
+/// (stream makes its textures with no flags): its view would be null, and a clear on it removes
+/// the device. Without the flag asked, or with it held, the texture is the game's.
+#[test]
+fn a_target_does_not_take_a_streamed_texture_of_its_shape() {
+    let t = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+    let d = D3D12_RESOURCE_DESC1 { Dimension: t.Dimension, Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1, Format: t.Format, SampleDesc: t.SampleDesc, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
+    assert!(!adopts(&t, &d), "a target over a texture made without the flag");
+    assert!(!adopts(&t, &D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..d }), "nor a shader-written one");
+    assert!(adopts(&t, &D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_NONE, ..d }), "a streamed texture's own description");
+    assert!(adopts(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..t }, &d), "a texture that has the flag");
+    assert!(!adopts(&t, &D3D12_RESOURCE_DESC1 { Width: 512, Flags: D3D12_RESOURCE_FLAG_NONE, ..d }), "another shape");
 }

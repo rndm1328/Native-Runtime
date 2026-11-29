@@ -1014,12 +1014,27 @@ impl CardMark {
 pub fn card_mark() -> CardMark {
     MARKS_MADE.hit();
     let done = Arc::new(AtomicBool::new(false));
+    MARKS.lock().unwrap_or_else(|e| e.into_inner()).push_back((std::time::Instant::now(), done.clone()));
     let d = done.clone();
     release_later(Vec::new(), Some(Box::new(move || {
         MARKS_PASSED.hit();
         d.store(true, Release)
     })));
     CardMark(done)
+}
+
+/// Marks made, oldest first, for the age of the oldest not passed (passed ones leave from the
+/// front when it is read).
+static MARKS: Mutex<std::collections::VecDeque<(std::time::Instant, Arc<AtomicBool>)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Seconds since the oldest card mark not passed was made (0 with none): a mark that never
+/// passes is a list of the game's made or reset and never submitted (it holds every mark).
+pub fn oldest_unpassed_mark_secs() -> f64 {
+    let mut m = MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    while m.front().is_some_and(|x| x.1.load(Acquire)) {
+        m.pop_front();
+    }
+    m.front().map_or(0.0, |x| x.0.elapsed().as_secs_f64())
 }
 
 /// A mark that passes when its passer is called: for tests of what waits for marks (stream's
@@ -2142,7 +2157,7 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
                 }
                 ENGINE_RAW_VIEWS.hit();
             }
-            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             set_view_remainder(game, rem);
             return viewcache::srv(dev, real, Some(&raw_srv(first, n)), h);
         }
@@ -2228,7 +2243,7 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
                 }
                 ENGINE_RAW_VIEWS.hit();
             }
-            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             set_view_remainder(game, rem);
             return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&raw_uav(first, n)), h);
         }
@@ -3381,7 +3396,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
                 }
                 ENGINE_RAW_VIEWS.hit();
             }
-            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, addr + b.FirstElement * elem);
             set_view_remainder(game, rem);
             viewcache::srv(dev, home.resource.as_raw(), Some(&raw_srv(first, n)), h)
         }
@@ -3444,7 +3459,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
                 }
                 ENGINE_RAW_VIEWS.hit();
             }
-            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem);
+            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, addr + b.FirstElement * elem);
             set_view_remainder(game, rem);
             viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
@@ -4561,7 +4576,8 @@ fn uav_elem(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u64 {
 
 /// The raw view over `bytes` from byte `off` of a real buffer with `left` bytes from there: its
 /// first 4-byte element, element count and remainder. A view past `left` is a named stop.
-fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
+/// `at`: the view's game address (named in the cut's line).
+fn raw_span(off: u64, left: u64, bytes: u64, at: u64) -> (u64, u32, u32) {
     // X-506..508 watch: views over the whole graphics heap (X-416), counted; the first logged.
     if bytes >= 1 << 28 && HEAP_WIDE_VIEWS.hit() <= 2 {
         host::log!("gfx: a heap-wide buffer view: {} MiB at byte {off:#x} of its home", bytes >> 20);
@@ -4574,7 +4590,8 @@ fn raw_span(off: u64, left: u64, bytes: u64) -> (u64, u32, u32) {
     // exe: X-416. The game addresses its whole graphics-heap buffer by view offset (81 sites) and
     // hands those offsets to shaders: a view cut short would be wrong on every draw.
     let bytes = if bytes > left {
-        host::log!("gfx: a buffer view of {bytes} bytes over a home that holds {left}");
+        // C21: the address and what mem knows of it, so a run names the region the homes end in.
+        host::log!("gfx: a buffer view of {bytes} bytes at {at:#x} over a home that holds {left} (byte {off:#x} of it); {}", mem::describe(at as usize));
         host::stop!("gfx: a buffer view across homes (its buffer must be one real resource: X-416; cut to its home)", left)
     } else {
         bytes
@@ -4644,6 +4661,15 @@ fn gfx_home(real: *mut c_void) -> bool {
 }
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
+/// Whether stream's texture `t` at an address is the game's resource `d` made there: the same
+/// shape, and every target, depth or unordered flag `d` asks for (stream makes its textures with
+/// none). Run 21: a render target took a streamed texture of its shape, its view was made null,
+/// and a clear on it removed the run.
+pub(crate) fn adopts(t: &D3D12_RESOURCE_DESC, d: &D3D12_RESOURCE_DESC1) -> bool {
+    let kinds = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    t.Dimension == d.Dimension && (t.Width, t.Height, t.DepthOrArraySize, t.Format) == (d.Width, d.Height, d.DepthOrArraySize, d.Format) && d.Flags.0 & kinds & !t.Flags.0 == 0
+}
+
 // exe: X-210, X-212, X-214, X-216, X-217
 /// Slot 133: (GPU address, description 1, layout, clear, riid, out): a resource at a game address.
 /// Its home comes from `mem` by its flags (plan section 5): a target or shader-written resource is
@@ -4680,10 +4706,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         // slices on a twin of three (error 345, then the device was removed).
         // Only stream's own: a texture gfx made there for an earlier creation is the game's old
         // texture (its barriers are the game's, its twin its own), not a streamed one.
-        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && !gfx_home(h.resource.as_raw()) && {
-            let t = unsafe { h.resource.GetDesc() };
-            t.Dimension == d.Dimension && (t.Width, t.Height, t.DepthOrArraySize, t.Format) == (d.Width, d.Height, d.DepthOrArraySize, d.Format)
-        } => Some(h.resource),
+        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && !gfx_home(h.resource.as_raw()) && adopts(&unsafe { h.resource.GetDesc() }, &d) => Some(h.resource),
         Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => {
             OTHER_SHAPE.hit();
             None
