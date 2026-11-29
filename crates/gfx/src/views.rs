@@ -230,7 +230,8 @@ pub fn set_view_ring(lo: usize, bytes: usize) {
     // (lane I2) A folded ring: host chunks given per game chunk as it is used (its slot-table
     // entries then); the fixed fold with VICTORY_RING_FOLD=1.
     if r < n && std::env::var("VICTORY_RING_FOLD").as_deref() != Ok("1") {
-        let _ = v.chunks.set(ring::Chunks::new(n / CHUNK, r / CHUNK));
+        // As many host chunks as the game has, the heap's room permitting (`GameTokens::room`).
+        let _ = v.chunks.set(ring::Chunks::new(n / CHUNK, (n / CHUNK).min(host_slots() as usize / CHUNK)));
         host::log!("gfx: view ring host chunks given per game chunk at its first use, taken back once no list in flight bound them");
     } else {
         for s in a..b {
@@ -251,23 +252,27 @@ impl Views {
         let i = s - a;
         match self.chunks.get() {
             None => Some((host_slots() as usize - r + i % r) as u32),
-            Some(c) => Some((host_slots() as usize - r + self.host_chunk(c, i / CHUNK) * CHUNK + i % CHUNK) as u32),
+            Some(c) => Some((chunk_start(self.host_chunk(c, i / CHUNK)) + i % CHUNK) as u32),
         }
     }
     /// (lane I2) The host chunk of game ring chunk `g`, given at its first use: the slot table's
     /// entries for its slots are written then (before anyone else sees the chunk).
     fn host_chunk(&self, c: &ring::Chunks, g: usize) -> usize {
-        let (a, r) = (self.ring.get().unwrap().0, *self.host_ring.get().unwrap());
+        let a = self.ring.get().unwrap().0;
         c.host_of(g, &GameTokens, &|g, h| {
-            let first = host_slots() as usize - r + h * CHUNK;
+            let first = chunk_start(h);
             for i in 0..CHUNK {
                 unsafe { *(self.slot_ptr as *mut u32).add(a + g * CHUNK + i) = (first + i) as u32 };
             }
         })
     }
-    /// The first host slot of the ring (the persistent slots and gfx's own end below it).
+    /// The first host slot of the ring (the persistent slots and gfx's own end below it). With
+    /// host chunks given per game chunk, the ring is as many chunks as it has now (ring.rs).
     fn ring_base(&self) -> u32 {
-        host_slots() - self.host_ring.get().copied().unwrap_or(0) as u32
+        match self.chunks.get() {
+            Some(c) => (host_slots() as usize - c.count() * CHUNK) as u32,
+            None => host_slots() - self.host_ring.get().copied().unwrap_or(0) as u32,
+        }
     }
     /// A write into ring slot `s`: its game chunk takes its host chunk; one taken from another
     /// game chunk within two presents may still be read by a list in flight (counted, logged).
@@ -302,7 +307,7 @@ impl Views {
                 return s.pop_front().map(|x| x.0);
             }
         }
-        let n = self.next.fetch_add(1, Relaxed);
+        let n = self.next.fetch_add(1, SeqCst);
         (n < self.ring_base()).then_some(n)
     }
     /// Host slot `h` (below the ring) is free from now on.
@@ -341,7 +346,7 @@ impl Views {
     /// slot to (engine.rs).
     /// `raw`: a null raw buffer view (what a raw twin reads), else a null 2D texture.
     pub(crate) fn null_slot(&self, dev: &ID3D12Device, raw: bool) -> u32 {
-        let n = self.next.fetch_add(1, Relaxed);
+        let n = self.next.fetch_add(1, SeqCst);
         let d = if raw {
             D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
@@ -626,6 +631,21 @@ impl ring::Tokens for GameTokens {
     fn takes(&self, rec: usize) -> Option<u32> {
         read::<u32>(rec + 0x24)
     }
+    fn room(&self, chunks: usize) -> bool {
+        let Some(v) = get() else { return false };
+        let bottom = v.next.load(SeqCst) as usize;
+        let fits = bottom <= (host_slots() as usize).saturating_sub(chunks * CHUNK);
+        if !fits && NO_ROOM.hit() <= 4 {
+            host::log!("gfx: the host ring cannot grow to {chunks} chunks: the persistent slots, twins and gfx's own reach host slot {bottom} of {}", host_slots());
+        }
+        fits
+    }
+}
+static NO_ROOM: host::Counter = host::Counter::new("gfx: host ring growths refused (the bottom's slots reach the new boundary)");
+
+/// The first host slot of host ring chunk `h` (chunks from the top of the heap down).
+fn chunk_start(h: usize) -> usize {
+    host_slots() as usize - (h + 1) * CHUNK
 }
 
 /// (lane I2) Site `gfx_chunk_retired`: called after each of the game's three retirement calls
@@ -708,7 +728,7 @@ pub(crate) fn twin_remainder(game: usize) -> Option<u32> {
 pub(crate) fn own_view(res: Option<&ID3D12Resource>, d: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<u32> {
     let v = get()?;
     let dev = crate::device()?;
-    let n = v.next.fetch_add(1, Relaxed);
+    let n = v.next.fetch_add(1, SeqCst);
     let cap = v.ring_base();
     if n >= cap {
         return host::stop!("gfx: more live views than the driver's 1,000,000 host slots hold (none made)", None);
@@ -726,7 +746,7 @@ impl Views {
     /// A raw unordered-access view of gfx's own in a host slot of its own (title memory by
     /// address, memdir.rs): over `res` from 4-byte element `first`, `n` of them; None: a null one.
     pub(crate) fn own_uav(&self, dev: &ID3D12Device, res: Option<(&ID3D12Resource, u64, u32)>) -> Option<u32> {
-        let n = self.next.fetch_add(1, Relaxed);
+        let n = self.next.fetch_add(1, SeqCst);
         let cap = self.ring_base();
         if n >= cap {
             return host::stop!("gfx: more live views than the driver's 1,000,000 host slots hold (none made) ", None);

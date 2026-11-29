@@ -2318,7 +2318,7 @@ mod tests {
         }
         assert!(!texs.is_empty());
         let view = |gpu: u64| -> *const u8 { mem_bytes[(gpu - base) as usize..].as_ptr() };
-        pool.map(0, &(0..16).collect::<Vec<u32>>(), View::Gpu, &mut card);
+        pool.map(0, &(0..16).collect::<Vec<u32>>(), View::Gpu, &view, &mut card);
         let mut all_ranges = Vec::new();
         for (name, va, _, w, h, fmt, mips, _) in &texs {
             let d = D3D12_RESOURCE_DESC1 {
@@ -2399,7 +2399,7 @@ mod tests {
         assert_eq!(card.uploads.free_units(), card.uploads.total(), "every staging run back");
         // A job dropped anywhere without its finish gives its staging back.
         let (gpu, len, _) = all_ranges[0][0];
-        pool.map(0, &(0..16).collect::<Vec<u32>>(), View::Gpu, &mut card);
+        pool.map(0, &(0..16).collect::<Vec<u32>>(), View::Gpu, &view, &mut card);
         pool.arrived_span(gpu - base, len, &view, &mut card);
         let (range, gpu, len, ticket) = card.take_queued()[0];
         drop(card.begin(range, gpu, len, ticket).unwrap());
@@ -2412,7 +2412,7 @@ mod tests {
         // the same address is a new one; the chain from a level of the old one is not, see
         // `a_view_of_the_chain_from_a_resident_level_keeps_the_texture`.)
         let (name, va, len, w, h, fmt, mips, _) = &texs[0];
-        pool.map(0, &(0..16).collect::<Vec<u32>>(), View::Gpu, &mut card);
+        pool.map(0, &(0..16).collect::<Vec<u32>>(), View::Gpu, &view, &mut card);
         pool.arrived_span(va - base, *len as u64, &view, &mut card);
         let d = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: *w / 2, Height: *h, DepthOrArraySize: 1, MipLevels: *mips - 1, Format: DXGI_FORMAT(*fmt), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0), ..Default::default() };
         let (unknown, sent) = (UNKNOWN_AS_4KB_S.get(), LEVELS_SENT.get());
@@ -2942,7 +2942,7 @@ mod tests {
         let bytes = vec![7u8; window as usize];
         let view = |g: u64| -> *const u8 { bytes[(g - a_base) as usize..].as_ptr() };
         let mut pool = Pool::new(a_base, window, 4);
-        pool.map(0, &[0], View::Gpu, &mut a);
+        pool.map(0, &[0], View::Gpu, &view, &mut a);
         pool.arrived_span(0x100, 100, &view, &mut a);
         assert!(window_filled(a_base), "the older window's tile has card memory");
         assert!(!window_filled(b_base), "the newer window has none");
@@ -3047,7 +3047,7 @@ mod tests {
         assert_eq!((home.resource.as_raw(), home.offset), (card.window.as_ref().unwrap().parts[0].as_raw(), 100), "the window's outer home");
         assert!(!window_filled(base), "no bytes, no card memory");
         // Tiles 0-3 in the GPU view; a bound range is answered by the window, no copy of its own.
-        pool.map(0, &[0, 1, 2, 3], View::Gpu, &mut card);
+        pool.map(0, &[0, 1, 2, 3], View::Gpu, &view, &mut card);
         let by_window = BUFFER_BY_WINDOW.get();
         pool.describe(1, base + 0x100, 5000, &view, &mut card);
         pool.arrived_span(0x100, 5000, &view, &mut card);
@@ -3057,10 +3057,10 @@ mod tests {
         assert!(read_window(&mut card, 0x100, 5000) == bytes[0x100..0x100 + 5000], "arrived bytes at their window offset");
         assert!(read_window(&mut card, 3 * TILE, 4096).iter().all(|&b| b == 0), "a tile with no bytes reads zeros");
         // Bytes while tile 5 is the processor's only; the GPU view later gets them.
-        pool.map(5, &[5], View::Cpu, &mut card);
+        pool.map(5, &[5], View::Cpu, &view, &mut card);
         pool.arrived_span(5 * TILE, TILE, &view, &mut card);
         assert!(card.page_queue.is_empty(), "not in the GPU view: nothing copied");
-        pool.map(5, &[5], View::Gpu, &mut card);
+        pool.map(5, &[5], View::Gpu, &view, &mut card);
         drain_pages(&mut card, &bytes);
         assert!(read_window(&mut card, 5 * TILE, TILE) == bytes[5 * TILE as usize..6 * TILE as usize], "copied when it entered the GPU view");
         // A copy begun, then the tile leaves the GPU view: dropped at its finish; memory back.

@@ -77,10 +77,11 @@ mod tests {
     /// A kept use reports the words at its entries' addresses (here a buffer of this process).
     #[test]
     fn a_watched_use_reports_its_entries_words() {
-        let data: Vec<u32> = (0..100).map(|i| 0x1000 + i).collect();
+        let data: Vec<u32> = (0..1024).map(|i| 0x1000 + i).collect();
         keep("feedbeef", 585, vec![Seen { at: "table 1 entry 1".into(), va: data.as_ptr() as u64, bytes: 16 }, Seen { at: "table 0 entry 36".into(), va: 0, bytes: 64 }], vec![vec![1, 2, 3]]);
         assert_eq!(words(data.as_ptr() as u64, 16), Some(vec![0x1000, 0x1001, 0x1002, 0x1003]));
         assert_eq!(words(data.as_ptr() as u64, 1 << 20).map(|w| w.len()), Some(WORDS), "at most 512 words");
+        assert_eq!(words(data.as_ptr() as u64, 1024 * 4).map(|w| w.len()), Some(WORDS));
         assert_eq!(words(0, 64), None);
         assert!(report("test") >= 1);
     }

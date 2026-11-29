@@ -1,5 +1,5 @@
 //! (lane I2) The host view ring's chunks, given to the game's ring chunks as they are used and
-//! given back by the game's own rule.
+//! given back by the game's own rule; as many as the host heap has room for.
 //!
 //! exe: X-249, X-251, X-256, X-715
 //! The game's ring has more chunks (108 of 8,192 slots) than the host heap holds beside the
@@ -15,6 +15,14 @@
 //! take with no host chunk free waits only while a retired chunk's token has been handed to a
 //! queue (it will complete); with none coming, more game chunks are live than host chunks: a stop
 //! with the counts.
+//!
+//! Size: no fixed count (run 15: a world frame held 54 at once and wanted more). Host chunks sit at
+//! the top of the host heap, chunk h at slots [top - (h + 1) x 8,192, top - h x 8,192); the
+//! persistent slots, twins and gfx's own views grow from the bottom. A chunk is added when every
+//! one in use is live and the bottom's high-water mark is below the new boundary (`Tokens::room`,
+//! asked after the new count is published; the bottom checks the count after its own take, so the
+//! two never cross); free chunks at the top go back to the bottom as they come free. At most the
+//! game's own chunk count.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
@@ -25,6 +33,9 @@ static FREED_UNUSED: host::Counter = host::Counter::new("gfx: host ring chunks g
 pub(super) static RETIRED: host::Counter = host::Counter::new("gfx: game ring chunk retirements seen (gfx_chunk_retired)");
 static RETAKEN: host::Counter = host::Counter::new("gfx: retired game ring chunks taken again by the game before their token was seen complete (they keep their host chunk)");
 static WAITED: host::Counter = host::Counter::new("gfx: host ring chunk takes that waited for a retired chunk's token (no host chunk free)");
+static STRAYS: host::Counter = host::Counter::new("gfx: host ring chunks given to a game chunk the game has not taken again since its host chunk came back (a look-up of a dead chunk: given back at the next sweep)");
+static GROWN: host::Counter = host::Counter::new("gfx: host ring grown by a chunk (every chunk in it live, room above the bottom's slots)");
+static SHRUNK: host::Counter = host::Counter::new("gfx: host ring shrunk by a chunk (a free chunk at its top back to the bottom's slots)");
 pub(super) static LOST_BOUND: host::Counter = host::Counter::new("gfx: tables bound in a game ring chunk whose host chunk was given back since its views were written (they read another chunk's views)");
 
 /// What the game's records and fences say (the game's memory and its fences in a run; a model in
@@ -36,6 +47,8 @@ pub(crate) trait Tokens {
     fn coming(&self, t: u64) -> bool;
     /// Record `rec`'s count of takes now (None: not readable).
     fn takes(&self, rec: usize) -> Option<u32>;
+    /// Whether `chunks` host chunks fit above the bottom's slots (asked after the count is set).
+    fn room(&self, chunks: usize) -> bool;
 }
 
 /// A retired game chunk whose token has not been seen complete.
@@ -52,28 +65,69 @@ pub(crate) struct Chunks {
     of_game: Box<[AtomicU32]>,
     /// Per game chunk: its host chunk was given back since it was last written.
     lost: Box<[AtomicBool]>,
-    /// Per host chunk: its game chunk + 1 (0: free).
+    /// Per host chunk (as many as may ever be): its game chunk + 1 (0: free).
     owner: Box<[AtomicU32]>,
+    /// The host chunks the ring has now (the bottom's slots end below them).
+    count: AtomicUsize,
     live: AtomicUsize,
     peak: AtomicUsize,
     take: Mutex<Vec<Pending>>,
+    /// Per game chunk: the record, takes and token it was last given back at (a give with the
+    /// takes unchanged is a stray: the game has not taken the chunk again).
+    back: Mutex<std::collections::HashMap<usize, (usize, u32, u64)>>,
 }
 
 impl Chunks {
+    /// A ring of `game` game chunks on at most `host` host chunks, none taken yet.
     pub(crate) fn new(game: usize, host: usize) -> Self {
         Chunks {
+            count: AtomicUsize::new(0),
             of_game: (0..game).map(|_| AtomicU32::new(0)).collect(),
             lost: (0..game).map(|_| AtomicBool::new(false)).collect(),
             owner: (0..host).map(|_| AtomicU32::new(0)).collect(),
             live: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             take: Mutex::new(Vec::new()),
+            back: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
     /// The game chunks this ring has.
     pub(crate) fn game_chunks(&self) -> usize {
         self.of_game.len()
+    }
+
+    /// The host chunks the ring has now.
+    pub(crate) fn count(&self) -> usize {
+        self.count.load(SeqCst)
+    }
+
+    /// A free host chunk: the lowest free one, else one more if the heap has room.
+    fn free(&self, t: &dyn Tokens) -> Option<usize> {
+        let c = self.count.load(SeqCst);
+        if let Some(h) = (0..c).find(|&h| self.owner[h].load(Acquire) == 0) {
+            return Some(h);
+        }
+        if c == self.owner.len() {
+            return None;
+        }
+        self.count.store(c + 1, SeqCst);
+        if !t.room(c + 1) {
+            self.count.store(c, SeqCst);
+            return None;
+        }
+        GROWN.hit();
+        Some(c)
+    }
+
+    /// Free host chunks at the top go back to the bottom.
+    fn shrink(&self) {
+        let mut c = self.count.load(SeqCst);
+        while c > 0 && self.owner[c - 1].load(Acquire) == 0 {
+            c -= 1;
+            SHRUNK.hit();
+        }
+        self.count.store(c, SeqCst);
     }
 
     /// The host chunk of game chunk `g`, given now if it has none (`given(g, h)` runs under the
@@ -88,7 +142,7 @@ impl Chunks {
         }
         let mut waited = false;
         let h = loop {
-            if let Some(h) = (0..self.owner.len()).find(|&h| self.owner[h].load(Acquire) == 0) {
+            if let Some(h) = self.free(t) {
                 break h;
             }
             if self.sweep(&mut pending, t) > 0 {
@@ -109,17 +163,25 @@ impl Chunks {
             }
             // Every host chunk holds a live game chunk, or one retired with a token not yet
             // handed to a queue: more live than fit (the game takes at most 106 at once, X-249).
-            host::log!("gfx: no host ring chunk for game chunk {g}: {} of {} host chunks live, {} retired not complete ({} coming)", self.live.load(Relaxed), self.owner.len(), pending.len(), pending.iter().filter(|p| t.coming(p.token)).count());
+            host::log!("gfx: no host ring chunk for game chunk {g}: {} of {} host chunks live (at most {} by the heap's size; the bottom's slots stop it growing further), {} retired not complete ({} coming), {} strays given so far", self.live.load(Relaxed), self.count(), self.owner.len(), pending.len(), pending.iter().filter(|p| t.coming(p.token)).count(), STRAYS.get());
             host::stop!("gfx: more live game ring chunks than host ring chunks (counts in the log line before)");
         };
         GIVEN.hit();
         self.owner[h].store(g as u32 + 1, Release);
         let live = self.live.fetch_add(1, Relaxed) + 1;
         if live > self.peak.fetch_max(live, Relaxed) {
-            host::log!("gfx: host ring chunks live: a new peak of {live} of {}", self.owner.len());
+            host::log!("gfx: host ring chunks live: a new peak of {live} ({} in the ring, at most {})", self.count(), self.owner.len());
         }
         given(g, h);
         self.of_game[g].store(h as u32 + 1, Release);
+        // A give to a chunk the game has not taken again since its host chunk came back: a look-up
+        // of a dead chunk. It goes back at the next sweep (its old token has completed).
+        if let Some(&(rec, takes, token)) = self.back.lock().unwrap_or_else(|e| e.into_inner()).get(&g) {
+            if t.takes(rec) == Some(takes) {
+                STRAYS.hit();
+                pending.push(Pending { g, rec, takes, token });
+            }
+        }
         h
     }
 
@@ -141,6 +203,9 @@ impl Chunks {
             }
             false
         });
+        if n > 0 {
+            self.shrink();
+        }
         n
     }
 
@@ -157,6 +222,7 @@ impl Chunks {
         self.lost[p.g].store(true, Relaxed);
         self.owner[h as usize].store(0, Release);
         self.live.fetch_sub(1, Relaxed);
+        self.back.lock().unwrap_or_else(|e| e.into_inner()).insert(p.g, (p.rec, p.takes, p.token));
         true
     }
 
@@ -176,6 +242,7 @@ impl Chunks {
             }
         }
         self.sweep(&mut pending, t);
+        self.shrink();
     }
 
     /// Game chunk `g` written: its views are its own again.
@@ -214,6 +281,8 @@ mod tests {
         takes: std::cell::RefCell<std::collections::HashMap<usize, u32>>,
         /// Each `coming` check completes one more value (the card moving on while a take waits).
         moves: Cell<bool>,
+        /// Host chunks the bottom leaves room for (0: no limit).
+        room: Cell<usize>,
     }
     impl Tokens for Model {
         fn done(&self, t: u64) -> bool {
@@ -228,6 +297,36 @@ mod tests {
         fn takes(&self, rec: usize) -> Option<u32> {
             Some(*self.takes.borrow().get(&rec).unwrap_or(&1))
         }
+        fn room(&self, chunks: usize) -> bool {
+            self.room.get() == 0 || chunks <= self.room.get()
+        }
+    }
+
+    /// The ring grows by a chunk only when every chunk in it is live and the bottom leaves room,
+    /// and gives free chunks at its top back.
+    #[test]
+    fn the_ring_grows_by_room_and_shrinks_from_the_top() {
+        let (c, m) = (Chunks::new(8, 6), Model::default());
+        m.room.set(3);
+        assert_eq!(c.count(), 0, "no chunk before the first use");
+        let a = c.host_of(0, &m, &|_, _| {});
+        let b = c.host_of(1, &m, &|_, _| {});
+        let d = c.host_of(2, &m, &|_, _| {});
+        assert_eq!((a, b, d, c.count()), (0, 1, 2, 3), "grown one at a time");
+        // No room for a fourth: with a retired chunk's token coming, the take waits for it.
+        c.retired(&[(1, 101, 1, 4)], &m);
+        m.handed.set(4);
+        m.moves.set(true);
+        assert_eq!(c.host_of(3, &m, &|_, _| {}), b, "game chunk 1's, never a fourth over the bottom's slots");
+        assert_eq!(c.count(), 3);
+        // The top chunk comes free: the ring shrinks; the bottom may take its slots.
+        m.moves.set(false);
+        c.retired(&[(2, 102, 1, u64::MAX)], &m);
+        assert_eq!(c.count(), 2, "a free chunk at the top goes back");
+        // A free chunk below a live one stays in the ring.
+        c.retired(&[(0, 100, 1, u64::MAX)], &m);
+        assert_eq!(c.count(), 2, "chunk 1 (game chunk 3) is live above it");
+        assert_eq!(c.host_of(4, &m, &|_, _| {}), 0, "the lowest free chunk first");
     }
 
     /// Two game chunks the fold put on one host chunk get two, while both are live.
@@ -263,6 +362,23 @@ mod tests {
         assert!(c.lost(1));
         c.written(1);
         assert!(!c.lost(1), "written again: its views are its own");
+    }
+
+    /// A look-up of a chunk the game has not taken again since its host chunk came back gives one
+    /// (a stray); the next sweep takes it back. Taken again by the game, it is the game's.
+    #[test]
+    fn a_stray_give_goes_back_at_the_next_sweep() {
+        let (c, m) = (Chunks::new(8, 2), Model::default());
+        c.host_of(0, &m, &|_, _| {});
+        c.retired(&[(0, 100, 1, u64::MAX)], &m);
+        assert_eq!(c.mapped(0), None);
+        c.host_of(0, &m, &|_, _| {});
+        c.retired(&[], &m);
+        assert_eq!(c.mapped(0), None, "a stray: back at the sweep");
+        m.takes.borrow_mut().insert(100, 2);
+        let h = c.host_of(0, &m, &|_, _| {});
+        c.retired(&[], &m);
+        assert_eq!(c.mapped(0), Some(h), "taken again by the game: kept");
     }
 
     /// A record the game takes again before its token was seen complete keeps its host chunk.

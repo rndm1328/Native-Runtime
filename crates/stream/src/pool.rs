@@ -59,6 +59,7 @@ struct Range {
 /// until it is, a send of a range described before such a remap is counted by name.
 static PAST_WINDOW: host::Counter = host::Counter::new("stream: spans or tiles past the streaming window (left out: a range past the pool, h5)");
 static STALE_SENDS: host::Counter = host::Counter::new("stream: range sent after a remap without a new description");
+static SENT_AT_GPU_MAP: host::Counter = host::Counter::new("stream: ranges sent when their tiles came into the GPU view with their bytes already there");
 
 pub struct Pool {
     gpu_base: u64,
@@ -105,8 +106,12 @@ impl Pool {
     }
 
     /// The game maps `pages` at tiles `first..` into `view`. A tile mapped anew has no bytes
-    /// yet; its ranges' card copies are stale.
-    pub fn map(&mut self, first: u32, pages: &[u32], view: View, card: &mut impl Card) {
+    /// yet; its ranges' card copies are stale. A tile coming into the GPU view with its bytes
+    /// already there (they arrived while it was the processor's only, or it left the GPU view
+    /// and came back with the same page) sends its ranges now: the console's card reads those
+    /// bytes from this map on, and no arrival or description may follow to send them.
+    pub fn map(&mut self, first: u32, pages: &[u32], view: View, cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
+        let mut entered = Vec::new();
         for (k, &page) in pages.iter().enumerate() {
             let i = first as usize + k;
             if i >= self.tiles.len() {
@@ -143,6 +148,17 @@ impl Pool {
             // processor's only): the card's window gets them now.
             if t.gpu && !(old.gpu && old.page == page) && t.arrived != 0 {
                 self.window_span(i as u32, 0, TILE, card);
+                entered.push(i as u32);
+            }
+        }
+        let mut ids: Vec<u64> = entered.iter().flat_map(|t| self.by_tile.get(t).into_iter().flatten().copied()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            let before = self.sends;
+            self.try_send(id, cpu_view, card);
+            if self.sends > before {
+                SENT_AT_GPU_MAP.hit();
             }
         }
     }
@@ -417,7 +433,7 @@ mod tests {
         let mut pool = Pool::new(base, 2 * TILE, 8);
         let mut card = Win::default();
         let past = PAST_WINDOW.get();
-        pool.map(1, &[3, 4, 5], View::Gpu, &mut card);
+        pool.map(1, &[3, 4, 5], View::Gpu, &view, &mut card);
         pool.unmap(1, 3, View::Gpu, &mut card);
         pool.describe(7, base + TILE, 4 * TILE, &view, &mut card);
         assert!(!pool.complete(base + TILE, 4 * TILE) && !pool.complete(base - TILE, TILE));
@@ -434,14 +450,14 @@ mod tests {
         let view = |gpu: u64| -> *const u8 { mem[(gpu - base) as usize..].as_ptr() };
         let mut pool = Pool::new(base, 4 * TILE, 8);
         let mut card = Win::default();
-        pool.map(0, &[3, 4], View::Gpu, &mut card);
+        pool.map(0, &[3, 4], View::Gpu, &view, &mut card);
         pool.describe(100, base, 2 * BLOCK, &view, &mut card);
         pool.describe(101, base + 2 * BLOCK, 2 * BLOCK, &view, &mut card);
         pool.arrived_span(0, 4 * BLOCK, &view, &mut card);
         assert!(card.0.is_empty(), "two textures cover the span: nothing to the window");
         pool.arrived_span(0, 5 * BLOCK, &view, &mut card);
         assert_eq!(card.0, ["bytes 0 page 3 0x0..0x5000"], "a block no texture holds: the span goes");
-        pool.map(1, &[6], View::Gpu, &mut card);
+        pool.map(1, &[6], View::Gpu, &view, &mut card);
         pool.unmap(0, 1, View::Gpu, &mut card);
         assert_eq!(card.0[1..], ["out 1", "out 0"], "replaced, then unmapped");
     }
@@ -465,8 +481,8 @@ mod tests {
         let mut pool = Pool::new(base, 8 * TILE, 16);
         let mut card = Log::default();
         // A resource: one system tile, two graphics tiles.
-        pool.map(0, &[5], View::Cpu, &mut card);
-        pool.map(1, &[9, 2], View::Both, &mut card);
+        pool.map(0, &[5], View::Cpu, &view, &mut card);
+        pool.map(1, &[9, 2], View::Both, &view, &mut card);
         assert_eq!((pool.system_pages, pool.graphics_pages), (1, 2));
         // Described before its bytes: nothing goes.
         pool.describe(1, base + TILE, 2 * TILE, &view, &mut card);
@@ -480,7 +496,7 @@ mod tests {
         // A second description of the same range sends nothing.
         pool.describe(1, base + TILE, 2 * TILE, &view, &mut card);
         // Bytes first, description later: sent at the description.
-        pool.map(4, &[3], View::Gpu, &mut card);
+        pool.map(4, &[3], View::Gpu, &view, &mut card);
         pool.arrived(&[3], 0, TILE, &view, &mut card);
         assert_eq!(card.0.len(), 1);
         pool.describe(2, base + 4 * TILE, 100, &view, &mut card);
@@ -496,7 +512,7 @@ mod tests {
         assert_eq!(card.0[3], "free 2");
         assert_eq!((pool.system_pages, pool.graphics_pages), (1, 2));
         // Remapped to another page: no bytes until they arrive again.
-        pool.map(4, &[11], View::Gpu, &mut card);
+        pool.map(4, &[11], View::Gpu, &view, &mut card);
         pool.describe(2, base + 4 * TILE, 100, &view, &mut card);
         assert_eq!(card.0.len(), 4);
         pool.arrived(&[11], 0, TILE, &view, &mut card);
@@ -512,6 +528,34 @@ mod tests {
         assert_eq!(STALE_SENDS.get(), stale + 1);
     }
 
+    /// A described texture range whose bytes arrived while its tile was the processor's only is
+    /// sent when the tile comes into the GPU view; one freed when its tile left the GPU view is
+    /// sent again when the same page comes back. Before, neither went until a new arrival.
+    #[test]
+    fn a_range_goes_when_its_tile_comes_into_the_gpu_view_with_its_bytes() {
+        let base = 0x7_0000_0000u64;
+        let mut mem = vec![0u8; 2 * TILE as usize];
+        mem[0] = 9;
+        let view = |gpu: u64| -> *const u8 { mem[(gpu - base) as usize..].as_ptr() };
+        let mut pool = Pool::new(base, 2 * TILE, 8);
+        let mut card = Log::default();
+        pool.map(0, &[4], View::Cpu, &view, &mut card);
+        pool.describe(1, base, TILE, &view, &mut card);
+        pool.arrived(&[4], 0, TILE, &view, &mut card);
+        assert!(card.0.is_empty(), "the processor's only: not sent");
+        pool.map(0, &[4], View::Gpu, &view, &mut card);
+        assert_eq!(card.0, ["send 1 at 0x700000000, 65536 bytes, first 9"], "sent at the GPU map");
+        pool.map(0, &[4], View::Gpu, &view, &mut card);
+        assert_eq!(card.0.len(), 1, "mapped again where it was: nothing new");
+        pool.unmap(0, 1, View::Gpu, &mut card);
+        assert_eq!(card.0[1], "free 1", "out of the GPU view: freed");
+        pool.map(0, &[4], View::Gpu, &view, &mut card);
+        assert_eq!(card.0[2], "send 1 at 0x700000000, 65536 bytes, first 9", "the same page back: sent again");
+        pool.unmap(0, 1, View::Gpu, &mut card);
+        pool.map(0, &[5], View::Gpu, &view, &mut card);
+        assert_eq!(card.0.len(), 4, "another page: no bytes until they arrive");
+    }
+
     /// Two ranges share a tile, a block apart; bytes for one do not make the other complete,
     /// and a later arrival into the second re-sends only it. A page list's bytes run on from an
     /// offset in its first page into the next.
@@ -522,7 +566,7 @@ mod tests {
         let view = |gpu: u64| -> *const u8 { mem[(gpu - base) as usize..].as_ptr() };
         let mut pool = Pool::new(base, 4 * TILE, 8);
         let mut card = Log::default();
-        pool.map(0, &[1, 6], View::Gpu, &mut card);
+        pool.map(0, &[1, 6], View::Gpu, &view, &mut card);
         pool.describe(1, base, 3 * BLOCK, &view, &mut card);
         pool.describe(2, base + 3 * BLOCK, 2 * BLOCK, &view, &mut card);
         pool.arrived(&[1], 0, 3 * BLOCK, &view, &mut card);
