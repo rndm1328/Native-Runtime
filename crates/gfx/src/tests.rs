@@ -1094,10 +1094,11 @@ fn load_probe_card() {
 /// targets), and that each substitute gfx can send for it (COMMON, GENERIC_READ, SHADER_RESOURCE:
 /// `VICTORY_LAYOUT31`) takes the game's own pair cleanly: frame 1 ends RENDER_TARGET -> 31 with
 /// sync and access after NONE / NO_ACCESS, frame 2 begins 31 -> RENDER_TARGET with sync and access
-/// before NONE / NO_ACCESS, in two submissions, on WARP with the debug layer. Answered here:
-/// 31 is refused at Close ("LayoutAfter UNKNOWN (31) is incompatible with command list type
-/// DIRECT"); the three substitutes give no error (a warning that barrier-only lists could say
-/// NONE everywhere is expected).
+/// before NONE / NO_ACCESS, in two submissions, on WARP with the debug layer. Answered: the three
+/// substitutes give no error on every runtime (a warning that barrier-only lists could say NONE
+/// everywhere is expected). 31 itself depends on the runtime, and gfx never sends it, so it is
+/// printed, not judged: the Windows 11 runtime refuses it at Close ("LayoutAfter UNKNOWN (31) is
+/// incompatible with command list type DIRECT"); the Agility SDK 1.620 runtime takes it.
 #[test]
 fn layout_31_pair_on_this_runtime() {
     let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1115,8 +1116,8 @@ fn layout_31_pair_on_this_runtime() {
         let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
         let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         let mut value = 0;
-        // (layout sent for 31, whether it must be taken)
-        for (sub, ok) in [(31, false), (0, true), (1, true), (6, true)] {
+        // (layout sent for 31, whether it must be taken: None for 31 itself, the runtime's choice)
+        for (sub, ok) in [(31, None), (0, Some(true)), (1, Some(true)), (6, Some(true))] {
             iq.ClearStoredMessages();
             let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
             let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -1163,7 +1164,9 @@ fn layout_31_pair_on_this_runtime() {
                 }
             }
             println!("layout 31 sent as {sub}: closed {closed}, messages {text:?}");
-            assert_eq!(closed && text.is_empty(), ok, "layout {sub}: closed {closed}, {text:?}");
+            if let Some(ok) = ok {
+                assert_eq!(closed && text.is_empty(), ok, "layout {sub}: closed {closed}, {text:?}");
+            }
             assert!(dev.GetDeviceRemovedReason().is_ok());
             drop(pair.into_iter().flatten().map(|b| std::mem::ManuallyDrop::into_inner(b.pResource)).collect::<Vec<_>>());
         }
@@ -1805,6 +1808,28 @@ fn world(timing: bool) {
     // And a shader-visible sampler heap: every list binds both.
     let mut sheap: P = std::ptr::null_mut();
     assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[1u32, 0x80, 1, 0], &NO_IID, &mut sheap).is_ok());
+    // A sampler made there (slot 61) and copied to the next slot with the console's heap type 4
+    // (its unbounded sampler heap): a sampler copy on the PC, counted, with no debug-layer error.
+    {
+        let mut desc = [0u8; 0x54];
+        for o in [0x18usize, 0x1c, 0x20] {
+            desc[o..o + 4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        desc[0x40..0x44].copy_from_slice(&1u32.to_le_bytes());
+        // (made in a processor-only sampler heap, as the game makes its samplers: X-350)
+        let mut made_in: P = std::ptr::null_mut();
+        assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[1u32, 0x80, 0, 0], &NO_IID, &mut made_in).is_ok());
+        let (from, at) = (call!(made_in, 9, fn() -> usize,), call!(sheap, 9, fn() -> usize,));
+        let step = call!(dev, 15, fn(u32) -> u32, 4) as usize;
+        assert_eq!(step, call!(dev, 15, fn(u32) -> u32, 1) as usize, "type 4's step is the sampler heap's");
+        call!(dev, 61, fn(*const u8, usize), desc.as_ptr(), from);
+        let (e, c) = (debug_errors(), crate::TYPE4_COPIES.get());
+        call!(dev, 24, fn(u32, usize, usize, u32), 1, at + step, from, 4);
+        assert_eq!(crate::TYPE4_COPIES.get(), c + 1, "a type-4 copy is counted");
+        if debug_layer_on() {
+            assert_eq!(debug_errors(), e, "a type-4 copy is a sampler copy: no debug-layer error");
+        }
+    }
 
     // One root signature for every program: four constants (b0), a root SRV (t0), a root UAV
     // (u0), a table of one UAV (u1).
@@ -2222,8 +2247,17 @@ fn world(timing: bool) {
         textures(tex([0, 0x40], [0x8000_0000, 8], [0, 2]));
         clear();
         textures(tex([0x40, 0], [8, 0x8000_0000], [2, u32::MAX])); // the park into undefined
+        // The take-up out of undefined as the game gives it for a new target: no DISCARD flag
+        // (run m18). Sent with the flag (the PC's rule: initialised by a clear, a copy, a discard
+        // or the flag), counted; one that carries the flag already is not counted again.
+        let d0 = UNDEFINED_DISCARDS.get();
+        textures(tex([0, 0x40], [0x8000_0000, 8], [u32::MAX, 2]));
+        assert_eq!(UNDEFINED_DISCARDS.get(), d0 + u64::from(undefined_discard()), "a flagless take-up out of undefined into the target layout is sent with DISCARD");
+        clear();
+        textures(tex([0x40, 0], [8, 0x8000_0000], [2, u32::MAX])); // parked again
         // The discard out of it, with the DISCARD flag as the game's state 0x1c sends it (X-455).
         call!(list, 146, fn(u32, *const [u64; 2]), 1, &[1u64 | 1 << 32, { let mut e = tex([0, 0x40], [0x8000_0000, 8], [u32::MAX, 2]); e[7] = D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u64; e }.as_ptr() as u64]);
+        assert_eq!(UNDEFINED_DISCARDS.get(), d0 + u64::from(undefined_discard()), "the game's own DISCARD is not counted");
         clear();
         textures(tex([0x40, 0], [8, 0], [2, 0]));
     }
@@ -2241,7 +2275,7 @@ fn world(timing: bool) {
     println!("textures 1417 (a park into undefined, a discard out of it, one submission): {} errors {:?}", e_u1 - e_u, crate::states::ERROR_TEXTS.lock().unwrap().iter().map(|t| t.chars().take(240).collect::<String>()).collect::<Vec<_>>());
     assert_eq!(PARKED_COMMON.get(), parked + if synced_on { 6 } else { 5 }, "each no-access side in the common layout (one in the undefined case)");
     assert_eq!((PARKED_IN_LAYOUT.get(), NO_ACCESS_KEPT.get()), (in_layout + 2, kept), "each no-access side in the target layout given its access");
-    let synced = if synced_on { [u0[0] + 1, u0[1] + 1] } else { u0 };
+    let synced = if synced_on { [u0[0] + 2, u0[1] + 2] } else { u0 };
     assert_eq!([UNDEFINED_SYNCED[0].get(), UNDEFINED_SYNCED[1].get()], synced, "each undefined side sent with SYNC_ALL");
     assert_eq!(e_u1, e_u, "no debug-layer errors for the undefined park and discard");
 
@@ -3079,7 +3113,8 @@ fn states_on_homes(k: StatesKit) {
     let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     let e0 = debug_errors();
     let c0 = crate::states::counts();
-    let texts = || crate::states::ERROR_TEXTS.lock().unwrap().iter().map(|t| t.chars().take(300).collect::<String>()).collect::<Vec<_>>();
+    let texts = || { crate::drain_debug_messages(); crate::states::ERROR_TEXTS.lock().unwrap().iter().map(|t| t.chars().take(300).collect::<String>()).collect::<Vec<_>>() };
+    crate::drain_debug_messages();
     crate::states::ERROR_TEXTS.lock().unwrap().clear();
     // The home: game memory opened for the card as a heap with one buffer over it, as mem's
     // `buffer_over` makes the write-only pool's (a custom heap: today's "promotes" guess says no),
@@ -3398,6 +3433,7 @@ fn bounded_forms_from_the_engine_cache_make_pipelines_on_warp() {
 #[test]
 fn the_empty_ray_tracing_registry_finds_nothing() {
     unsafe {
+        crate::debug_first(); // before any device of the process (lib.rs debug_first)
         let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
         let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
         let mut d: Option<ID3D12Device> = None;
@@ -4477,6 +4513,15 @@ fn a_release_waits_only_for_lists_that_recorded() {
     assert_eq!(refs(&r), before, "a list submitted once and left unreset holds nothing");
     call!(l, 20, fn(u32), 4);
     assert_eq!(holders(), 1, "its first recorded call makes it a holder");
+    // What `rt` records on a list goes past the list table's slots: taking the real list for it
+    // makes the list a holder (lists[10]: reset and idle), so a buffer a build names stays until
+    // the list ran.
+    let built = lists[10];
+    assert!(pre(built).held.lock().unwrap().is_empty());
+    assert!(real_list4(built).is_some());
+    assert_eq!(holders(), 2, "a list rt records on holds as from a recorded call");
+    release_after_recorded(vec![r.clone()]);
+    assert_eq!(pre(built).held.lock().unwrap().len(), 1, "it holds the release until its submission");
     // A list released while holding leaves the holders (release_later must never reach it).
     for &x in &lists {
         assert_eq!(call!(x, 2, fn() -> u32,), 0);
@@ -4658,4 +4703,116 @@ fn the_games_hang_trap_is_not_taken() {
     let before = HANG_TRAPS.get();
     unsafe { trap() };
     assert_eq!(HANG_TRAPS.get(), before + 1);
+}
+
+/// CARD (`VICTORY_CARD=1`): what the card does with a compute program that writes, with atomic
+/// adds and stores, into a buffer placed over PC memory opened as a heap (mem's slow form: the
+/// write-only pool in PC memory, where the game's culling and particle jobs write), against the
+/// same program writing into a buffer in card memory. Each dispatch (158 groups of 64 threads,
+/// the size of the meshlet-culling job run n2 stopped in) must end within 10 s with the device
+/// alive and every thread's add and store there. Prints each form's time and result.
+#[test]
+#[ignore]
+fn card_compute_writes_into_opened_pc_memory() {
+    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+        return;
+    }
+    use windows::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    const CS: &str = "RWByteAddressBuffer u : register(u0);\n[numthreads(64, 1, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) { uint was; u.InterlockedAdd(0, 1, was); u.Store(16 + 4 * id.x, id.x + 1); }";
+    let cs = shader::dxc::Dxc::new().expect("dxc").compile(CS, "cs_6_0", &[]).unwrap();
+    unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter1 = f.EnumAdapters1(0).unwrap();
+        let name = String::from_utf16_lossy(&a.GetDesc1().unwrap().Description).trim_end_matches('\0').to_string();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut d).unwrap();
+        let dev = d.unwrap();
+        let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).unwrap();
+        let al: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+        let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &al, None).unwrap();
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let p = D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL };
+        let rd = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: &p, ..Default::default() };
+        let mut blob: Option<ID3DBlob> = None;
+        D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+        let b = blob.unwrap();
+        let root: ID3D12RootSignature = dev.CreateRootSignature(0, std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())).unwrap();
+        let pso: ID3D12PipelineState = dev
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::transmute_copy(&root), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() })
+            .unwrap();
+        let (groups, len) = (158u32, 1usize << 20);
+        let threads = groups * 64;
+        let buf = |flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: flags, ..Default::default()
+        };
+        // The PC-memory form: committed game memory opened as a heap, one buffer over it (mem's `buffer_over`).
+        let at = VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut u32;
+        let heap: ID3D12Heap = dev.cast::<ID3D12Device3>().unwrap().OpenExistingHeapFromAddress(at as _).expect("PC memory opened as a heap");
+        let mut pc: Option<ID3D12Resource> = None;
+        dev.CreatePlacedResource(&heap, 0, &buf(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut pc).expect("a buffer over the opened heap");
+        // The card-memory form.
+        let mut card: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buf(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut card).unwrap();
+        let ev = CreateEventW(None, false, false, None).unwrap();
+        let mut value = 0u64;
+        let mut run = |what: &str, r: &ID3D12Resource| -> bool {
+            l.SetComputeRootSignature(&root);
+            l.SetPipelineState(&pso);
+            l.SetComputeRootUnorderedAccessView(0, r.GetGPUVirtualAddress());
+            l.Dispatch(groups, 1, 1);
+            l.Close().unwrap();
+            let t = std::time::Instant::now();
+            q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+            value += 1;
+            q.Signal(&fence, value).unwrap();
+            fence.SetEventOnCompletion(value, ev).unwrap();
+            let ended = WaitForSingleObject(ev, 10_000).0 == 0;
+            let removed = dev.GetDeviceRemovedReason();
+            println!("CARD {name}: {what}: {} in {:.1} ms; device {}", if ended { "ended" } else { "NOT ENDED in 10 s" }, t.elapsed().as_secs_f64() * 1e3, if removed.is_ok() { "alive".to_string() } else { format!("REMOVED {removed:?}") });
+            let ok = ended && removed.is_ok();
+            if ok {
+                al.Reset().unwrap();
+                l.Reset(&al, None).unwrap();
+            }
+            ok
+        };
+        let pc_ok = run("a dispatch writing PC memory opened as a heap", pc.as_ref().unwrap());
+        if pc_ok {
+            let adds = *at;
+            let stores = (0..threads as usize).filter(|&i| *at.add(4 + i) == i as u32 + 1).count();
+            println!("CARD {name}: PC memory after it: {adds} atomic adds of {threads}, {stores} stores of {threads} there");
+            assert_eq!((adds, stores as u32), (threads, threads), "every thread's add and store reached the PC memory");
+        }
+        let card_ok = pc_ok && run("the same dispatch writing card memory", card.as_ref().unwrap());
+        assert!(pc_ok, "the dispatch into opened PC memory ended with the device alive");
+        assert!(card_ok, "the dispatch into card memory ended with the device alive");
+    }
+}
+
+/// Index and vertex buffer views (error 725's class): address 0 with no bytes stays the empty
+/// view; address 0 with bytes, and an address with no home, are the sink, never larger than it.
+#[test]
+fn input_buffers_at_address_zero_are_the_sink() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    // The process's device (the one `device()` gives: the sink is made on it).
+    std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::the_device().map(|_| ()).unwrap()).unwrap().join().unwrap();
+    let sink = crate::sink_va();
+    assert_ne!(sink, 0, "the sink buffer is made");
+    assert_eq!(crate::card_range(0, 0), (0, 0));
+    assert_eq!(crate::card_range(0, 4096), (sink, 4096));
+    assert_eq!(crate::card_range(0, 1 << 30), (sink, crate::SINK), "never larger than the sink");
+}
+
+/// `VICTORY_DRIVER_FAULTS`: a fault list's lines give one program hash each (the prebuild loop's
+/// file has the stage and the reason after it); anything that is no 32-digit hash is no entry.
+#[test]
+fn a_fault_list_names_program_hashes() {
+    let list = programs::faults_from("0123456789abcdef0123456789ABCDEF\tCS\tcrash: at the driver\n\n# a note\nshort\n00000000000000000000000000000001\n");
+    assert_eq!(list.len(), 2);
+    assert!(list.contains("0123456789abcdef0123456789abcdef"), "lower case, as a description names it");
+    assert!(list.contains("00000000000000000000000000000001"));
 }

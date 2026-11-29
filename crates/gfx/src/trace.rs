@@ -143,6 +143,72 @@ pub(crate) fn dump(list: *mut c_void, why: &str) {
     }
 }
 
+/// Recordings kept per game list at its Closes (the last ones that held more than the reset).
+const CLOSED_KEEP: usize = 4;
+
+type Recording = Vec<(What, u64, u64, u64)>;
+
+/// Each list's last recordings as they were at Close, by game list, newest last: the recordings
+/// the card runs, kept after the game resets the list and records it again (a removal's report
+/// comes frames after the faulting submission, when the ring holds a newer, often empty, one).
+static CLOSED: Mutex<Option<std::collections::HashMap<usize, VecDeque<Recording>>>> = Mutex::new(None);
+
+/// At a list's Close: keep its recording when it holds more than the reset (diag builds).
+pub(crate) fn closed(list: *mut c_void) {
+    if !on() || list.is_null() {
+        return;
+    }
+    let Ok(q) = ring(list).0.try_lock() else { return };
+    let kept: Recording = q.iter().copied().collect();
+    drop(q);
+    keep(list as usize, kept);
+}
+
+fn keep(list: usize, kept: Recording) {
+    if kept.iter().all(|e| e.0 == What::Reset) {
+        return;
+    }
+    let mut g = CLOSED.lock().unwrap_or_else(|e| e.into_inner());
+    let q = g.get_or_insert_with(Default::default).entry(list).or_default();
+    if q.len() == CLOSED_KEEP {
+        q.pop_front();
+    }
+    q.push_back(kept);
+}
+
+/// Write list `list`'s recording at its last Close to the log, oldest first.
+pub(crate) fn dump_closed(list: *mut c_void, why: &str) {
+    if !on() || list.is_null() {
+        return;
+    }
+    let Ok(g) = CLOSED.try_lock() else { return host::log!("gfx: trace: list {list:p} ({why}): the closed recordings are held") };
+    match g.as_ref().and_then(|m| m.get(&(list as usize))) {
+        Some(rs) => {
+            for (k, es) in rs.iter().enumerate() {
+                host::log!("gfx: trace: list {list:p} ({why}): recording {} of its last {} at Close, {} calls, oldest first", k + 1, rs.len(), es.len());
+                for (i, e) in es.iter().enumerate() {
+                    host::log!("gfx: trace:   {i}: {}", line(e));
+                }
+            }
+        }
+        None => host::log!("gfx: trace: list {list:p} ({why}): no closed recording kept"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closed_recordings_outlive_resets_and_empty_ones_are_not_kept() {
+    for i in 0..6u64 {
+        keep(7, vec![(What::Reset, 0, 0, 0), (What::Table { compute: true }, 1, i, 0)]);
+        keep(7, vec![(What::Reset, 0, 0, 0)]); // an empty recording replaces none
+    }
+    let g = CLOSED.lock().unwrap();
+    let rs = g.as_ref().unwrap().get(&7).unwrap();
+    assert_eq!(rs.len(), CLOSED_KEEP, "the last ones only");
+    assert_eq!(line(&rs[0][1]), "compute table: parameter 1, game handle 0x2", "oldest kept first");
+    assert_eq!(line(&rs[CLOSED_KEEP - 1][1]), "compute table: parameter 1, game handle 0x5");
+}
+
 #[cfg(test)]
 #[test]
 fn a_ring_keeps_the_last_calls_and_a_reset_clears_it() {

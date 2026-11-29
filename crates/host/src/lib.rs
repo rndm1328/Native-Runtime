@@ -5,6 +5,9 @@
 //! `log!`, `stub!`, `stop!` and `Export`. Each hands back a table of the console-only
 //! imports it answers. `app` (the program) collects the tables and calls `run`.
 
+// The Agility SDK's two symbols, when the build asks for them (build.rs, VICTORY_AGILITY_SDK).
+include!(concat!(env!("OUT_DIR"), "/agility.rs"));
+
 use std::ffi::c_void;
 use std::fmt;
 use std::fs::File;
@@ -20,7 +23,13 @@ pub use crash::{callers, on_trap, STALL_HOOK};
 pub use bind::{emit_thunk, exe_base, FREE_HOOK};
 mod listen;
 mod loadwatch;
-pub use crash::place;
+pub use crash::{place, thread_stack};
+
+/// The crash and panic reporters for a program that does not go through `run` (the prebuild): a
+/// fault in it is named in the log as in a game run, not lost with the process.
+pub fn report_crashes() {
+    crash::install();
+}
 pub use listen::{listen, listen_table, on_write, run_name, set_describer};
 pub mod frames;
 pub mod inflate;

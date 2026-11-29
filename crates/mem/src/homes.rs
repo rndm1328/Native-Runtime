@@ -138,6 +138,31 @@ struct Opened {
 
 static OPENED_HEAPS: Mutex<Option<Opened>> = Mutex::new(None);
 static UNFILLED: host::Counter = host::Counter::new("mem: binds into the streaming window over tiles with no bytes yet (they read zeros)");
+static UNFILLED_BYTES: host::Counter = host::Counter::new("mem: of those, binds where the game's own memory at the address holds bytes that are not zero (bytes the card never got: the first 48 logged)");
+static UNFILLED_ZERO: host::Counter = host::Counter::new("mem: of those, binds where the game's own memory at the address is zeros too, or not readable (nothing lost)");
+
+/// A bind into a window tile with no card memory: counted, and told apart by what the game's
+/// own memory holds there (the pool is PC memory: bytes there that are not zero never reached
+/// the card, and the card reads zeros in their place).
+fn unfilled(va: usize) {
+    UNFILLED.hit();
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    let n = unsafe { VirtualQuery(Some(va as _), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    let end = m.BaseAddress as usize + m.RegionSize;
+    let readable = n != 0 && m.State == MEM_COMMIT && m.Protect.0 & (PAGE_NOACCESS.0 | PAGE_GUARD.0) == 0 && end >= va + 64;
+    if !readable {
+        UNFILLED_ZERO.hit();
+        return;
+    }
+    let w: [u32; 16] = unsafe { std::ptr::read_unaligned(va as *const [u32; 16]) };
+    if w.iter().all(|&x| x == 0) {
+        UNFILLED_ZERO.hit();
+    } else if UNFILLED_BYTES.hit() <= 48 {
+        host::log!("mem: a bind at {va:#x} into a window tile with no card memory, where the game's memory holds {:08x?}", &w[..8]);
+    }
+}
+
 static NO_HOME: host::Counter = host::Counter::new("mem: GPU addresses with no home");
 static BEFORE_CARD: host::Counter = host::Counter::new("mem: card-only commit looked up before its card resource was made (answered none)");
 static NO_DEVICE: host::Counter = host::Counter::new("mem: GPU homes asked before the device");
@@ -301,6 +326,13 @@ pub fn set_outer_home_filled(va: usize, len: usize, resource: &ID3D12Resource, o
     set_outer(va, Entry { filled: Some(filled), ..Entry::on_card(len, resource, offset) });
 }
 
+/// Diag: whether the address in an outer home with a filled check (the streaming window) has card
+/// memory behind it now (None: not in such a home).
+pub fn outer_filled(game: u64) -> Option<bool> {
+    let va = game as usize;
+    OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < *b + e.len).and_then(|(_, e)| e.filled.map(|f| f(game)))
+}
+
 /// Enclosing homes that overlap one another, set together (stream's window parts, lane E: each
 /// part also maps the next part's first bytes, so a buffer across a part boundary still has one
 /// home covering it, `home_covering`). Earlier homes they overlap are dropped; these keep each
@@ -455,7 +487,7 @@ pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
     }
     if let Some((b, e)) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len) {
         if e.filled.is_some_and(|f| !f(va as u64)) {
-            UNFILLED.hit();
+            unfilled(va);
         }
         if e.gpu != 0 {
             return Some(e.gpu_at(*b, va, bytes));
@@ -520,7 +552,7 @@ fn find(va: usize, access: Access) -> Option<GpuHome> {
     }
     if let Some((b, e)) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len) {
         if e.filled.is_some_and(|f| !f(va as u64)) {
-            UNFILLED.hit();
+            unfilled(va);
         }
         return Some(e.at(*b, va));
     }

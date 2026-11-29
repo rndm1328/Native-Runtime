@@ -208,15 +208,14 @@ static BVH_BYTES: host::Counter = host::Counter::new("stream: bytes read from st
 
 fn file_vt() -> &'static VTable {
     FILE_VT.get_or_init(|| {
-        let mut v = [slot_stop!("stream: DirectStorage file slot past +0x10"); 16];
+        let mut v = [slot_stop!("stream: DirectStorage file slot past +0x20 (IDStorageFileX has five)"); 16];
         v[0] = query::<DsFile> as *const c_void;
         v[1] = add_ref::<DsFile> as *const c_void;
         v[2] = release::<DsFile> as *const c_void;
-        // DirectStorage's IDStorageFile order (inferred for the console's interface): Close,
-        // GetFileInformation, GetHandle.
+        // The kit header's IDStorageFileX (dstorage_xs.h): IUnknown, then Close and GetHandle only.
+        // The PC's IDStorageFile has GetFileInformation between them; the console's has not.
         v[3] = file_close as *const c_void;
-        v[4] = file_information as *const c_void;
-        v[5] = file_handle as *const c_void;
+        v[4] = file_handle as *const c_void;
         listened("dstorage file", v)
     })
 }
@@ -242,48 +241,20 @@ extern "system" fn file_close(_this: *mut c_void) {
     FILE_CLOSES.hit();
 }
 
-/// BY_HANDLE_FILE_INFORMATION, as Windows lays it out (52 bytes).
-const _: () = assert!(std::mem::size_of::<FileInformation>() == 52);
-#[repr(C)]
-#[derive(Default)]
-pub struct FileInformation {
-    attributes: u32,
-    created: [u32; 2],
-    accessed: [u32; 2],
-    written: [u32; 2],
-    volume: u32,
-    size_high: u32,
-    size_low: u32,
-    links: u32,
-    index_high: u32,
-    index_low: u32,
-}
+static HANDLES_REFUSED: host::Counter = host::Counter::new("stream: DirectStorage GetHandle calls whose duplicate handle could not be made (null given)");
 
-/// File +0x20 GetFileInformation(BY_HANDLE_FILE_INFORMATION*): attributes, times and size
-/// of the handle's file (volume serial, link count and file index 0: std does not give them).
-extern "system" fn file_information(this: *mut c_void, info: *mut FileInformation) -> Hr {
-    if info.is_null() {
-        return E_INVALIDARG;
-    }
-    use std::os::windows::fs::MetadataExt;
-    let ft = |t: u64| [t as u32, (t >> 32) as u32];
-    let f = &unsafe { obj::<DsFile>(this) }.inner;
-    match f.file.metadata() {
-        Ok(m) => {
-            let size = m.file_size();
-            unsafe {
-                info.write_unaligned(FileInformation { attributes: m.file_attributes(), created: ft(m.creation_time()), accessed: ft(m.last_access_time()), written: ft(m.last_write_time()), size_high: (size >> 32) as u32, size_low: size as u32, links: 1, ..Default::default() });
-            }
-            S_OK
-        }
-        Err(e) => e.raw_os_error().map_or(E_FAIL, |c| (0x8007_0000u32 | (c as u32 & 0xffff)) as i32),
-    }
-}
-
-/// File +0x28 GetHandle: the Win32 handle (the file's own; the game must not close it).
+/// File +0x20 GetHandle: a new Win32 handle to the file, the caller's to close (the GDK's
+/// IDStorageFileX::GetHandle page: "Call CloseHandle to close the handle when it's no longer
+/// needed"), so a duplicate of ours: the game closing it never closes the file our reads use.
 extern "system" fn file_handle(this: *mut c_void) -> *mut c_void {
-    use std::os::windows::io::AsRawHandle;
-    unsafe { obj::<DsFile>(this) }.inner.file.as_raw_handle()
+    use std::os::windows::io::IntoRawHandle;
+    match unsafe { obj::<DsFile>(this) }.inner.file.try_clone() {
+        Ok(f) => f.into_raw_handle(),
+        Err(_) => {
+            HANDLES_REFUSED.hit();
+            std::ptr::null_mut()
+        }
+    }
 }
 
 extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const Guid, out: *mut *mut c_void) -> Hr {
@@ -1535,10 +1506,11 @@ mod tests {
         }
     }
 
-    /// File +0x18..+0x28: Close counts and keeps the handle; GetFileInformation gives the
-    /// file's size; GetHandle the handle.
+    /// The kit header's IDStorageFileX order: +0x18 Close (counts, keeps the handle), +0x20
+    /// GetHandle (a handle of the caller's own, which it closes), and nothing past it.
     #[test]
-    fn the_file_slots_answer() {
+    fn the_file_slots_answer_in_the_kits_order() {
+        use std::os::windows::io::FromRawHandle;
         unsafe {
             let mut factory = std::ptr::null_mut();
             assert_eq!(get_factory(&IID_FACTORY, &mut factory), S_OK);
@@ -1547,18 +1519,21 @@ mod tests {
             let wide = path.as_os_str().encode_wide_z();
             let mut file = std::ptr::null_mut();
             assert_eq!(open(factory, wide.as_ptr(), std::ptr::null(), &mut file), S_OK);
-            let info: extern "system" fn(*mut c_void, *mut FileInformation) -> Hr = std::mem::transmute(slot(file, 0x20));
-            let handle: extern "system" fn(*mut c_void) -> *mut c_void = std::mem::transmute(slot(file, 0x28));
+            assert_ne!(slot(file, 0x28), slot(file, 0x20), "the console's interface ends at GetHandle");
+            let handle: extern "system" fn(*mut c_void) -> *mut c_void = std::mem::transmute(slot(file, 0x20));
             let close: extern "system" fn(*mut c_void) = std::mem::transmute(slot(file, 0x18));
-            let mut i = FileInformation::default();
-            assert_eq!(info(file, &mut i), S_OK);
-            let size = (u64::from(i.size_high) << 32) | u64::from(i.size_low);
-            assert_eq!(size, std::fs::metadata(&path).unwrap().len());
-            assert!(!handle(file).is_null());
+            // Each handle is the caller's: the file's size through it, then closed by the caller
+            // (dropped here), as the game does; the file object's own handle is never the one given.
+            let size_and_close = |h: *mut c_void| std::fs::File::from_raw_handle(h).metadata().unwrap().len();
+            let len = std::fs::metadata(&path).unwrap().len();
+            let (a, b) = (handle(file), handle(file));
+            assert_ne!(a, b, "a new handle each call");
+            assert_eq!(size_and_close(a), len);
+            assert_eq!(size_and_close(b), len);
             let before = FILE_CLOSES.get();
             close(file);
             assert_eq!(FILE_CLOSES.get(), before + 1);
-            assert_eq!(info(file, &mut i), S_OK, "the handle stays until the last release");
+            assert_eq!(size_and_close(handle(file)), len, "the file stays open after the caller's closes and Close, until the last release");
             release::<DsFile>(file);
         }
     }

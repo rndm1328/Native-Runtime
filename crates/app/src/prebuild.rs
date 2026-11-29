@@ -21,6 +21,7 @@ fn main() {
         std::process::exit(2);
     }
     // gfx's own crates registered as for a run (host's paths, counters and log).
+    host::report_crashes();
     let _ = (sys::exports(), mem::exports(), gfx::exports(), shader::exports());
     let report = gfx::prebuild(&lists);
     println!("{report}");

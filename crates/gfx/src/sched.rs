@@ -326,6 +326,14 @@ unsafe fn cut(l: *mut c_void) -> bool {
         return false;
     };
     set_real(l, new);
+    // Diag builds: the part carries its game list's name, as list_reset names the first PC list,
+    // so a device removal's report can dump that game list's trace (a pooled list kept another's).
+    if cfg!(debug_assertions) {
+        let raw = new as *mut c_void;
+        if let Some(o) = unsafe { ID3D12Object::from_raw_borrowed(&raw) } {
+            crate::name_object(o, &format!("game list {l:p}"));
+        }
+    }
     CUTS.hit();
     let calls = {
         let mut s = p.sched.lock().unwrap();
@@ -457,9 +465,53 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
 /// at submit go here (the instrument at done: `ran`).
 unsafe fn execute(_q: *mut c_void, queue: &ID3D12CommandQueue, lists: &[*mut c_void]) {
     let _part = crate::part(206, "part the driver's execute");
+    if serial_submits() {
+        return unsafe { execute_alone(queue, lists) };
+    }
     unsafe { (Interface::vtable(queue).ExecuteCommandLists)(queue.as_raw(), lists.len() as u32, lists.as_ptr()) };
     crate::layouts::executed(queue);
     crate::rangewatch::executed(queue, crate::pre(_q).signalled.load(Relaxed) + 1, lists); // lane I2 (diag)
+}
+
+/// DIAGNOSTIC ONLY, `VICTORY_SERIAL_SUBMITS=1`: one submission on the card at a time, over every
+/// queue: each ExecuteCommandLists is followed by a Signal of its own and held (one lock for all
+/// queues) until the card has passed it. A hang that stays is one submission's own (the card's
+/// record then names it alone); a hang that goes was two queues' work meeting on the card. A
+/// submission that has not ended in 3 s is let go and counted (it may wait for a cell a later
+/// submission writes); slow, never a default.
+fn serial_submits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(debug_assertions) && std::env::var("VICTORY_SERIAL_SUBMITS").as_deref() == Ok("1"))
+}
+static SERIAL: host::Counter = host::Counter::new("gfx: DIAGNOSTIC submissions run alone on the card (VICTORY_SERIAL_SUBMITS=1)");
+static SERIAL_LET_GO: host::Counter = host::Counter::new("gfx: DIAGNOSTIC submissions run alone that had not ended in 3 s (let go: the next one overlaps them)");
+unsafe fn execute_alone(queue: &ID3D12CommandQueue, lists: &[*mut c_void]) {
+    struct F(ID3D12Fence, u64);
+    unsafe impl Send for F {}
+    static ONE: std::sync::Mutex<Option<F>> = std::sync::Mutex::new(None);
+    let mut one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if one.is_none() {
+        let mut dev: Option<ID3D12Device> = None;
+        let _ = unsafe { queue.GetDevice(&mut dev) };
+        *one = dev.and_then(|d| unsafe { d.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()).map(|f| F(f, 0));
+    }
+    unsafe { (Interface::vtable(queue).ExecuteCommandLists)(queue.as_raw(), lists.len() as u32, lists.as_ptr()) };
+    crate::layouts::executed(queue);
+    let Some(f) = one.as_mut() else { return };
+    f.1 += 1;
+    if unsafe { queue.Signal(&f.0, f.1) }.is_err() {
+        return;
+    }
+    SERIAL.hit();
+    let t = std::time::Instant::now();
+    // (a removed device completes every fence at all ones)
+    while unsafe { f.0.GetCompletedValue() } < f.1 {
+        if t.elapsed().as_secs() >= 3 {
+            SERIAL_LET_GO.hit();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
 }
 
 fn wait_cell(q: *mut c_void, queue: &ID3D12CommandQueue, at: usize, value: u64) {

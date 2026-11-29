@@ -184,7 +184,9 @@ fn presents_give_a_line_a_second_and_a_scorecard_at_exit() {
     assert!(json.contains("\"left_out\": { \"total\": 120, \"frames\": 59, \"complete\": false }") && json.contains("\"probe pipelines made\": 60"), "named counts: {json}");
     assert!(err.lines().any(|l| l.starts_with("sec 1: ") && l.contains("counts [probe draws skipped ")), "{err}");
     assert!(json.contains("\"probe level\": { \"last\": 7.000, \"max\": 7.000 }") && err.contains("gauges [probe level 7]"), "gauges: {json}");
-    assert!(err.contains("host: timer resolution: asked 1 ms (accepted), granted 1.0") || err.contains("granted 0.9"), "1 ms timer: {err}");
+    // Granted is the finest any process holds: 1 ms or finer (another process may hold 0.5 ms).
+    let granted = err.split("host: timer resolution: asked 1 ms (accepted), granted ").nth(1).and_then(|t| t.split(' ').next()?.parse::<f64>().ok());
+    assert!(granted.is_some_and(|g| g <= 1.01), "1 ms timer or finer: {err}");
     assert!(err.lines().any(|l| l.starts_with("sec 1: ") && l.contains("game sleeps ")), "the test exe's sleeps are counted (diag): {err}");
     assert!(dir.join("m.score.md").is_file());
     // Call to screen: issuing takes the test exe's 25 ms pace and the display at most a refresh,
@@ -201,6 +203,20 @@ fn presents_give_a_line_a_second_and_a_scorecard_at_exit() {
     assert!(display >= 0.0 && display <= refresh + 0.5 && issuing > 15.0, "{c2s}");
     let tsv = std::fs::read_to_string(dir.join("m.frames.tsv")).unwrap_or_else(|e| panic!("{e}\n{err}"));
     assert!(tsv.lines().count() > 50 && tsv.contains("desktop compositor"), "{tsv}");
+}
+
+/// `stacks-now` in the logs folder: every thread's stack once, while the run goes on, and the
+/// file is taken (a run that presents but does not go on is looked at by hand).
+#[test]
+fn a_stacks_now_file_reports_every_thread_once() {
+    let dir = scratch("stacks-logs");
+    std::fs::write(dir.join("stacks-now"), "").unwrap();
+    let logs = dir.display().to_string();
+    let (code, out, err) = probe("stacks", TESTEE, &[("TESTEE_PRESENT", "1"), ("VICTORY_RUN", "s"), ("VICTORY_LOGS", logs.as_str())]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(err.lines().filter(|l| l.starts_with("STACKS at second ") && l.contains("(stacks-now)")).count(), 1, "{err}");
+    assert!(err.lines().any(|l| l.starts_with("  thread ")), "a thread's stack: {err}");
+    assert!(!dir.join("stacks-now").exists(), "the request is taken");
 }
 
 /// Stills: the process's window at the presents asked for, as BMPs in `<run>-stills`.

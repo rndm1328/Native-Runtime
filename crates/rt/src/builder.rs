@@ -358,6 +358,7 @@ impl Pool {
             let n = size.max(Self::CHUNK);
             let b = buffer(dev, &heap(D3D12_HEAP_TYPE_DEFAULT), n, true, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
             let va = b.GetGPUVirtualAddress();
+            host::log!("rt: a structure pool chunk at card address {va:#x} ({n:#x} bytes)");
             self.chunks.push(Some((b, va, n, 0)));
             self.head = 0;
             POOL_CHUNKS.hit();
@@ -397,6 +398,60 @@ unsafe fn uav_barrier(list: &ID3D12GraphicsCommandList4) {
     list.ResourceBarrier(&[b]);
 }
 
+static BUILD_NOTES: host::Counter = host::Counter::new("rt: builds handed to the card (the first 160 logged with every card address and size they name)");
+
+/// Diag: one build as the card gets it, logged for the first 160: its destination, source and
+/// scratch, and every range its geometry or instances name, by card address and length. A page
+/// fault's address (the removal report, or the driver's own report) is looked up among these: in
+/// a range, just past one, or in none (runs ao1, rt1, ru1: the card faulted in the second batch
+/// of bottom-level builds at an address in no resource).
+unsafe fn build_note(list: &ID3D12GraphicsCommandList4, d: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, scratch: u64) {
+    if BUILD_NOTES.hit() > 160 {
+        return;
+    }
+    let i = &d.Inputs;
+    let top = i.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+    let mut text = format!(
+        "rt: build {} on list {:p}: {} flags {:#x}, destination {:#x}, source {:#x}, scratch {:#x} (+{scratch:#x})",
+        BUILD_NOTES.get(),
+        windows::core::Interface::as_raw(list),
+        if top { "top level" } else { "bottom level" },
+        i.Flags.0,
+        d.DestAccelerationStructureData,
+        d.SourceAccelerationStructureData,
+        d.ScratchAccelerationStructureData
+    );
+    if top {
+        text += &format!("; {} instances at {:#x} (+{:#x})", i.NumDescs, i.Anonymous.InstanceDescs, i.NumDescs as u64 * 64);
+    } else {
+        for (k, g) in slice(i.Anonymous.pGeometryDescs, i.NumDescs).iter().enumerate().take(8) {
+            if g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                let t = &g.Anonymous.Triangles;
+                text += &format!(
+                    "; geometry {k}: {} vertices of {} bytes (format {}) at {:#x} (+{:#x}), {} indices (format {}) at {:#x} (+{:#x}), transform {:#x}",
+                    t.VertexCount,
+                    t.VertexBuffer.StrideInBytes,
+                    t.VertexFormat.0,
+                    t.VertexBuffer.StartAddress,
+                    t.VertexCount as u64 * t.VertexBuffer.StrideInBytes,
+                    t.IndexCount,
+                    t.IndexFormat.0,
+                    t.IndexBuffer,
+                    t.IndexCount as u64 * index_bytes(t.IndexFormat),
+                    t.Transform3x4
+                );
+            } else {
+                let a = &g.Anonymous.AABBs;
+                text += &format!("; geometry {k}: {} boxes of {} bytes at {:#x}", a.AABBCount, a.AABBs.StrideInBytes, a.AABBs.StartAddress);
+            }
+        }
+        if i.NumDescs > 8 {
+            text += &format!("; and {} more", i.NumDescs - 8);
+        }
+    }
+    host::log!("{text}");
+}
+
 unsafe fn slice<'a, T>(p: *const T, n: u32) -> &'a [T] {
     if p.is_null() || n == 0 { &[] } else { std::slice::from_raw_parts(p, n as usize) }
 }
@@ -411,13 +466,120 @@ unsafe fn game_geometry(inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_I
     }
 }
 
+static INDEX_CHECKED: host::Counter = host::Counter::new("rt: geometries whose indices were read from the game's memory and all name a vertex within the count");
+static INDEX_PAST: host::Counter = host::Counter::new("rt: geometries with an index at or past their vertex count (the card would read a vertex outside the range the build names: the first 32 logged)");
+static INDEX_UNREAD: host::Counter = host::Counter::new("rt: geometries whose indices could not be read from the game's memory (not checked)");
+
+/// `VICTORY_RT_INDEX_GUARD=1`: a geometry with an index past its vertex count is left empty (not
+/// the default until a card run has shown what the count finds).
+fn index_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_INDEX_GUARD").as_deref() == Ok("1"))
+}
+
+/// The largest of `count` indices of `bytes` bytes each in `data`.
+fn largest_index(data: &[u8], bytes: usize, count: usize) -> u32 {
+    data.chunks_exact(bytes).take(count).map(|c| if bytes == 2 { u16::from_le_bytes([c[0], c[1]]) as u32 } else { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) }).max().unwrap_or(0)
+}
+
+/// Whether the index buffer at game address `at` holds an index at or past `vertices`, read from
+/// the game's own memory (a streaming-pool address through the pool's processor window). False
+/// when there is nothing to check or the bytes cannot be read (counted). Each (address, counts,
+/// format) is read once: a refit names the same indices again.
+unsafe fn indices_past(at: u64, format: DXGI_FORMAT, count: u32, vertices: u32) -> bool {
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let bytes = match format {
+        DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R16_TYPELESS => 2usize,
+        DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS => 4,
+        _ => return false,
+    };
+    if at == 0 || count == 0 || vertices == 0 {
+        return false;
+    }
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<(u64, u32, u32, usize), bool>>> = std::sync::Mutex::new(None);
+    let key = (at, count, vertices, bytes);
+    if let Some(&r) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
+        return r;
+    }
+    // Where the processor reads the address: the pool's processor window for a pool address.
+    let cpu = match mem::pool_windows() {
+        Some(w) if at >= w.gpu as u64 && at - (w.gpu as u64) < w.window as u64 => w.cpu as u64 + (at - w.gpu as u64),
+        _ => at,
+    };
+    let len = count as usize * bytes;
+    let mut data = vec![0u8; len];
+    let mut got = 0usize;
+    // SAFETY: a copy by the kernel into our own buffer; an unreadable source fails the call.
+    if ReadProcessMemory(GetCurrentProcess(), cpu as *const _, data.as_mut_ptr() as *mut _, len, Some(&mut got)).is_err() || got != len {
+        INDEX_UNREAD.hit();
+        return false;
+    }
+    let top = largest_index(&data, bytes, count as usize);
+    let past = top >= vertices;
+    if past {
+        if INDEX_PAST.hit() <= 32 {
+            // Diag: how many are past, the smallest, and the first values as the game's memory holds them.
+            let all: Vec<u32> = data.chunks_exact(bytes).map(|c| if bytes == 2 { u16::from_le_bytes([c[0], c[1]]) as u32 } else { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) }).collect();
+            let over = all.iter().filter(|&&i| i >= vertices).count();
+            let low = all.iter().copied().min().unwrap_or(0);
+            let first_over = all.iter().position(|&i| i >= vertices).unwrap_or(0);
+            host::log!(
+                "rt: a geometry of {count} indices ({bytes} bytes each) at {at:#x} holds index {top}, with {vertices} vertices named: {over} at or past it (the first is index number {first_over}), smallest {low}; the first values {:x?}; the last {:x?}",
+                &all[..all.len().min(36)],
+                &all[all.len().saturating_sub(12)..]
+            );
+        }
+    } else {
+        INDEX_CHECKED.hit();
+    }
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() < 1 << 16 {
+        m.insert(key, past);
+    }
+    past
+}
+
+static STRIDE_HIGH: host::Counter = host::Counter::new("rt: geometry strides with bits above the low 32 set (the console uses the low 32 only: taken so)");
+
+/// The console uses only the low 32 bits of a geometry's stride (its documentation of the
+/// triangle description says so); the PC takes all 64. The stride is cut to its low 32 bits
+/// before anything sizes a range by it or the card gets it.
+unsafe fn stride32(d: &mut D3D12_RAYTRACING_GEOMETRY_DESC) {
+    let s = if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES { &mut d.Anonymous.Triangles.VertexBuffer.StrideInBytes } else { &mut d.Anonymous.AABBs.AABBs.StrideInBytes };
+    if *s > u32::MAX as u64 {
+        STRIDE_HIGH.hit();
+        *s &= u32::MAX as u64;
+    }
+}
+
+static GAME_GEOMETRY: host::Counter = host::Counter::new("rt: triangle geometries the game named in builds");
+
 /// The game's geometry with every address moved to its home. A geometry whose addresses have
 /// no home is left empty (its index keeps its place). Returns the table entries and the misses.
 unsafe fn translate(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home, nan: u64) -> (Vec<GeometryEntry>, u32) {
     let mut entries = Vec::with_capacity(g.len());
     let mut missing = 0;
     for d in g.iter_mut() {
+        // Diag: the first geometries as the game names them, before anything is changed.
+        if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES && GAME_GEOMETRY.hit() <= 64 {
+            let t = &d.Anonymous.Triangles;
+            host::log!(
+                "rt: a geometry as the game names it: flags {:#x}, index format {} count {} at {:#x}, vertex format {} count {} stride {:#x} at {:#x}, transform {:#x}",
+                d.Flags.0,
+                t.IndexFormat.0,
+                t.IndexCount,
+                t.IndexBuffer,
+                t.VertexFormat.0,
+                t.VertexCount,
+                t.VertexBuffer.StrideInBytes,
+                t.VertexBuffer.StartAddress,
+                t.Transform3x4
+            );
+        }
         d.Flags = D3D12_RAYTRACING_GEOMETRY_FLAGS(d.Flags.0 & 3);
+        stride32(d);
         // The PC's formats first (they size the index range); none: left out, named.
         let formed = valid::form(d);
         if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
@@ -433,8 +595,12 @@ unsafe fn translate(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home, nan: u
                 flags: d.Flags.0 as u32,
                 transform: t.Transform3x4,
             });
+            // Diag, and a guard on a switch: the largest index the game's own bytes hold against
+            // the vertex count the description gives. The card reads vertex[index] with no bound.
+            let past = indices_past(t.IndexBuffer, t.IndexFormat, t.IndexCount, t.VertexCount);
             let vb = home(t.VertexBuffer.StartAddress, t.VertexCount as u64 * t.VertexBuffer.StrideInBytes);
             let ib = if t.IndexFormat == DXGI_FORMAT_UNKNOWN { Some(0) } else { home(t.IndexBuffer, t.IndexCount as u64 * index_bytes(t.IndexFormat)) };
+            let (vb, ib) = if past && index_guard() { (None, None) } else { (vb, ib) };
             let tr = if t.Transform3x4 == 0 { Some(0) } else { home(t.Transform3x4, 48) };
             match (vb, ib, tr) {
                 _ if !formed => valid::emptied(d, nan),
@@ -1175,6 +1341,7 @@ impl Builder {
                 self.flush_registry();
                 return false;
             };
+            host::log!("rt: the scratch buffer at card address {:#x} ({size:#x} bytes)", b.GetGPUVirtualAddress());
             if let Some((old, _)) = self.scratch.replace((b, size)) {
                 GROWTH.hit();
                 self.retired.push(old);
@@ -1227,6 +1394,7 @@ impl Builder {
                 self.drop_key(p.key);
                 continue;
             }
+            build_note(list, &p.desc, p.scratch);
             list.BuildRaytracingAccelerationStructure(&p.desc, if p.post.is_empty() { None } else { Some(&p.post) });
             bottom_before |= !tlas;
             // With an image, the game is told the larger of the compacted size and the image's
@@ -1432,6 +1600,7 @@ impl Builder {
 
 /// Whether every address of the geometry has a home (no counting: the build that follows counts).
 unsafe fn translate_probe(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home) -> bool {
+    g.iter_mut().for_each(|d| stride32(d));
     g.iter().all(|d| {
         if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
             let t = &d.Anonymous.Triangles;
@@ -1443,4 +1612,39 @@ unsafe fn translate_probe(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home) 
             home(a.AABBs.StartAddress, a.AABBCount * a.AABBs.StrideInBytes).is_some()
         }
     })
+}
+
+#[cfg(test)]
+mod index_tests {
+    /// The largest index of a buffer, in both index sizes, over the count given only.
+    #[test]
+    fn the_largest_index_is_found_in_both_sizes() {
+        let w: Vec<u8> = [3u16, 7, 2, 900].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(super::largest_index(&w, 2, 4), 900);
+        assert_eq!(super::largest_index(&w, 2, 3), 7, "only the indices the description counts");
+        let d: Vec<u8> = [5u32, 70000, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(super::largest_index(&d, 4, 3), 70000);
+        assert_eq!(super::largest_index(&[], 2, 0), 0);
+    }
+
+    /// A stride's high 32 bits are not the console's: 0x1_0000_000c is a stride of 12, for
+    /// triangles and for boxes; a stride within 32 bits is kept.
+    #[test]
+    fn a_stride_is_its_low_32_bits() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let mut t = D3D12_RAYTRACING_GEOMETRY_DESC { Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, ..Default::default() };
+        t.Anonymous.Triangles.VertexBuffer.StrideInBytes = 0x1_0000_000c;
+        let mut b = D3D12_RAYTRACING_GEOMETRY_DESC { Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS, ..Default::default() };
+        b.Anonymous.AABBs.AABBs.StrideInBytes = 0xffff_ffff_0000_0018;
+        let mut k = D3D12_RAYTRACING_GEOMETRY_DESC { Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, ..Default::default() };
+        k.Anonymous.Triangles.VertexBuffer.StrideInBytes = 16;
+        unsafe {
+            super::stride32(&mut t);
+            super::stride32(&mut b);
+            super::stride32(&mut k);
+            assert_eq!(t.Anonymous.Triangles.VertexBuffer.StrideInBytes, 12);
+            assert_eq!(b.Anonymous.AABBs.AABBs.StrideInBytes, 0x18);
+            assert_eq!(k.Anonymous.Triangles.VertexBuffer.StrideInBytes, 16);
+        }
+    }
 }

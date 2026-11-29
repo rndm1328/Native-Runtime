@@ -87,6 +87,37 @@ fn kept_container(c: &[u8]) -> std::sync::Arc<[u8]> {
 
 pub(crate) static PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made (slot 86)");
 pub(crate) static MISSING_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines with a program missing (made with no real pipeline: skip mode)");
+static DRIVER_FAULTS: host::Counter = host::Counter::new("gfx: pipelines not made: the driver's compiler faults on a program of theirs (VICTORY_DRIVER_FAULTS names it; their draws and dispatches are left out and counted)");
+
+/// The program hashes of a fault list: one a line, anything after the hash on its line ignored.
+pub(crate) fn faults_from(text: &str) -> std::collections::HashSet<String> {
+    text.lines().filter_map(|l| l.split_whitespace().next()).filter(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())).map(|h| h.to_ascii_lowercase()).collect()
+}
+
+/// `VICTORY_DRIVER_FAULTS=<file>`: programs (container hashes, as a description names them) on
+/// which this card's driver compiler ends the process (an access violation inside the driver,
+/// on whichever worker compiles them: found by the prebuild, one program a process). A pipeline
+/// with one of them is not handed to the driver; it is recorded like a refused one.
+fn driver_fault(progs: &[(&'static str, [u8; 16], usize, &[u8])]) -> Option<String> {
+    static LIST: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| std::env::var_os("VICTORY_DRIVER_FAULTS").and_then(|f| std::fs::read_to_string(f).ok()).map(|t| faults_from(&t)).unwrap_or_default());
+    if list.is_empty() {
+        return None;
+    }
+    progs.iter().filter_map(|(_, _, _, c)| shader::container::hash(c).map(|h| hex(&h))).find(|h| list.contains(h))
+}
+
+/// A pipeline left unmade for [`driver_fault`]: counted, the first 16 logged, recorded.
+fn faulted(n: u64, progs: &[(&'static str, [u8; 16], usize, &[u8])], h: String) -> Lacks {
+    if DRIVER_FAULTS.hit() <= 16 {
+        host::log!("gfx: pipeline {n} not made: the driver's compiler faults on its program {h} (VICTORY_DRIVER_FAULTS)");
+    }
+    if !skip_missing() {
+        host::stop!("gfx: a pipeline with a program the driver's compiler faults on (diag: VICTORY_MISSING_PROGRAMS=skip)", ());
+    }
+    record(n, progs, Some(format!("the driver's compiler faults on program {h}")))
+}
+
 pub(crate) static REFUSED_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines Direct3D 12 refused with converted programs (made with no real pipeline: skip mode)");
 pub(crate) static SKIPPED_DRAWS: host::Counter = host::Counter::new("gfx: draws skipped (program missing)");
 pub(crate) static SKIPPED_DISPATCHES: host::Counter = host::Counter::new("gfx: dispatches skipped (program missing)");
@@ -344,6 +375,9 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
 /// A prepared pipeline made: from the warm-up, the library, or the driver (then stored).
 pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineState, Lacks> {
     let Prepared { n, stream: mut s, keep, all, engine, fade, fp16 } = p;
+    if let Some(h) = driver_fault(&all) {
+        return Err(faulted(n, &all, h));
+    }
     let Ok(dev2) = dev.cast::<ID3D12Device2>() else {
         return host::stop!("gfx: the device has no pipeline streams (ID3D12Device2; the pipeline made with none)", Err(record(n, &all, Some("no ID3D12Device2".into()))));
     };
@@ -548,6 +582,9 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
     LAST.set(n);
     describe_compute(n, cs, root_key);
     let entry = [("CS", digest(cs), cs.len(), cs)];
+    if let Some(h) = driver_fault(&entry) {
+        return Err(faulted(n, &entry, h));
+    }
     // VICTORY_SHADERS=engine: the engine program and its root signature (engine.rs).
     if crate::engine::on() {
         let made = crate::engine::compute(dev, cs).and_then(|(root, layout, dxil)| {

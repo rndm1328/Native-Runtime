@@ -18,6 +18,9 @@ struct Live {
     /// Range ids by (address, length, a texture's): a range is one bound span or one texture
     /// level's (or tail's) bytes.
     ids: HashMap<(u64, u64, bool), u64>,
+    /// The same table by id: a forgotten range's entry is found without walking every range
+    /// (run az1: 55 s of 300 under the wire lock in that walk, once for each replaced texture).
+    keys: HashMap<u64, (u64, u64, bool)>,
     /// Textures described before the device, described when it comes.
     early: Vec<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1)>,
     /// The last id given (ids are never given twice: the table shrinks).
@@ -230,7 +233,28 @@ fn forget(l: &mut Live) {
     for &id in &gone {
         l.pool.forget(id);
     }
-    l.ids.retain(|_, id| !gone.contains(id) || c.has_range(*id));
+    drop_ids(&mut l.ids, &mut l.keys, &gone, |id| c.has_range(id));
+}
+
+/// The id table without the forgotten ids the card no longer holds a range for (an id the card
+/// took again stays), each found through `keys`.
+fn drop_ids(ids: &mut HashMap<(u64, u64, bool), u64>, keys: &mut HashMap<u64, (u64, u64, bool)>, gone: &std::collections::HashSet<u64>, held: impl Fn(u64) -> bool) {
+    for &id in gone {
+        if !held(id) {
+            if let Some(k) = keys.remove(&id) {
+                ids.remove(&k);
+            }
+        }
+    }
+}
+
+/// The id of range `key`: its own, or the next one (ids are never given twice).
+fn id_of(ids: &mut HashMap<(u64, u64, bool), u64>, keys: &mut HashMap<u64, (u64, u64, bool)>, next: &mut u64, key: (u64, u64, bool)) -> u64 {
+    *ids.entry(key).or_insert_with(|| {
+        *next += 1;
+        keys.insert(*next, key);
+        *next
+    })
 }
 
 fn report(l: &mut Live) {
@@ -398,13 +422,53 @@ pub fn start() {
     });
 }
 
+/// The live card's `Known` descriptions.
+static KNOWN: std::sync::RwLock<Option<crate::card::Known>> = std::sync::RwLock::new(None);
+static KNOWN_USES: host::Counter = host::Counter::new("stream: texture uses answered without the wire lock (a description already answered 'there', the texture unchanged)");
+/// On unless `VICTORY_KNOWN_TEXTURES=0` (every texture use takes the wire lock, as before).
+fn known_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_KNOWN_TEXTURES").as_deref() != Ok("0"))
+}
+
+static FILLED_AT_BIND: host::Counter = host::Counter::new("stream: window tiles given card memory at a bind (the bytes the game's memory holds where a buffer bind reads)");
+static NOT_FILLED_AT_BIND: host::Counter = host::Counter::new("stream: window tiles a bind asked for that are not in the GPU view or hold no page (left with no card memory)");
+
+/// gfx's `before_submits`: the window tiles binds found without card memory since the last
+/// submission get their pages' bytes (pool.rs `window_fill`), then every window copy queued
+/// before now is recorded (card.rs `settle_window_copies`), so the lists about to run read them.
+fn before_submits() {
+    let wanted = crate::card::take_wanted();
+    if !wanted.is_empty() {
+        let mut g = wire_lock!();
+        if let Some(l) = live(&mut g) {
+            if let Some(c) = l.card.as_mut() {
+                for va in wanted {
+                    if l.pool.window_fill(va, c) {
+                        crate::card::settle_ask();
+                        FILLED_AT_BIND.hit();
+                    } else {
+                        NOT_FILLED_AT_BIND.hit();
+                    }
+                }
+            }
+            report(l);
+        }
+    }
+    crate::card::settle_window_copies();
+}
+
 /// The pool exists from the first event on, when both windows and the pages do.
 fn live(g: &mut Option<Live>) -> Option<&mut Live> {
     if g.is_none() {
         let w = mem::pool_windows()?;
         host::log!("stream: pool windows: processor {:#x}, GPU {:#x}, {} GiB each, {} pages", w.cpu, w.gpu, w.window >> 30, w.pages);
         gfx::on_gpu_use(w.gpu as u64, (w.gpu + w.window) as u64, on_gpu_use);
-        *g = Some(Live { pool: Pool::new(w.gpu as u64, w.window as u64, w.pages), cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: HashMap::new(), early: Vec::new(), next_id: 0 });
+        gfx::before_submits(before_submits);
+        let pool = Pool::new(w.gpu as u64, w.window as u64, w.pages);
+        crate::card::set_pool_cpu(w.cpu as u64, w.window as u64, pool.cpu_bits());
+        *KNOWN.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *g = Some(Live { pool, cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: HashMap::new(), keys: HashMap::new(), early: Vec::new(), next_id: 0 });
     }
     let l = g.as_mut()?;
     if let Some(c) = l.card.as_mut() {
@@ -422,6 +486,7 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
                         }
                     }
                     l.pool.refill(&at, &mut c);
+                    *KNOWN.write().unwrap_or_else(|e| e.into_inner()) = Some(c.known());
                     l.card = Some(c);
                     for (va, d) in std::mem::take(&mut l.early) {
                         describe_texture(l, va, d, None);
@@ -466,11 +531,7 @@ fn on_gpu_use(u: gfx::GpuUse) {
         gfx::GpuUse::Buffer { va, len } => {
             let mut g = wire_lock!();
             let Some(l) = live(&mut g) else { return };
-            let next = &mut l.next_id;
-            let id = *l.ids.entry((va, len, false)).or_insert_with(|| {
-                *next += 1;
-                *next
-            });
+            let id = id_of(&mut l.ids, &mut l.keys, &mut l.next_id, (va, len, false));
             match l.card.as_mut() {
                 Some(c) => l.pool.describe(id, va, len, &at, c),
                 None => l.pool.describe(id, va, len, &at, &mut NoCard),
@@ -478,6 +539,12 @@ fn on_gpu_use(u: gfx::GpuUse) {
             report(l);
         }
         gfx::GpuUse::Texture { va, desc } => {
+            // A description the card has already answered "the texture is there" for, the texture
+            // unchanged since: nothing to do, and no lock taken (card.rs `Known`).
+            if known_on() && KNOWN.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.has(va, &desc)) {
+                KNOWN_USES.hit();
+                return;
+            }
             // The card texture a new description needs is made between two takes of the lock, not
             // under it (run 17: this site held the lock 13.8 s, the texture's creation in it).
             let pre = {
@@ -532,21 +599,25 @@ fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direc
         report(l);
         return;
     }
-    let (ids, next) = (&mut l.ids, &mut l.next_id);
-    let ranges = c.texture_with(va, &desc, &mut |gpu, len| {
-        *ids.entry((gpu, len, true)).or_insert_with(|| {
-            *next += 1;
-            *next
-        })
-    }, premade);
+    let (ids, keys, next) = (&mut l.ids, &mut l.keys, &mut l.next_id);
+    let t0 = std::time::Instant::now();
+    let ranges = c.texture_with(va, &desc, &mut |gpu, len| id_of(ids, keys, next, (gpu, len, true)), premade);
+    let t1 = std::time::Instant::now();
     // A replaced texture's ranges go before the new ones are described (an id the new
     // texture took again is described afresh).
     forget(l);
+    let t2 = std::time::Instant::now();
     let Some(c) = l.card.as_mut() else { return };
     for (gpu, len, id) in ranges {
         l.pool.describe(id, gpu, len, &at, c);
     }
+    let t3 = std::time::Instant::now();
     report(l);
+    let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
+    host::meter::count("stream: a texture description under the wire lock, microseconds: the card's texture made and homed", us(t0, t1), false);
+    host::meter::count("stream: a texture description under the wire lock, microseconds: replaced ranges forgotten", us(t1, t2), false);
+    host::meter::count("stream: a texture description under the wire lock, microseconds: its ranges described to the pool (sends begun)", us(t2, t3), false);
+    host::meter::count("stream: a texture description under the wire lock, microseconds: the report (work handed to workers)", us(t3, std::time::Instant::now()), false);
 }
 
 static SIZES: host::Counter = host::Counter::new("stream: texture sizes answered in the console layout (the game places textures by them)");
@@ -597,6 +668,8 @@ fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
 /// A queued window copy, on a stream worker: staging made under the lock, the page's bytes
 /// copied in through mem's own view of the page without it, the copy recorded under it.
 fn convert_page(tile: u32, gen: u64, page: u32, lo: u64, hi: u64) {
+    // (a game submission waits for every copy queued before it to end: card.rs `settle_window_copies`)
+    let _ended = crate::card::CopyEnded;
     let plan = {
         let mut g = wire_lock!(task);
         live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.plan_page(tile, gen, lo, hi))
@@ -1574,5 +1647,28 @@ mod tests {
         let home = mem::home(va).expect("the texture is the address's home");
         let d = unsafe { home.resource.GetDesc() };
         assert_eq!((d.Width, d.Height, d.Format), (1024, 1024, DXGI_FORMAT_R8G8B8A8_UNORM));
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+
+    /// Forgotten ids leave both tables unless the card took them again; other ids stay, and a
+    /// range described again after its id went gets a new id.
+    #[test]
+    fn forgotten_ids_leave_the_table_by_their_own_entry() {
+        let (mut ids, mut keys, mut next) = (HashMap::new(), HashMap::new(), 0u64);
+        let a = id_of(&mut ids, &mut keys, &mut next, (0x1000, 0x100, true));
+        let b = id_of(&mut ids, &mut keys, &mut next, (0x2000, 0x100, true));
+        let c = id_of(&mut ids, &mut keys, &mut next, (0x3000, 0x40, false));
+        assert_eq!((a, b, c), (1, 2, 3));
+        assert_eq!(id_of(&mut ids, &mut keys, &mut next, (0x1000, 0x100, true)), a, "a known range keeps its id");
+        let gone: std::collections::HashSet<u64> = [a, b].into_iter().collect();
+        drop_ids(&mut ids, &mut keys, &gone, |id| id == b);
+        assert!(!ids.contains_key(&(0x1000, 0x100, true)) && !keys.contains_key(&a), "forgotten and not held: gone from both");
+        assert_eq!((ids.get(&(0x2000, 0x100, true)), ids.get(&(0x3000, 0x40, false))), (Some(&b), Some(&c)), "held again, and never forgotten: kept");
+        assert_eq!(ids.len(), keys.len());
+        assert_eq!(id_of(&mut ids, &mut keys, &mut next, (0x1000, 0x100, true)), 4, "described again: a new id");
     }
 }

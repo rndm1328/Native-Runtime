@@ -386,6 +386,7 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::*;
         crate::debug_first(); // the debug layer turned on after a device exists removes it (lib.rs)
         let dev: ID3D12Device = unsafe {
+            crate::debug_first(); // before any device of the process (lib.rs debug_first)
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
             let mut d: Option<ID3D12Device> = None;
@@ -410,6 +411,7 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::*;
         crate::debug_first(); // the debug layer turned on after a device exists removes it (lib.rs)
         let dev: ID3D12Device = unsafe {
+            crate::debug_first(); // before any device of the process (lib.rs debug_first)
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
             let mut d: Option<ID3D12Device> = None;

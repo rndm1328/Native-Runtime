@@ -529,7 +529,7 @@ fn link(out: &str) -> Result<(), String> {
             key_of.insert((c, st), f[0].to_string());
         }
     }
-    let ui: BTreeSet<String> = std::fs::read_to_string(host::paths::cache_dir().join("..").join("..").join("scratch").join("port").join("ui-programs.txt")).unwrap_or_default().split_whitespace().map(String::from).collect();
+    let ui: BTreeSet<String> = std::fs::read_to_string(host::paths::sites_dir().parent().unwrap().join("ui-programs.txt")).unwrap_or_default().split_whitespace().map(String::from).collect();
     // Parameter exports of a vertex program (targets 32..63).
     let mut exports: HashMap<String, Vec<u32>> = HashMap::new();
     let mut partners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();

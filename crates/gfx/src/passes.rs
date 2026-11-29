@@ -527,7 +527,12 @@ pub(crate) fn collect(quiet: bool) {
             Err(_) if quiet => return,
             Err(_) => PENDING.lock().unwrap(),
         };
-        let (done, waiting) = std::mem::take(&mut *p).into_iter().partition(|s| unsafe { s.fence.GetCompletedValue() } >= s.value);
+        // (A removed device completes every fence at all ones: those submissions are not done;
+        // they stay for the removal's report, which says where the card was in each.)
+        let (done, waiting) = std::mem::take(&mut *p).into_iter().partition(|s| {
+            let v = unsafe { s.fence.GetCompletedValue() };
+            v != u64::MAX && v >= s.value
+        });
         *p = waiting;
         done
     };
@@ -610,7 +615,12 @@ pub(crate) fn stall(prefix: &str, fence: Option<&ID3D12Fence>) -> Vec<Vec<u32>> 
         host::log!("{prefix}:   pass records: the lock is held");
         return seen;
     };
-    let done = unsafe { f.GetCompletedValue() };
+    // At a device removal the fence reads all ones: every submission still kept is one the card
+    // had not finished when it was last read.
+    let done = match unsafe { f.GetCompletedValue() } {
+        u64::MAX => 0,
+        v => v,
+    };
     for s in p.iter().filter(|s| s.fence.as_raw() == f.as_raw() && s.value > done) {
         for (name, rec) in &s.lists {
             let passes: Vec<String> = rec.marks.iter().map(|m| format!("{} ({} draws, {} dispatches, {} indirect)", shown(m.pipeline), m.draws, m.dispatches, m.indirect)).collect();

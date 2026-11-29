@@ -21,6 +21,8 @@ extern "system" {
     fn DrawTextW(dc: usize, text: *const u16, n: i32, r: *mut [i32; 4], format: u32) -> i32;
     fn SystemParametersInfoW(action: u32, n: u32, p: *mut [i32; 4], f: u32) -> i32;
     fn SetWindowPos(w: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn GetWindowLongW(w: usize, index: i32) -> i32;
+    fn AdjustWindowRectEx(r: *mut [i32; 4], style: u32, menu: i32, ex: u32) -> i32;
 }
 #[link(name = "gdi32", kind = "raw-dylib")]
 extern "system" {
@@ -120,10 +122,13 @@ pub(crate) fn show(line: &str) {
 }
 
 /// The game's window on the right half of the desktop's work area, where the owner watches runs
-/// (`VICTORY_WINDOW=asis` leaves it where the game put it). Asynchronous: the window's own thread
-/// moves it when it next reads its messages, so the caller never waits on the game.
+/// (`VICTORY_WINDOW=asis` leaves it where the game put it; `VICTORY_WINDOW=<w>x<h>`, for example
+/// 1920x1080, gives it a client area of that size at the work area's top left, so a 16:9 picture
+/// is not stretched). Asynchronous: the window's own thread moves it when it next reads its
+/// messages, so the caller never waits on the game.
 pub fn place_game_window(w: usize) {
-    if w == 0 || std::env::var_os("VICTORY_WINDOW").is_some_and(|v| v == "asis") {
+    let v = std::env::var("VICTORY_WINDOW").unwrap_or_default();
+    if w == 0 || v == "asis" {
         return;
     }
     let mut r = [0i32; 4];
@@ -131,8 +136,31 @@ pub fn place_game_window(w: usize) {
         if SystemParametersInfoW(0x30, 0, &mut r, 0) == 0 {
             return; // SPI_GETWORKAREA
         }
+        if let Some((cw, ch)) = client_size(&v) {
+            // The outer size whose client area is cw x ch, from the window's own styles.
+            let (style, ex) = (GetWindowLongW(w, -16) as u32, GetWindowLongW(w, -20) as u32);
+            let mut o = [0, 0, cw, ch];
+            AdjustWindowRectEx(&mut o, style, 0, ex);
+            SetWindowPos(w, 0, r[0], r[1], o[2] - o[0], o[3] - o[1], 0x4014);
+            return;
+        }
         let half = (r[2] - r[0]) / 2;
         // SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
         SetWindowPos(w, 0, r[0] + half, r[1], half, r[3] - r[1], 0x4014);
     }
+}
+
+/// `<w>x<h>` as a client size (both above 0).
+fn client_size(v: &str) -> Option<(i32, i32)> {
+    let (a, b) = v.split_once(['x', 'X'])?;
+    let (w, h) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+#[cfg(test)]
+#[test]
+fn a_window_size_is_read_as_width_x_height() {
+    assert_eq!(client_size("1920x1080"), Some((1920, 1080)));
+    assert_eq!(client_size("2560X1440"), Some((2560, 1440)));
+    assert_eq!((client_size("asis"), client_size("0x1080"), client_size("")), (None, None, None));
 }
