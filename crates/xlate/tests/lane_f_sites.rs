@@ -273,3 +273,279 @@ fn native_rt_programs_translate_and_validate() {
         println!("  {b}");
     }
 }
+
+/// Lane F, the plain-form census (`XLATE_CENSUS_DIR=<containers>`): for each walk site, the
+/// backward slice of its commit (every write of the committed distance in the loop) through the
+/// loop's code, stopping at values from before the walk (`invariant`), node tests (`candidate`),
+/// and values carried round the loop: in a committed-result register (`committed`, what the
+/// query's committed values give) or another (`carried v<n>` / `s<n>`). The active lanes (exec)
+/// are not followed. Also named: LDS (the walk's stack) and memory reads in the slice. A site
+/// whose slice is only invariant, candidate and committed values lifts into a Proceed loop as
+/// it is; one with other carried values needs them from the candidate (its instance's records).
+#[test]
+fn plain_form_census() {
+    use xlate::ir::Reg;
+    let Ok(dir) = std::env::var("XLATE_CENSUS_DIR") else { return };
+    let mut verdicts: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut leaves: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut ops: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut carried_n: std::collections::BTreeMap<usize, usize> = Default::default();
+    let why = std::env::var_os("XLATE_CENSUS_WHY").is_some();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let path = e.unwrap().path();
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(c) = xlate::Container::parse(&bytes) else { continue };
+        let Some(dxil) = c.part(xlate::FourCC::DXIL).or(c.part(xlate::FourCC::ACCC)) else { continue };
+        let Ok(natives) = xlate::native_programs(dxil.data) else { continue };
+        let Some(native) = natives.into_iter().find(|p| matches!(p.stage, xlate::HwStage::Cs)) else { continue };
+        let Ok(sites) = xlate::rtsites::find(&native.code, native.wave64) else { continue };
+        if sites.is_empty() {
+            continue;
+        }
+        let Ok(p) = xlate::ir::build(&native.code, native.wave64, native.vgprs) else {
+            *verdicts.entry("ir does not build".into()).or_default() += sites.len();
+            continue;
+        };
+        let mut def: std::collections::HashMap<xlate::ir::Value, (usize, Option<usize>)> = Default::default();
+        for (b, blk) in p.blocks.iter().enumerate() {
+            for ph in &blk.phis {
+                def.insert(ph.value, (b, None));
+            }
+            for (i, inst) in blk.insts.iter().enumerate() {
+                for w in &inst.writes {
+                    def.insert(w.1, (b, Some(i)));
+                }
+            }
+        }
+        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+        for s in &sites {
+            let Some(&t) = s.committed.first() else {
+                *verdicts.entry("no committed distance".into()).or_default() += 1;
+                continue;
+            };
+            let first = s.top_loop.unwrap_or(s.lane_loop).0;
+            let in_loop = |off: usize| off >= first && off < s.exit;
+            let mut work: Vec<(Reg, xlate::ir::Value)> = Vec::new();
+            for blk in p.blocks.iter().filter(|b| in_loop(b.offset)) {
+                for inst in blk.insts.iter().filter(|i| i.writes.iter().any(|w| w.0 == Reg::V(t))) {
+                    work.extend(inst.reads.iter().copied().filter(|r| r.0 != Reg::S(126)));
+                }
+            }
+            // What the node tests read (the node pointer, the ray in the instance's space): in a
+            // Proceed loop these come from the candidate (its node and instance records).
+            let node_inputs: std::collections::HashSet<xlate::ir::Value> = p.blocks.iter().filter(|b| in_loop(b.offset)).flat_map(|b| &b.insts).filter(|i| i.name().starts_with("image_bvh")).flat_map(|i| i.reads.iter().map(|r| r.1)).collect();
+            let (mut seen, mut sops) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+            let mut visited = std::collections::HashSet::new();
+            while let Some((reg, v)) = work.pop() {
+                if !visited.insert(v) {
+                    continue;
+                }
+                if node_inputs.contains(&v) {
+                    seen.insert("node test input".to_string());
+                    continue;
+                }
+                match def.get(&v) {
+                    None => {
+                        seen.insert("invariant".to_string());
+                    }
+                    Some(&(b, Some(i))) => {
+                        let inst = &p.blocks[b].insts[i];
+                        if !in_loop(inst.machine.offset) {
+                            seen.insert("invariant".to_string());
+                        } else if inst.name().starts_with("image_bvh") {
+                            seen.insert("candidate".to_string());
+                        } else if inst.name().starts_with("ds_") {
+                            // The walk's stack: a node pointer, which the candidate gives.
+                            seen.insert("stack (a node pointer)".to_string());
+                        } else {
+                            let n = inst.name();
+                            if n.starts_with("ds_") || n.contains("load") || n.starts_with("image_") {
+                                sops.insert(n.split('_').take(2).collect::<Vec<_>>().join("_"));
+                            }
+                            work.extend(inst.reads.iter().copied().filter(|r| r.0 != Reg::S(126)));
+                        }
+                    }
+                    Some(&(b, None)) => {
+                        let blk = &p.blocks[b];
+                        if !in_loop(blk.offset) {
+                            seen.insert("invariant".to_string());
+                        } else {
+                            let ph = blk.phis.iter().find(|ph| ph.value == v).unwrap();
+                            // A loop header's join (an argument from later in the loop) is carried
+                            // round; any other join, its sources.
+                            let back = blk.preds.iter().any(|&q| p.blocks[q].offset >= blk.offset && in_loop(p.blocks[q].offset));
+                            if back {
+                                seen.insert(match reg {
+                                    Reg::V(r) if s.committed.contains(&r) => "committed".to_string(),
+                                    Reg::V(r) => format!("carried v{r}"),
+                                    Reg::S(r) => format!("carried s{r}"),
+                                    other => format!("carried {other:?}"),
+                                });
+                            }
+                            work.extend(ph.args.iter().map(|a| (reg, *a)));
+                        }
+                    }
+                }
+            }
+            let carried: Vec<&String> = seen.iter().filter(|c| c.starts_with("carried")).collect();
+            *carried_n.entry(carried.len()).or_default() += 1;
+            for c in &seen {
+                let k = if c.starts_with("carried") { "carried (other)".to_string() } else { c.clone() };
+                *leaves.entry(k).or_default() += 1;
+            }
+            for o in &sops {
+                *ops.entry(o.clone()).or_default() += 1;
+            }
+            let lds = false;
+            let v = match (carried.is_empty(), lds) {
+                (true, false) => "lifts as it is",
+                (false, false) => "carried values, no stack",
+                (_, true) => "the stack in the slice",
+            };
+            *verdicts.entry(v.into()).or_default() += 1;
+            if why {
+                println!("  {name} {:#x}: {v}; {seen:?}; {sops:?}", s.lane_loop.0);
+            }
+        }
+    }
+    println!("verdicts: {verdicts:?}");
+    println!("sites whose commit slice reaches each kind of value: {leaves:?}");
+    println!("sites by how many other carried registers: {carried_n:?}");
+    println!("sites whose slice holds each kind of read: {ops:?}");
+}
+
+/// Lane F: XLATE_HASHES_DIR=<folder of containers>: each file's stem and its program hash (the
+/// translator's, what plan files name).
+#[test]
+fn program_hashes() {
+    let Ok(dir) = std::env::var("XLATE_HASHES_DIR") else { return };
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let path = e.unwrap().path();
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        if xlate::Container::parse(&bytes).is_ok() {
+            println!("{}\t{}", path.file_stem().unwrap().to_string_lossy(), &xlate::name_hash(&bytes)[..16]);
+        }
+    }
+}
+
+/// Lane F: XLATE_PLAIN_LIST_DIR=<folder of containers>, XLATE_PLAIN_LIST_OUT=<file>: every per-lane
+/// walk whose plain form plans (`xlate::rtplain::plan`), as `VICTORY_RT_PLAIN` lines with its own
+/// hit form and the class it falls in (wave, mask form, status gate) after `#` (game facts: the
+/// file goes outside the tree). Prints the count by class.
+#[test]
+fn plain_form_site_list() {
+    let (Ok(dir), Ok(out)) = (std::env::var("XLATE_PLAIN_LIST_DIR"), std::env::var("XLATE_PLAIN_LIST_OUT")) else { return };
+    let (mut lines, mut classes) = (String::new(), std::collections::BTreeMap::<String, usize>::new());
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let path = e.unwrap().path();
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(c) = xlate::Container::parse(&bytes) else { continue };
+        let Some(dxil) = c.part(xlate::FourCC::DXIL).or(c.part(xlate::FourCC::ACCC)) else { continue };
+        let Ok(natives) = xlate::native_programs(dxil.data) else { continue };
+        let Some(native) = natives.into_iter().find(|p| matches!(p.stage, xlate::HwStage::Cs)) else { continue };
+        let Ok(sites) = xlate::rtsites::find(&native.code, native.wave64) else { continue };
+        let list = xlate::gfx10::decode(&native.code).unwrap();
+        let hash = &xlate::name_hash(&bytes)[..16];
+        for s in &sites {
+            let Ok(p) = xlate::rtplain::plan(&list, native.code.len(), s, native.wave64) else { continue };
+            let class = format!("wave{} mask {} {}", if native.wave64 { 64 } else { 32 }, match p.mask { xlate::rtplain::Mask::Literal(0xFF) => "0xff", xlate::rtplain::Mask::Literal(_) => "literal", xlate::rtplain::Mask::Sgpr(_) => "sgpr" }, if p.first_hit { "first" } else { "closest" });
+            *classes.entry(class.clone()).or_default() += 1;
+            lines += &format!("{hash} {:x} {}  # {class}\n", p.first, if p.first_hit { "first" } else { "closest" });
+        }
+    }
+    std::fs::write(&out, format!("# Lane F plain-form walks (game facts), by plain_form_site_list\n{lines}")).unwrap();
+    println!("{} walks", lines.lines().count());
+    for (c, n) in &classes {
+        println!("{n:4} {c}");
+    }
+}
+
+/// Lane F contracts (`XLATE_CONTRACT_DIR=<containers>`, `XLATE_CONTRACT_OUT=<tsv>`): one row per
+/// walk site: program, loop, shape, wave, the instance mask as the site finder and the plain form
+/// read it, the plain form's plan (or why not), its hit form, and every title-memory field the
+/// walk's loop reads (a load's `or` literal plus its offset: the byte in the node or record; `?`
+/// where the base is not an `or`). Game facts: the file goes outside the tree.
+#[test]
+fn contract_rows() {
+    use xlate::gfx10::{Fields, Operand};
+    use xlate::ir::Reg;
+    let (Ok(dir), Ok(out)) = (std::env::var("XLATE_CONTRACT_DIR"), std::env::var("XLATE_CONTRACT_OUT")) else { return };
+    let mut rows = String::from("program\tloop\tshape\twave\tmask\tplain\thit\tfields\tors\n");
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let path = e.unwrap().path();
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(c) = xlate::Container::parse(&bytes) else { continue };
+        let Some(dxil) = c.part(xlate::FourCC::DXIL).or(c.part(xlate::FourCC::ACCC)) else { continue };
+        let Ok(natives) = xlate::native_programs(dxil.data) else { continue };
+        let Some(native) = natives.into_iter().find(|p| matches!(p.stage, xlate::HwStage::Cs)) else { continue };
+        let Ok(sites) = xlate::rtsites::find(&native.code, native.wave64) else { continue };
+        let list = xlate::gfx10::decode(&native.code).unwrap();
+        let hash = &xlate::name_hash(&bytes)[..16];
+        let fx = |i: &xlate::gfx10::Instruction| xlate::ir::effects_of(i, native.wave64, native.vgprs);
+        for s in &sites {
+            let first = s.top_loop.unwrap_or(s.lane_loop).0;
+            let range: Vec<&xlate::gfx10::Instruction> = list.iter().filter(|i| i.offset >= first && i.offset < s.exit).collect();
+            let mut fields = std::collections::BTreeSet::new();
+            // Base offsets made by an `or` with a literal (a field's byte, or a table's start).
+            let mut ors = std::collections::BTreeSet::new();
+            for i in &range {
+                let src = match (i.name(), i.fields(native.wave64)) {
+                    (Some("s_or_b32"), Fields::Sop { src, .. }) => src,
+                    (Some("v_or_b32"), Fields::Valu(v)) => v.src,
+                    _ => continue,
+                };
+                for o in &src {
+                    match *o {
+                        Operand::Literal(l) if l < 0x1000 => {
+                            ors.insert(l);
+                        }
+                        Operand::Const(c) if (129..=192).contains(&c) => {
+                            ors.insert(u32::from(c) - 128);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (k, i) in range.iter().enumerate() {
+                let n = i.name().unwrap_or("");
+                let (base, off) = match i.fields(native.wave64) {
+                    Fields::Flat { addr: Some(Operand::Vector { reg, .. }), offset, .. } if n.starts_with("global_load") => (Reg::V(reg), i32::from(offset)),
+                    Fields::Smem { base: Operand::Scalar { code, .. }, offset, .. } if n.starts_with("s_load_dword") => (Reg::S(code), offset),
+                    _ => continue,
+                };
+                let writer = range[..k].iter().rev().find(|j| fx(j).is_some_and(|(_, w)| w.contains(&base)));
+                let lit = writer.and_then(|j| match (j.name(), j.fields(native.wave64)) {
+                    (Some("v_or_b32"), Fields::Valu(v)) => v.src.iter().find_map(|o| match *o {
+                        Operand::Const(c) if (128..=192).contains(&c) => Some(i32::from(c) - 128),
+                        Operand::Literal(l) => Some(l as i32),
+                        _ => None,
+                    }),
+                    (Some("s_or_b32"), Fields::Sop { src, .. }) => src.iter().find_map(|o| match *o {
+                        Operand::Const(c) if (128..=192).contains(&c) => Some(i32::from(c) - 128),
+                        Operand::Literal(l) => Some(l as i32),
+                        _ => None,
+                    }),
+                    _ => None,
+                });
+                let dw = n.rsplit("dword").next().and_then(|x| x.trim_start_matches('x').parse::<i32>().ok()).unwrap_or(1);
+                for d in 0..dw {
+                    fields.insert(match lit {
+                        Some(l) => format!("{}", l + off + 4 * d),
+                        None => format!("?+{}", off + 4 * d),
+                    });
+                }
+            }
+            let plan = xlate::rtplain::plan(&list, native.code.len(), s, native.wave64);
+            let mask = match (&s.mask, &plan) {
+                (_, Ok(p)) => format!("{:?}", p.mask),
+                (m, _) => format!("{m:?}"),
+            };
+            let (pl, hit) = match &plan {
+                Ok(p) => ("ok".to_string(), if p.first_hit { "first" } else { "closest" }),
+                Err(w) => (w.to_string(), "-"),
+            };
+            rows += &format!("{hash}\t{first:#x}\t{:?}\t{}\t{mask}\t{pl}\t{hit}\t{}\t{}\n", s.shape, if native.wave64 { 64 } else { 32 }, fields.into_iter().collect::<Vec<_>>().join(","), ors.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(","));
+        }
+    }
+    std::fs::write(&out, rows).unwrap();
+}

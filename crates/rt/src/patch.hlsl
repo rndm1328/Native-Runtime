@@ -78,7 +78,8 @@ void main(uint3 id : SV_DispatchThreadID)
         rec.Store4(q + 64, asuint(float4(w[0], w[1], w[2], w[3])));
         rec.Store4(q + 80, asuint(float4(w[4], w[5], w[6], w[7])));
         rec.Store4(q + 96, asuint(float4(w[8], w[9], w[10], w[11])));
-        rec.Store4(q + 112, uint4(i, 0, 0, 0));
+        // +112 the index, +116 ParentNode: R next (xlate::nativert::NEXT_POINTER, slot 4 kind 5).
+        rec.Store4(q + 112, uint4(i, 37, 0, 0));
     }
     uint t = i * 80;
     table.Store4(t, r0);

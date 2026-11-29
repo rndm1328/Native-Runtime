@@ -1178,6 +1178,13 @@ pub(super) const MIMG: &[(u16, &str)] = &[
     (0x0f2, "victory_rt_trace"),
     // (lane F) the whole walk as one ray query (`crate::rtverify::query_stubs`).
     (0x0f3, "victory_rt_query"),
+    // (lane F) the plain form (`crate::rtplain`).
+    (0x0f4, "victory_rt_ptrace"),
+    (0x0f5, "victory_rt_pnext"),
+    (0x0f6, "victory_rt_pinst"),
+    (0x0f7, "victory_rt_ptri"),
+    (0x0f8, "victory_rt_ptest"),
+    (0x0f9, "victory_rt_pcommit"),
 ];
 
 pub(super) const FLAT: &[(u16, &str)] = &[

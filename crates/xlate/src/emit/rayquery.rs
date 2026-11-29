@@ -40,8 +40,12 @@ impl Lower<'_> {
         }
         let entry = self.s.entry;
         // (translator lane) VICTORY_RT_COMMIT: no forced flags; opaque geometry is the hardware's.
-        // (lane F) A program whose walks are queries: no forced flags either.
-        let k = self.s.m.i32(if super::super::rt_commit_here() || super::super::rt_query_here() { 0 } else { FORCE_NON_OPAQUE });
+        // (lane F) A program whose walks are queries, or with walks in plain form: no forced flags
+        // either.
+        let flags = if super::super::rt_commit_here() || super::super::rt_query_here() || super::super::rt_plain_here() { 0 } else { FORCE_NON_OPAQUE };
+        #[cfg(test)]
+        super::super::RQ_ALLOC_FLAGS.set(Some(flags));
+        let k = self.s.m.i32(flags);
         let i32t = self.s.t.i32;
         let q = self.s.op(entry, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[k]);
         self.s.flags |= flags::RAYTRACING;
@@ -277,6 +281,15 @@ impl Lower<'_> {
                 outs.push((zero, zero));
             }
             let r = self.end_guarded(gate, &outs);
+            for (n, &v) in r.iter().enumerate() {
+                self.write(inst, Reg::V(dst + n as u8), v, guard);
+            }
+            return Ok(());
+        }
+        // (lane F) The plain form (`crate::rtplain`).
+        if let Some(out) = self.rt_plain(inst.name(), &x)? {
+            let defaults: Vec<(V, V)> = out.iter().map(|&v| (v, zero)).collect();
+            let r = self.end_guarded(gate, &defaults);
             for (n, &v) in r.iter().enumerate() {
                 self.write(inst, Reg::V(dst + n as u8), v, guard);
             }
@@ -789,13 +802,16 @@ impl Lower<'_> {
             let mask = k(self, u32::from(mask));
             let [ox, oy, oz] = ray.origin;
             let [dx, dy, dz] = ray.direction;
+            // (lane F) Beside plain-form walks the query has no forced flags: the image form's
+            // every hit goes to the title's code by its trace's own.
+            let flags = if super::super::rt_plain_here() { k(self, FORCE_NON_OPAQUE) } else { zero };
             self.s.op(
                 trace,
                 "rayQuery_TraceRayInline",
                 Attr::NoUnwind,
                 void,
                 179,
-                &[q, h, zero, mask, ox, oy, oz, fzero, dx, dy, dz, ray.extent],
+                &[q, h, flags, mask, ox, oy, oz, fzero, dx, dy, dz, ray.extent],
             );
             self.cur = trace;
             self.rt_count(super::super::shader::RT_COUNT_TRACES);
@@ -959,4 +975,205 @@ impl Lower<'_> {
             self.as_int(f)
         })
     }
+
+    /// (lane F) The plain form's instructions (`crate::rtplain`), on their operands `x`: their
+    /// results, or None for another instruction.
+    ///
+    /// - `victory_rt_ptrace` [TLAS image base >> 8, origin, direction, tmin, extent, ray flags,
+    ///   instance mask] -> 1 if traced (the image in the registry, a ray the host can trace), else 0.
+    /// - `victory_rt_pnext` [traced, phase, the title's committed distance] -> the next phase: 0
+    ///   a candidate, 1 the query's committed hit when the title's distance is above it (a hit
+    ///   the hardware committed alone), 2 done.
+    /// - `victory_rt_pinst` [TLAS image base, phase] -> the node pointer of the candidate's (phase
+    ///   0) or committed hit's (1) instance record: the image's first record (header +52) plus
+    ///   two slots an instance, kind 6.
+    /// - `victory_rt_ptri` [BLAS image base, phase] -> its triangle node pointer, through V_B's
+    ///   prefix table (`img::triangle_pointer`).
+    /// - `victory_rt_ptest` [phase] -> the node test's result for that triangle: [t*s, s, u*s,
+    ///   v*s], s = +-1 by its winding (as `rt_triangle`).
+    /// - `victory_rt_pcommit` [distance before, after, phase]: commits the candidate if the
+    ///   title's committed distance changed on it.
+    fn rt_plain(&mut self, name: &str, x: &[V]) -> Result<Option<Vec<V>>, super::Why> {
+        if !matches!(name, "victory_rt_ptrace" | "victory_rt_pnext" | "victory_rt_pinst" | "victory_rt_ptri" | "victory_rt_ptest" | "victory_rt_pcommit") {
+            return Ok(None);
+        }
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (i32t, f32t, i1, void) = (self.s.t.i32, self.s.t.f32, self.s.t.i1, self.s.t.void);
+        let q = self.ray_query();
+        // The image's address (base << 8) as low and high dwords.
+        let address = |l: &mut Self, base: V| {
+            let c = l.cur;
+            let (k8, k24) = (k(l, 8), k(l, 24));
+            (l.s.m.bin(c, Bin::Shl, base, k8), l.s.m.bin(c, Bin::LShr, base, k24))
+        };
+        let word = |l: &mut Self, lo: V, hi: V| {
+            let (h, byte, ..) = l.bvh_memory(lo, hi, None);
+            l.rt_load(h, byte, 1)[0]
+        };
+        Ok(Some(match name {
+            "victory_rt_ptrace" => {
+                let (lo, hi) = address(self, x[0]);
+                let (found, heap) = self.rt_lookup(lo, hi);
+                let c = self.cur;
+                let f: Vec<V> = x[1..9].iter().map(|&v| self.as_float(v)).collect();
+                let (finite, abs_mask, zero) = (k(self, 0x7F80_0000), k(self, 0x7FFF_FFFF), k(self, 0));
+                let mut ok = found;
+                let mut moving = self.s.m.bool(false);
+                for (n, &bits) in x[1..7].iter().enumerate() {
+                    let abs = self.s.m.bin(c, Bin::And, bits, abs_mask);
+                    let fin = self.s.m.cmp(c, pred::IULT, abs, finite);
+                    ok = self.s.m.bin(c, Bin::And, ok, fin);
+                    if n >= 3 {
+                        let nz = self.s.m.cmp(c, pred::NE, abs, zero);
+                        moving = self.s.m.bin(c, Bin::Or, moving, nz);
+                    }
+                }
+                let fzero = self.s.m.f32(0);
+                let (tmin, extent) = (f[6], f[7]);
+                let a = self.s.m.cmp(c, pred::OGE, tmin, fzero);
+                let b = self.s.m.cmp(c, pred::OLE, tmin, extent);
+                ok = self.s.m.bin(c, Bin::And, ok, moving);
+                ok = self.s.m.bin(c, Bin::And, ok, a);
+                ok = self.s.m.bin(c, Bin::And, ok, b);
+                let (trace, done) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(c, Term::CondBr(ok, trace, done));
+                let h = self.s.heap_handle(trace, heap, false, true, (16, 0));
+                let low_byte = k(self, 0xFF);
+                let mask = self.s.m.bin(trace, Bin::And, x[10], low_byte);
+                let flags = x[9];
+                self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &[q, h, flags, mask, f[0], f[1], f[2], tmin, f[3], f[4], f[5], extent]);
+                self.cur = trace;
+                self.rt_count(super::super::shader::RT_COUNT_TRACES);
+                let end = self.cur;
+                self.s.m.terminate(end, Term::Br(done));
+                self.cur = done;
+                vec![self.s.m.cast(done, super::Cast::ZExt, ok, i32t)]
+            }
+            "victory_rt_pnext" => {
+                let c = self.cur;
+                let extent = self.as_float(x[2]);
+                let (zero, one, two) = (k(self, 0), k(self, 1), k(self, 2));
+                let is0 = self.s.m.cmp(c, pred::EQ, x[1], zero);
+                let traced = self.s.m.cmp(c, pred::NE, x[0], zero);
+                let go = self.s.m.bin(c, Bin::And, is0, traced);
+                let (ask, check, done) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(c, Term::CondBr(go, ask, done));
+                let more = self.s.op(ask, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[q]);
+                self.s.m.terminate(ask, Term::CondBr(more, done, check));
+                let status = self.s.op(check, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[q]);
+                let ct = self.s.op(check, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[q]);
+                let some = self.s.m.cmp(check, pred::NE, status, zero);
+                let unseen = self.s.m.cmp(check, pred::OLT, ct, extent);
+                let unseen = self.s.m.bin(check, Bin::And, some, unseen);
+                let next = self.s.m.select(check, unseen, one, two);
+                self.s.m.terminate(check, Term::Br(done));
+                self.cur = done;
+                let v = self.s.m.phi(done, i32t);
+                self.s.m.set_phi(v, vec![(two, c), (zero, ask), (next, check)]);
+                vec![v]
+            }
+            "victory_rt_pinst" => {
+                let i = self.rq_pick(x[1], 201, 207, PickKind::I32);
+                let (lo, hi) = address(self, x[0]);
+                let c = self.cur;
+                let k52 = k(self, 52);
+                let lo52 = self.s.m.bin(c, Bin::Or, lo, k52);
+                let first = word(self, lo52, hi);
+                let c = self.cur;
+                let (k3, k4, k6) = (k(self, 3), k(self, 4), k(self, 6));
+                let slot = self.s.m.bin(c, Bin::LShr, first, k3);
+                let i16 = self.s.m.bin(c, Bin::Shl, i, k4);
+                let ptr = self.s.m.bin(c, Bin::Add, slot, i16);
+                vec![self.s.m.bin(c, Bin::Or, ptr, k6)]
+            }
+            "victory_rt_ptri" => {
+                let g = self.rq_pick(x[1], 203, 209, PickKind::I32);
+                let p = self.rq_pick(x[1], 204, 210, PickKind::I32);
+                let (lo, hi) = address(self, x[0]);
+                let c = self.cur;
+                let k124 = k(self, img::BOX_PARAM_AT);
+                let at = self.s.m.bin(c, Bin::Or, lo, k124);
+                let prefix = word(self, at, hi);
+                let c = self.cur;
+                let k2 = k(self, 2);
+                let g4 = self.s.m.bin(c, Bin::Shl, g, k2);
+                let off = self.s.m.bin(c, Bin::Add, prefix, g4);
+                let lo2 = self.s.m.bin(c, Bin::Add, lo, off);
+                let carry = self.s.m.cmp(c, pred::IULT, lo2, lo);
+                let carry = self.s.m.cast(c, super::Cast::ZExt, carry, i32t);
+                let hi2 = self.s.m.bin(c, Bin::Add, hi, carry);
+                let first = word(self, lo2, hi2);
+                let c = self.cur;
+                let slot = self.s.m.bin(c, Bin::Add, first, p);
+                let k3 = k(self, 3);
+                vec![self.s.m.bin(c, Bin::Shl, slot, k3)]
+            }
+            "victory_rt_ptest" => {
+                let t = self.rq_pick(x[0], 199, 200, PickKind::F32);
+                let u = self.rq_pick(x[0], 193, 194, PickKind::Bary(0));
+                let v = self.rq_pick(x[0], 193, 194, PickKind::Bary(1));
+                let front = self.rq_pick(x[0], 191, 192, PickKind::I1);
+                let c = self.cur;
+                let (plus, minus) = (self.s.m.f32(1f32.to_bits()), self.s.m.f32((-1f32).to_bits()));
+                let s = self.s.m.select(c, front, plus, minus);
+                let out = [self.s.m.bin(c, Bin::Mul, t, s), s, self.s.m.bin(c, Bin::Mul, u, s), self.s.m.bin(c, Bin::Mul, v, s)];
+                out.iter().map(|&f| self.as_int(f)).collect()
+            }
+            _ => {
+                // victory_rt_pcommit
+                let c = self.cur;
+                let zero = k(self, 0);
+                let is0 = self.s.m.cmp(c, pred::EQ, x[2], zero);
+                let moved = self.s.m.cmp(c, pred::NE, x[0], x[1]);
+                let took = self.s.m.bin(c, Bin::And, is0, moved);
+                let (commit, done) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(c, Term::CondBr(took, commit, done));
+                self.s.op(commit, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[q]);
+                self.s.m.terminate(commit, Term::Br(done));
+                self.cur = done;
+                vec![zero]
+            }
+        }))
+    }
+
+    /// (lane F) A query state value: the candidate's (DXIL op `cand`) at phase 0, else the
+    /// committed hit's (`comm`). Only the one asked for is read.
+    fn rq_pick(&mut self, phase: V, cand: u32, comm: u32, kind: PickKind) -> V {
+        let q = self.ray_query();
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let is_cand = self.s.m.cmp(c, pred::EQ, phase, zero);
+        let (a, b, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(is_cand, a, b));
+        let (ty, name) = match kind {
+            PickKind::I32 => (self.s.t.i32, "rayQuery_StateScalar.i32"),
+            PickKind::F32 => (self.s.t.f32, "rayQuery_StateScalar.f32"),
+            PickKind::I1 => (self.s.t.i1, "rayQuery_StateScalar.i1"),
+            PickKind::Bary(_) => (self.s.t.f32, "rayQuery_StateVector.f32"),
+        };
+        let mut vals = Vec::new();
+        for (blk, op) in [(a, cand), (b, comm)] {
+            let mut args = vec![q];
+            if let PickKind::Bary(n) = kind {
+                args.push(self.s.m.i8(n));
+            }
+            let attr = Attr::ReadOnly;
+            vals.push(self.s.op(blk, name, attr, ty, op, &args));
+            self.s.m.terminate(blk, Term::Br(join));
+        }
+        self.cur = join;
+        let v = self.s.m.phi(join, ty);
+        self.s.m.set_phi(v, vec![(vals[0], a), (vals[1], b)]);
+        v
+    }
+}
+
+/// (lane F) What [`Lower::rq_pick`] reads.
+#[derive(Clone, Copy)]
+enum PickKind {
+    I32,
+    F32,
+    I1,
+    /// A barycentric, by its index.
+    Bary(u8),
 }

@@ -286,6 +286,28 @@ pub(crate) fn rt_query_here() -> bool {
     QUERY_HERE.get()
 }
 
+thread_local! {
+    /// (lane F) The program being translated on this thread has walks in plain form.
+    static PLAIN_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// (lane F) Tests: the flags the last ray query on this thread was allocated with.
+    #[cfg(test)]
+    pub(crate) static RQ_ALLOC_FLAGS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// (lane F) Whether the program being translated on this thread has walks in plain form
+/// ([`crate::rtplain`]): its query is allocated without forced flags (opaque geometry commits in
+/// hardware), and its image-form walks force non-opaque in their own trace.
+pub(crate) fn rt_plain_here() -> bool {
+    PLAIN_HERE.get()
+}
+
+struct PlainHere(bool);
+impl Drop for PlainHere {
+    fn drop(&mut self) {
+        PLAIN_HERE.set(self.0);
+    }
+}
+
 /// Tests: lower as [`rt_query_here`] would have it.
 #[cfg(test)]
 pub(crate) fn set_query_here(on: bool) {
@@ -309,6 +331,49 @@ fn rt_query_plans() -> &'static [crate::rtverify::QueryPlan] {
             .map(|t| crate::rtverify::QueryPlan::parse(&t).unwrap_or_else(|e| panic!("VICTORY_RT_QUERY_PLANS: {e}")))
             .unwrap_or_default()
     })
+}
+
+/// (lane F) `VICTORY_RT_PLAIN=<file>`, with native ray tracing: the walks in plain form
+/// ([`crate::rtplain`]), a line each: `<program hash prefix> <loop first, hex> [closest|first]`
+/// (game facts: outside the tree; no hit form: the walk's own). `*` for the loop: every walk of
+/// the program; `*` for the program: every program.
+fn rt_plain_sites() -> &'static [(String, Option<usize>, Option<bool>)] {
+    static P: std::sync::OnceLock<Vec<(String, Option<usize>, Option<bool>)>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let Some(text) = std::env::var_os("VICTORY_RT_PLAIN").and_then(|f| std::fs::read_to_string(f).ok()) else { return Vec::new() };
+        text.lines()
+            .map(|l| l.split('#').next().unwrap().trim())
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                let first = w.get(1).filter(|f| **f != "*").map(|f| usize::from_str_radix(f.trim_start_matches("0x"), 16).unwrap_or_else(|e| panic!("VICTORY_RT_PLAIN: {l}: {e}")));
+                (w[0].to_ascii_lowercase(), first, w.get(2).map(|f| *f != "first"))
+            })
+            .collect()
+    })
+}
+
+thread_local! {
+    /// (lane F) Tests: every walk in plain form, closest (`Some(true)`) or first hit.
+    pub(crate) static TEST_RT_PLAIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn has_plain_sites(hash: &str) -> bool {
+    #[cfg(test)]
+    if TEST_RT_PLAIN.get().is_some() {
+        return true;
+    }
+    rt_plain_sites().iter().any(|(h, ..)| h == "*" || hash.starts_with(h.as_str()))
+}
+
+/// Whether the walk of program `hash` whose loop starts at `first` is in plain form, and
+/// closest if the list says.
+fn plain_site(hash: &str, first: usize) -> Option<Option<bool>> {
+    #[cfg(test)]
+    if let Some(c) = TEST_RT_PLAIN.get() {
+        return Some(Some(c));
+    }
+    rt_plain_sites().iter().find(|(h, f, _)| (h == "*" || hash.starts_with(h.as_str())) && f.is_none_or(|f| f == first)).map(|x| x.2)
 }
 
 /// Tests: lower as [`rt_commit_here`] would have it.
@@ -1069,6 +1134,14 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let hash = crate::name_hash(container);
     let listed = if NATIVE_OFF_HERE.get() >= 2 { Some(false) } else { native_listed(&hash) };
     let _native_here = NativeHere(NATIVE_HERE.replace(listed));
+    // (lane F) The sites, before any rewrite moves code (the plain form's, `crate::rtplain`); not
+    // in verify mode.
+    let mut plain_sites = if native_rt() && !native_rt_verify() && NATIVE_OFF_HERE.get() == 0 && has_plain_sites(&hash) {
+        crate::rtsites::find(&native.code, native.wave64).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut redirected = false;
     // Verify mode of native ray tracing: each traversal twice (`crate::rtverify`).
     let mut _verify_index = None;
     let mut commit = false;
@@ -1105,6 +1178,12 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         // Second images: this program walks the host's images (`crate::rtverify::redirect`).
         let orig = native.code.clone();
         let r = crate::rtverify::redirect(&native.code, native.wave64, native.vgprs)?;
+        // (lane F) A walk left on the DLL's structure at Dest has no image to read: not plain.
+        redirected = true;
+        if r.sites == 0 {
+            plain_sites.clear();
+        }
+        plain_sites.retain(|s| !r.skipped.iter().any(|k| k.0 == s.pop));
         native.code = r.code;
         native.vgprs = r.vgprs;
         REDIRECTED.set(Some((r.sites, r.skipped.iter().map(|s| s.1).collect())));
@@ -1119,6 +1198,25 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
     }
     let _commit_here = CommitHere(COMMIT_HERE.replace(commit));
+    // (lane F) Walks in plain form: one ray query each, the title's per-node code on its
+    // candidates (`crate::rtplain`). With second images only those redirected to them.
+    if rt_second() && !redirected {
+        plain_sites.clear();
+    }
+    let mut plain = false;
+    if !plain_sites.is_empty() && !commit {
+        let r = crate::rtplain::rewrite(&native.code, native.wave64, native.vgprs, &plain_sites, &|first| plain_site(&hash, first))?;
+        if std::env::var_os("VICTORY_RT_PLAIN_WHY").is_some() {
+            eprintln!("rt plain: {} {} of {} walks", &hash.as_str()[..16], r.sites, plain_sites.len());
+            for (pop, why) in &r.skipped {
+                eprintln!("rt plain: {} pop {pop:#x}: {why}", &hash.as_str()[..16]);
+            }
+        }
+        native.code = r.code;
+        native.vgprs = r.vgprs;
+        plain = r.sites > 0;
+    }
+    let _plain_here = PlainHere(PLAIN_HERE.replace(plain));
     // (lane F) Walks replaced by one ray query each, where this program has plans.
     let plans: Vec<crate::rtverify::QueryPlan> = rt_query_plans().iter().filter(|p| hash.as_str().starts_with(&p.program)).cloned().collect();
     let mut query = false;

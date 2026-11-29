@@ -810,6 +810,10 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         "victory_rt_check" => return 5,
         "victory_rt_trace" => return 13,
         "victory_rt_query" => return 13,
+        "victory_rt_ptrace" => return 11,
+        "victory_rt_pnext" | "victory_rt_pcommit" => return 3,
+        "victory_rt_pinst" | "victory_rt_ptri" => return 2,
+        "victory_rt_ptest" => return 1,
         "image_get_resinfo" => return 1,
         _ => {}
     }

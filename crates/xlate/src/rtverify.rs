@@ -46,16 +46,16 @@ pub struct Rewritten {
 }
 
 // Encoders.
-fn sopp(op: u32, simm: i32) -> u32 {
+pub(crate) fn sopp(op: u32, simm: i32) -> u32 {
     0xBF80_0000 | op << 16 | (simm as u32 & 0xFFFF)
 }
-const S_NOP: u32 = 0xBF80_0000;
-const S_BRANCH: u32 = 2;
+pub(crate) const S_NOP: u32 = 0xBF80_0000;
+pub(crate) const S_BRANCH: u32 = 2;
 const S_CBRANCH_SCC0: u32 = 4;
 const S_CBRANCH_SCC1: u32 = 5;
-const S_CBRANCH_EXECZ: u32 = 8;
-const EXEC_LO: u32 = 126;
-fn s_mov(d: u32, s: u32) -> u32 {
+pub(crate) const S_CBRANCH_EXECZ: u32 = 8;
+pub(crate) const EXEC_LO: u32 = 126;
+pub(crate) fn s_mov(d: u32, s: u32) -> u32 {
     0xBE80_0300 | d << 16 | s
 }
 fn s_mov_lit(d: u32, v: u32) -> [u32; 2] {
@@ -65,14 +65,14 @@ fn s_cmp_eq_lit(s: u32, v: u32) -> [u32; 2] {
     [0xBF06_FF00 | s, v]
 }
 /// `v_mov_b32 v<d>, <src code>` (SGPR codes as they are, VGPRs 256 up).
-fn v_mov(d: u32, src: u32) -> u32 {
+pub(crate) fn v_mov(d: u32, src: u32) -> u32 {
     0x7E00_0200 | d << 17 | src
 }
 fn v_readfirstlane(d: u32, v: u32) -> u32 {
     0x7E00_0400 | d << 17 | (0x100 + v)
 }
 /// A verify instruction: `data` (dmask bits), NSA addresses `addr`, descriptor SGPRs `rsrc`.
-fn pseudo(op: u32, data: u32, dmask: u32, addr: &[u32], rsrc: u32) -> Vec<u32> {
+pub(crate) fn pseudo(op: u32, data: u32, dmask: u32, addr: &[u32], rsrc: u32) -> Vec<u32> {
     let extra = addr.len() - 1;
     let nsa = extra.div_ceil(4) as u32;
     let mut w = vec![
@@ -86,38 +86,38 @@ fn pseudo(op: u32, data: u32, dmask: u32, addr: &[u32], rsrc: u32) -> Vec<u32> {
 }
 
 /// The code being appended: words at byte `base` on, branches to labels fixed at the end.
-struct Asm {
-    base: usize,
-    words: Vec<u32>,
+pub(crate) struct Asm {
+    pub(crate) base: usize,
+    pub(crate) words: Vec<u32>,
     /// (word index of a SOPP branch, label)
-    fixups: Vec<(usize, usize)>,
-    labels: Vec<Option<usize>>,
+    pub(crate) fixups: Vec<(usize, usize)>,
+    pub(crate) labels: Vec<Option<usize>>,
     /// A branch to a known offset that did not fit.
-    far: bool,
+    pub(crate) far: bool,
 }
 
 impl Asm {
-    fn here(&self) -> usize {
+    pub(crate) fn here(&self) -> usize {
         self.base + 4 * self.words.len()
     }
-    fn label(&mut self) -> usize {
+    pub(crate) fn label(&mut self) -> usize {
         self.labels.push(None);
         self.labels.len() - 1
     }
-    fn bind(&mut self, l: usize) {
+    pub(crate) fn bind(&mut self, l: usize) {
         self.labels[l] = Some(self.here());
     }
-    fn branch_to(&mut self, op: u32, l: usize) {
+    pub(crate) fn branch_to(&mut self, op: u32, l: usize) {
         self.fixups.push((self.words.len(), l));
         self.words.push(sopp(op, 0));
     }
     /// A branch to a byte offset already known.
-    fn branch_at(&mut self, op: u32, target: usize) {
+    pub(crate) fn branch_at(&mut self, op: u32, target: usize) {
         let simm = (target as i64 - (self.here() as i64 + 4)) / 4;
         self.far |= !(i64::from(i16::MIN)..=i64::from(i16::MAX)).contains(&simm);
         self.words.push(sopp(op, simm as i32));
     }
-    fn finish(mut self) -> Vec<u32> {
+    pub(crate) fn finish(mut self) -> Vec<u32> {
         for &(at, l) in &self.fixups {
             let target = self.labels[l].expect("a bound label");
             let simm = (target as i64 - (self.base as i64 + 4 * at as i64 + 4)) / 4;
@@ -127,7 +127,7 @@ impl Asm {
     }
 }
 
-fn is_sopp_branch(i: &Instruction) -> bool {
+pub(crate) fn is_sopp_branch(i: &Instruction) -> bool {
     i.encoding == Encoding::Sopp && i.name().is_some_and(|n| n.starts_with("s_branch") || n.starts_with("s_cbranch_"))
 }
 
@@ -697,6 +697,82 @@ fn derive_pass(code: &[u8], wave64: bool, vgprs: u16, sites: &[rtsites::Site], p
 
 type Defs = std::collections::HashMap<crate::ir::Value, (usize, Option<usize>)>;
 
+/// (lane F) Which registers a walk writes the code after it can read the walk's value of, by the
+/// lane analysis [`derive_plans`] uses (a lane must meet the read's conditions and none of the
+/// later writes' guards): built once a program.
+pub(crate) struct LiveAfter {
+    p: crate::ir::Program,
+    st: crate::structure::Structured,
+    defs: Defs,
+    full: std::collections::HashSet<usize>,
+    wave64: bool,
+    vgprs: u16,
+}
+
+impl LiveAfter {
+    pub(crate) fn new(code: &[u8], wave64: bool, vgprs: u16) -> Result<Self, ShaderError> {
+        let list = gfx10::decode(code)?;
+        let p = crate::ir::build(code, wave64, vgprs)?;
+        let st = crate::structure::structure(&p)?;
+        let mut defs: Defs = Default::default();
+        for (b, blk) in p.blocks.iter().enumerate() {
+            for ph in &blk.phis {
+                defs.insert(ph.value, (b, None));
+            }
+            for (i, inst) in blk.insts.iter().enumerate() {
+                for &(_, v) in &inst.writes {
+                    defs.insert(v, (b, Some(i)));
+                }
+            }
+        }
+        let full = waterfall_writes(&list, wave64, vgprs);
+        Ok(LiveAfter { p, st, defs, full, wave64, vgprs })
+    }
+
+    /// For the walk whose loop's instructions are `body`: each register it writes that some read
+    /// after it can see its value of, with that read's offset. `gone`: the loops of other walks
+    /// rewritten (never run; reads in them do not count): the instruction their way in is at,
+    /// and the registers their stub always writes (other values pass through from the way in).
+    pub(crate) fn reads(&self, body: &std::collections::HashSet<usize>, gone: &[(&std::collections::HashSet<usize>, usize, &[Reg])]) -> Vec<(Reg, usize)> {
+        let p = &self.p;
+        let inside = |b: usize| body.contains(&p.blocks[b].offset);
+        let replacing = |b: usize| gone.iter().position(|g| g.0.contains(&p.blocks[b].offset));
+        let entry = |at: usize| -> Vec<(usize, usize)> { p.blocks.iter().enumerate().filter_map(|(b, blk)| blk.insts.iter().position(|x| x.machine.offset == at).map(|i| (b, i))).collect() };
+        let other = |b: usize, r: Reg| replacing(b).map(|j| (gone[j].2.contains(&r), entry(gone[j].1)));
+        let mut written: Vec<Reg> = Vec::new();
+        for blk in p.blocks.iter().enumerate().filter(|(b, _)| inside(*b)).map(|x| x.1) {
+            for inst in &blk.insts {
+                for &(r, _) in &inst.writes {
+                    if !written.contains(&r) && !matches!(r, Reg::S(126) | Reg::S(127) | Reg::Scc) {
+                        written.push(r);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for &r in &written {
+            'r: for (b, blk) in p.blocks.iter().enumerate().filter(|(b, _)| !inside(*b) && replacing(*b).is_none()) {
+                for (i, inst) in blk.insts.iter().enumerate() {
+                    let Some(&(_, v)) = inst.reads.iter().find(|x| x.0 == r) else { continue };
+                    // A read of the instruction's own operands, not a partial write's old value.
+                    if !crate::ir::effects_of(&inst.machine, self.wave64, self.vgprs).is_some_and(|e| e.0.contains(&r)) {
+                        continue;
+                    }
+                    let mut cond = vec![(self.st.reach[b], true)];
+                    if let Some(g) = self.st.guards[b][i] {
+                        cond.push((g, true));
+                    }
+                    if walk_value(p, &self.st, &self.defs, &inside, &other, &self.full, r, v, &mut cond, &mut Default::default()) {
+                        out.push((r, inst.machine.offset));
+                        break 'r;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 /// The value `r` holds after instruction `i` of block `b` (`None`: at the block's start): the
 /// last write before, else the block's phi, else what its (first) predecessor ends with.
 fn value_at(p: &crate::ir::Program, b: usize, i: Option<usize>, r: Reg) -> Option<crate::ir::Value> {
@@ -726,14 +802,20 @@ fn value_at(p: &crate::ir::Program, b: usize, i: Option<usize>, r: Reg) -> Optio
 /// anything else jumps or falls into it.
 pub(crate) fn walk_body(list: &[Instruction], code_len: usize, first: usize, exit: usize) -> Result<std::collections::HashSet<usize>, &'static str> {
     let at = |off: usize| list.partition_point(|i| i.offset < off);
-    let flow = |i: &Instruction| gfx10::control(i, code_len, |a| list[..at(a)].last()).map_err(|_| "a walk's control flow does not decode");
     let k = at(first);
     if k == 0 || list.get(k).is_none_or(|i| i.offset != first) {
         return Err("a walk's loop not on an instruction");
     }
-    let before = &list[k - 1];
+    walk_body_from(list, code_len, first, exit, &list[k - 1])
+}
+
+/// [`walk_body`] with the way in `before`: the instruction falling into `first`, or an
+/// `s_branch` (anywhere) into the loop.
+pub(crate) fn walk_body_from(list: &[Instruction], code_len: usize, first: usize, exit: usize, before: &Instruction) -> Result<std::collections::HashSet<usize>, &'static str> {
+    let at = |off: usize| list.partition_point(|i| i.offset < off);
+    let flow = |i: &Instruction| gfx10::control(i, code_len, |a| list[..at(a)].last()).map_err(|_| "a walk's control flow does not decode");
     let entry = match flow(before)? {
-        Flow::Jump(t) if t > first && t < exit => t,
+        Flow::Jump(t) if t >= first && t < exit => t,
         _ => first,
     };
     let exit_to = list.get(at(exit)).filter(|i| i.offset == exit && i.name() == Some("s_branch")).and_then(|i| match flow(i) {

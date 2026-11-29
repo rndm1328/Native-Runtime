@@ -13,6 +13,7 @@ use windows::core::HRESULT;
 use windows::Win32::Graphics::Direct3D12::*;
 
 pub mod builder;
+pub mod contract;
 pub mod valid;
 pub use builder::{images, BatchedDesc2, Builder, GeometryEntry, Home, INSTANCE_ENTRY};
 
@@ -207,14 +208,27 @@ pub mod at {
     }
     /// One batched build call; true when the list's compute state must be put back.
     pub unsafe fn build(this: *mut c_void, list: &ID3D12GraphicsCommandList4, descs: &[BatchedDesc2], home: Home) -> bool {
+        if contract::on() {
+            for d in descs {
+                contract::report(contract::build_mismatches(d));
+            }
+        }
         this_builder(this).is_some_and(|mut b| b.build_batched(list, descs, home))
     }
     /// One copy; true when the list's compute state must be put back.
     pub unsafe fn copy(this: *mut c_void, list: &ID3D12GraphicsCommandList4, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) -> bool {
+        if contract::on() {
+            contract::report(contract::copy_mismatch(mode, dest, src).into_iter().collect());
+        }
         this_builder(this).is_some_and(|mut b| b.copy(list, dest, src, mode))
     }
     /// One rehydrate call: its result, and whether the list's compute state must be put back.
     pub unsafe fn rehydrate(this: *mut c_void, list: &ID3D12GraphicsCommandList4, descs: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: *const u64, home: Home) -> (HRESULT, bool) {
+        if contract::on() {
+            for d in descs {
+                contract::report(contract::rehydrate_mismatches(d));
+            }
+        }
         this_builder(this).map_or((HRESULT(0), false), |mut b| b.rehydrate(list, descs, blobs, home))
     }
 }
@@ -252,6 +266,11 @@ mod tests {
     #[test]
     fn the_console_layout_is_0x50_bytes() {
         assert_eq!(std::mem::size_of::<super::BatchedDesc2>(), 0x50);
+        // X-82: the postbuild count at +0x30, its 16-byte records' pointer at +0x38; the hint
+        // records' size and pointer at +0x40 / +0x48.
+        use std::mem::offset_of;
+        assert_eq!([offset_of!(super::BatchedDesc2, num_postbuild), offset_of!(super::BatchedDesc2, postbuild), offset_of!(super::BatchedDesc2, stream_bytes), offset_of!(super::BatchedDesc2, stream)], [0x30, 0x38, 0x40, 0x48]);
+        assert_eq!(std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC>(), 16);
         assert_eq!(std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC>(), 0x30);
         assert_eq!(std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_GEOMETRY_DESC>(), 0x38);
         assert_eq!(std::mem::size_of::<super::GeometryEntry>(), 48);

@@ -2588,11 +2588,13 @@ impl<'a> Lower<'a> {
             let group = threads.iter().product::<u32>();
             s.threads = Some([group / 2, 1, 1]);
             s.lds_dwords = cs.lds_bytes() / 4;
+            s.program_lds_dwords = Some(s.lds_dwords);
             s.wave_size = Some(32);
             console_lanes = true;
         } else if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            s.program_lds_dwords = Some(s.lds_dwords);
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -7478,7 +7480,10 @@ impl<'a> Lower<'a> {
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let index = l.s.m.bin(c, Bin::LShr, at, two);
-            let (n, zero) = (l.s.m.i32(l.s.lds_dwords), l.s.m.i32(0));
+            // (lane I2) bounded by the program's own allocation, never the translator's scratch
+            // after it (run 16/17: a 3,300-byte program clearing 4,096 bytes wrote into the
+            // wave64 exchange, and its counts came out as other data)
+            let (n, zero) = (l.s.m.i32(l.s.program_lds_dwords.unwrap_or(l.s.lds_dwords)), l.s.m.i32(0));
             let inside = l.s.m.cmp(c, pred::IULT, index, n);
             let index = l.s.m.select(c, inside, index, zero);
             let lds = l.s.lds();

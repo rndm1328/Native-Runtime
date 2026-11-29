@@ -857,3 +857,31 @@ fn the_runs_broken_geometry_never_reaches_the_card() {
     drop(game);
     g.submit();
 }
+
+/// (lane F, X-708) The exports' own entry code, by name, with no device: Batched2X answers an
+/// empty batch (no descriptions, or none at all) without a list or builder being touched;
+/// Set64BitMortonCodes (the game ignores it, X-696) only counts the option it has no Direct3D 12
+/// counterpart for.
+#[test]
+fn batched2x_and_morton_codes_by_their_exports() {
+    type Build = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const BatchedDesc2);
+    type Morton = unsafe extern "system" fn(*mut c_void, bool);
+    let build: Build = unsafe { std::mem::transmute(export("?BuildRaytracingAccelerationStructureBatched2X@")) };
+    let morton: Morton = unsafe { std::mem::transmute(export("?Set64BitMortonCodes@")) };
+    // A builder object that was never made: any touch of it, or of the list, would stop.
+    let mut this = [0u64; 3];
+    let one = [unsafe { std::mem::zeroed::<BatchedDesc2>() }];
+    unsafe {
+        build(this.as_mut_ptr() as *mut c_void, std::ptr::null_mut(), 0, one.as_ptr());
+        build(this.as_mut_ptr() as *mut c_void, std::ptr::null_mut(), 1, std::ptr::null());
+    }
+    assert_eq!(this, [0; 3], "the object is left as it was");
+    let name = "rt: build option with no Direct3D 12 counterpart (64-bit Morton codes)";
+    let before = count(name);
+    unsafe {
+        morton(this.as_mut_ptr() as *mut c_void, true);
+        morton(this.as_mut_ptr() as *mut c_void, false);
+    }
+    assert_eq!(count(name), before + 2, "each call counted");
+    assert_eq!(this, [0; 3], "the object is left as it was");
+}

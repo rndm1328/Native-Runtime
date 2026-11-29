@@ -24,6 +24,21 @@ struct Use {
     pipeline: u32,
     entries: Vec<Seen>,
     consts: Vec<Vec<u32>>,
+    /// A direct dispatch's group counts (None: a draw or an indirect call).
+    groups: Option<[u32; 3]>,
+}
+
+thread_local! {
+    /// The direct dispatch this thread is making (list slot 63), taken by the next `keep`.
+    static GROUPS: std::cell::Cell<Option<[u32; 3]>> = const { std::cell::Cell::new(None) };
+}
+
+/// A direct dispatch of `x` x `y` x `z` groups is being made on this thread (diag: only when a
+/// program is watched).
+pub(crate) fn dispatching(x: u32, y: u32, z: u32) {
+    if !keys().is_empty() {
+        GROUPS.with(|g| g.set(Some([x, y, z])));
+    }
 }
 
 static LAST: Mutex<Option<HashMap<String, Use>>> = Mutex::new(None);
@@ -46,8 +61,9 @@ pub(crate) fn watched(key: &str) -> bool {
 
 /// A use of watched program `key` by pipeline `pipeline`: its entries and constants, kept.
 pub(crate) fn keep(key: &str, pipeline: u32, entries: Vec<Seen>, consts: Vec<Vec<u32>>) {
+    let groups = GROUPS.with(|g| g.take());
     let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(Default::default).insert(key.to_string(), Use { pipeline, entries, consts });
+    g.get_or_insert_with(Default::default).insert(key.to_string(), Use { pipeline, entries, consts, groups });
 }
 
 /// The words at `va` (at most `WORDS`, within `bytes`), if the processor can read them.
@@ -61,7 +77,7 @@ pub(crate) fn report(prefix: &str) -> usize {
     let Ok(g) = LAST.try_lock() else { return 0 };
     let Some(m) = g.as_ref() else { return 0 };
     for (key, u) in m {
-        host::log!("{prefix}:   watched program {key} (pipeline {}): root constants {:?}", u.pipeline, u.consts);
+        host::log!("{prefix}:   watched program {key} (pipeline {}): groups {:?}, root constants {:?}", u.pipeline, u.groups, u.consts);
         for e in &u.entries {
             let w = words(e.va, e.bytes).map_or("(not readable by the processor)".to_string(), |w| format!("{w:x?}"));
             host::log!("{prefix}:   watched program {key}: {} at {:#x} ({} bytes): {w}", e.at, e.va, e.bytes);

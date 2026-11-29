@@ -844,6 +844,11 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// (lane I2) The console program's own LDS allocation, in dwords, when the translator keeps
+    /// scratch of its own after it (`lds_dwords` then larger): the program's accesses are bounded
+    /// by this, as the console bounds them by the allocation (a write past it dropped, a read 0),
+    /// so they never reach the translator's words. None: the whole array is the program's.
+    pub program_lds_dwords: Option<u32>,
     /// Lane H: wave operations emulated over the group in LDS (`group_lanes`), at this scratch
     /// dword; `group_all` whether every thread of the group runs the block being lowered;
     /// `group_bad` why the form cannot be used.
@@ -925,6 +930,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            program_lds_dwords: None,
             group_lanes: None,
             group_all: false,
             group_bad: None,

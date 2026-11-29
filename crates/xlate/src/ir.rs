@@ -1453,7 +1453,7 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
 /// [`effects`] of a decoded instruction (wave64 lane masks if `wave64`), for
 /// native ray tracing's verify rewrite (`crate::rtverify`; after our own
 /// night base).
-pub(crate) fn effects_of(inst: &Instruction, wave64: bool, vgprs: u16) -> Option<Effects> {
+pub fn effects_of(inst: &Instruction, wave64: bool, vgprs: u16) -> Option<Effects> {
     let name = inst.name()?;
     effects(inst, &inst.fields(wave64), name, 1 + u8::from(wave64), vgprs).ok().flatten()
 }

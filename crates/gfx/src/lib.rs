@@ -797,6 +797,9 @@ struct Pre {
     ceng: Mutex<engine::ListState>,
     /// Lists (diag): the last binding and draw calls (trace.rs).
     trace: trace::Ring,
+    /// Lists: the layout this recording's own last texture barrier on subresource 0 left each game
+    /// texture in (the contract's layout check: exact at the draw, whatever other lists did).
+    own_layouts: Mutex<Vec<(usize, u32)>>,
     /// Lists (diag): the game handle of each graphics root table bound (roots 0..8).
     tables: [AtomicU64; 8],
     /// Pipelines (diag): draws whose bound views were logged (the first three).
@@ -2091,6 +2094,9 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
     let Some(h) = dest(h) else { return };
     unsafe {
         let dev = typed::<ID3D12Device>(this);
+        if !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
+            return title_structure_view(dev, game, (*desc).Anonymous.RaytracingAccelerationStructure.Location, h);
+        }
         if !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
             if res.is_null() {
                 return viewcache::srv(dev, res, Some(&raw_srv(0, 0)), h);
@@ -3199,6 +3205,21 @@ static NULL_TEXTURE_VIEWS: host::Counter = host::Counter::new("gfx: texture view
 
 /// The home of a view at a game address, given the description of what lies there (lane E is
 /// told first for the streaming window).
+pub(crate) static STRUCTURE_VIEWS: host::Counter = host::Counter::new("gfx: acceleration-structure views (the structure's title address kept for the view-address words rt's registry is keyed by; the PC slot a null view)");
+
+// kit: d3d12_xs.h D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE = 11 (the PC's number);
+// scratch\nativedxr\FINDINGS.md section 3 and CONTRACT.md "Descriptors".
+/// An acceleration-structure view (slots 18 and 70) names the game's top level by its title
+/// address. The title's tracing programs read that address out of the table entry; xlate gives it
+/// to them as the view-address words (0x101, 0x102), and its redirect looks the address up in
+/// rt's registry, which holds our structure's own view. So the slot keeps the address. The PC
+/// slot gets a null raw view: a PC structure view at a title address names no PC memory.
+fn title_structure_view(dev: &ID3D12Device, game: usize, va: u64, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    STRUCTURE_VIEWS.hit();
+    views::set_address(game, va);
+    viewcache::srv(dev, std::ptr::null_mut(), Some(&raw_srv(0, 0)), h)
+}
+
 pub(crate) static AT_ZERO_PLACED: host::Counter = host::Counter::new("gfx: view slots holding a texture view at address 0 made again with an address (the game's streamer placed it, or the slot was reused)");
 
 // exe: FUN_14555eb70, FUN_144ecc8f0 (round 3e)
@@ -3312,6 +3333,10 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     views::set_owner(game, OWNER_AT | addr as usize, v.ViewDimension.0 as u32);
+    if v.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
+        let va = unsafe { v.Anonymous.RaytracingAccelerationStructure.Location };
+        return title_structure_view(dev, game, if va != 0 { va } else { addr }, h);
+    }
     zero_watch(game, addr, r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
     let at = home_at(&r, addr, mem::Access::Read);
     // A texture not there yet: the null view made below is kept, to be made again once one is
@@ -5344,6 +5369,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     p.eng.lock().unwrap().reset();
     p.ceng.lock().unwrap().reset();
     trace::note(this, trace::What::Reset, 0, 0, 0);
+    pre(this).own_layouts.lock().unwrap().clear();
     p.marked.store(0, Relaxed);
     p.rt_dirty.store(true, Relaxed);
     p.variant.store(std::ptr::null_mut(), Relaxed);
@@ -5775,6 +5801,7 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
         if cbwatch::on() {
             cbwatch::dispatch(real_of(pre(this).pipeline.load(Relaxed)) as usize, &pre(this).ceng.lock().unwrap());
         }
+        crate::watch::dispatching(x, y, z); // lane I2 (diag)
         let mut base = 0;
         loop {
             let n = (x - base).min(65535);
@@ -6252,8 +6279,10 @@ unsafe extern "system" fn list_slot75(this: *mut c_void, flag: u32) {
         // the depth unit takes the pixel program's own Z order. Named with the pipeline bound now
         // (the game sends it when the bound pixel program's flag changes, X-528).
         let p = pre(this).pipeline.load(Relaxed);
-        if host::go_on("gfx: a pixel program forcing its Z order (list slot 75 = 1; the default order kept)") && FORCED_Z.hit() <= 32 {
-            host::log!("gfx: list slot 75 (force Z order) with {flag:#x} on list {}, pipeline {p:p} (game key {:?})", object_name(real_of(this)), (!p.is_null()).then(|| pre(p).game_key.get()).flatten());
+        // (go_on is true only at its first: the count and the lines are this counter's.)
+        let _ = host::go_on("gfx: a pixel program forcing its Z order (list slot 75 = 1; the default order kept)");
+        if FORCED_Z.hit() <= 32 {
+            host::log!("gfx: list slot 75 (force Z order) with {flag:#x} on list {}, pipeline {p:p} (game key {:?}; {})", object_name(real_of(this)), (!p.is_null()).then(|| pre(p).game_key.get()).flatten(), if p.is_null() { "-" } else { pre(p).programs.get().map_or("-", |s| s.as_str()) });
         }
     }
 }
@@ -6647,6 +6676,15 @@ fn console_layout(l: u32) -> u32 {
     }
 }
 
+/// The layout list `list`'s own last barrier on texture `o`'s subresource 0 left it in (None:
+/// the list has not moved it).
+pub(crate) fn own_layout(list: *mut c_void, o: *mut c_void) -> Option<u32> {
+    if list.is_null() || kind_of(list) != Some(Kind::List) {
+        return None;
+    }
+    pre(list).own_layouts.lock().unwrap().iter().rev().find(|t| t.0 == o as usize).map(|t| t.1)
+}
+
 static LAYOUT_DISAGREES: host::Counter = host::Counter::new("gfx: barriers out of layout 31 (PRESENT) where gfx last recorded another layout for the texture");
 
 /// What the console's PRESENT (31) is sent as: COMMON, the PC's PRESENT. The present's legacy
@@ -6850,6 +6888,11 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 }
                 e[2] = before as u64 | (after as u64) << 32;
                 trace::note(this, trace::What::TextureBarrier, o as u64, e[2], e[4]);
+                if matches!(e[4] as u32, 0 | u32::MAX) {
+                    let mut own = pre(this).own_layouts.lock().unwrap();
+                    own.retain(|t| t.0 != o as usize);
+                    own.push((o as usize, after));
+                }
                 // Subresources word 4: IndexOrFirstMipLevel u32::MAX with no count is the whole texture.
                 if !layouts::on() && e[4] as u32 == u32::MAX && kind_of(o) == Some(Kind::Resource) {
                     // An undefined layout after (u32::MAX) is recorded as not known (0): gate4z panicked here.

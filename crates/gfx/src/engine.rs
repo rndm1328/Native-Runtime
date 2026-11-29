@@ -485,7 +485,6 @@ pub(crate) struct Fade {
     pub root: ID3D12RootSignature,
     pub layout: Arc<Layout>,
     made: OnceLock<Option<ID3D12PipelineState>>,
-    queued: std::sync::atomic::AtomicBool,
 }
 unsafe impl Send for Fade {}
 unsafe impl Sync for Fade {}
@@ -587,24 +586,13 @@ impl Fade {
         stream[0x38..0x40].copy_from_slice(&(dxil.len() as u64).to_le_bytes());
         let mut keep = keep.to_vec();
         keep.push(dxil);
-        Fade { stream, _keep: keep, _names: names, _elements: elements, root, layout, made: OnceLock::new(), queued: Default::default() }
+        Fade { stream, _keep: keep, _names: names, _elements: elements, root, layout, made: OnceLock::new() }
     }
-    /// The fade pipeline, made at the first ask (None: refused, counted; or, with pipelines made
-    /// on workers, not made yet: it is queued at the first ask).
+    /// The fade pipeline, made at the first faded draw, which waits for it (None: refused,
+    /// counted). A faded draw is never drawn solid while its form is being made (run 16: 139
+    /// such draws, every one with a fade form made later; lane I1's rule for a draw's own
+    /// pipeline).
     pub(crate) fn pipeline(self: &Arc<Self>) -> Option<&ID3D12PipelineState> {
-        if let Some(p) = self.made.get() {
-            return p.as_ref();
-        }
-        if crate::later::on() {
-            if !self.queued.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                let f = self.clone();
-                crate::later::push(Arc::as_ptr(self) as usize, Box::new(move || {
-                    f.make();
-                }));
-            }
-            crate::later::urge(Arc::as_ptr(self) as usize);
-            return None;
-        }
         self.make()
     }
     fn make(&self) -> Option<&ID3D12PipelineState> {
@@ -871,7 +859,6 @@ pub(crate) struct Bounded {
     dxil: Arc<[u8]>,
     bind: Bind,
     made: OnceLock<Option<(ID3D12PipelineState, ID3D12RootSignature, Arc<Layout>)>>,
-    queued: std::sync::atomic::AtomicBool,
 }
 unsafe impl Send for Bounded {}
 unsafe impl Sync for Bounded {}
@@ -890,24 +877,23 @@ impl Bounded {
         let d = dir().join("dxil");
         let dxil = cache_read(&d.join(format!("{key}{form}.dxil")))?;
         let bind = parse(&String::from_utf8_lossy(&cache_read(&d.join(format!("{key}{form}.bind")))?)).ok()?;
-        Some(Arc::new(Bounded { dxil: dxil.into(), bind, made: OnceLock::new(), queued: Default::default() }))
+        Some(Arc::new(Bounded { dxil: dxil.into(), bind, made: OnceLock::new() }))
     }
-    /// Its pipeline, root and layout (None: refused, or not made yet: queued at the first ask).
+    /// Tests: a bounded form of `dxil` with binding `bind`.
+    #[cfg(test)]
+    pub(crate) fn raw(dxil: &[u8], bind: Bind) -> Arc<Bounded> {
+        Arc::new(Bounded { dxil: dxil.into(), bind, made: OnceLock::new() })
+    }
+    /// Its pipeline, root and layout, made at the first partial dispatch, which waits for it
+    /// (None: refused, counted). A partial dispatch never runs the plain form, whose threads past
+    /// the count would run, while the bounded one is being made (the fade form's class).
     pub(crate) fn pipeline(self: &Arc<Self>) -> Option<&(ID3D12PipelineState, ID3D12RootSignature, Arc<Layout>)> {
-        if let Some(p) = self.made.get() {
-            return p.as_ref();
-        }
-        if crate::later::on() {
-            if !self.queued.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                let b = self.clone();
-                crate::later::push(Arc::as_ptr(self) as usize, Box::new(move || {
-                    b.make();
-                }));
-            }
-            crate::later::urge(Arc::as_ptr(self) as usize);
-            return None;
-        }
         self.make()
+    }
+    /// Tests: whether its pipeline is decided (made or refused).
+    #[cfg(test)]
+    pub(crate) fn decided(&self) -> bool {
+        self.made.get().is_some()
     }
     #[cfg(test)]
     pub(crate) fn made_now(&self) -> bool {

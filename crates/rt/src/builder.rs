@@ -22,7 +22,7 @@ pub fn images() -> bool {
 }
 
 // The vertex pass (image.hlsl) writes these words itself.
-const _: () = assert!(img::TRIANGLE_ID == 9 && img::MARKER[0] == 0x544E_5256 && img::MARKER[1] == 0x8A3C_5E71 && img::BLAS_POINTER == 5);
+const _: () = assert!(img::TRIANGLE_ID == 9 && img::MARKER[0] == 0x544E_5256 && img::MARKER[1] == 0x8A3C_5E71 && img::BLAS_POINTER == 5 && img::NEXT_POINTER == 37 && img::INSTANCE_PARENT_AT == 116);
 
 static IMAGES: host::Counter = host::Counter::new("rt: images written at a destination (whole: a new structure or new counts)");
 static IMAGE_NODES: host::Counter = host::Counter::new("rt: image vertex passes (a bottom level's triangle nodes, every build and refit)");
@@ -902,10 +902,15 @@ impl Builder {
             }
             None
         };
-        if room.is_some_and(|r| r < bytes) {
+        if let Some(r) = room.filter(|&r| r < bytes) {
+            crate::contract::found(crate::contract::Kind::ImageRoom, 1, || format!("rehydrate Dest {key:#x}: an image of {bytes:#x} bytes, the stored blob leaves {r:#x}"));
             return refuse(self, &IMAGE_NO_ROOM);
         }
-        let Some(dest) = crate::dest_home(key, bytes) else { return refuse(self, &IMAGE_NO_HOME) };
+        let Some(dest) = crate::dest_home(key, bytes) else {
+            // The game sized the destination from our prebuild, which counts the image.
+            crate::contract::found(crate::contract::Kind::ImageRoom, 0, || format!("Dest {key:#x}: an image of {bytes:#x} bytes, no card buffer with unordered access holding it"));
+            return refuse(self, &IMAGE_NO_HOME);
+        };
         let sig = if tlas {
             1 << 63 | u64::from(n)
         } else {

@@ -49,6 +49,7 @@ kinds! {
     MEMORY_UNMADE: "a title-memory program with no directory",
 }
 
+pub(crate) static LAYOUT_NOT_KNOWN: host::Counter = host::Counter::new("gfx: contract: texture entries whose layout at the draw is not known (no barrier on them in their own list; the layout model off): not judged");
 static CHECKS: host::Counter = host::Counter::new("gfx: contract: pipelines and binding sets checked");
 static SEEN: Mutex<Option<HashMap<u64, u8>>> = Mutex::new(None);
 static LOGGED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
@@ -345,10 +346,17 @@ fn layout_ok(c: &Ctx, game: usize, at: &str, uav: bool) {
     if owner == 0 || owner & crate::OWNER_AT != 0 {
         return;
     }
-    // The layout at the draw's place: the list's own last barrier on it, else the submitted one
-    // (layouts.rs; a list not yet submitted after others recorded later: inexact there).
+    // The layout at the draw's place: the list's own last barrier on it; else, with the layout
+    // model on, the submitted one (layouts.rs; a list not yet submitted after others recorded
+    // later: inexact there). With it off nothing else is evidence: the last layout recorded on
+    // another list is in recording order, not the card's (run 16: 9 of the 33 traced lines had
+    // no barrier of their own list), so the entry is counted as not known and not judged.
     let here = crate::layouts::at(c.list as *mut _, crate::real_of(owner as *mut _)).filter(|&l| l != u32::MAX);
-    let Some(l) = here.or_else(|| crate::texture_layout(owner as *mut _)) else { return };
+    let own = here.or_else(|| crate::own_layout(c.list as *mut _, owner as *mut _).filter(|&l| l != u32::MAX));
+    let Some(l) = own.or_else(|| crate::layouts::on().then(|| crate::texture_layout(owner as *mut _)).flatten()) else {
+        LAYOUT_NOT_KNOWN.hit();
+        return;
+    };
     let l = D3D12_BARRIER_LAYOUT(l as i32);
     let ok = if uav {
         [D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS].contains(&l)

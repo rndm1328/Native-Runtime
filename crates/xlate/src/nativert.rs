@@ -39,6 +39,8 @@ pub const KIND_RANGE: u32 = 3;
 pub const KIND_BLAS: u32 = 4;
 
 const SLOT: usize = 64;
+/// An instance record's ParentNode (`XboxBvh4Instance_OffsetToParentNode`).
+pub const INSTANCE_PARENT_AT: usize = 116;
 /// R start: slot 2, kind 5.
 pub const START_POINTER: u32 = 2 << 3 | 5;
 /// R next: slot 4, kind 5.
@@ -47,13 +49,44 @@ pub const NEXT_POINTER: u32 = 4 << 3 | 5;
 const FIRST_RANGE_SLOT: usize = 6;
 /// V_B: slot 0 of a BLAS image, kind 5. What instance records hold at +56.
 pub const BLAS_POINTER: u32 = 5;
-/// The prefix table's byte offset from V_B (its parameter, +124) when the table fits in V_B's
-/// box bytes (at most [`PREFIX_IN_ROOT`] geometries), else [`PREFIX_AFTER_ROOT`].
-pub const PREFIX_FROM_ROOT: u32 = 24;
-/// See [`PREFIX_FROM_ROOT`].
+/// The prefix table's byte offset from V_B (its parameter, +124): in V_B's box bytes 64-111 for
+/// at most [`PREFIX_IN_ROOT`] geometries (clear of V_B's header words +48 root, +52 elements,
+/// +56 parents, +60), else right after V_B.
+pub const PREFIX_IN_ROOT_AT: u32 = 64;
+/// See [`PREFIX_IN_ROOT_AT`].
 pub const PREFIX_AFTER_ROOT: u32 = 128;
-/// Geometries whose prefix entries fit in V_B's box bytes (24 to 111).
-pub const PREFIX_IN_ROOT: usize = 22;
+/// Geometries whose prefix entries fit in V_B's bytes 64-111.
+pub const PREFIX_IN_ROOT: usize = 12;
+/// With the prefix table in V_B, the parent table (V_B's two slots) is at V_B's bytes 24-31.
+const PARENTS_IN_ROOT_AT: usize = 24;
+
+/// The kit's header words for its parent table (`XboxBvh4Node_GetParentTableOffset`): +52 the
+/// offset to the elements, +56 the offset to the parents. A walk whose stack runs empty climbs
+/// to the parent of its last node through this table (HT's per-lane BLAS stack, ShortStack's
+/// restart): parent of slot c at `parents + 4 * (c - elements / 64)`. Our images answer "none"
+/// for every node, so an empty stack ends the walk, as the images mean.
+pub const ELEMENTS_AT: usize = 52;
+/// See [`ELEMENTS_AT`].
+pub const PARENTS_AT: usize = 56;
+
+/// Slots of a parent table covering `base` slots and itself (4 bytes a slot).
+fn table_slots(base: usize) -> usize {
+    let mut t = 0;
+    while (4 * (base + t)).div_ceil(SLOT) > t {
+        t += 1;
+    }
+    t
+}
+
+/// Writes a parent table of NONE at byte `tb` covering slots `0..cover`, and the header words
+/// naming it with elements at byte `elements`.
+fn write_parents(out: &mut [u8], tb: usize, cover: usize, elements: usize) {
+    for c in 0..cover {
+        put(out, tb + 4 * c, NONE);
+    }
+    put(out, ELEMENTS_AT, elements as u32);
+    put(out, PARENTS_AT, (tb + elements / 16) as u32);
+}
 
 fn put(out: &mut [u8], at: usize, word: u32) {
     out[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -118,9 +151,15 @@ fn range_nodes(count: u32) -> usize {
     ranges(count, |_| 0).len()
 }
 
+/// A TLAS image's slots: (the parent table's first, the first instance record's).
+fn tlas_slots(count: u32) -> (usize, usize) {
+    let table = FIRST_RANGE_SLOT + 2 * range_nodes(count);
+    (table, table + table_slots(table + 2 * count as usize))
+}
+
 /// Byte of instance record `i` in a TLAS image of `count` instances.
 pub fn instance_offset(count: u32, i: u32) -> u64 {
-    ((FIRST_RANGE_SLOT + 2 * range_nodes(count)) * SLOT) as u64 + 128 * u64::from(i)
+    (tlas_slots(count).1 * SLOT) as u64 + 128 * u64::from(i)
 }
 
 /// Bytes of the TLAS image of `count` instances (256-aligned).
@@ -131,7 +170,7 @@ pub fn tlas_image_size(count: u32) -> u64 {
 /// Writes the parts of a TLAS image that depend on the instance count alone: the header,
 /// R start, R next and the instance-range tree. `out` holds [`tlas_image_size`] bytes.
 pub fn write_tlas_header(out: &mut [u8], count: u32) {
-    let first = FIRST_RANGE_SLOT + 2 * range_nodes(count);
+    let (table, first) = tlas_slots(count);
     let tree = ranges(count, |i| ((first as u32 + 2 * i) << 3) | 6);
     out[..first * SLOT].fill(0);
     put(out, 0, MARKER[0]);
@@ -143,6 +182,7 @@ pub fn write_tlas_header(out: &mut [u8], count: u32) {
     for (n, r) in tree.iter().enumerate() {
         marked_box(out, (FIRST_RANGE_SLOT + 2 * n) * SLOT, r.children, KIND_RANGE | r.span << 8, r.lo);
     }
+    write_parents(out, table * SLOT, first + 2 * count as usize, first * SLOT);
 }
 
 /// The 128-byte console instance record of `D3D12_RAYTRACING_INSTANCE_DESC` `desc` (64 bytes,
@@ -161,6 +201,9 @@ pub fn instance_record(desc: &[u8; 64], index: u32) -> [u8; 128] {
         put(&mut out, 64 + 4 * k, (*v as f32).to_bits());
     }
     put(&mut out, 112, index);
+    // The kit's ParentNode: where a walk whose stack ran empty in this instance's BLAS goes back
+    // to in the TLAS (ShortStack's restart). R next: what would have been popped.
+    put(&mut out, INSTANCE_PARENT_AT, NEXT_POINTER);
     out
 }
 
@@ -199,14 +242,27 @@ fn inverse_3x4(m: &[f64]) -> [f64; 12] {
     out
 }
 
-/// The prefix table's byte in a BLAS image of `geometries`.
+/// A BLAS image's layout: (the prefix table's byte, the parent table's byte, the first triangle
+/// node's slot). The parent table covers V_B, the prefix table and itself: the walks climb only
+/// from V_B (its one child is a triangle, so nothing is pushed and the last node is always V_B).
+/// Both tables are in V_B when they fit, so a small image stays 128 bytes and 64 a triangle
+/// (the small rehydrate blobs of run 70).
+fn blas_layout(geometries: usize) -> (usize, usize, usize) {
+    if geometries <= PREFIX_IN_ROOT {
+        return (PREFIX_IN_ROOT_AT as usize, PARENTS_IN_ROOT_AT, 2);
+    }
+    let table = 2 + (4 * geometries).div_ceil(SLOT);
+    (PREFIX_AFTER_ROOT as usize, table * SLOT, table + table_slots(table))
+}
+
+/// The prefix table's byte in a BLAS image.
 fn prefix_at(geometries: usize) -> usize {
-    if geometries <= PREFIX_IN_ROOT { PREFIX_FROM_ROOT as usize } else { PREFIX_AFTER_ROOT as usize }
+    blas_layout(geometries).0
 }
 
 /// The slot of a BLAS image's first triangle node.
 fn first_triangle_slot(geometries: usize) -> usize {
-    if geometries <= PREFIX_IN_ROOT { 2 } else { 2 + (4 * geometries).div_ceil(SLOT) }
+    blas_layout(geometries).2
 }
 
 /// Bytes of the BLAS image of geometries with these primitive counts (64-aligned: the image of
@@ -257,6 +313,9 @@ pub fn write_blas_root(out: &mut [u8], geoms: &[(u32, u32)]) -> u64 {
     // The BLAS header word the VBuffer walkers test at +60 (bits 24-29 pick a 3x3 of their own
     // above 0xffffff): 0, the instance's matrix (`marked_box` had a box's f32::MAX there).
     put(out, BLAS_HEADER_WORD_AT, 0);
+    put(out, 48, BLAS_POINTER);
+    let (_, table, first) = blas_layout(geoms.len());
+    write_parents(out, table, first, first * SLOT);
     let mut slot = first_triangle_slot(geoms.len());
     for (g, &(prims, _)) in geoms.iter().enumerate() {
         put(out, prefix + 4 * g, slot as u32);
@@ -349,6 +408,46 @@ mod tests {
                 assert_eq!(word(&img, at + 52 + 4 * u64::from(ptr & 1)), p);
             }
         }
+    }
+
+    /// The kit's parent lookup (`XboxBvh4Node_LoadParentPointer`) through the header words:
+    /// none for every slot a walk climbs from.
+    fn parent(img: &[u8], slot: u32) -> u32 {
+        let off = (word(img, ELEMENTS_AT as u64) / 64).wrapping_sub(word(img, PARENTS_AT as u64) / 4);
+        let dw = slot.wrapping_sub(off);
+        word(img, u64::from(dw) * 4)
+    }
+
+    #[test]
+    fn every_climb_ends_the_walk() {
+        for count in [1u32, 5, 17, 256, 1000] {
+            let mut img = vec![0u8; tlas_image_size(count) as usize];
+            write_tlas_header(&mut img, count);
+            let slots = (instance_offset(count, count) / 64) as u32;
+            for c in 0..slots {
+                assert_eq!(parent(&img, c), NONE, "TLAS of {count}: slot {c}");
+            }
+            assert_eq!(u64::from(word(&img, ELEMENTS_AT as u64)), instance_offset(count, 0), "elements are the instance records");
+        }
+        for g in [1usize, 9, 12, 13, 30] {
+            let geoms: Vec<(u32, u32)> = (0..g).map(|k| (k as u32 % 3 + 1, 0)).collect();
+            let prims: Vec<u32> = geoms.iter().map(|x| x.0).collect();
+            let mut img = vec![0u8; blas_image_size(&prims) as usize];
+            write_blas_image(&mut img, &geoms);
+            assert_eq!(parent(&img, BLAS_POINTER >> 3), NONE, "BLAS of {g}: V_B");
+            for c in 0..(first_triangle_byte(g) / 64) as u32 {
+                assert_eq!(parent(&img, c), NONE, "BLAS of {g}: slot {c}");
+            }
+            assert_eq!(word(&img, 48), BLAS_POINTER);
+            assert_eq!(word(&img, BLAS_HEADER_WORD_AT as u64), 0);
+        }
+    }
+
+    #[test]
+    fn a_climb_from_an_instance_goes_on_at_r_next() {
+        let r = instance_record(&[0u8; 64], 7);
+        assert_eq!(u32::from_le_bytes(r[INSTANCE_PARENT_AT..INSTANCE_PARENT_AT + 4].try_into().unwrap()), NEXT_POINTER);
+        assert_eq!(u32::from_le_bytes(r[112..116].try_into().unwrap()), 7);
     }
 
     #[test]

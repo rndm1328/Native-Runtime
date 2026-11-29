@@ -592,9 +592,35 @@ pub(crate) fn signalled(fence: *mut std::ffi::c_void, value: u64) {
     *v = (*v).max(value);
 }
 
+/// A word of the game's chunk records or fence table. Those live as long as the device (the
+/// records are one fixed pool, X-715; the table and its wrappers are made at device setup), so
+/// each 4 KiB page is asked of Windows once: a VirtualQuery per read, on the game's retiring thread
+/// at every retirement and sweep, contended with every map and unmap for the address-space lock,
+/// held the game's frames (run 16: that thread in VirtualQuery in all six stall reports, the
+/// other game threads waiting on it).
+static PAGES: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+
 fn read<T: Copy>(at: usize) -> Option<T> {
-    crate::readable(at, std::mem::size_of::<T>()).then(|| unsafe { std::ptr::read_unaligned(at as *const T) })
+    let n = std::mem::size_of::<T>();
+    let pages = (at >> 12)..=((at + n - 1) >> 12);
+    let ok = {
+        let mut g = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let known = g.get_or_insert_with(Default::default);
+        pages.clone().all(|p| known.contains(&p)) || {
+            let ok = crate::readable(at, n);
+            PAGE_CHECKS.hit();
+            if ok {
+                known.extend(pages);
+            }
+            ok
+        }
+    };
+    ok.then(|| unsafe { std::ptr::read_unaligned(at as *const T) })
 }
+static RETIRE_CALLS: host::Counter = host::Counter::new("gfx: retirement hook calls (gfx_chunk_retired, on the game's render thread)");
+// ponytail: known pages are never dropped (the records and table live until the device goes);
+// drop them at device release if one ever does before exit.
+static PAGE_CHECKS: host::Counter = host::Counter::new("gfx: pages of the game's chunk records and fence table checked readable (once a page)");
 
 /// The game's fence object for queue byte `byte` (X-256: the fence table's entry + 0x10), if it is
 /// one the game signals through a queue (gfx's own fence then).
@@ -622,7 +648,9 @@ static FENCE_UNKNOWN: host::Counter = host::Counter::new("gfx: retirement tokens
 struct GameTokens;
 impl ring::Tokens for GameTokens {
     fn done(&self, t: u64) -> bool {
-        fence_of(t >> 56).is_some_and(|f| ring::reached(unsafe { crate::fence_completed(f as *mut std::ffi::c_void) }, t))
+        // The real fence's value only: the game's slot 8 entry would also deliver every queue's
+        // finished values and copies out (`deliver_all`), at each pending record of each sweep.
+        fence_of(t >> 56).is_some_and(|f| ring::reached(unsafe { crate::typed::<windows::Win32::Graphics::Direct3D12::ID3D12Fence>(f as *mut std::ffi::c_void).GetCompletedValue() }, t))
     }
     fn coming(&self, t: u64) -> bool {
         let Some(f) = fence_of(t >> 56) else { return false };
@@ -655,6 +683,10 @@ fn chunk_start(h: usize) -> usize {
 /// meanwhile and end the walk early: such a chunk keeps its host chunk until the game takes it
 /// again (later, never too early).
 pub(crate) unsafe extern "system" fn chunk_retired(_returned: usize, _queue: usize, _held: usize, retired: usize, _token: usize) {
+    // On the game's render thread (X-715's retirements; run 16: FUN_1443c38a0's packets): its time
+    // is ours, counted with gfx's entries (VICTORY_CALL_COSTS=1 names it).
+    let _ours = crate::ours_at(118, "chunk_retired");
+    RETIRE_CALLS.hit();
     let Some(v) = get() else { return };
     let (Some(c), Some(&(a, b))) = (v.chunks.get(), v.ring.get()) else { return };
     let out = walk(retired, 4 * c.game_chunks(), &|chunk| v.slot_of(chunk).filter(|s| (a..b).contains(s) && (s - a) % CHUNK == 0).map(|s| (s - a) / CHUNK));
@@ -703,6 +735,22 @@ mod retire_tests {
         assert_eq!(got, vec![(1, at(0), 3, 1 << 56 | 7), (3, at(2), 2, u64::MAX)]);
         recs[2][7] = at(0) as u64;
         assert_eq!(super::walk(at(0), 7, &chunk_of).len(), 5, "a loop in the list ends at the limit");
+    }
+
+    /// The records' pages are asked of Windows once, not at every read; an unreadable address is
+    /// still refused.
+    #[test]
+    fn a_records_page_is_remembered_readable_after_its_first_check() {
+        let rec = Box::new([0x5au8; 64]);
+        let at = rec.as_ptr() as usize;
+        let known = || super::PAGES.lock().unwrap().as_ref().is_some_and(|s| s.contains(&(at >> 12)));
+        assert_eq!(super::read::<u8>(at), Some(0x5a));
+        assert!(known(), "the page is known readable after its first check");
+        for k in 0..32 {
+            assert_eq!(super::read::<u8>(at + k), Some(0x5a), "read from the known page");
+        }
+        assert_eq!(super::read::<u64>(8), None, "below 64 KiB: never readable");
+        assert!(!super::PAGES.lock().unwrap().as_ref().unwrap().contains(&0), "an unreadable page is not kept");
     }
 }
 static NOT_RING: host::Counter = host::Counter::new("gfx: retired records whose chunk is no ring chunk's start (left alone)");

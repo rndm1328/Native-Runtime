@@ -2217,6 +2217,73 @@ fn a_thread_stops_at_its_step_budget_however_its_loops_nest() {
     }
 }
 
+/// (lane I2) A console wave64 program on a host of 32-lane waves: the translator keeps words
+/// of its own after the program's LDS (`halves`, the exchange, tickets, the group form). The
+/// program's accesses are bounded by its own allocation, never the array with those words (run
+/// 16/17: CS_CalcRasterClassificationListCounts, 3,300 bytes, cleared 4,096 and wrote into the
+/// translator's words; its counts came out as other data). Every LDS place of the program's
+/// accesses is a constant inside its 128 dwords or a pick of the address's dword below 128.
+#[test]
+fn a_wave64_programs_lds_accesses_never_reach_the_translators_words() {
+    let mut body = vec![
+        0xD765_0007,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v7, -1, 0 (lanes across halves: the translator keeps words)
+        0xD766_0007,
+        0x0002_0EC1, // v_mbcnt_hi_u32_b32 v7, -1, v7
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A04_02FF,
+        0x0000_0200, // v_add_nc_u32 v2, 0x200, v1 (past the 512 bytes)
+        0x4A06_00FF,
+        0x0000_0064, // v_add_nc_u32 v3, 100, v0
+        0x7E08_02FF,
+        0x0000_03E7, // v_mov_b32 v4, 999
+    ];
+    body.extend_from_slice(&ds(DS_WRITE_B32, 0, 1, 3)); // ds_write_b32 v1, v3
+    body.extend_from_slice(&ds(DS_WRITE_B32, 0, 2, 4)); // ds_write_b32 v2, v4 (past: dropped)
+    body.extend_from_slice(&[0xBF8C_C07F]);
+    body.extend_from_slice(&ds(DS_READ_B32, 5, 1, 0)); // ds_read_b32 v5, v1
+    body.extend_from_slice(&ds(DS_READ_B32, 6, 2, 0)); // ds_read_b32 v6, v2 (past: 0)
+    body.extend_from_slice(&[0xBF8C_C07F, 0x4A00_0D05]);
+    let mut native = scalar_loop_program(&body, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let built = super::intersect_tests::build_compute_shader(&native);
+    lower::TEST_HOST_WAVE.set(was);
+    let shader = built.expect("lowers").0;
+    let Ok(dxc) = ::shader::dxc::Dxc::new() else {
+        eprintln!("no dxc; the program's form not checked");
+        return;
+    };
+    let dis = dxc.disassemble(&shader.dxil).expect("disassembles");
+    let decl = dis.lines().find(|l| l.starts_with("@lds") || l.contains("@lds = ")).unwrap_or_default().to_string();
+    let words: u32 = decl.split('[').nth(1).and_then(|s| s.split(" x").next()).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    assert!(words > 128, "the translator keeps words after the program's 128: {decl}");
+    let def = |v: &str| dis.lines().find(|l| l.trim_start().starts_with(&format!("{v} = "))).unwrap_or_default().to_string();
+    let mut places = 0;
+    for l in dis.lines().filter(|l| l.contains("getelementptr") && l.contains("@lds")) {
+        let index = l.rsplit("i32 ").next().unwrap().trim_end_matches(|c: char| !c.is_ascii_alphanumeric()).to_string();
+        if let Ok(k) = index.parse::<u32>() {
+            // (the translator's own words are constants at 128 and up: not the program's)
+            if k >= 128 {
+                continue;
+            }
+            places += 1;
+            continue;
+        }
+        let pick = def(&index);
+        if !pick.contains(" select i1 ") {
+            // (the translator's own places, picked otherwise, are not the program's accesses)
+            continue;
+        }
+        places += 1;
+        let cond = pick.split("select i1 ").nth(1).unwrap().split(',').next().unwrap().trim().to_string();
+        assert!(def(&cond).contains("icmp ult") && def(&cond).trim_end().ends_with(", 128"), "bounded by the program's 128 dwords, not the array's {words}: {}", def(&cond));
+    }
+    assert!(places >= 2, "{places} LDS places of the program's");
+}
+
 /// (lane G) No LDS access leaves the group's LDS whatever its address: with 512 bytes of LDS,
 /// each of 64 threads (two console waves) writes 100 + id at 4 x id and 999 at 512 + 4 x id (past the end: dropped),
 /// then reads both (past the end: 0) and stores their sum, 100 + id, on WARP.

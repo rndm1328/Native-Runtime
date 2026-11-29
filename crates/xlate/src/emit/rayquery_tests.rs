@@ -1093,6 +1093,38 @@ fn the_kits_own_walk_over_images_finds_the_closest_accepted_triangle_on_the_card
     }
 }
 
+/// (lane F) The plain form (`crate::rtplain`) of a kit probe (`XLATE_PLAIN_PROBE=<container>`:
+/// a walk with an inline any-hit lambda, as the game's are): every walk rewritten, and the
+/// translation validates. No device.
+#[test]
+fn the_plain_form_of_a_kit_walk_translates_and_validates() {
+    let Some(path) = std::env::var_os("XLATE_PLAIN_PROBE") else { return };
+    let bytes = std::fs::read(&path).expect("the probe");
+    let c = crate::Container::parse(&bytes).unwrap();
+    let dxil = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC)).unwrap();
+    let native = crate::native_programs(dxil.data).unwrap().into_iter().find(|p| matches!(p.stage, crate::HwStage::Cs)).unwrap();
+    let sites = crate::rtsites::find(&native.code, native.wave64).unwrap();
+    let r = crate::rtplain::rewrite(&native.code, native.wave64, native.vgprs, &sites, &|_| Some(None)).unwrap();
+    assert!(r.skipped.is_empty(), "every walk in plain form: {:?}", r.skipped);
+    assert_eq!(r.sites, sites.len());
+    if std::env::var_os("XLATE_PLAIN_DUMP").is_some() {
+        let text: String = crate::gfx10::decode(&r.code).unwrap().iter().map(|i| format!("{:8x}  {}
+", i.offset, i.text(native.wave64))).collect();
+        std::fs::write(format!("{}.plain.txt", path.to_string_lossy()), text).unwrap();
+    }
+    super::TEST_NATIVE_RT.set(Some(true));
+    super::TEST_RT_PLAIN.set(Some(true));
+    super::RQ_ALLOC_FLAGS.set(None);
+    let h = super::translate(&bytes);
+    super::TEST_RT_PLAIN.set(None);
+    super::TEST_NATIVE_RT.set(None);
+    let mut h = h.expect("translates");
+    assert_eq!(super::RQ_ALLOC_FLAGS.get(), Some(0), "the plain form's query: no forced flags (opaque geometry commits in hardware)");
+    let mut v = validator::Validator::load(validator::Validator::default_path().as_deref()).expect("the validator");
+    v.validate(&mut h.dxil).expect("DXIL validation");
+    eprintln!("plain form: {} walks, {} bytes of DXIL", r.sites, h.dxil.len());
+}
+
 /// (lane F) The cost probe's scene: a 16 x 16 grid of instances of one BLAS. Geometry 0 is
 /// opaque, a 32 x 32 grid of quads at z 10 (2,048 triangles); geometry 1 is alpha-tested (no
 /// flags), four layers of 16 x 16 quads at z 2, 4, 6, 8 (2,048 triangles).
@@ -1126,15 +1158,29 @@ fn bench_scene(one: bool) -> Scene {
 /// SDK's dxc): one ray a pixel of 1280 x 720, the alpha test in the Proceed loop). Prints the
 /// mean milliseconds of each over 20 dispatches, the candidates a ray, and whether the forms
 /// agree ray by ray. Card only (`VICTORY_CARD=1`).
+///
+/// (lane F) Then the same with `_m` probes (`kit_ss_ahs_m.bin`, `plain_m.cso`: the trace's
+/// instance mask 0x40, the instances' masks 0x40 and 0x80 in turn, so half are left out) and `_f`
+/// ones (`kit_ss_ahs_f.bin`, `plain_f.cso`: first hit, so only hit or miss is compared).
 #[test]
 fn the_image_form_against_a_plain_ray_query_on_the_card() {
     use super::host::{TIMED_MS, TIME_REPEATS};
     use super::{MEMORY_FAULTS, MEMORY_PAGES, USER_MEMORY_BASE, USER_VIEW_ADDRESS};
     let Some(dir) = std::env::var_os("XLATE_BENCH_DIR").map(std::path::PathBuf::from) else { return };
     let (w, h) = (1280u32, 720u32);
+    type Row = (&'static str, &'static str, Option<bool>);
+    let variants: [(&str, &str, bool, Vec<Row>, bool); 3] = [
+        ("", "plain", false, vec![("kit_ss", "kit_ss", None), ("kit_ht", "kit_ht", None), ("kit_ss_ahs", "kit_ss_ahs", None), ("kit_ss_ahs plain", "kit_ss_ahs", Some(true))], false),
+        (", mask 0x40", "plain_m", true, vec![("kit_ss_ahs_m", "kit_ss_ahs_m", None), ("kit_ss_ahs_m plain", "kit_ss_ahs_m", Some(true))], false),
+        (", first hit", "plain_f", false, vec![("kit_ss_ahs_f", "kit_ss_ahs_f", None), ("kit_ss_ahs_f plain", "kit_ss_ahs_f", Some(false))], true),
+    ];
+    for (variant, cso_name, masked, rows, hit_only) in variants {
     for one in [false, true] {
-    eprintln!("scene: {}", if one { "one instance" } else { "16 x 16 instances" });
-    let scene = bench_scene(one);
+    eprintln!("scene: {}{variant}", if one { "one instance" } else { "16 x 16 instances" });
+    let mut scene = bench_scene(one);
+    if masked {
+        scene.masks = (0..scene.instances.len()).map(|i| if i % 2 == 0 { 0x40 } else { 0x80 }).collect();
+    }
     let (memory, _) = title_memory(&scene);
     let alpha: Vec<u32> = (0..128u32).map(|k| (k * 7 / 3) & 1).collect();
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -1146,7 +1192,10 @@ fn the_image_form_against_a_plain_ray_query_on_the_card() {
     TIME_REPEATS.set(20);
     let mut results: Vec<(&str, f64, Vec<u32>)> = Vec::new();
     // The plain form: its own root signature (in the DXIL); table t0-t1, u0.
-    let cso = std::fs::read(dir.join("plain.cso")).expect("plain.cso");
+    let Ok(cso) = std::fs::read(dir.join(format!("{cso_name}.cso"))) else {
+        eprintln!("no {cso_name}.cso; skipped");
+        continue;
+    };
     let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &cso) }.expect("its root signature");
     let pso = host.compute_pipeline_with(&root, &cso).expect("plain pipeline");
     let out = host
@@ -1158,10 +1207,17 @@ fn the_image_form_against_a_plain_ray_query_on_the_card() {
         })
         .expect("plain dispatch");
     results.push(("plain RayQuery", TIMED_MS.get(), out[0].clone()));
-    for name in ["kit_ss", "kit_ht"] {
-        let bytes = std::fs::read(dir.join(format!("{name}.bin"))).expect("the kit probe");
+    // (lane F) `kit_ss_ahs`: the game's form, the alpha test as the kit's inline any-hit lambda
+    // fused into the walk, over images and in plain form (`crate::rtplain`).
+    for &(name, file, plain) in &rows {
+        let Ok(bytes) = std::fs::read(dir.join(format!("{file}.bin"))) else {
+            eprintln!("{name}: no {file}.bin; skipped");
+            continue;
+        };
         super::TEST_NATIVE_RT.set(Some(true));
+        super::TEST_RT_PLAIN.set(plain);
         let mut shader = super::translate(&bytes).expect("translates");
+        super::TEST_RT_PLAIN.set(None);
         super::TEST_NATIVE_RT.set(None);
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             v.validate(&mut shader.dxil).expect("DXIL validation");
@@ -1221,12 +1277,14 @@ fn the_image_form_against_a_plain_ray_query_on_the_card() {
     for (name, ms, out) in &results {
         let hits = (0..rays).filter(|&r| out[4 * r] != 0).count();
         let cands: u64 = (0..rays).map(|r| u64::from(out[4 * r + 3] & 0xffff)).sum();
-        let agree = (0..rays).filter(|&r| out[4 * r] == plain[4 * r] && (f32::from_bits(out[4 * r + 1]) - f32::from_bits(plain[4 * r + 1])).abs() < 1e-4 && out[4 * r + 2] == plain[4 * r + 2]).count();
+        // First hit: any accepted hit will do, so hit or miss alone.
+        let same = |r: usize| out[4 * r] == plain[4 * r] && (hit_only || (f32::from_bits(out[4 * r + 1]) - f32::from_bits(plain[4 * r + 1])).abs() < 1e-4 && out[4 * r + 2] == plain[4 * r + 2]);
+        let agree = (0..rays).filter(|&r| same(r)).count();
         eprintln!("{name:16} {ms:8.3} ms for {rays} rays; hits {hits}; candidates a ray {:.2}; agrees with plain on {agree} of {rays}", cands as f64 / rays as f64);
         // Where the disagreements fall: by lane (x % 32), by wave in the two-instance period
         // (x / 32 % 5: instances are 80 pixels wide), by row in an instance (y % 45, in 5s); and
         // of those, how many have no hit at all.
-        let bad: Vec<usize> = (0..rays).filter(|&r| out[4 * r] != plain[4 * r] || out[4 * r + 2] != plain[4 * r + 2] || (f32::from_bits(out[4 * r + 1]) - f32::from_bits(plain[4 * r + 1])).abs() >= 1e-4).collect();
+        let bad: Vec<usize> = (0..rays).filter(|&r| !same(r)).collect();
         if !bad.is_empty() {
             let mut lane = [0u32; 32];
             let mut wave = [0u32; 5];
@@ -1242,6 +1300,7 @@ fn the_image_form_against_a_plain_ray_query_on_the_card() {
             eprintln!("  {} disagree ({none} with no hit); by lane {lane:?}; by wave {wave:?}; by row {row:?}", bad.len());
             eprintln!("  first at x {} y {}: got {:x?} plain {:x?}", first % w as usize, first / w as usize, &out[4 * first..4 * first + 4], &plain[4 * first..4 * first + 4]);
         }
+    }
     }
     }
 }

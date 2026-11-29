@@ -39,6 +39,7 @@ pub mod native;
 // traversal-site finder, verify mode's rewrite.
 pub mod nativert;
 pub mod rtsites;
+pub mod rtplain;
 // (translator lane) option 2 stage 1: which traversals the hardware may commit.
 pub mod rtcommit;
 pub mod rtverify;
