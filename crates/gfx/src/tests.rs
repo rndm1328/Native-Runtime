@@ -597,7 +597,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             // The other slots the old layer's run called and ours stopped on: answered by ours now.
             for (k, f) in [(80, list_dispatch_x as usize), (129, list_dispatch_mesh as usize), (28, list_begin_query as usize), (37, list_compute_constant as usize), (38, list_graphics_constant as usize)] {
                 // Slots whose calls are kept for a cut (sched.rs) have ours over the entry.
-                let at = unsafe { slot(list, k) };
+                let at = crate::under_record(k);
                 assert!(at == f || crate::sched::under(k) == f, "list slot {k}");
             }
             call!(list, 33, fn(P), root);
@@ -777,7 +777,8 @@ fn the_unversioned_serializer_and_the_device_id() {
 
 #[test]
 fn every_unwritten_slot_is_a_distinct_named_stop() {
-    let t = unsafe { std::slice::from_raw_parts(table(Kind::List), SLOTS) };
+    // The entries under the recording thunks (`record_table`): each slot's own function.
+    let t: Vec<usize> = (0..SLOTS).map(|s| if under_record(s) == 0 { unsafe { *table(Kind::List).add(s) } } else { under_record(s) }).collect();
     // Unwritten slots are all different functions (each knows its table and slot).
     let mut seen: Vec<usize> = t.to_vec();
     seen.sort();
@@ -4033,4 +4034,121 @@ fn a_target_does_not_take_a_streamed_texture_of_its_shape() {
     assert!(adopts(&t, &D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_NONE, ..d }), "a streamed texture's own description");
     assert!(adopts(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..t }, &d), "a texture that has the flag");
     assert!(!adopts(&t, &D3D12_RESOURCE_DESC1 { Width: 512, Flags: D3D12_RESOURCE_FLAG_NONE, ..d }), "another shape");
+}
+
+/// Run 21b: gfx released nothing (32,500 held, 0 let go; 20,643 card marks, 0 passed): every
+/// list made or reset held every release until its submission, and the game keeps about 600
+/// lists made and idle. The class: a list that has recorded nothing since it was made or reset
+/// references nothing on the card. The list table's every slot from `RECORDING_FROM` (all but
+/// IUnknown, the object slots, GetDevice, GetType, Close and Reset) goes through the thunk that
+/// makes its list a holder; each thunk's entry is the slot's own.
+#[test]
+fn every_recording_slot_of_the_list_table_makes_its_list_a_holder() {
+    let t = unsafe { std::slice::from_raw_parts(table(Kind::List), SLOTS) };
+    let common = victory_list_record as *const () as usize;
+    for (s, &e) in t.iter().enumerate() {
+        // A thunk: `mov r11, info` (49 bb, 8 bytes), `jmp [rip]` (ff 25 0), the common entry.
+        let code = unsafe { std::slice::from_raw_parts(e as *const u8, 24) };
+        let thunk = code[..2] == [0x49, 0xbb] && code[10..16] == [0xff, 0x25, 0, 0, 0, 0] && u64::from_le_bytes(code[16..].try_into().unwrap()) as usize == common;
+        if s < RECORDING_FROM || NOT_RECORDING.contains(&s) {
+            assert!(!thunk, "list slot {s} (not a recording call) has no thunk");
+            assert_eq!(under_record(s), 0);
+            continue;
+        }
+        assert!(thunk, "list slot {s} goes through the recording thunk");
+        let info = u64::from_le_bytes(code[2..10].try_into().unwrap()) as *const usize;
+        assert_eq!(unsafe { *info }, under_record(s), "list slot {s}: the thunk's entry is the slot's own");
+        assert_ne!(under_record(s), 0);
+    }
+}
+
+/// Run 21b's release rows on WARP: with 600 lists made and idle a release is let go and a card
+/// mark passes at once; one list that recorded a use holds both until its submission has run;
+/// a reset through slot 139 (the thunk first, then the reset) leaves the list holding nothing.
+#[test]
+fn a_release_waits_only_for_lists_that_recorded() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let mut queue: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 1], &NO_IID, &mut queue).is_ok());
+    // Each list its own allocator (one recording list an allocator), made as the game's setup
+    // makes them (slot 73, then the list's cache controls 132 and 131, and Close), left idle; a
+    // third of them reset (slot 10) and left idle open, a third left open from creation.
+    let (allocs, lists): (Vec<P>, Vec<P>) = (0..600)
+        .map(|i| {
+            let (mut a, mut l): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, 0, &NO_IID, &mut a).is_ok());
+            assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 2, 1, 0], a, std::ptr::null_mut(), &NO_IID, &mut l).is_ok());
+            if i % 3 != 2 {
+                call!(l, 132, fn(u32, u32, u64, u64), 0x700000, 0, 0, 0xffff_ffff_ff00);
+                call!(l, 131, fn(u32, u32, u64, u64), 0xc3c0, 0x8002_0000, 0, 0xffff_ffff_ff00);
+                assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+            }
+            if i % 3 == 1 {
+                assert!(call!(l, 10, fn(P, P) -> HRESULT, a, std::ptr::null_mut()).is_ok());
+            }
+            (a, l)
+        })
+        .unzip();
+    let mine = |l: &usize| lists.contains(&(*l as P));
+    let holders = || OPEN_LISTS.lock().unwrap().iter().filter(|l| mine(l)).count();
+    assert_eq!(holders(), 0, "600 lists made and idle hold nothing");
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { device().unwrap().CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 4096, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() }, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+    let r = r.unwrap();
+    let refs = |r: &ID3D12Resource| unsafe {
+        let v = Interface::vtable(r);
+        (v.base__.base__.base__.base__.AddRef)(r.as_raw());
+        (v.base__.base__.base__.base__.Release)(r.as_raw())
+    };
+    let before = refs(&r);
+    release_after_recorded(vec![r.clone()]);
+    assert_eq!(refs(&r), before, "let go at once: no list has recorded");
+    assert!(card_mark().passed(), "a card mark passes at once");
+    assert!(lists.iter().all(|&l| pre(l).held.lock().unwrap().is_empty()), "nothing pushed into an idle list");
+
+    // One list records a use: a UAV barrier on a buffer of the game's (slot 26).
+    let buf = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 4096, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() }, D3D12_RESOURCE_STATE_COMMON);
+    let l = lists[7];
+    call!(l, 26, fn(u32, *const [usize; 4]), 1, [[2usize, buf as usize, 0, 0]].as_ptr());
+    assert_eq!(holders(), 1, "the list that recorded holds");
+    release_after_recorded(vec![r.clone()]);
+    let mark = card_mark();
+    assert_eq!(refs(&r), before + 1, "held by the list that recorded");
+    assert!(!mark.passed());
+    assert!(lists.iter().filter(|&&x| x != l).all(|&x| pre(x).held.lock().unwrap().is_empty()), "the idle lists still hold nothing");
+
+    // Its submission, run to the end; the next drain lets both go.
+    assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+    call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
+    assert_eq!(holders(), 0, "a submitted list holds nothing (its holds are the queue's)");
+    let q = pre(queue);
+    while unsafe { q.fence.get().unwrap().GetCompletedValue() } < q.signalled.load(Acquire) {
+        std::thread::yield_now();
+    }
+    drain();
+    assert_eq!(refs(&r), before, "let go once the list ran");
+    assert!(mark.passed(), "the mark passed once the list ran");
+
+    // Slot 139 (a reset with console flags 0) goes through the thunk, then resets: not holding.
+    assert!(call!(allocs[7], 8, fn() -> HRESULT,).is_ok());
+    assert!(call!(l, 139, fn(P, P, u32) -> HRESULT, allocs[7], std::ptr::null_mut(), 0).is_ok());
+    assert_eq!(holders(), 0, "a reset list holds nothing until it records");
+    call!(l, 20, fn(u32), 4);
+    assert_eq!(holders(), 1, "its first recorded call makes it a holder");
+    // A list released while holding leaves the holders (release_later must never reach it).
+    for &x in &lists {
+        assert_eq!(call!(x, 2, fn() -> u32,), 0);
+    }
+    assert_eq!(OPEN_LISTS.lock().unwrap().iter().filter(|o| mine(o)).count(), 0, "released lists left the holders");
+    call!(buf, 2, fn() -> u32,);
+    for &a in &allocs {
+        call!(a, 2, fn() -> u32,);
+    }
 }

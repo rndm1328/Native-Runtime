@@ -723,6 +723,9 @@ struct Pre {
     pipeline: AtomicPtr<c_void>,
     /// Lists: what must outlive this list's next submission.
     held: Mutex<Vec<Arc<Held>>>,
+    /// Lists: in `OPEN_LISTS` (holds releases and card marks): set at its first recorded call
+    /// since its creation or reset (`victory_list_record`), cleared at its reset and submission.
+    holder: AtomicBool,
     /// Queues: our fence, signalled after each of the game's submissions, and what waits on it.
     fence: OnceLock<ID3D12Fence>,
     signalled: AtomicU64,
@@ -989,8 +992,8 @@ struct Held {
 }
 
 /// Deferred releases let go, and card marks passed: set beside `HELD` and the marks made, they
-/// show whether held memory comes back (a list made or reset and never submitted holds every
-/// release and mark made while it is open).
+/// show whether held memory comes back (a list that recorded and is never submitted holds every
+/// release and mark made after its first recorded call).
 pub static RELEASED: host::Counter = host::Counter::new("gfx: resources released at a fence (of those held for release)");
 pub static MARKS_MADE: host::Counter = host::Counter::new("gfx: card marks made (stream's tile and window runs wait for them)");
 pub static MARKS_PASSED: host::Counter = host::Counter::new("gfx: card marks passed (every list and queue before them has run)");
@@ -1034,7 +1037,7 @@ pub fn card_mark() -> CardMark {
 static MARKS: Mutex<std::collections::VecDeque<(std::time::Instant, Arc<AtomicBool>)>> = Mutex::new(std::collections::VecDeque::new());
 
 /// Seconds since the oldest card mark not passed was made (0 with none): a mark that never
-/// passes is a list of the game's made or reset and never submitted (it holds every mark).
+/// passes is a list of the game's that recorded and was never submitted (it holds every mark).
 pub fn oldest_unpassed_mark_secs() -> f64 {
     let mut m = MARKS.lock().unwrap_or_else(|e| e.into_inner());
     while m.front().is_some_and(|x| x.1.load(Acquire)) {
@@ -1052,6 +1055,9 @@ pub fn card_mark_until() -> (CardMark, impl FnOnce()) {
     (CardMark(done), move || d.store(true, Release))
 }
 
+/// The lists that hold releases and card marks: those that recorded a call since their creation
+/// or reset and are not yet submitted. A list made or reset and idle references nothing on the
+/// card, so it holds nothing (run 21b: the game keeps about 600 such lists).
 static OPEN_LISTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static QUEUES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 pub static HELD: host::Counter = host::Counter::new("gfx: resources held for release at a fence");
@@ -1067,8 +1073,9 @@ pub(crate) fn hold_with_list(list: *mut c_void, r: ID3D12Resource) {
 
 /// The one deferred release for card memory (rt's retired structures, stream's dropped
 /// textures and copies, mem's replaced homes, gfx's released objects): the objects are released
-/// when every list made or reset before this call has been submitted and completed (or
-/// discarded) and every queue has finished what it was given before this call.
+/// when every list that had recorded before this call (since its creation or reset) has been
+/// submitted and completed (or discarded) and every queue has finished what it was given before
+/// this call. The cost is one push for each such list and each busy queue.
 pub fn release_after_recorded<T: Into<windows::core::IUnknown>>(items: Vec<T>) {
     if items.is_empty() {
         return;
@@ -1337,6 +1344,7 @@ fn build(k: usize) -> Box<[usize]> {
     // Lists: the calls that put state on the PC list are kept for the PC list after a cut.
     if k == Kind::List {
         sched::keep_table(&mut t);
+        record_table(&mut t);
     }
     // The call listener (host): each method of the kind's table, named as lane X's sites are.
     host::listen_table(LISTEN_NAMES[k as usize], &mut t);
@@ -1430,6 +1438,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         // was read after its release: lane X's census found Release untested).
         if unsafe { (*o).kind } == Kind::Queue {
             QUEUES.lock().unwrap().retain(|&q| q != this as usize);
+        }
+        // A list leaves the holders before its state goes (release_later walks them); what it
+        // held goes with its state: it is never submitted now.
+        if unsafe { (*o).kind } == Kind::List {
+            not_holding(this);
         }
         if unsafe { (*o).kind } == Kind::Resource {
             let at = pre(this).at.load(Relaxed);
@@ -1667,7 +1680,10 @@ unsafe extern "system" fn dev_create_list_console(this: *mut c_void, desc: *cons
             if let Ok(o) = typed::<ID3D12GraphicsCommandList>(*out).cast::<ID3D12Object>() {
                 name_object(&o, &format!("game list {} type {}", LISTS.fetch_add(1, Relaxed), w[0]));
             }
-            opened(*out);
+            // A list made with a pipeline references it; one made without holds nothing yet.
+            if p.is_some() {
+                holding(*out);
+            }
             sched::reset(*out, alloc);
             set_heaps(*out);
             passes::opened(*out); // lane I2: diag pass times and indirect census
@@ -5081,8 +5097,9 @@ fn submit(this: usize, game: &[usize]) {
         let mut waiting = q.waiting.lock().unwrap();
         for &l in game {
             open.retain(|&o| o != l as usize);
+            pre(l).holder.store(false, Relaxed);
         }
-        host::meter::gauge("gfx: lists open (made or reset, not yet submitted: each holds every release and card mark made meanwhile)", open.len() as f64);
+        host::meter::gauge("gfx: lists holding releases (recorded since made or reset, not yet submitted: each holds every release and card mark made meanwhile)", open.len() as f64);
         for &l in game {
             waiting.extend(std::mem::take(&mut *pre(l).held.lock().unwrap()).into_iter().map(|h| (value, h)));
             let moved: Vec<(u64, StampPage)> = std::mem::take(&mut *pre(l).stamp_pages.lock().unwrap()).into_iter().map(|(_, s)| (value, s)).collect();
@@ -5178,11 +5195,94 @@ fn map_regions(regions: Vec<(u64, Vec<[u32; 3]>)>) {
     }
 }
 
-/// A list is recording from its creation or reset until it is submitted.
-fn opened(list: *mut c_void) {
-    let mut open = OPEN_LISTS.lock().unwrap();
-    if !open.contains(&(list as usize)) {
+/// A list holds releases and card marks from its first recorded call (or a reset or creation
+/// with a pipeline: the PC list references it) until its submission or next reset.
+fn holding(list: *mut c_void) {
+    let mut open = OPEN_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let p = pre(list);
+    if !p.holder.load(Relaxed) {
         open.push(list as usize);
+        p.holder.store(true, Relaxed);
+    }
+}
+
+/// A reset ends the last recording (submitted, its holds gone to the queue, or discarded): the
+/// list holds nothing until it records again.
+fn not_holding(list: *mut c_void) {
+    let mut open = OPEN_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    open.retain(|&o| o != list as usize);
+    pre(list).holder.store(false, Relaxed);
+}
+
+/// The first recorded call of a list since its creation or reset (`victory_list_record`).
+extern "C" fn list_first(list: *mut c_void) {
+    holding(list);
+}
+
+/// Every list slot from 11 (all but IUnknown, the object slots, GetDevice, GetType, Close and
+/// Reset) goes through a thunk (r11: the entry) that makes the list a holder at its first call:
+/// one byte compare and a jump once it holds. The first call has a frame of its own (unwind
+/// information; the caller's 16 stack arguments copied, as host's listener does) and calls the
+/// entry from it.
+const RECORDING_FROM: usize = 11;
+/// The slots from 11 whose entries put nothing on the PC list and take no resource: the
+/// console's cache controls (131, 132: the game calls them on every list it makes, then leaves it
+/// idle), markers (71), the Z-order flag (75), the clear bracket (101) and the shading-rate group
+/// record (128). They make no list a holder.
+const NOT_RECORDING: [usize; 6] = [71, 75, 101, 128, 131, 132];
+std::arch::global_asm!(
+    ".globl victory_list_record",
+    ".p2align 4",
+    "victory_list_record:",
+    "cmp byte ptr [rcx - {back}], 0",
+    "je victory_list_first",
+    "jmp qword ptr [r11]",
+    ".globl victory_list_first",
+    ".p2align 4",
+    ".seh_proc victory_list_first",
+    "victory_list_first:",
+    "sub rsp, 0x118", ".seh_stackalloc 0x118",
+    ".seh_endprologue",
+    "mov [rsp+0xa0], rcx", "mov [rsp+0xa8], rdx", "mov [rsp+0xb0], r8", "mov [rsp+0xb8], r9",
+    "mov [rsp+0xc0], r11",
+    "movdqu [rsp+0xd0], xmm0", "movdqu [rsp+0xe0], xmm1", "movdqu [rsp+0xf0], xmm2", "movdqu [rsp+0x100], xmm3",
+    "call {first}",
+    "xor r10d, r10d",
+    "2:",
+    "mov rax, [rsp+0x140+r10*8]",
+    "mov [rsp+0x20+r10*8], rax",
+    "inc r10",
+    "cmp r10, 16",
+    "jb 2b",
+    "mov rcx, [rsp+0xa0]", "mov rdx, [rsp+0xa8]", "mov r8, [rsp+0xb0]", "mov r9, [rsp+0xb8]",
+    "movdqu xmm0, [rsp+0xd0]", "movdqu xmm1, [rsp+0xe0]", "movdqu xmm2, [rsp+0xf0]", "movdqu xmm3, [rsp+0x100]",
+    "mov r11, [rsp+0xc0]",
+    "call qword ptr [r11]",
+    "add rsp, 0x118",
+    "ret",
+    ".seh_endproc",
+    back = const PRE - std::mem::offset_of!(Pre, holder),
+    first = sym list_first,
+);
+extern "C" {
+    fn victory_list_record();
+}
+
+/// The entry under each list slot's thunk (0 where it has none).
+static UNDER_RECORD: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+
+/// The entry under list slot `slot`'s thunk (0 where it has none).
+#[cfg(test)]
+pub(crate) fn under_record(slot: usize) -> usize {
+    UNDER_RECORD[slot].load(Relaxed)
+}
+
+/// The list table's recording slots through `victory_list_record`.
+fn record_table(t: &mut [usize]) {
+    for (s, e) in t.iter_mut().enumerate().skip(RECORDING_FROM).filter(|(s, _)| !NOT_RECORDING.contains(s)) {
+        UNDER_RECORD[s].store(*e, Relaxed);
+        let at: &'static usize = Box::leak(Box::new(*e));
+        *e = host::emit_thunk(at as *const usize as usize, victory_list_record as *const () as usize);
     }
 }
 // exe: X-125
@@ -5416,7 +5516,11 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     writers::reset(&sched::parts(this).iter().map(|p| p.list).collect::<Vec<_>>());
     // A new recording: the last one's PC lists to the pool; nothing waits for the card (sched.rs).
     unsafe { sched::reset(this, alloc) };
-    opened(this);
+    not_holding(this);
+    // A reset with a pipeline: the PC list references it from here.
+    if !real_of(pipeline).is_null() {
+        holding(this);
+    }
     let p = pre(this);
     p.submitted_once.store(false, Relaxed);
     // A reset ends the last recording: submitted (its holds and copies out went to the queue)

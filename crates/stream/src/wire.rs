@@ -435,7 +435,12 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
 }
 
 fn on_pool(e: &mem::PoolEvent) {
-    let mut g = wire_lock!();
+    let g = wire_lock!();
+    let n = match e {
+        mem::PoolEvent::Mapped { view: mem::PoolView::Gpu, pages, .. } => pages.len() as u64,
+        _ => 0,
+    };
+    let mut g = window_tiles_ahead(g, n);
     let Some(l) = live(&mut g) else { return };
     let view = |v: mem::PoolView| match v {
         mem::PoolView::Cpu => View::Cpu,
@@ -810,6 +815,24 @@ pub(crate) fn hold_wire() -> Box<dyn std::any::Any> {
     Box::new(wire_lock!())
 }
 
+static WINDOW_AHEAD: host::Counter = host::Counter::new("stream: window tile heaps made ahead of an arrival or map, without the wire lock");
+
+/// After taking the lock for an arrival or a map that may give up to `n` window tiles card
+/// memory: if fewer are free, the lock is let go while a heap is made (CreateHeap of 64 MiB takes
+/// milliseconds) and taken again to add it, so the take makes no window heap inline under the
+/// lock (run 19: 44 heaps made inline). Only when short; the guard is handed back.
+fn window_tiles_ahead(mut g: WireGuard, n: u64) -> WireGuard {
+    let Some((dev, tiles)) = live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| c.window_heap_wanted(n)) else { return g };
+    drop(g);
+    let heap = crate::card::make_heap(&dev, tiles, crate::card::WINDOW_HEAP);
+    let mut g = wire_lock!();
+    if let (Ok(h), Some(c)) = (heap, live(&mut g).and_then(|l| l.card.as_mut())) {
+        WINDOW_AHEAD.hit();
+        c.add_heap(h, tiles, true);
+    }
+    g
+}
+
 pub fn arrived_at(va: u64, len: u64) {
     // Outside both windows (every byte of gate5v's load) the pool has nothing to do: no wire
     // lock, so a request's completion never waits for the lock's holder.
@@ -819,7 +842,8 @@ pub fn arrived_at(va: u64, len: u64) {
         ARRIVED_OUTSIDE.add(len);
         return;
     }
-    let mut g = wire_lock!();
+    let g = wire_lock!();
+    let mut g = window_tiles_ahead(g, len / crate::pool::TILE + 2);
     let Some(l) = live(&mut g) else { return };
     let base = if va >= l.cpu && va < l.cpu + l.window {
         l.cpu
@@ -840,7 +864,8 @@ pub fn arrived_at(va: u64, len: u64) {
 /// byte `off` of the first.
 pub fn arrived_pages(pages: &[u64], off: u64, len: u64) {
     let idx: Vec<u32> = pages.iter().filter_map(|&p| mem::pool_page(p)).collect();
-    let mut g = wire_lock!();
+    let g = wire_lock!();
+    let mut g = window_tiles_ahead(g, idx.len() as u64);
     let Some(l) = live(&mut g) else { return };
     match l.card.as_mut() {
         Some(c) => l.pool.arrived(&idx, off, len, &at, c),

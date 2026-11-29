@@ -182,8 +182,9 @@ pub(crate) fn make_thunk_as(dll: &str, name: &str, target: usize, slot: usize, m
     emit_thunk(info as *const Thunk as usize, victory_thunk_common as *const () as usize)
 }
 
-/// A 24-byte thunk: `mov r11, info; jmp [rip]; common` (the listener's thunks too).
-pub(crate) fn emit_thunk(info: usize, common: usize) -> usize {
+/// A 24-byte thunk: `mov r11, info; jmp [rip]; common` (the listener's thunks too, and gfx's
+/// list-table thunks).
+pub fn emit_thunk(info: usize, common: usize) -> usize {
     const PAGE: usize = 0x10000;
     static NEXT: Mutex<(usize, usize)> = Mutex::new((0, 0));
     let mut page = NEXT.lock().unwrap_or_else(|e| e.into_inner());
