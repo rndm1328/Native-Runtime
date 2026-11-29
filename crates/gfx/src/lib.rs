@@ -85,6 +85,7 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "site", name: "gfx_copy_record", addr: views::copy_record as *const c_void },
     // exe: X-442. The frame gate's writer hook (sched.rs; its site is the orchestrator's to add).
     host::Export { dll: "site", name: "gfx_gate_written", addr: sched::gate_written as *const c_void },
+    host::Export { dll: "site", name: "gfx_chunk_retired", addr: views::chunk_retired as *const c_void },
 ];
 
 static WARP: AtomicBool = AtomicBool::new(false);
@@ -5081,6 +5082,7 @@ unsafe extern "system" fn queue_signal(this: *mut c_void, fence: *mut c_void, va
         if value == u64::MAX {
             host::log!("gfx: the game signals a fence with all ones on a queue (callers {})", host::callers(6));
         }
+        views::signalled(fence, value);
         let hr = (v.Signal)(r, real_of(fence), value);
         if hr.is_err() {
             host::log!("gfx: a queue signal failed {hr:?}");
@@ -5300,7 +5302,6 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     opened(this);
     let p = pre(this);
     p.submitted_once.store(false, Relaxed);
-    views::list_reset(this);
     // A reset ends the last recording: submitted (its holds and copies out went to the queue)
     // or discarded.
     p.held.lock().unwrap().clear();

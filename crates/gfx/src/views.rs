@@ -257,9 +257,8 @@ impl Views {
     /// (lane I2) The host chunk of game ring chunk `g`, given at its first use: the slot table's
     /// entries for its slots are written then (before anyone else sees the chunk).
     fn host_chunk(&self, c: &ring::Chunks, g: usize) -> usize {
-        let wait = ring::Wait { drain: &crate::drain, limit: std::time::Duration::from_secs(10) };
         let (a, r) = (self.ring.get().unwrap().0, *self.host_ring.get().unwrap());
-        c.host_of(g, host::meter::presents(), &wait, &|g, h| {
+        c.host_of(g, &GameTokens, &|g, h| {
             let first = host_slots() as usize - r + h * CHUNK;
             for i in 0..CHUNK {
                 unsafe { *(self.slot_ptr as *mut u32).add(a + g * CHUNK + i) = (first + i) as u32 };
@@ -551,51 +550,142 @@ pub(crate) fn twin_src(game: usize) -> bool {
     TWIN_SRC.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&game))
 }
 
-/// (lane I2) A table bound at game handle `game` on game list `list`: in a folded ring, the list
-/// holds the table's host chunk until its submission completes or it is reset, so the chunk is
-/// not given to another game chunk while the card may read it.
-pub(crate) fn bound(list: *mut std::ffi::c_void, game: u64) {
+/// (lane I2) A table bound at game handle `game` on game list `_list`: in a folded ring, its game
+/// chunk gets its host chunk now if it has none (a bind before any write: counted when the chunk's
+/// views were given back since they were written).
+pub(crate) fn bound(_list: *mut std::ffi::c_void, game: u64) {
     let Some(v) = get() else { return };
     let (Some(c), Some(&(a, b))) = (v.chunks.get(), v.ring.get()) else { return };
     let Some(s) = v.slot_of(game as usize).filter(|s| (a..b).contains(s)) else { return };
     let g = (s - a) / CHUNK;
-    let h = v.host_chunk(c, g);
+    v.host_chunk(c, g);
     if c.lost(g) && ring::LOST_BOUND.hit() <= 8 {
-        host::log!("gfx: a table bound at game slot {s} (game ring chunk {g}) whose host chunk was taken since its views were written");
-    }
-    let l = list as usize;
-    let mut h = h;
-    // A take between the lookup and the hold: let that hold go and hold the chunk g has now.
-    for _ in 0..4 {
-        if !c.bound(h, l) {
-            break;
-        }
-        HOLDS.hit();
-        if !c.owns(h, g) {
-            c.done(h, l);
-            HOLDS_GONE.hit();
-            h = v.host_chunk(c, g);
-            continue;
-        }
-        crate::pre(list).held.lock().unwrap().push(std::sync::Arc::new(crate::Held {
-            objs: Vec::new(),
-            then: Some(Box::new(move || {
-                c.done(h, l);
-                HOLDS_GONE.hit();
-            })),
-        }));
-        break;
+        host::log!("gfx: a table bound at game slot {s} (game ring chunk {g}) whose host chunk was given back since its views were written");
     }
 }
-static HOLDS: host::Counter = host::Counter::new("gfx: host ring chunk holds taken by lists (a table bound in a folded ring)");
-static HOLDS_GONE: host::Counter = host::Counter::new("gfx: host ring chunk holds let go (the list's submission completed, or it was reset)");
 
-/// (lane I2) Game list `list` reset: its next recording holds its tables' host chunks anew.
-pub(crate) fn list_reset(list: *mut std::ffi::c_void) {
-    if let Some(c) = get().and_then(|v| v.chunks.get()) {
-        c.list_reset(list as usize);
+// --- (lane I2) The game's chunk retirements (exe: X-249, X-251, X-256, X-715) -----------------
+// A retired record (0x58 bytes, X-715): +0x10 the chunk's address in the game's view table,
+// +0x18 its token (queue byte << 56 | 56-bit fence value; -1: no submission used it), +0x24 its
+// count of takes, +0x38 the next record of the retired list.
+
+/// The game addresses gfx reads at run time, from `gfx.sites.txt` beside the patch lists (outside
+/// the tree): one per line, `<name> <address> # <ledger id>`.
+fn site(name: &str) -> Option<usize> {
+    let text = std::fs::read_to_string(host::paths::sites_dir().join("gfx.sites.txt")).ok()?;
+    let line = text.lines().find(|l| l.split_whitespace().next() == Some(name))?;
+    usize::from_str_radix(line.split_whitespace().nth(1)?.trim_start_matches("0x"), 16).ok()
+}
+
+/// Per game fence object: the largest value the game asked a queue to signal on it (slot 16).
+static SIGNALLED: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+
+/// (lane I2) The game asked a queue to signal `fence` with `value` (queue slot 16).
+pub(crate) fn signalled(fence: *mut std::ffi::c_void, value: u64) {
+    let mut g = SIGNALLED.lock().unwrap_or_else(|e| e.into_inner());
+    let v = g.get_or_insert_with(Default::default).entry(fence as usize).or_insert(0);
+    *v = (*v).max(value);
+}
+
+fn read<T: Copy>(at: usize) -> Option<T> {
+    crate::readable(at, std::mem::size_of::<T>()).then(|| unsafe { std::ptr::read_unaligned(at as *const T) })
+}
+
+/// The game's fence object for queue byte `byte` (X-256: the fence table's entry + 0x10), if it is
+/// one the game signals through a queue (gfx's own fence then).
+fn fence_of(byte: u64) -> Option<usize> {
+    static TABLE: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(table) = *TABLE.get_or_init(|| {
+        let t = site("fence_table");
+        if t.is_none() {
+            host::log!("gfx: no fence_table in sites gfx.sites.txt: retired ring chunks' tokens cannot be read (only -1 ones come back)");
+        }
+        t
+    }) else {
+        return None;
+    };
+    let f = read::<usize>(read::<usize>(table + 8 * (byte as usize & 0xff))? + 0x10)?;
+    let known = SIGNALLED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&f));
+    if !known && FENCE_UNKNOWN.hit() <= 4 {
+        host::log!("gfx: queue byte {byte}'s fence {f:#x} is no fence the game signals through a queue (its tokens are not read)");
+    }
+    known.then_some(f)
+}
+static FENCE_UNKNOWN: host::Counter = host::Counter::new("gfx: retirement tokens whose queue's fence is not one the game signals (not read)");
+
+/// The game's records and fences, as `ring::Chunks` asks of them.
+struct GameTokens;
+impl ring::Tokens for GameTokens {
+    fn done(&self, t: u64) -> bool {
+        fence_of(t >> 56).is_some_and(|f| ring::reached(unsafe { crate::fence_completed(f as *mut std::ffi::c_void) }, t))
+    }
+    fn coming(&self, t: u64) -> bool {
+        let Some(f) = fence_of(t >> 56) else { return false };
+        SIGNALLED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&f).copied()).is_some_and(|v| ring::reached(v, t))
+    }
+    fn takes(&self, rec: usize) -> Option<u32> {
+        read::<u32>(rec + 0x24)
     }
 }
+
+/// (lane I2) Site `gfx_chunk_retired`: called after each of the game's three retirement calls
+/// (X-251) with their arguments (queue byte, held list, retired list, token). Each record of the
+/// retired list (by +0x38) is read for its chunk, token and takes: its own token, not the
+/// argument (records no submission used get -1). A pop on another thread may unlink a record
+/// meanwhile and end the walk early: such a chunk keeps its host chunk until the game takes it
+/// again (later, never too early).
+pub(crate) unsafe extern "system" fn chunk_retired(_returned: usize, _queue: usize, _held: usize, retired: usize, _token: usize) {
+    let Some(v) = get() else { return };
+    let (Some(c), Some(&(a, b))) = (v.chunks.get(), v.ring.get()) else { return };
+    let out = walk(retired, 4 * c.game_chunks(), &|chunk| v.slot_of(chunk).filter(|s| (a..b).contains(s) && (s - a) % CHUNK == 0).map(|s| (s - a) / CHUNK));
+    c.retired(&out, &GameTokens);
+}
+
+/// The retired list from record `rec` (by +0x38, at most `limit`): (game chunk, record, takes,
+/// token) of each record whose chunk `chunk_of` names.
+fn walk(mut rec: usize, limit: usize, chunk_of: &dyn Fn(usize) -> Option<usize>) -> Vec<(usize, usize, u32, u64)> {
+    let mut out = Vec::new();
+    let mut seen = 0;
+    while rec != 0 && seen < limit {
+        seen += 1;
+        let (Some(chunk), Some(token), Some(takes)) = (read::<usize>(rec + 0x10), read::<u64>(rec + 0x18), read::<u32>(rec + 0x24)) else { break };
+        match chunk_of(chunk) {
+            Some(g) => out.push((g, rec, takes, token)),
+            None => {
+                if NOT_RING.hit() <= 4 {
+                    host::log!("gfx: a retired record's chunk {chunk:#x} is no ring chunk's start");
+                }
+            }
+        }
+        let Some(next) = read::<usize>(rec + 0x38) else { break };
+        rec = next;
+    }
+    out
+}
+
+#[cfg(test)]
+mod retire_tests {
+    /// Records as the game lays them out (X-715): the walk follows +0x38 and reads +0x10, +0x18 and
+    /// +0x24; a chunk that is no ring chunk is left out; a loop ends at the limit.
+    #[test]
+    fn the_retired_list_is_read_from_the_records() {
+        let mut recs = vec![[0u64; 11]; 3];
+        let base = recs.as_mut_ptr() as usize;
+        let at = |i: usize| base + i * 88;
+        for (i, (chunk, token, takes)) in [(0x1000u64, 1u64 << 56 | 7, 3u64), (0x9999, 5, 1), (0x3000, u64::MAX, 2)].into_iter().enumerate() {
+            recs[i][2] = chunk;
+            recs[i][3] = token;
+            recs[i][4] = takes << 32; // +0x20 users (low half), +0x24 takes (high half)
+            recs[i][7] = if i < 2 { at(i + 1) as u64 } else { 0 };
+        }
+        let chunk_of = |c: usize| (c % 0x1000 == 0).then_some(c / 0x1000);
+        let got = super::walk(at(0), 16, &chunk_of);
+        assert_eq!(got, vec![(1, at(0), 3, 1 << 56 | 7), (3, at(2), 2, u64::MAX)]);
+        recs[2][7] = at(0) as u64;
+        assert_eq!(super::walk(at(0), 7, &chunk_of).len(), 5, "a loop in the list ends at the limit");
+    }
+}
+static NOT_RING: host::Counter = host::Counter::new("gfx: retired records whose chunk is no ring chunk's start (left alone)");
 
 /// The facts of the raw twin behind game handle `game`, for the contract check (None: none).
 pub(crate) fn twin_facts(game: usize) -> Option<[u32; FACT_WORDS]> {
