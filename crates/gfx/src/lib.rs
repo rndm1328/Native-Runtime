@@ -24,6 +24,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
 mod cbwatch;
+mod adapter;
 mod draw;
 mod frames;
 mod viewcache;
@@ -518,7 +519,7 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
             let a: IDXGIAdapter = step("WARP adapter", || f.EnumWarpAdapter())?;
             step("D3D12CreateDevice on WARP", || D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut dev))?;
         } else {
-            step("D3D12CreateDevice on the default adapter", || D3D12CreateDevice(None::<&windows::core::IUnknown>, D3D_FEATURE_LEVEL_12_0, &mut dev))?;
+            dev = adapter::create_device()?;
             host::meter::boot("the device made");
         }
         let Some(dev) = dev else {
@@ -526,9 +527,7 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
         };
         // exe: X-214, X-215
         // The game creates resources with barrier layouts: it is written for enhanced barriers.
-        let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-        let _ = dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &mut o12 as *mut _ as *mut c_void, std::mem::size_of_val(&o12) as u32);
-        if !o12.EnhancedBarriersSupported.as_bool() || dev.cast::<ID3D12Device10>().is_err() {
+        if !adapter::enhanced_barriers(&dev) {
             host::stop!("gfx: the device has no enhanced barriers (ID3D12Device10): the game's layouts cannot be answered");
         }
         host::log!("gfx: enhanced barriers supported");
