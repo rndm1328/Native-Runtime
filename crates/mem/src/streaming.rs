@@ -130,6 +130,7 @@ pub(crate) fn translate(ev: &[MapEvent]) {
             None
         }
     };
+    let mut out = Vec::with_capacity(ev.len());
     for e in ev {
         let p = match *e {
             MapEvent::Mapped { va, len, section, offset } => {
@@ -151,9 +152,15 @@ pub(crate) fn translate(ev: &[MapEvent]) {
                 PoolEvent::Unmapped { view, tile, n: (len / PAGE) as u32 }
             }
         };
+        out.push(p);
+    }
+    if runs_on() {
+        out = joined(out);
+    }
+    for p in &out {
         POOL_EVENTS.hit();
         for f in l.iter() {
-            f(&p);
+            f(p);
         }
     }
 }
@@ -258,55 +265,55 @@ pub(crate) fn serving<R>(view: PoolView, f: impl FnOnce() -> R) -> R {
 
 static JOINED: host::Counter = host::Counter::new("mem: streaming pool events joined into the event of the tile before (VICTORY_POOL_EVENT_RUNS=1)");
 
-/// `VICTORY_POOL_EVENT_RUNS=1`: what one shared-window call changed is told in runs of tiles
-/// (`events_of`), not a tile at a time. Off by default.
+/// `VICTORY_POOL_EVENT_RUNS=1`: what one map call changed in the streaming windows is told in runs
+/// of tiles (`joined`), not a piece or a tile at a time. Off by default.
 fn runs_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_POOL_EVENT_RUNS").as_deref() == Ok("1"))
 }
 
-/// The events of `told`, in its order. With `runs`, an entry is joined into the event before it
-/// when it is the same view's, the next tile's and the same kind's (a page shown, or none): a
-/// listener sees the same tiles change in the same order, in fewer events. `index` is
-/// `pool_page`; a page of another allocation is counted and left out, and ends a run.
+/// `ev` in its order, each event joined into the one before it when it is the same view's, the
+/// same kind's (pages shown, or none) and starts at the tile after the other's last: a listener
+/// sees the same tiles change in the same order, in fewer events.
+fn joined(ev: Vec<PoolEvent>) -> Vec<PoolEvent> {
+    let mut out: Vec<PoolEvent> = Vec::with_capacity(ev.len().min(16));
+    for e in ev {
+        match (out.last_mut(), &e) {
+            (Some(PoolEvent::Mapped { view: v, tile: t, pages }), PoolEvent::Mapped { view, tile, pages: more }) if v == view && *t as u64 + pages.len() as u64 == *tile as u64 => {
+                pages.extend_from_slice(more);
+                JOINED.hit();
+            }
+            (Some(PoolEvent::Unmapped { view: v, tile: t, n }), PoolEvent::Unmapped { view, tile, n: more }) if v == view && *t as u64 + *n as u64 == *tile as u64 => {
+                *n += more;
+                JOINED.hit();
+            }
+            _ => out.push(e),
+        }
+    }
+    out
+}
+
+/// The events of `told`, in its order, one a tile; with `runs`, joined (`joined`). `index` is
+/// `pool_page`; a page of another allocation is counted and left out.
 fn events_of(told: Vec<Told>, runs: bool, index: impl Fn(u64) -> Option<u32>) -> Vec<PoolEvent> {
-    let mut out: Vec<PoolEvent> = Vec::with_capacity(if runs { 4 } else { told.len() });
-    // Whether the last event of `out` may take the next entry (false after an entry left out).
-    let mut open = false;
+    let mut out: Vec<PoolEvent> = Vec::with_capacity(told.len());
     for (view, tile, page) in told {
-        let i = match page {
+        out.push(match page {
             Some(pg) => match index(pg) {
-                Some(i) => Some(i),
+                Some(i) => PoolEvent::Mapped { view, tile, pages: vec![i] },
                 None => {
                     FOREIGN.hit();
-                    open = false;
                     continue;
                 }
             },
-            None => None,
-        };
-        if runs && open {
-            match (out.last_mut(), i) {
-                (Some(PoolEvent::Mapped { view: v, tile: t, pages }), Some(i)) if *v == view && *t as u64 + pages.len() as u64 == tile as u64 => {
-                    pages.push(i);
-                    JOINED.hit();
-                    continue;
-                }
-                (Some(PoolEvent::Unmapped { view: v, tile: t, n }), None) if *v == view && *t as u64 + *n as u64 == tile as u64 => {
-                    *n += 1;
-                    JOINED.hit();
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        out.push(match i {
-            Some(i) => PoolEvent::Mapped { view, tile, pages: vec![i] },
             None => PoolEvent::Unmapped { view, tile, n: 1 },
         });
-        open = true;
     }
-    out
+    if runs {
+        joined(out)
+    } else {
+        out
+    }
 }
 
 #[cfg(test)]
@@ -358,6 +365,17 @@ fn a_calls_changes_are_told_in_runs_of_tiles() {
             .collect()
     };
     assert_eq!(flat(&each), flat(&runs));
+    // Events of several tiles each (a map call outside the shared window) join the same way.
+    let pieces = vec![
+        PoolEvent::Mapped { view: Gpu, tile: 0, pages: vec![3, 4] },
+        PoolEvent::Mapped { view: Gpu, tile: 2, pages: vec![9] },
+        PoolEvent::Unmapped { view: Gpu, tile: 3, n: 2 },
+        PoolEvent::Unmapped { view: Gpu, tile: 5, n: 1 },
+        PoolEvent::Mapped { view: Gpu, tile: 7, pages: vec![1] },
+    ];
+    let whole = joined(pieces.clone());
+    assert_eq!(whole, vec![PoolEvent::Mapped { view: Gpu, tile: 0, pages: vec![3, 4, 9] }, PoolEvent::Unmapped { view: Gpu, tile: 3, n: 3 }, PoolEvent::Mapped { view: Gpu, tile: 7, pages: vec![1] }]);
+    assert_eq!(flat(&pieces), flat(&whole));
 }
 
 /// Tell stream what a shared-window call changed only in its books (no mem lock held).
