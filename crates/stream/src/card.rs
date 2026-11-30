@@ -2656,7 +2656,7 @@ impl D3dCard {
             }
             bytes += n * 4096;
         }
-        if compact_on() && !self.compacting && self.last_compact.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3)) {
+        if compact_on() && !self.compacting {
             self.last_compact = Some(std::time::Instant::now());
             self.compact_heaps(4, 3, 0);
         }

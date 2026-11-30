@@ -76,8 +76,10 @@ pub(crate) fn range_freed(addr: usize, len: usize) {
         return;
     }
     let base = POOL_BASE.load(std::sync::atomic::Ordering::Relaxed);
-    if addr < base.saturating_add(size) && addr.saturating_add(len) > base {
-        POOL_SIZE.store(0, std::sync::atomic::Ordering::Release);
+    if addr < base.saturating_add(size) && addr.saturating_add(len) > base
+        && POOL_SIZE.swap(0, std::sync::atomic::Ordering::AcqRel) != 0
+    {
+        host::log!("mem: write-only pool fast readability path cleared by free at {addr:#x} ({len} bytes)");
     }
 }
 
@@ -148,11 +150,14 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     if in_pc() {
         host::log!("mem: write-only pool {} MiB at {base:#x} in PC memory, opened for the card at its first bind (VICTORY_MEM_POOL_IN_PC=1: no fence, no driver wait, none of the card's memory)", size >> 20);
     }
-    if let Some(d) = dev {
-        place(&d, pool.as_mut().unwrap(), true);
+    let mapped = match dev {
+        Some(d) => place(&d, pool.as_mut().unwrap(), true),
+        None => true,
+    };
+    if mapped {
+        POOL_BASE.store(base, std::sync::atomic::Ordering::Relaxed);
+        POOL_SIZE.store(size, std::sync::atomic::Ordering::Release);
     }
-    POOL_BASE.store(base, std::sync::atomic::Ordering::Relaxed);
-    POOL_SIZE.store(size, std::sync::atomic::Ordering::Release);
     base
 }
 
@@ -172,9 +177,10 @@ pub fn attach_device(dev: &ID3D12Device) {
     if let Some(p) = POOL.lock().unwrap().as_mut() {
         if p.heaps.0.is_empty() && !in_pc() {
             POOL_SIZE.store(0, std::sync::atomic::Ordering::Release);
-            place(dev, p, false);
-            POOL_BASE.store(p.base, std::sync::atomic::Ordering::Relaxed);
-            POOL_SIZE.store(p.size, std::sync::atomic::Ordering::Release);
+            if place(dev, p, false) {
+                POOL_BASE.store(p.base, std::sync::atomic::Ordering::Relaxed);
+                POOL_SIZE.store(p.size, std::sync::atomic::Ordering::Release);
+            }
         }
     }
     crate::resources::graphics_heap_mapped(None);
@@ -366,7 +372,9 @@ pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
 }
 
 /// `fresh`: the range is only reserved (nothing written yet, nothing to carry over).
-fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
+/// Returns `true` if the pool range is mapped (either on card heaps or recovered in PC memory),
+/// or `false` if the address was lost and nothing is mapped there.
+fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) -> bool {
     let (base, size) = (pool.base, pool.size);
     crate::census::opening(base, size);
     let ty = upload_heap_type(dev);
@@ -449,7 +457,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
         if back != base {
             host::log!("mem: write-only pool: {why}; and its PC memory at {base:#x} could not be taken back");
             gap!("mem: write-only pool lost its address");
-            return;
+            return false;
         }
         for (off, b) in &blocks {
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (base + off) as *mut u8, b.len()) };
@@ -457,7 +465,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
         crate::census::remade(base, size);
         STAYS_PC.hit();
         host::log!("mem: write-only pool: {why}; stays in PC memory at {base:#x}");
-        return;
+        return true;
     }
     for (off, b) in &blocks {
         unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (base + off) as *mut u8, b.len()) };
@@ -488,6 +496,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
     }
     pool.heaps = Heaps(heaps);
     pool.card = ty == D3D12_HEAP_TYPE_GPU_UPLOAD;
+    true
 }
 
 #[cfg(test)]

@@ -211,6 +211,19 @@ fn a_wait_past_a_millisecond_is_a_long_one() {
     assert_eq!(long_wait(2_500_000), (1, 2_500_000));
 }
 
+#[cfg(test)]
+#[test]
+fn send_batch_size_keeps_parallelism_on_small_bursts_and_caps_on_large() {
+    assert_eq!(send_batch_size(1, 4), 1);
+    assert_eq!(send_batch_size(4, 4), 1);
+    assert_eq!(send_batch_size(5, 4), 2);
+    assert_eq!(send_batch_size(8, 4), 2);
+    assert_eq!(send_batch_size(8, 8), 1);
+    assert_eq!(send_batch_size(32, 4), 8);
+    assert_eq!(send_batch_size(100, 4), SEND_BATCH);
+    assert_eq!(send_batch_size(1, 0), 1);
+}
+
 /// The watcher: a hold past 2 s with others waiting is logged once, with its site and thread.
 fn watch() {
     let mut told = 0;
@@ -300,9 +313,15 @@ struct PendingWork {
 }
 
 /// Window-copy tiles and range sends grouped per worker job: amortizes `wire_lock!(task)` and
-/// worker wakeups across multi-range arrivals while keeping individual batch latency low.
+/// worker wakeups across large bursts while keeping full worker parallelism on small bursts.
 const PAGE_BATCH: usize = 8;
 const SEND_BATCH: usize = 8;
+
+/// Dynamic batch size for queued range sends: spreads small bursts across all `workers`
+/// (`batch = 1` when `queued <= workers`) and caps at `SEND_BATCH` for large bursts.
+fn send_batch_size(queued: usize, workers: usize) -> usize {
+    queued.div_ceil(workers.max(1)).clamp(1, SEND_BATCH)
+}
 
 impl PendingWork {
     fn empty() -> Self {
@@ -314,10 +333,11 @@ impl PendingWork {
             let tasks: Vec<Box<dyn FnOnce() + Send>> = if self.queued.is_empty() {
                 Vec::new()
             } else {
-                let mut out = Vec::with_capacity(self.queued.len().div_ceil(SEND_BATCH));
+                let batch = send_batch_size(self.queued.len(), crate::dstorage::task_workers());
+                let mut out = Vec::with_capacity(self.queued.len().div_ceil(batch));
                 let mut iter = self.queued.into_iter();
                 loop {
-                    let chunk: Vec<_> = iter.by_ref().take(SEND_BATCH).collect();
+                    let chunk: Vec<_> = iter.by_ref().take(batch).collect();
                     if chunk.is_empty() {
                         break;
                     }

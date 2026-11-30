@@ -665,6 +665,11 @@ pub(crate) fn on_worker(f: Box<dyn FnOnce() + Send>) {
     w.ready.notify_one();
 }
 
+/// Maximum conversion tasks that `next_job` allows to run concurrently (half the worker pool).
+pub(crate) fn task_workers() -> usize {
+    (workers().n / 2).max(1)
+}
+
 /// Runs batches of stream conversion tasks and urgent window-copy jobs on the worker pool under
 /// a single lock acquisition (called outside the wire lock so workers never contend on it while
 /// work is being queued).
