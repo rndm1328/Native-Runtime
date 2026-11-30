@@ -308,6 +308,22 @@ fn census(round: u64) {
             host::log!("mem: card textures by size, {owner}: {}", crate::ledger::size_line(&sizes, 12));
         }
     }
+    let sys = crate::ledger::sys_owners();
+    if !sys.is_empty() {
+        let total_mb: i64 = sys.iter().map(|x| x.1).sum::<i64>() >> 20;
+        host::meter::gauge("mem: ledger system-memory GPU objects MB", total_mb as f64);
+        let parts: Vec<String> = sys.iter().map(|&(o, b, n)| format!("{o} {} MB in {n}", b >> 20)).collect();
+        host::log!("mem: system-memory Direct3D 12 objects by owner ({total_mb} MB): {}", parts.join(", "));
+    }
+    let groups = crate::ledger::alloc_groups(16 << 20);
+    if !groups.is_empty() {
+        let parts: Vec<String> = groups
+            .iter()
+            .take(12)
+            .map(|&(loc, unit, o, n)| format!("{n} x {} KiB = {} MB ({}, {o})", unit >> 10, (unit * n as u64) >> 20, if loc { "card" } else { "sys" }))
+            .collect();
+        host::log!("mem: Direct3D 12 allocations by size (>=16 MiB total): {}", parts.join("; "));
+    }
 }
 
 /// Start the census thread, once (from the budget's start, when the device comes).

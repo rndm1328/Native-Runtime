@@ -17,7 +17,7 @@
 //! when it is set (no driver call per bind).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, RwLock};
+use std::sync::RwLock;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -559,6 +559,9 @@ pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
         home_for(game, access)
     };
     h.filter(GpuHome::is_buffer).map(|h| {
+        if h.pc != 0 && access == Access::Write {
+            crate::bufdetect::note_gpu_write(game, bytes, 4);
+        }
         card_reads(&h, bytes, Use::Bind);
         (h.gpu, h.contiguous)
     })
@@ -645,6 +648,9 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
         return None;
     };
     slow_bind(region.what, access);
+    if access == Access::Write {
+        crate::bufdetect::note_gpu_write(va as u64, 0, 4);
+    }
     let pc = (crate::class_index(region.what).min(31) as u8) + 1;
     match region.home {
         Home::Plain | Home::WriteOnlyPool => {
@@ -720,6 +726,9 @@ fn covering(game: u64, len: u64, access: Option<Access>) -> Option<GpuHome> {
         h
     });
     let found = outer.or_else(|| access.and_then(|a| region_home(va, a)).filter(|h| h.contiguous >= len));
+    if access == Some(Access::Write) && found.as_ref().is_some_and(|h| h.pc != 0) {
+        crate::bufdetect::note_gpu_write(game, len, 4);
+    }
     if found.is_some() && inner.is_some() && access.is_some() {
         COVERING_OVER_INNER.hit();
     }

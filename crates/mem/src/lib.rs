@@ -31,6 +31,7 @@ macro_rules! gap {
 }
 
 mod budget;
+mod bufdetect;
 mod card;
 mod contract;
 mod homes;
@@ -50,11 +51,12 @@ mod watch;
 mod viewed;
 
 pub use budget::set_streamed;
+pub use bufdetect::note_gpu_write;
 pub use card::{attach_device, write_only_heaps, WINDOW};
 pub use homes::{aligned_home, outer_filled, has_any_texture_home, has_texture_home, buffer_home, buffer_homes, card_reads, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
 pub use pages::{MapEvent, PAGE};
-pub use resources::{buffer_made, live_resource_at, resource_made, resource_released, resource_spans, ResourceHome, Span};
-pub use release::drop_from_working_set;
+pub use resources::{area_shared_fallback, area_shared_home, area_shared_placed, area_shared_twinned, buffer_made, live_resource_at, resource_made, resource_released, resource_spans, AreaFallback, ResourceHome, Span};
+pub use release::{drop_from_working_set, pool_page_wholly, pool_page_window_filled};
 pub use resident::in_working_set;
 pub use residue::{graphics_page_sent, read_census_holds};
 pub use viewed::viewed;
@@ -203,6 +205,7 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
     let (len, regions_gone) = freed_range(addr, size, kind & RELEASE != 0);
     // Free listeners: every decommit or release, with no lock of mem's held (a copy of the list).
     if len != 0 {
+        bufdetect::range_freed(addr, len);
         let l: Vec<fn(usize, usize)> = FREE_LISTENERS.read().unwrap_or_else(|e| e.into_inner()).clone();
         for f in l {
             f(addr, len);
@@ -454,6 +457,9 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
         contract::check("5.3 below 4 GiB", from, "flag bit 2: the region below 4 GiB (B-01.16)", flags & FLAG_32BIT == 0 || base + size <= 1 << 32, || format!("{} at {base:#x}", c.what));
     }
     state().record(Region { base, size, ty, flags, protect, kind: c.kind, home: c.home, what: c.what });
+    if c.kind == Kind::CardResults {
+        bufdetect::card_results_region(base, size, c.what);
+    }
     streaming::region_made(c.what, base, size);
     census::region(c.what, base, size);
     base

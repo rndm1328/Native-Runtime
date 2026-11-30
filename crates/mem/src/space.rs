@@ -237,6 +237,27 @@ pub(crate) fn every() -> u64 {
 static CENSUSES: host::Counter = host::Counter::new("mem: space censuses taken");
 static CENSUS_MS: host::Counter = host::Counter::new("mem: space census, milliseconds walking and asking (the resident census's thread)");
 
+/// Inspect one allocation's full reservation (`MEM_COMMIT` + `MEM_RESERVE` + `PAGE_GUARD`) from `alloc`
+/// so equal-size private groups show whether they are e.g. 16 MiB reserves with uncommitted/guard pages.
+fn alloc_shape(alloc: usize) -> String {
+    use windows::Win32::System::Memory::{MEM_FREE, PAGE_GUARD};
+    let mut at = alloc;
+    let (mut reserved, mut guard) = (0usize, false);
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    while unsafe { VirtualQuery(Some(at as _), &mut m, size_of_val(&m)) } != 0 {
+        if m.State == MEM_FREE || m.AllocationBase as usize != alloc {
+            break;
+        }
+        reserved += m.RegionSize;
+        if m.Protect.0 & PAGE_GUARD.0 != 0 {
+            guard = true;
+        }
+        let Some(next) = (m.BaseAddress as usize).checked_add(m.RegionSize) else { break };
+        at = next;
+    }
+    format!("reserve {} KiB{}", reserved >> 10, if guard { ", guard" } else { "" })
+}
+
 /// One census: walked, asked, its gauges set and its lines logged.
 pub(crate) fn census(round: u64) {
     let t = std::time::Instant::now();
@@ -251,6 +272,20 @@ pub(crate) fn census(round: u64) {
     let heaps = heaps();
     for line in s.lines(host::meter::since_launch(), ms, 24, |h| name_of(h, &heaps)) {
         host::log!("{line}");
+    }
+    if !s.groups.is_empty() {
+        let shapes: Vec<String> = s
+            .groups
+            .iter()
+            .take(6)
+            .filter_map(|&(size, n, _)| {
+                let sample = s.held.iter().find(|h| h.kind == Kind::Private && h.committed == size)?;
+                Some(format!("{n} x {} KiB ({}, {})", size >> 10, alloc_shape(sample.alloc), name_of(sample, &heaps)))
+            })
+            .collect();
+        if !shapes.is_empty() {
+            host::log!("mem space: private group shapes: {}", shapes.join("; "));
+        }
     }
 }
 
@@ -319,5 +354,135 @@ mod tests {
         let image = walk().into_iter().find(|r| r.kind == Kind::Image).expect("an image");
         assert!(name_of(&Held { alloc: image.alloc, kind: Kind::Image, committed: 0, resident: 0 }, &[]).starts_with("image "));
         unsafe { VirtualFree(base as _, 0, MEM_RELEASE) }.unwrap();
+    }
+
+    /// Hardware probe (M7 step 2): measures exact private VA allocations and DXGI shared memory
+    /// deltas made by the hardware driver (`amdxc64.dll`) for command allocators, command lists,
+    /// and 64 MiB DEFAULT tile heaps.
+    #[test]
+    #[ignore]
+    fn card_driver_private_allocation_shapes() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        let _serial = crate::serial();
+        let dev = crate::card::probe::device(false);
+        let luid = unsafe { dev.GetAdapterLuid() };
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
+        let adapter: IDXGIAdapter3 = unsafe { factory.EnumAdapterByLuid(luid) }.unwrap();
+        let shared_kb = || {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut info) }.unwrap();
+            info.CurrentUsage >> 10
+        };
+        let snapshot = || -> std::collections::HashMap<usize, u64> {
+            let s = sum(&walk(), 0, |_| Vec::new());
+            s.held.into_iter().filter(|h| h.kind == Kind::Private).map(|h| (h.alloc, h.committed)).collect()
+        };
+        let diff = |before: &std::collections::HashMap<usize, u64>, after: &std::collections::HashMap<usize, u64>| -> Vec<(u64, u32, String)> {
+            let mut m: std::collections::BTreeMap<u64, (u32, usize)> = std::collections::BTreeMap::new();
+            for (&a, &c) in after {
+                if !before.contains_key(&a) && c >= (256 << 10) {
+                    let e = m.entry(c).or_insert((0, a));
+                    e.0 += 1;
+                }
+            }
+            m.into_iter().map(|(c, (n, sample))| (c >> 10, n, alloc_shape(sample))).collect()
+        };
+
+        let (b0, s0) = (snapshot(), shared_kb());
+        let mut allocs = Vec::new();
+        let mut lists = Vec::new();
+        for _ in 0..8 {
+            let a: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+            let l: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None) }.unwrap();
+            unsafe { l.Close() }.unwrap();
+            allocs.push(a);
+            lists.push(l);
+        }
+        let (b1, s1) = (snapshot(), shared_kb());
+        println!("8 DIRECT allocators + lists: private new {:?}, DXGI non-local +{} KiB", diff(&b0, &b1), s1.saturating_sub(s0));
+
+        let mut heaps = Vec::new();
+        for _ in 0..4 {
+            let hd = D3D12_HEAP_DESC {
+                SizeInBytes: 64 << 20,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES,
+            };
+            let mut h: Option<ID3D12Heap> = None;
+            unsafe { dev.CreateHeap(&hd, &mut h) }.unwrap();
+            heaps.push(h.unwrap());
+        }
+        let (b2, s2) = (snapshot(), shared_kb());
+        println!("4 x 64 MiB DEFAULT heaps: private new {:?}, DXGI non-local +{} KiB", diff(&b1, &b2), s2.saturating_sub(s1));
+
+        // Probe C: Windows process heap (`HeapAlloc(GetProcessHeap(), ...)`) 64 MiB of 512 KiB blocks:
+        // tests whether `16188 KiB (reserve 16192 KiB)` is NT Heap's 0xFD0000 segment size!
+        {
+            use windows::Win32::System::Memory::{GetProcessHeap, HeapAlloc, HeapFree, HEAP_FLAGS};
+            let b_pre = snapshot();
+            let ph = unsafe { GetProcessHeap() }.unwrap();
+            let mut blocks = Vec::with_capacity(128);
+            for _ in 0..128 {
+                let p = unsafe { HeapAlloc(ph, HEAP_FLAGS(0), 512 << 10) };
+                assert!(!p.is_null());
+                unsafe { std::ptr::write_volatile(p as *mut u8, 0xaa) };
+                blocks.push(p);
+            }
+            let b_post = snapshot();
+            println!("128 x 512 KiB HeapAlloc on GetProcessHeap(): private new {:?}", diff(&b_pre, &b_post));
+            for p in blocks {
+                let _ = unsafe { HeapFree(ph, HEAP_FLAGS(0), Some(p)) };
+            }
+        }
+
+        // Probe D: `OpenExistingHeapFromFileMapping` on a 64 MiB SEC_COMMIT section:
+        // tests whether `amdxc64.dll` maps its own `MEM_MAPPED` page-file section view!
+        {
+            use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE, SEC_COMMIT};
+            let mapped_before: usize = walk().into_iter().filter(|r| r.kind == Kind::Mapped).map(|r| r.len).sum();
+            let b_pre = snapshot();
+            let s_pre = shared_kb();
+            let sec = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, 64 << 20, None) }.unwrap();
+            let dev3: ID3D12Device3 = dev.cast().unwrap();
+            let oh: ID3D12Heap = unsafe { dev3.OpenExistingHeapFromFileMapping(sec) }.unwrap();
+            let mapped_after: usize = walk().into_iter().filter(|r| r.kind == Kind::Mapped).map(|r| r.len).sum();
+            let b_post = snapshot();
+            let s_post = shared_kb();
+            println!(
+                "OpenExistingHeapFromFileMapping(64 MiB): MEM_MAPPED +{} KiB, private new {:?}, DXGI non-local +{} KiB",
+                mapped_after.saturating_sub(mapped_before) >> 10,
+                diff(&b_pre, &b_post),
+                s_post.saturating_sub(s_pre),
+            );
+            drop(oh);
+            let _ = unsafe { CloseHandle(sec) };
+        }
+
+        // Probe E: Populated command list recording 100,000 SetComputeRoot32BitConstants commands:
+        // tests command-allocator growth block size on `amdxc64.dll`!
+        {
+            let b_pre = snapshot();
+            let s_pre = shared_kb();
+            let a: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+            let l: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None) }.unwrap();
+            for i in 0..100_000u32 {
+                unsafe { l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
+                unsafe { l.OMSetStencilRef(i & 0xff) };
+            }
+            unsafe { l.Close() }.unwrap();
+            let b_post = snapshot();
+            let s_post = shared_kb();
+            println!(
+                "Populated DIRECT CommandAllocator (200k cmds): private new {:?}, DXGI non-local +{} KiB",
+                diff(&b_pre, &b_post),
+                s_post.saturating_sub(s_pre),
+            );
+        }
+
+        let _ = (allocs, lists, heaps, dev.cast::<ID3D12Object>());
     }
 }
