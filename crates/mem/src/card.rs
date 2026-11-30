@@ -50,6 +50,30 @@ static DEVICE: Mutex<Option<Dev>> = Mutex::new(None);
 /// Extra heap flags for the pool's heaps: the probes try D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.
 static POOL_HEAP_FLAGS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+
+/// The ranges mem placed on GPU upload heaps (the write-only pool, the write-only uncached
+/// commits): card memory the processor sees write-combined, where a read runs at tens of MB/s.
+/// Asked for every DirectStorage request, so the answer costs no system call: a `VirtualQuery`
+/// of the pool in PC memory walks its 2.2 GiB of like pages (2 to 20 ms a call; 3,676 requests
+/// at boot took 8.7 s, run win11_rel_opt2_pc). A range is never taken out: a stale one costs
+/// its asker one copy more, never a wrong byte.
+static WRITE_COMBINED: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// `[base, base + size)` is write-combined card memory from now on. mem's own placements call
+/// this; another crate's test may, to stand for one.
+pub fn write_combined_range(base: usize, size: usize) {
+    let mut g = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    if size != 0 && !g.contains(&(base, size)) {
+        g.push((base, size));
+    }
+}
+
+/// Whether `va` lies in memory mem placed on a GPU upload heap (see `WRITE_COMBINED`). Not
+/// covered: the placeholder area's pieces and the ring's blocks (no request is known to land
+/// there; one that did would decode in place, slowly and correctly).
+pub fn write_combined(va: usize) -> bool {
+    WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(base, size)| va >= base && va - base < size)
+}
 /// Lock-free mirror of the primary write-only pool's `[base, base + size)` while committed/mapped
 /// end-to-end; cleared immediately if `mem::freed` ever overlaps it.
 static POOL_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -364,6 +388,7 @@ pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
             (heap, res, at)
         };
         crate::set_home(at, len, &res, 0);
+        write_combined_range(at, len);
         COMMITS.lock().unwrap().push(Heaps(vec![(at, heap, res)]));
         Some(at)
     })();
@@ -496,6 +521,9 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) -> bool {
     }
     pool.heaps = Heaps(heaps);
     pool.card = ty == D3D12_HEAP_TYPE_GPU_UPLOAD;
+    if pool.card {
+        write_combined_range(base, size);
+    }
     true
 }
 

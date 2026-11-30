@@ -960,14 +960,10 @@ fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
 static VIA_BUFFER: host::Counter = host::Counter::new("stream: requests decoded into a worker's buffer, then copied (the destination is write-combined memory)");
 static VIA_BUFFER_BYTES: host::Counter = host::Counter::new("stream: bytes of requests decoded into a worker's buffer for a write-combined destination");
 
-/// Whether the page at `va` is mapped write-combined for the processor (asked of Windows, so it
-/// holds for every class mem places on a GPU upload heap, and only while it is placed there).
+/// Whether `va` is write-combined card memory: mem's own record of what it placed on GPU upload
+/// heaps. Not asked of Windows: a query of the pool in PC memory costs milliseconds a call.
 fn write_combined(va: usize) -> bool {
-    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE};
-    let mut m = MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: a query of this process's own address space; any address is a valid question.
-    let got = unsafe { VirtualQuery(Some(va as *const _), &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
-    got != 0 && m.Protect.0 & PAGE_WRITECOMBINE.0 != 0
+    mem::write_combined(va)
 }
 
 /// A page-list destination: `dest` points at the game's page values, one per 64 KiB, and the
@@ -1212,7 +1208,9 @@ mod tests {
         let wc = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE) } as usize;
         let plain = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert!(wc != 0 && plain != 0);
-        assert!(write_combined(wc) && write_combined(wc + len - 1) && !write_combined(plain));
+        assert!(!write_combined(wc), "memory mem did not place on the card is not asked of Windows");
+        mem::write_combined_range(wc, len);
+        assert!(write_combined(wc) && write_combined(wc + len - 1) && !write_combined(wc + len) && !write_combined(plain));
         let req = |options: u64, dest: usize, src: &[u8]| Request {
             options: options | OPT_MEMORY,
             dest: dest as u64,

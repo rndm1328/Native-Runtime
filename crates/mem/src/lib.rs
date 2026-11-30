@@ -52,7 +52,7 @@ mod watch;
 mod viewed;
 
 pub use budget::set_streamed;
-pub use card::{attach_device, in_write_only_pool, write_only_heaps, WINDOW};
+pub use card::{attach_device, in_write_only_pool, write_combined, write_combined_range, write_only_heaps, WINDOW};
 
 /// Record a GPU write targeting `[va, va + len)` (`kind`: 0 UAV view, 1 root UAV, 2 copy dest,
 /// 3 query resolve, 4 `homes.rs` `Access::Write` slow-form lookup) for any enabled detector/guard.
