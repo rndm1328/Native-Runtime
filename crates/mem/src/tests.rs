@@ -1537,11 +1537,19 @@ fn split_fault_handler_never_deadlocks_while_state_held_and_expires_recent_range
     );
 
     // Holding mem::STATE on the faulting thread must bail immediately (0 = EXCEPTION_CONTINUE_SEARCH).
+    let timeouts0 = crate::pages::SPLIT_FAULT_TIMEOUT.get();
     {
         let _s = crate::state();
         assert!(crate::state_owned_by_current_thread());
         let res = unsafe { crate::pages::test_invoke_split_fault_handler(a, false) };
         assert_eq!(res, 0, "fault while holding mem::STATE must not deadlock or claim the fault");
+
+        // Another thread faulting on an already-mapped page inside the fresh recent split range
+        // must retry immediately (-1) even while this thread holds mem::STATE for an unrelated op.
+        let t0 = std::time::Instant::now();
+        let other = std::thread::spawn(move || unsafe { crate::pages::test_invoke_split_fault_handler(a, false) });
+        assert_eq!(other.join().unwrap(), -1, "mapped page must retry immediately despite unrelated STATE hold");
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100), "must not spin to deadline on unrelated STATE hold");
     }
     assert!(!crate::state_owned_by_current_thread());
 
@@ -1555,6 +1563,7 @@ fn split_fault_handler_never_deadlocks_while_state_held_and_expires_recent_range
     let res_noaccess = unsafe { crate::pages::test_invoke_split_fault_handler(a, false) };
     unsafe { VirtualProtect(a as _, 4096, old, &mut old) }.expect("restore protect");
     assert_eq!(res_noaccess, 0, "PAGE_NOACCESS page must pass through to bufguard / outer handlers");
+    assert_eq!(crate::pages::SPLIT_FAULT_TIMEOUT.get(), timeouts0, "no timeout give-ups expected");
 
     assert_eq!(unsafe { map_physical_pages(a, 1, std::ptr::null()) }, a);
     freed(a, 4 * PAGE, MEM_RELEASE.0);
