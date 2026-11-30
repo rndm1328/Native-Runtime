@@ -37,6 +37,13 @@ pub enum ResourceHome {
     PcMemory,
 }
 
+/// Why a placeholder-area target fell back from `area_shared_home` to a committed resource in `gfx`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AreaFallback {
+    Multisampled,
+    LargerOrUnaligned,
+}
+
 /// A piece of a split resource (`resource_spans`): `len` bytes from `offset` in the game's resource.
 #[derive(Clone, Debug)]
 pub struct Span {
@@ -141,6 +148,150 @@ static CARD_WRITTEN_PC_CHANGED: host::Counter = host::Counter::new("mem: card-ho
 static STRADDLES: host::Counter = host::Counter::new("mem: placeholder-area resources reaching past a moved piece (left in PC memory: slow form)");
 static SHARED: host::Counter = host::Counter::new("mem: placeholder-area resources sharing addresses with a live one");
 static MAPS_UNDER: host::Counter = host::Counter::new("mem: page maps and unmaps under a live placeholder-area resource (theory: 0)");
+static AREA_SHARED_HEAPS: host::Counter = host::Counter::new("mem: shared card heaps made for placeholder-area targets (VICTORY_AREA_SHARED=1)");
+static AREA_SHARED_PLACED: host::Counter = host::Counter::new("mem: placeholder-area targets placed in the shared card heap (VICTORY_AREA_SHARED=1)");
+static AREA_SHARED_TWINNED: host::Counter = host::Counter::new("mem: placeholder-area targets in the shared card heap whose depth twin stays a separate committed resource");
+static AREA_FALLBACK_SCATTERED: host::Counter = host::Counter::new("mem: placeholder-area targets given a committed resource (VICTORY_AREA_SHARED=1): scattered or unmapped page run");
+static AREA_FALLBACK_MSAA: host::Counter = host::Counter::new("mem: placeholder-area targets given a committed resource (VICTORY_AREA_SHARED=1): multisampled");
+static AREA_FALLBACK_LARGER: host::Counter = host::Counter::new("mem: placeholder-area targets given a committed resource (VICTORY_AREA_SHARED=1): PC allocation larger than run or unaligned");
+static AREA_FALLBACK_HEAP: host::Counter = host::Counter::new("mem: placeholder-area targets given a committed resource (VICTORY_AREA_SHARED=1): shared heap unavailable or tier 1");
+
+#[derive(Clone)]
+struct SharedHeap(ID3D12Heap, u64);
+unsafe impl Send for SharedHeap {}
+
+/// Per physical section id: `Some(SharedHeap)` once made, `None` if refused or tier 1.
+static SHARED_HEAPS: Mutex<BTreeMap<usize, Option<SharedHeap>>> = Mutex::new(BTreeMap::new());
+/// Live target base addresses placed on a shared area heap: `va -> (sec, heap_bytes)`.
+static SHARED_TARGETS: Mutex<BTreeMap<usize, (usize, u64)>> = Mutex::new(BTreeMap::new());
+/// Live placeholder-area texture targets eligible for `area_shared_home`: `va -> rounded_len`.
+static AREA_TARGET_CANDS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn area_shared_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_AREA_SHARED").as_deref() == Ok("1"))
+}
+
+pub fn area_shared_placed() {
+    AREA_SHARED_PLACED.hit();
+}
+
+pub fn area_shared_twinned() {
+    AREA_SHARED_TWINNED.hit();
+}
+
+pub fn area_shared_fallback(va: u64, kind: AreaFallback) {
+    SHARED_TARGETS.lock().unwrap().remove(&(va as usize));
+    match kind {
+        AreaFallback::Multisampled => {
+            AREA_FALLBACK_MSAA.hit();
+        }
+        AreaFallback::LargerOrUnaligned => {
+            AREA_FALLBACK_LARGER.hit();
+        }
+    }
+}
+
+/// M3 (`VICTORY_AREA_SHARED=1`): if `va` was just recorded as a placeholder-area texture target,
+/// returns `(heap, offset, run_bytes)` in the section's shared tier-2 `DEFAULT` card heap so `gfx`
+/// can place it with `CreatePlacedResource2` (decoupled from `ResourceHome` variants so `mem` and
+/// `gfx` compile independently across branches).
+pub fn area_shared_home(va: u64) -> Option<(ID3D12Heap, u64, u64)> {
+    if !area_shared_on() {
+        return None;
+    }
+    let va = va as usize;
+    let len = AREA_TARGET_CANDS.lock().unwrap().remove(&va)?;
+    try_shared_area(va, len)
+}
+
+fn try_shared_area(va: usize, len: usize) -> Option<(ID3D12Heap, u64, u64)> {
+    let Some((sec, off, left)) = crate::pages::view_at_cached(va) else {
+        AREA_FALLBACK_SCATTERED.hit();
+        return None;
+    };
+    if left < len {
+        AREA_FALLBACK_SCATTERED.hit();
+        return None;
+    }
+    if off % PAGE as u64 != 0 {
+        AREA_FALLBACK_LARGER.hit();
+        return None;
+    };
+    if let Some(cached) = SHARED_HEAPS.lock().unwrap().get(&sec).cloned() {
+        return match cached {
+            Some(SharedHeap(heap, hb)) if off.saturating_add(len as u64) <= hb => {
+                SHARED_TARGETS.lock().unwrap().insert(va, (sec, hb));
+                Some((heap, off, len as u64))
+            }
+            Some(_) => {
+                AREA_FALLBACK_LARGER.hit();
+                None
+            }
+            None => {
+                AREA_FALLBACK_HEAP.hit();
+                None
+            }
+        };
+    }
+    let Some(dev) = crate::card::device0() else {
+        AREA_FALLBACK_HEAP.hit();
+        return None;
+    };
+    let sec_pages = crate::state().pages.section_pages(sec).unwrap_or(0);
+    if sec_pages == 0 {
+        AREA_FALLBACK_HEAP.hit();
+        return None;
+    }
+    let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    let tier2 = unsafe {
+        dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut opts as *mut _ as *mut _, size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32)
+    }
+    .is_ok()
+        && opts.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    let hb = sec_pages * PAGE as u64;
+    let made = if tier2 {
+        let hd = D3D12_HEAP_DESC {
+            SizeInBytes: hb,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+            Flags: D3D12_HEAP_FLAG_NONE,
+        };
+        let mut h: Option<ID3D12Heap> = None;
+        match unsafe { dev.CreateHeap(&hd, &mut h) } {
+            Ok(()) => h.map(|h| {
+                crate::ledger::heap("the game's resources", &h);
+                AREA_SHARED_HEAPS.hit();
+                host::log!("mem: placeholder-area shared card heap for section {sec}: {} MiB (VICTORY_AREA_SHARED=1)", hb >> 20);
+                SharedHeap(h, hb)
+            }),
+            Err(e) => {
+                host::log!("mem: placeholder-area shared card heap ({} MiB) refused: {e}", hb >> 20);
+                None
+            }
+        }
+    } else {
+        host::log!("mem: placeholder-area shared card heap skipped: resource heap tier {}", opts.ResourceHeapTier.0);
+        None
+    };
+    let mut g = SHARED_HEAPS.lock().unwrap();
+    let entry = g.entry(sec).or_insert(made).clone();
+    drop(g);
+    match entry {
+        Some(SharedHeap(heap, hb)) if off.saturating_add(len as u64) <= hb => {
+            SHARED_TARGETS.lock().unwrap().insert(va, (sec, hb));
+            Some((heap, off, len as u64))
+        }
+        Some(_) => {
+            AREA_FALLBACK_LARGER.hit();
+            None
+        }
+        None => {
+            AREA_FALLBACK_HEAP.hit();
+            None
+        }
+    }
+}
 
 fn piece_home(p: &Piece, base: usize, va: usize) -> ResourceHome {
     ResourceHome::Upload { heap: p.heap.clone(), buffer: p.buffer.clone(), offset: (va - base) as u64 }
@@ -156,7 +307,13 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
 /// views such a buffer past its own length (gate5g: element 32 of a 128-byte one), so a card
 /// heap of its own size cannot hold its views.
 pub fn buffer_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> ResourceHome {
-    made(va, len, flags, true)
+    let out = made(va, len, flags, true);
+    if matches!(out, ResourceHome::PcMemory) {
+        let (what, cr) = crate::region_at(va as usize).map_or(("outside mem regions", false), |r| (r.what, r.kind == crate::Kind::CardResults));
+        let uav = flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+        crate::bufdetect::buffer_made(va as usize, len as usize, uav, what, cr);
+    }
+    out
 }
 
 fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> ResourceHome {
@@ -210,6 +367,9 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
     }
     if target {
         TO_CARD.hit();
+        if !card_written && area_shared_on() {
+            AREA_TARGET_CANDS.lock().unwrap().insert(va, len);
+        }
         return ResourceHome::Card;
     }
     // In a piece already on the card?
@@ -264,6 +424,7 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
 /// gfx's registered home goes too (release gfx's resource first).
 pub fn resource_released(va: u64) {
     let va = va as usize;
+    crate::bufdetect::buffer_released(va);
     let gone = LIVE.lock().unwrap().remove(&va);
     if let Some(before) = CARD_WRITTEN.lock().unwrap().remove(&va) {
         if samples(va, before.len() * PAGE) != before && CARD_WRITTEN_PC_CHANGED.hit() <= 16 {
@@ -271,6 +432,8 @@ pub fn resource_released(va: u64) {
         }
     }
     if let Some((_, true)) = gone {
+        AREA_TARGET_CANDS.lock().unwrap().remove(&va);
+        SHARED_TARGETS.lock().unwrap().remove(&va);
         TARGETS.lock().unwrap().remove(&va);
         crate::homes::clear_home_at(va);
     }
@@ -282,6 +445,7 @@ pub fn resource_released(va: u64) {
 struct Target {
     run: usize,
     card: u64,
+    shared: Option<(usize, u64)>,
     width: u64,
     height: u32,
     samples: u32,
@@ -304,7 +468,8 @@ pub(crate) fn homed(va: usize, r: &ID3D12Resource) {
         Some(dev) => Some(unsafe { dev.GetResourceAllocationInfo(0, &[d]) }.SizeInBytes).filter(|&n| n != u64::MAX).unwrap_or(0),
         None => 0,
     };
-    TARGETS.lock().unwrap().insert(va, Target { run, card, width: d.Width, height: d.Height, samples: d.SampleDesc.Count });
+    let shared = SHARED_TARGETS.lock().unwrap().get(&va).copied();
+    TARGETS.lock().unwrap().insert(va, Target { run, card, shared, width: d.Width, height: d.Height, samples: d.SampleDesc.Count });
 }
 
 /// What the placeholder-area targets hold on the card beside what the console holds for them.
@@ -335,8 +500,16 @@ fn figures_of(targets: &[(usize, Target)], view_at: impl Fn(usize) -> Option<(us
     let mut f = TargetFigures { count: targets.len(), ..Default::default() };
     let mut spans: Vec<(usize, u64, u64)> = Vec::new();
     let mut sizes: BTreeMap<(u64, u32), (i64, i64)> = BTreeMap::new();
+    let mut shared_heaps: BTreeMap<usize, u64> = BTreeMap::new();
     for &(va, t) in targets {
-        f.card += t.card;
+        match t.shared {
+            Some((sec, hb)) => {
+                shared_heaps.insert(sec, hb);
+            }
+            None => {
+                f.card += t.card;
+            }
+        }
         f.runs += t.run as u64;
         if t.card > t.run as u64 {
             f.larger += 1;
@@ -377,6 +550,7 @@ fn figures_of(targets: &[(usize, Target)], view_at: impl Fn(usize) -> Option<(us
             last = Some((sec, hi));
         }
     }
+    f.card += shared_heaps.values().sum::<u64>();
     f.sizes = sizes.into_iter().map(|((w, h), (b, n))| (w, h, b, n)).collect();
     f.sizes.sort_by_key(|x| -x.2);
     f
@@ -422,7 +596,7 @@ mod target_tests {
     /// runs is scattered; a run with no page is named; a card resource larger than its run is counted.
     #[test]
     fn targets_sharing_area_pages_are_counted_once() {
-        let t = |run: usize, card: u64, w: u64, samples: u32| Target { run, card, width: w, height: 8, samples };
+        let t = |run: usize, card: u64, w: u64, samples: u32| Target { run, card, shared: None, width: w, height: 8, samples };
         // Addresses from 0x10_0000 show section 3 from offset 0, one run of 4 pages; from 0x20_0000
         // the same section's pages 1 and 2 (shared with the first); from 0x30_0000 page 5 then
         // page 0 (scattered); from 0x40_0000 nothing.
@@ -447,6 +621,226 @@ mod target_tests {
         assert_eq!(f.sizes, vec![(64, 8, 6 * p as i64, 2), (32, 8, 3 * p as i64, 1), (16, 8, p as i64, 1)]);
         assert!(target_line(&f).contains("4 on the card"));
         assert_eq!(figures_of(&[], view_at), TargetFigures::default());
+    }
+
+    #[test]
+    fn shared_area_targets_count_their_shared_heap_once() {
+        let p = PAGE as u64;
+        let view_at = |va: usize| Some((7usize, (va % (8 * PAGE)) as u64, 4 * PAGE));
+        let targets = [
+            (0x10_0000, Target { run: 4 * PAGE, card: 4 * p, shared: Some((7, 8 * p)), width: 64, height: 8, samples: 1 }),
+            (0x20_0000, Target { run: 4 * PAGE, card: 4 * p, shared: Some((7, 8 * p)), width: 64, height: 8, samples: 1 }),
+            (0x30_0000, Target { run: 2 * PAGE, card: 3 * p, shared: None, width: 32, height: 8, samples: 1 }),
+        ];
+        let f = figures_of(&targets, view_at);
+        assert_eq!(f.card, 8 * p + 3 * p, "shared heap of 8 pages counted once plus 3-page committed fallback");
+        assert_eq!(f.runs, 10 * p);
+    }
+
+    fn run_shared_heap_aliased_targets_roundtrip(warp: bool) {
+        use windows::core::Interface;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+        let _serial = crate::serial();
+        let dev = crate::card::probe::device(warp);
+        let dev10: ID3D12Device10 = dev.cast().expect("ID3D12Device10 for enhanced barriers");
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        unsafe {
+            dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut opts as *mut _ as *mut _, size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32)
+                .unwrap();
+        }
+        assert!(opts.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0, "tier 2 required");
+
+        let hd = D3D12_HEAP_DESC {
+            SizeInBytes: 4 * PAGE as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+            Flags: D3D12_HEAP_FLAG_NONE,
+        };
+        let mut heap_opt: Option<ID3D12Heap> = None;
+        unsafe { dev.CreateHeap(&hd, &mut heap_opt) }.unwrap();
+        let heap = heap_opt.unwrap();
+
+        let desc_a = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let desc_b = D3D12_RESOURCE_DESC1 {
+            Format: DXGI_FORMAT_R16G16B16A16_UNORM,
+            ..desc_a
+        };
+        // Both targets placed at offset 0 of the SAME shared tier-2 DEFAULT heap!
+        let mut rt_a: Option<ID3D12Resource> = None;
+        let mut rt_b: Option<ID3D12Resource> = None;
+        unsafe {
+            dev10.CreatePlacedResource2(&heap, 0, &desc_a, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut rt_a).unwrap();
+            dev10.CreatePlacedResource2(&heap, 0, &desc_b, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut rt_b).unwrap();
+        }
+        let (rt_a, rt_b) = (rt_a.unwrap(), rt_b.unwrap());
+
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .unwrap();
+        let rtv_inc = unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+        let rtv_a = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let rtv_b = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_a.ptr + rtv_inc };
+        unsafe {
+            dev.CreateRenderTargetView(&rt_a, None, rtv_a);
+            dev.CreateRenderTargetView(&rt_b, None, rtv_b);
+        }
+
+        let rb_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 64 * 1024,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let rb_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let mut rb_a: Option<ID3D12Resource> = None;
+        let mut rb_b: Option<ID3D12Resource> = None;
+        unsafe {
+            dev.CreateCommittedResource(&rb_props, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb_a).unwrap();
+            dev.CreateCommittedResource(&rb_props, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb_b).unwrap();
+        }
+        let (rb_a, rb_b) = (rb_a.unwrap(), rb_b.unwrap());
+
+        let q: ID3D12CommandQueue = unsafe {
+            dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+        }
+        .unwrap();
+        let ca: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let cl: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &ca, None) }.unwrap();
+        let cl7: ID3D12GraphicsCommandList7 = cl.cast().unwrap();
+
+        let tex_barrier = |res: &ID3D12Resource, sb: D3D12_BARRIER_SYNC, sa: D3D12_BARRIER_SYNC, ab: D3D12_BARRIER_ACCESS, aa: D3D12_BARRIER_ACCESS, lb: D3D12_BARRIER_LAYOUT, la: D3D12_BARRIER_LAYOUT, discard: bool| {
+            let b = D3D12_TEXTURE_BARRIER {
+                SyncBefore: sb,
+                SyncAfter: sa,
+                AccessBefore: ab,
+                AccessAfter: aa,
+                LayoutBefore: lb,
+                LayoutAfter: la,
+                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: if discard { D3D12_TEXTURE_BARRIER_FLAG_DISCARD } else { D3D12_TEXTURE_BARRIER_FLAG_NONE },
+            };
+            unsafe {
+                cl7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &b },
+                }]);
+            }
+            let mut b = b;
+            unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
+        };
+
+        // Pass 1: activate rt_a (UNDEFINED -> RENDER_TARGET + DISCARD), clear [1, 0, 0, 1], copy to rb_a, park -> UNDEFINED.
+        tex_barrier(&rt_a, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_RENDER_TARGET, true);
+        unsafe { cl.ClearRenderTargetView(rtv_a, &[1.0, 0.0, 0.0, 1.0], None) };
+        tex_barrier(&rt_a, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE, false);
+        let mut fp_a = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let d_a = unsafe { rt_a.GetDesc() };
+        unsafe { dev.GetCopyableFootprints(&d_a, 0, 1, 0, Some(&mut fp_a), None, None, None) };
+        let dst_a = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rb_a.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp_a } };
+        let src_a = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rt_a.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+        unsafe { cl.CopyTextureRegion(&dst_a, 0, 0, 0, &src_a, None) };
+        let (mut dst_a, mut src_a) = (dst_a, src_a);
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut dst_a.pResource);
+            std::mem::ManuallyDrop::drop(&mut src_a.pResource);
+        }
+        tex_barrier(&rt_a, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED, false);
+
+        // Pass 2: activate aliased rt_b at the SAME heap offset 0 (UNDEFINED -> RENDER_TARGET + DISCARD), clear [0, 1, 0, 1], copy to rb_b, park -> UNDEFINED.
+        tex_barrier(&rt_b, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_RENDER_TARGET, true);
+        unsafe { cl.ClearRenderTargetView(rtv_b, &[0.0, 1.0, 0.0, 1.0], None) };
+        tex_barrier(&rt_b, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE, false);
+        let mut fp_b = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let d_b = unsafe { rt_b.GetDesc() };
+        unsafe { dev.GetCopyableFootprints(&d_b, 0, 1, 0, Some(&mut fp_b), None, None, None) };
+        let dst_b = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rb_b.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp_b } };
+        let src_b = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rt_b.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+        unsafe { cl.CopyTextureRegion(&dst_b, 0, 0, 0, &src_b, None) };
+        let (mut dst_b, mut src_b) = (dst_b, src_b);
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut dst_b.pResource);
+            std::mem::ManuallyDrop::drop(&mut src_b.pResource);
+        }
+        tex_barrier(&rt_b, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED, false);
+
+        // Pass 3: re-activate rt_a again after rt_b overwrote offset 0, clearing to [0, 0, 1, 1] and copying to rb_a!
+        tex_barrier(&rt_a, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_RENDER_TARGET, true);
+        unsafe { cl.ClearRenderTargetView(rtv_a, &[0.0, 0.0, 1.0, 1.0], None) };
+        tex_barrier(&rt_a, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE, false);
+        let dst_a2 = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rb_a.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 32 * 1024, ..fp_a } } };
+        let src_a2 = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rt_a.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+        unsafe { cl.CopyTextureRegion(&dst_a2, 0, 0, 0, &src_a2, None) };
+        let (mut dst_a2, mut src_a2) = (dst_a2, src_a2);
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut dst_a2.pResource);
+            std::mem::ManuallyDrop::drop(&mut src_a2.pResource);
+        }
+
+        unsafe { cl.Close() }.unwrap();
+        let list: ID3D12CommandList = cl.cast().unwrap();
+        unsafe { q.ExecuteCommandLists(&[Some(list)]) };
+        let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let ev = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        unsafe {
+            q.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, ev).unwrap();
+            WaitForSingleObject(ev, INFINITE);
+            let _ = CloseHandle(ev);
+        }
+
+        let mut pa = std::ptr::null_mut();
+        unsafe { rb_a.Map(0, None, Some(&mut pa)) }.unwrap();
+        let px_a1 = unsafe { *(pa as *const [u8; 4]) };
+        let px_a2 = unsafe { *((pa as *const u8).add(32 * 1024) as *const [u8; 4]) };
+        unsafe { rb_a.Unmap(0, None) };
+
+        let mut pb = std::ptr::null_mut();
+        unsafe { rb_b.Map(0, None, Some(&mut pb)) }.unwrap();
+        let px_b = unsafe { *(pb as *const [u16; 4]) };
+        unsafe { rb_b.Unmap(0, None) };
+
+        assert_eq!(px_a1, [255, 0, 0, 255], "pass 1 rt_a read back red");
+        assert_eq!(px_b, [0, 65535, 0, 65535], "pass 2 rt_b read back green over same heap offset");
+        assert_eq!(px_a2, [0, 0, 255, 255], "pass 3 rt_a read back blue after re-acquiring aliased offset");
+    }
+
+    #[test]
+    fn warp_shared_area_aliased_targets_roundtrip() {
+        run_shared_heap_aliased_targets_roundtrip(true);
+    }
+
+    #[test]
+    #[ignore]
+    fn card_shared_area_aliased_targets_roundtrip() {
+        run_shared_heap_aliased_targets_roundtrip(false);
     }
 }
 

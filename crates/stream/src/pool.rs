@@ -141,6 +141,7 @@ impl Pool {
                     self.marked[1] -= 1;
                 }
             }
+            mem::pool_page_wholly(page, false);
         }
     }
 
@@ -168,6 +169,7 @@ impl Pool {
         self.sent_mark[tile.page as usize] = 1 + wholly as u8;
         self.marked[0] += 1;
         self.marked[1] += wholly as u64;
+        mem::pool_page_wholly(tile.page, wholly);
         if wholly { SENT_WHOLLY.hit() } else { SENT_PARTLY.hit() };
     }
 
@@ -176,6 +178,7 @@ impl Pool {
     fn to_window(&self, t: u32, page: u32, lo: u64, hi: u64, card: &mut impl Card) {
         if self.sent_mark.get(page as usize).is_some_and(|&m| m != 0) {
             FILLS_AFTER_SENT.hit();
+            mem::pool_page_window_filled(page);
         }
         card.window_bytes(t, page, lo, hi);
     }

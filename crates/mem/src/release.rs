@@ -22,21 +22,46 @@ use windows::Win32::System::Memory::VirtualUnlock;
 use crate::pages::PAGE;
 use crate::streaming::PoolView;
 
-/// How long after stream's word a page is dropped: the worker that makes the card copy reads
-/// the page's bytes first.
-const SETTLE: Duration = Duration::from_secs(2);
+/// How long after stream's word a page is dropped (`VICTORY_POOL_SETTLE=<secs>`, default 2):
+/// the worker that makes the card copy and any immediate post-arrival processor or window-fill
+/// reads finish first.
+fn settle() -> Duration {
+    static D: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *D.get_or_init(|| {
+        let secs = std::env::var("VICTORY_POOL_SETTLE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(2).max(1);
+        Duration::from_secs(secs)
+    })
+}
+
+/// Minimum interval between `due()` passes (`VICTORY_POOL_CADENCE_MS=<ms>`, default 500, or 2000
+/// when `VICTORY_POOL_SETTLE >= 6` unless overridden).
+fn cadence() -> Duration {
+    static D: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *D.get_or_init(|| {
+        let default_ms = if settle() >= Duration::from_secs(6) { 2000 } else { 500 };
+        let ms = std::env::var("VICTORY_POOL_CADENCE_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(default_ms).max(100);
+        Duration::from_millis(ms)
+    })
+}
 
 static DROPPED: host::Counter = host::Counter::new("mem: pool release: sent graphics pages asked to leave the working set (pages, once a turn)");
 static ASKED: host::Counter = host::Counter::new("mem: pool release: calls made to Windows for them (a run of neighbouring addresses each)");
 static REFUSED: host::Counter = host::Counter::new("mem: pool release: calls Windows refused (an error other than not-locked)");
 static STALE: host::Counter = host::Counter::new("mem: pool release: pages mapped anew before their turn (left alone)");
+static LEFT_GPU: host::Counter = host::Counter::new("mem: pool release: sent pages no longer in the GPU window at their turn (system pages, left alone)");
+static NOT_WHOLLY: host::Counter = host::Counter::new("mem: pool release: sent pages with bytes not wholly on the card (left alone)");
+static WINDOW_DELAYED: host::Counter = host::Counter::new("mem: pool release: sent pages read by a window fill, their trim delayed");
 static NOWHERE: host::Counter = host::Counter::new("mem: pool release: sent pages shown at no address mem knows (nothing to drop)");
 
 fn trim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_POOL_RELEASE").as_deref() {
         Ok("trim") => {
-            host::log!("mem: pool release: sent graphics pages leave the working set {} s after they are sent (VICTORY_POOL_RELEASE=trim)", SETTLE.as_secs());
+            host::log!(
+                "mem: pool release: sent graphics pages wholly on the card leave the working set {} s after they are sent, every {} ms (VICTORY_POOL_RELEASE=trim)",
+                settle().as_secs(),
+                cadence().as_millis()
+            );
             true
         }
         Ok(other) if !other.is_empty() && other != "0" => {
@@ -59,6 +84,39 @@ struct Shown {
 
 static SHOWN: Mutex<Shown> = Mutex::new(Shown { tiles: Vec::new(), pages: [Vec::new(), Vec::new()] });
 static QUEUE: Mutex<VecDeque<(Instant, u32)>> = Mutex::new(VecDeque::new());
+/// Bitset of pool pages stream marked as having every byte on the card (`1`), plus whether stream
+/// has ever reported a `wholly` bit (`true` once running under `stream`).
+static WHOLLY: Mutex<(bool, Vec<u64>)> = Mutex::new((false, Vec::new()));
+
+/// Stream's mark of whether pool page `index` has every byte on the card (`SENT_WHOLLY`).
+pub fn pool_page_wholly(index: u32, wholly: bool) {
+    let mut g = WHOLLY.lock().unwrap_or_else(|e| e.into_inner());
+    g.0 = true;
+    let w = index as usize / 64;
+    if wholly {
+        if g.1.len() <= w {
+            g.1.resize(w + 1, 0);
+        }
+        g.1[w] |= 1u64 << (index % 64);
+    } else if let Some(slot) = g.1.get_mut(w) {
+        *slot &= !(1u64 << (index % 64));
+    }
+}
+
+fn is_wholly(index: u32) -> bool {
+    let g = WHOLLY.lock().unwrap_or_else(|e| e.into_inner());
+    !g.0 || g.1.get(index as usize / 64).is_some_and(|&w| w >> (index % 64) & 1 != 0)
+}
+
+/// Stream's word that a window fill just read pool page `index` after it was sent: push its turn
+/// back by `settle()` so the copy finishes before any trim.
+pub fn pool_page_window_filled(index: u32) {
+    if !trim() {
+        return;
+    }
+    WINDOW_DELAYED.hit();
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back((Instant::now(), index));
+}
 
 fn slot<T: Default + Clone>(v: &mut Vec<T>, i: usize) -> &mut T {
     if v.len() <= i {
@@ -154,9 +212,11 @@ pub(crate) fn due() {
     }
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let now = Instant::now();
+    let cad = cadence();
+    let wait = settle();
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|l| now.duration_since(l) < Duration::from_millis(500)) {
+        if last.is_some_and(|l| now.duration_since(l) < cad) {
             return;
         }
         *last = Some(now);
@@ -164,10 +224,10 @@ pub(crate) fn due() {
     let mut ready = Vec::new();
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        while q.front().is_some_and(|&(t, _)| now.duration_since(t) >= SETTLE) {
+        while q.front().is_some_and(|&(t, _)| now.duration_since(t) >= wait) {
             ready.push(q.pop_front().unwrap().1);
         }
-        // A page sent again since is dropped at that later turn, once.
+        // A page sent again (or delayed by a window fill) since is dropped at that later turn, once.
         let later: std::collections::HashSet<u32> = q.iter().map(|e| e.1).collect();
         ready.retain(|i| !later.contains(i));
     }
@@ -187,6 +247,16 @@ pub(crate) fn due() {
                 continue;
             }
             let tiles = shown.tiles_of(index);
+            // A page that left the GPU window is now a processor-only system page (or unmapped):
+            // never trim active system pages.
+            if tiles[1].is_none() {
+                LEFT_GPU.hit();
+                continue;
+            }
+            if !is_wholly(index) {
+                NOT_WHOLLY.hit();
+                continue;
+            }
             let before = at.len();
             at.extend(tiles[0].map(|t| w.cpu + t as usize * PAGE));
             at.extend(tiles[1].map(|t| w.gpu + t as usize * PAGE));
@@ -198,7 +268,7 @@ pub(crate) fn due() {
             }
         }
     }
-    for (va, n) in runs_of(at, 256) {
+    for (va, n) in runs_of(at, 512) {
         ASKED.hit();
         if !drop_from_working_set(va, n * PAGE) {
             REFUSED.hit();
@@ -343,5 +413,16 @@ mod tests {
         assert_eq!(s.tiles_of(100), [Some(40), None]);
         s.unmapped(1, 20, 1);
         assert_eq!(s.tiles_of(101), [None, None]);
+    }
+
+    /// Stream's `pool_page_wholly` bitset tracks which sent pages hold every byte on the card.
+    #[test]
+    fn wholly_bitset_tracks_pages_marked_and_unmarked_by_stream() {
+        pool_page_wholly(77, true);
+        pool_page_wholly(78, false);
+        assert!(is_wholly(77));
+        assert!(!is_wholly(78));
+        pool_page_wholly(77, false);
+        assert!(!is_wholly(77));
     }
 }
