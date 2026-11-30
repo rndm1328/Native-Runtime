@@ -924,15 +924,45 @@ fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
     if r.options & OPT_PAGES != 0 {
         return to_pages(r, src, n);
     }
-    // SAFETY: the game's destination, `dest_size` bytes at `dest`.
-    let dst = unsafe { std::slice::from_raw_parts_mut(r.dest as *mut u8, n) };
-    let hr = decode(r.options, src, dst);
+    // A decoder reads its own output (zlib's back-references and checksum). Where the destination
+    // is write-combined memory (the write-only pool or an uncached commit on a GPU upload heap)
+    // such reads run at tens of MB/s, so the decode goes to the worker's buffer and is written
+    // to the destination once, in order. A plain request only writes: it stays direct.
+    let reads_output = r.options & OPT_ZLIB != 0 || r.options >> 1 & 15 != 0;
+    let hr = if reads_output && n != 0 && write_combined(r.dest as usize) {
+        VIA_BUFFER.hit();
+        VIA_BUFFER_BYTES.add(n as u64);
+        OUT.with_borrow_mut(|out| {
+            out.resize(n, 0);
+            let hr = decode(r.options, src, out);
+            // SAFETY: the game's destination, `dest_size` bytes at `dest`.
+            unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), r.dest as *mut u8, n) };
+            hr
+        })
+    } else {
+        // SAFETY: the game's destination, `dest_size` bytes at `dest`.
+        let dst = unsafe { std::slice::from_raw_parts_mut(r.dest as *mut u8, n) };
+        decode(r.options, src, dst)
+    };
     if hr == S_OK {
         ARRIVALS.hit();
         ARRIVED_BYTES.add(n as u64);
         crate::wire::arrived_at(r.dest, n as u64);
     }
     hr
+}
+
+static VIA_BUFFER: host::Counter = host::Counter::new("stream: requests decoded into a worker's buffer, then copied (the destination is write-combined memory)");
+static VIA_BUFFER_BYTES: host::Counter = host::Counter::new("stream: bytes of requests decoded into a worker's buffer for a write-combined destination");
+
+/// Whether the page at `va` is mapped write-combined for the processor (asked of Windows, so it
+/// holds for every class mem places on a GPU upload heap, and only while it is placed there).
+fn write_combined(va: usize) -> bool {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE};
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: a query of this process's own address space; any address is a valid question.
+    let got = unsafe { VirtualQuery(Some(va as *const _), &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    got != 0 && m.Protect.0 & PAGE_WRITECOMBINE.0 != 0
 }
 
 /// A page-list destination: `dest` points at the game's page values, one per 64 KiB, and the
@@ -1158,6 +1188,57 @@ mod tests {
         let mut small = vec![0u8; 50];
         assert_eq!(decode(0, &src, &mut small), S_OK);
         assert_eq!((&small[..], LONGER_SOURCE.get()), (&src[..50], longer + 1));
+    }
+
+    /// A zlib request whose destination is write-combined memory decodes into the worker's
+    /// buffer and is copied in; the same request into ordinary memory decodes in place; a plain
+    /// request into write-combined memory stays direct (it only writes).
+    #[test]
+    fn a_write_combined_destination_is_decoded_through_a_buffer() {
+        use windows::Win32::System::Memory::*;
+        let data: Vec<u8> = (0..40000u32).map(|i| (i * 13 + i / 97) as u8).collect();
+        // One stored block.
+        let mut z = vec![0x78, 0x01, 1];
+        z.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());
+        z.extend_from_slice(&data);
+        z.extend_from_slice(&inflate::adler32(&data).to_be_bytes());
+        let len = 1 << 16;
+        let wc = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE) } as usize;
+        let plain = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(wc != 0 && plain != 0);
+        assert!(write_combined(wc) && write_combined(wc + len - 1) && !write_combined(plain));
+        let req = |options: u64, dest: usize, src: &[u8]| Request {
+            options: options | OPT_MEMORY,
+            dest: dest as u64,
+            dest_page_offset: 0,
+            dest_size: data.len() as u32,
+            _pad0: 0,
+            source: src.as_ptr() as u64,
+            offset: 0,
+            source_size: src.len() as u32,
+            intermediate_size: 0,
+            tag: 0,
+            name: 0,
+        };
+        let at = |base: usize| unsafe { std::slice::from_raw_parts(base as *const u8, data.len()) };
+
+        let (n0, b0) = (VIA_BUFFER.get(), VIA_BUFFER_BYTES.get());
+        assert_eq!(run_now(&req(OPT_ZLIB, wc, &z)), S_OK);
+        assert_eq!(at(wc), &data[..]);
+        assert_eq!((VIA_BUFFER.get() - n0, VIA_BUFFER_BYTES.get() - b0), (1, data.len() as u64));
+
+        assert_eq!(run_now(&req(OPT_ZLIB, plain, &z)), S_OK);
+        assert_eq!(at(plain), &data[..]);
+        unsafe { std::ptr::write_bytes(wc as *mut u8, 0, len) };
+        assert_eq!(run_now(&req(0, wc, &data)), S_OK);
+        assert_eq!(at(wc), &data[..]);
+        assert_eq!(VIA_BUFFER.get() - n0, 1, "ordinary memory and plain requests stay direct");
+
+        unsafe {
+            VirtualFree(wc as _, 0, MEM_RELEASE).unwrap();
+            VirtualFree(plain as _, 0, MEM_RELEASE).unwrap();
+        }
     }
 
     /// Calls a method-table slot of one of our objects as the game would.
