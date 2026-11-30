@@ -245,6 +245,16 @@ pub(crate) fn ring_size(n: usize, chunk: usize, others: usize, host: usize) -> O
     (1..=c).rev().find(|d| c % d == 0 && d * chunk <= room).map(|d| d * chunk)
 }
 
+static RING_LO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RING_HI: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Fast lock-free check whether game descriptor handle `game` lies inside the transient view ring.
+#[inline]
+pub(crate) fn is_ring_handle(game: usize) -> bool {
+    let hi = RING_HI.load(Relaxed);
+    hi != 0 && game >= RING_LO.load(Relaxed) && game < hi
+}
+
 /// The ring part of the game's view table: `bytes` from game address `lo`. Its slots map by offset
 /// into a host ring at the top of the host heap: the game ring's size where the heap holds it
 /// beside the game's other slots, else a whole divisor of its chunks (the 3080's 1,000,000 hold
@@ -287,6 +297,8 @@ pub fn set_view_ring(lo: usize, bytes: usize) {
         }
     }
     host::log!("gfx: view ring = game slots [{a}, {b}) -> host slots [{}, {}) ({} game chunks on {} host chunks)", host_slots() as usize - r, host_slots(), n / chunk, r / chunk);
+    RING_LO.store(lo, Relaxed);
+    RING_HI.store(lo.saturating_add(bytes), Release);
     mem::census::range("gfx: the game's view table ring", lo, bytes);
 }
 
@@ -702,6 +714,7 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
     // Every view maker starts here with None: a view kept at the slot (pending.rs) is replaced.
     if t.is_none() {
         crate::pending::forget(game);
+        crate::o3::forget_view(game);
     }
     if !crate::engine::raw_twins() {
         return;
@@ -722,6 +735,7 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
 pub(crate) fn carry_twin(dst: usize, src: usize) {
     // Every descriptor copy passes here: a kept view goes with it (pending.rs).
     crate::pending::carry(dst, src);
+    crate::o3::carry_view(dst, src);
     if !crate::engine::raw_twins() {
         return;
     }

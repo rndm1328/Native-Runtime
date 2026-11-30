@@ -192,12 +192,12 @@ pub fn area_shared_fallback(va: u64, kind: AreaFallback) {
     }
 }
 
-/// M3 (`VICTORY_AREA_SHARED=1`): if `va` was just recorded as a placeholder-area texture target,
-/// returns `(heap, offset, run_bytes)` in the section's shared tier-2 `DEFAULT` card heap so `gfx`
-/// can place it with `CreatePlacedResource2` (decoupled from `ResourceHome` variants so `mem` and
-/// `gfx` compile independently across branches).
+/// M3 (`VICTORY_AREA_SHARED=1`) & O3b (`VICTORY_OWNERSHIP_AREA_CARD=1`): if `va` was just
+/// recorded as an eligible placeholder-area texture target or UAV buffer, returns
+/// `(heap, offset, run_bytes)` in the section's shared tier-2 `DEFAULT` card heap so `gfx`
+/// can place it with `CreatePlacedResource2`.
 pub fn area_shared_home(va: u64) -> Option<(ID3D12Heap, u64, u64)> {
-    if !area_shared_on() {
+    if !area_shared_on() && !crate::o3::area_card_on() {
         return None;
     }
     let va = va as usize;
@@ -315,13 +315,16 @@ pub fn buffer_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> ResourceHo
         if matches!(out, ResourceHome::PcMemory) {
             crate::bufdetect::buffer_made(va as usize, len as usize, uav, what);
             crate::bufguard::buffer_made(va as usize, len as usize, uav, what);
+            if what == "write-only pool" {
+                crate::o3::pool_buffer_made(va as usize, len as usize, uav);
+            }
         }
     }
     out
 }
 
-fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> ResourceHome {
-    let (va, len) = (va as usize, (len as usize).div_ceil(PAGE) * PAGE);
+fn made(va: u64, raw_len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> ResourceHome {
+    let (va, len) = (va as usize, (raw_len as usize).div_ceil(PAGE) * PAGE);
     let r = match crate::region_at(va) {
         Some(r) if r.what == "write-only placeholder area" && va + len <= r.base + r.size => r,
         Some(r) if card_only(r.what) && va + len <= r.base + r.size => {
@@ -351,12 +354,13 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
     MADE.hit();
     let targets = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     // A texture the card writes gets a card heap of its own. A buffer stays a window of the area
-    // (a piece, or the opened PC memory): the game sub-allocates its small buffers out of one
-    // resource and views them past their own length up to the arena's end (X-703, gate5g), which
-    // a card heap of the buffer's own size refuses.
+    // unless scattered (`wants_card_home`) or O3b (`VICTORY_OWNERSHIP_AREA_CARD=1`) moves
+    // GPU-only UAV placeholder-area buffers onto the section's shared tier-2 card heap.
     let target = flags.0 & targets.0 != 0 && !buffer;
-    let card_written = buffer && wants_card_home(flags, crate::card::in_pc(), va, len);
-    let target = target || card_written;
+    let uav = flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+    let o3_area = buffer && crate::o3::wants_area_card(va, raw_len as usize, uav);
+    let card_written = buffer && !o3_area && wants_card_home(flags, crate::card::in_pc(), va, len);
+    let target = target || card_written || o3_area;
     if card_written {
         card_written_made(va, len);
     }
@@ -371,7 +375,7 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
     }
     if target {
         TO_CARD.hit();
-        if !card_written && area_shared_on() {
+        if (!card_written && !o3_area && area_shared_on()) || o3_area {
             AREA_TARGET_CANDS.lock().unwrap().insert(va, len);
         }
         return ResourceHome::Card;
@@ -428,6 +432,7 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
 /// gfx's registered home goes too (release gfx's resource first).
 pub fn resource_released(va: u64) {
     let va = va as usize;
+    let o3_moved = crate::o3::buffer_released(va);
     crate::bufdetect::buffer_released(va);
     crate::bufguard::buffer_released(va);
     crate::ownership::buffer_released(va);
@@ -437,7 +442,7 @@ pub fn resource_released(va: u64) {
             host::log!("mem: the PC bytes under the card-homed buffer at {va:#x} ({} KiB) changed while it lived", (before.len() * PAGE) >> 10);
         }
     }
-    if let Some((_, true)) = gone {
+    if matches!(gone, Some((_, true))) || o3_moved {
         AREA_TARGET_CANDS.lock().unwrap().remove(&va);
         SHARED_TARGETS.lock().unwrap().remove(&va);
         TARGETS.lock().unwrap().remove(&va);
@@ -468,6 +473,9 @@ pub(crate) fn homed(va: usize, r: &ID3D12Resource) {
         return;
     }
     let d = unsafe { r.GetDesc() };
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return;
+    }
     // A reserved resource has no memory of its own to ask for (its heaps' owner counts it).
     let own = d.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE && d.Layout != D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
     let card = match crate::ledger::device_of(r).filter(|_| own) {
@@ -847,6 +855,337 @@ mod target_tests {
     #[ignore]
     fn card_shared_area_aliased_targets_roundtrip() {
         run_shared_heap_aliased_targets_roundtrip(false);
+    }
+
+    /// O3b + O3d hardware/WARP contract probe with the D3D12 debug layer enabled:
+    /// 1. Tier-2 `DEFAULT` shared heap holding BOTH a `Texture2D` render target AND a UAV `Buffer`
+    ///    placed at offset 0 (the exact O3b `section 0` aliasing layout):
+    ///    RT clear red -> readback -> park UNDEFINED -> aliased UAV buffer write & readback via
+    ///    enhanced buffer barriers -> RT re-acquire (UNDEFINED -> RENDER_TARGET + DISCARD) ->
+    ///    clear blue -> readback, with 0 D3D12 debug-layer errors.
+    /// 2. When the adapter supports `D3D12_HEAP_TYPE_GPU_UPLOAD` (O3d on Windows 11 + ReBAR),
+    ///    creates a committed `GPU_UPLOAD` + `ALLOW_UNORDERED_ACCESS` buffer, permanently maps it,
+    ///    writes bytes via the WC pointer, copies via GPU to a readback buffer, and verifies exact
+    ///    bytes with 0 D3D12 debug-layer errors.
+    fn run_shared_heap_aliased_texture_and_buffer_roundtrip(warp: bool) {
+        use windows::core::Interface;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+        let _serial = crate::serial();
+        unsafe {
+            let mut dbg: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut dbg).is_ok() {
+                if let Some(d) = dbg {
+                    d.EnableDebugLayer();
+                }
+            }
+        }
+        let dev = crate::card::probe::device(warp);
+        let iq: Option<ID3D12InfoQueue> = dev.cast().ok();
+        let error_count = || -> u64 {
+            let Some(q) = iq.as_ref() else { return 0 };
+            let n = unsafe { q.GetNumStoredMessagesAllowedByRetrievalFilter() };
+            let mut errs = 0u64;
+            for i in 0..n {
+                let mut len = 0usize;
+                if unsafe { q.GetMessage(i, None, &mut len) }.is_ok() && len > 0 {
+                    let mut buf = vec![0u8; len];
+                    let msg = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
+                    if unsafe { q.GetMessage(i, Some(msg), &mut len) }.is_ok() {
+                        let sev = unsafe { (*msg).Severity };
+                        if sev == D3D12_MESSAGE_SEVERITY_ERROR || sev == D3D12_MESSAGE_SEVERITY_CORRUPTION {
+                            errs += 1;
+                            let text = unsafe {
+                                std::ffi::CStr::from_ptr((*msg).pDescription as *const i8)
+                                    .to_string_lossy()
+                                    .into_owned()
+                            };
+                            eprintln!("D3D12 debug error ({:?}): {text}", unsafe { (*msg).ID });
+                        }
+                    }
+                }
+            }
+            errs
+        };
+        if let Some(q) = iq.as_ref() {
+            unsafe { q.ClearStoredMessages() };
+        }
+
+        let dev10: ID3D12Device10 = dev.cast().expect("ID3D12Device10 for enhanced barriers");
+        let hd = D3D12_HEAP_DESC {
+            SizeInBytes: 4 * PAGE as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+            Flags: D3D12_HEAP_FLAG_NONE,
+        };
+        let mut heap_opt: Option<ID3D12Heap> = None;
+        unsafe { dev.CreateHeap(&hd, &mut heap_opt) }.unwrap();
+        let heap = heap_opt.unwrap();
+
+        let rt_desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: PAGE as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+
+        // Place BOTH render-target texture and UAV buffer at offset 0 of the same tier-2 heap.
+        let mut rt_opt: Option<ID3D12Resource> = None;
+        let mut buf_opt: Option<ID3D12Resource> = None;
+        unsafe {
+            dev10.CreatePlacedResource2(&heap, 0, &rt_desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut rt_opt).unwrap();
+            dev10.CreatePlacedResource2(&heap, 0, &buf_desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buf_opt).unwrap();
+        }
+        let (rt, buf) = (rt_opt.unwrap(), buf_opt.unwrap());
+
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .unwrap();
+        let rtv = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        unsafe { dev.CreateRenderTargetView(&rt, None, rtv) };
+
+        let plain_buf = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: PAGE as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut up_buf: Option<ID3D12Resource> = None;
+        let mut rb_rt: Option<ID3D12Resource> = None;
+        let mut rb_buf: Option<ID3D12Resource> = None;
+        unsafe {
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &plain_buf, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut up_buf).unwrap();
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &plain_buf, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb_rt).unwrap();
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &plain_buf, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb_buf).unwrap();
+        }
+        let (up_buf, rb_rt, rb_buf) = (up_buf.unwrap(), rb_rt.unwrap(), rb_buf.unwrap());
+
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            up_buf.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)).unwrap();
+            let words = std::slice::from_raw_parts_mut(p as *mut u32, PAGE / 4);
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = 0xB03B_0000u32 ^ (i as u32);
+            }
+            up_buf.Unmap(0, None);
+        }
+
+        let q: ID3D12CommandQueue = unsafe {
+            dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+        }
+        .unwrap();
+        let ca: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let cl: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &ca, None) }.unwrap();
+        let cl7: ID3D12GraphicsCommandList7 = cl.cast().unwrap();
+
+        let tex_barrier = |res: &ID3D12Resource, sb: D3D12_BARRIER_SYNC, sa: D3D12_BARRIER_SYNC, ab: D3D12_BARRIER_ACCESS, aa: D3D12_BARRIER_ACCESS, lb: D3D12_BARRIER_LAYOUT, la: D3D12_BARRIER_LAYOUT, discard: bool| {
+            let b = D3D12_TEXTURE_BARRIER {
+                SyncBefore: sb,
+                SyncAfter: sa,
+                AccessBefore: ab,
+                AccessAfter: aa,
+                LayoutBefore: lb,
+                LayoutAfter: la,
+                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: if discard { D3D12_TEXTURE_BARRIER_FLAG_DISCARD } else { D3D12_TEXTURE_BARRIER_FLAG_NONE },
+            };
+            unsafe {
+                cl7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &b },
+                }]);
+            }
+            let mut b = b;
+            unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
+        };
+        let buf_barrier = |res: &ID3D12Resource, sb: D3D12_BARRIER_SYNC, sa: D3D12_BARRIER_SYNC, ab: D3D12_BARRIER_ACCESS, aa: D3D12_BARRIER_ACCESS| {
+            let b = D3D12_BUFFER_BARRIER {
+                SyncBefore: sb,
+                SyncAfter: sa,
+                AccessBefore: ab,
+                AccessAfter: aa,
+                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            };
+            unsafe {
+                cl7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &b },
+                }]);
+            }
+            let mut b = b;
+            unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
+        };
+
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let d_rt = unsafe { rt.GetDesc() };
+        unsafe { dev.GetCopyableFootprints(&d_rt, 0, 1, 0, Some(&mut fp), None, None, None) };
+
+        // Pass 1: RT clear red, copy out to rb_rt +0, park RT -> UNDEFINED.
+        tex_barrier(&rt, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_RENDER_TARGET, true);
+        unsafe { cl.ClearRenderTargetView(rtv, &[1.0, 0.0, 0.0, 1.0], None) };
+        tex_barrier(&rt, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE, false);
+        let mut dst1 = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rb_rt.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+        let mut src1 = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rt.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+        unsafe {
+            cl.CopyTextureRegion(&dst1, 0, 0, 0, &src1, None);
+            std::mem::ManuallyDrop::drop(&mut dst1.pResource);
+            std::mem::ManuallyDrop::drop(&mut src1.pResource);
+        }
+        tex_barrier(&rt, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED, false);
+
+        // Pass 2: Aliased UAV buffer at offset 0 of the same heap!
+        buf_barrier(&buf, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST);
+        unsafe { cl.CopyBufferRegion(&buf, 0, &up_buf, 0, PAGE as u64) };
+        buf_barrier(&buf, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+        unsafe { cl.CopyBufferRegion(&rb_buf, 0, &buf, 0, PAGE as u64) };
+        buf_barrier(&buf, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_NO_ACCESS);
+
+        // Pass 3: Re-activate RT over the overwritten offset 0 with DISCARD, clear blue, read back at +32 KiB.
+        tex_barrier(&rt, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_RENDER_TARGET, true);
+        unsafe { cl.ClearRenderTargetView(rtv, &[0.0, 0.0, 1.0, 1.0], None) };
+        tex_barrier(&rt, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_COPY_SOURCE, false);
+        let mut dst2 = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rb_rt.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 32 * 1024, ..fp } } };
+        let mut src2 = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(rt.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+        unsafe {
+            cl.CopyTextureRegion(&dst2, 0, 0, 0, &src2, None);
+            std::mem::ManuallyDrop::drop(&mut dst2.pResource);
+            std::mem::ManuallyDrop::drop(&mut src2.pResource);
+        }
+
+        // Optional Pass 4 (hardware with ReBAR): verify O3d `GPU_UPLOAD` + `ALLOW_UNORDERED_ACCESS`
+        // buffer roundtrip on the same device.
+        let mut rb_o3d: Option<ID3D12Resource> = None;
+        let mut _o3d_buf_keep: Option<ID3D12Resource> = None;
+        let gpu_upload_ok = crate::card::supports_gpu_upload(&dev);
+        if gpu_upload_ok {
+            let o3d_desc = D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..plain_buf
+            };
+            let mut o3d_buf: Option<ID3D12Resource> = None;
+            unsafe {
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &o3d_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut o3d_buf,
+                )
+                .unwrap();
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &plain_buf,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb_o3d,
+                )
+                .unwrap();
+            }
+            let o3d_buf = o3d_buf.unwrap();
+            unsafe {
+                let mut wc = std::ptr::null_mut();
+                o3d_buf.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut wc)).unwrap();
+                let words = std::slice::from_raw_parts_mut(wc as *mut u32, PAGE / 4);
+                for (i, w) in words.iter_mut().enumerate() {
+                    *w = 0xD03D_0000u32 ^ (i as u32);
+                }
+                cl.CopyBufferRegion(rb_o3d.as_ref().unwrap(), 0, &o3d_buf, 0, PAGE as u64);
+                o3d_buf.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            }
+            _o3d_buf_keep = Some(o3d_buf);
+        }
+
+        let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let ev: HANDLE = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        unsafe { cl.Close() }.unwrap();
+        let list: ID3D12CommandList = cl.cast().unwrap();
+        unsafe { q.ExecuteCommandLists(&[Some(list)]) };
+        let errs_after_exec = error_count();
+        assert_eq!(errs_after_exec, 0, "ExecuteCommandLists produced D3D12 debug errors");
+        unsafe {
+            q.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, ev).unwrap();
+            WaitForSingleObject(ev, INFINITE);
+            let _ = CloseHandle(ev);
+        }
+
+        unsafe {
+            let mut prt = std::ptr::null_mut();
+            rb_rt.Map(0, None, Some(&mut prt)).unwrap();
+            assert_eq!(*(prt as *const [u8; 4]), [255, 0, 0, 255], "pass 1 RT red");
+            assert_eq!(*((prt as *const u8).add(32 * 1024) as *const [u8; 4]), [0, 0, 255, 255], "pass 3 RT blue after buffer aliasing");
+            rb_rt.Unmap(0, None);
+
+            let mut pbuf = std::ptr::null_mut();
+            rb_buf.Map(0, None, Some(&mut pbuf)).unwrap();
+            let got = std::slice::from_raw_parts(pbuf as *const u32, PAGE / 4);
+            assert_eq!(got[0], 0xB03B_0000, "pass 2 aliased UAV buffer word 0");
+            assert_eq!(got[PAGE / 4 - 1], 0xB03B_0000 ^ ((PAGE / 4 - 1) as u32), "pass 2 aliased UAV buffer last word");
+            rb_buf.Unmap(0, None);
+
+            if let Some(rb_o3d) = rb_o3d {
+                let mut po3d = std::ptr::null_mut();
+                rb_o3d.Map(0, None, Some(&mut po3d)).unwrap();
+                let got = std::slice::from_raw_parts(po3d as *const u32, PAGE / 4);
+                assert_eq!(got[0], 0xD03D_0000, "pass 4 GPU_UPLOAD+UAV word 0");
+                assert_eq!(got[PAGE / 4 - 1], 0xD03D_0000 ^ ((PAGE / 4 - 1) as u32), "pass 4 GPU_UPLOAD+UAV last word");
+                rb_o3d.Unmap(0, None);
+            }
+        }
+
+        assert_eq!(error_count(), 0, "shared-heap RT+buffer aliasing & GPU_UPLOAD probe produced D3D12 debug errors");
+    }
+
+    #[test]
+    fn warp_shared_area_aliased_texture_and_buffer_roundtrip() {
+        run_shared_heap_aliased_texture_and_buffer_roundtrip(true);
+    }
+
+    #[test]
+    #[ignore]
+    fn card_shared_area_aliased_texture_and_buffer_roundtrip() {
+        run_shared_heap_aliased_texture_and_buffer_roundtrip(false);
     }
 }
 

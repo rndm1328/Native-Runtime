@@ -49,6 +49,7 @@ mod sched;
 mod stamps;
 mod states;
 mod layouts;
+mod o3;
 mod passes;
 mod argcensus;
 mod texdump;
@@ -325,6 +326,7 @@ fn the_device() -> windows::core::Result<ID3D12Device> {
     step("constant remainder table", || views::make_remainders(&d))?;
     let _ = REAL_DEVICE.set(d.clone());
     // mem places the game's write-only pool on card heaps at its own call (lane B).
+    o3::init();
     host::log!("gfx: device step: handed to mem ...");
     mem::attach_device(&d);
     host::log!("gfx: device step: handed to mem done");
@@ -951,8 +953,10 @@ struct Pre {
     hooked: AtomicU64,
     /// Pipelines made without a real one (a program missing, skip mode): what they lack.
     lacks: OnceLock<programs::Lacks>,
-    /// Resources laid over several homes (slot 133, `mem::resource_spans`): one real resource each.
-    parts: OnceLock<Vec<Part>>,
+    /// Resources laid over several homes (slot 133, `mem::resource_spans`, or O3-swapped PC homes):
+    /// `has_parts` keeps the non-split hot path lock-free (`is_split`).
+    has_parts: AtomicBool,
+    parts: std::sync::RwLock<Option<Arc<Vec<Part>>>>,
     /// Lists: the vertex buffers and draw-constant page (draw.rs).
     draw: Mutex<draw::DrawState>,
     /// Lists: the PC lists of the recording, its waits and value writes, its state (sched.rs).
@@ -1302,12 +1306,136 @@ pub fn wait_before_next_submits(fence: &ID3D12Fence, value: u64) {
     }
 }
 
+impl Pre {
+    fn set_parts(&self, ps: Vec<Part>) {
+        *self.parts.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(ps));
+        self.has_parts.store(true, Release);
+    }
+    fn take_parts(&self) -> Option<Arc<Vec<Part>>> {
+        self.has_parts.store(false, Release);
+        self.parts.write().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    fn parts_arc(&self) -> Option<Arc<Vec<Part>>> {
+        if !self.has_parts.load(Acquire) {
+            return None;
+        }
+        self.parts.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// Wait for all work submitted so far on every live queue to finish on the GPU (outside `QUEUES`
+/// lock), used by O3 promotion and demotion before reading/uploading buffer bytes or remaking views.
+pub(crate) fn wait_submitted_queues() {
+    let waits: Vec<(ID3D12Fence, u64)> = {
+        let qs = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        qs.iter()
+            .filter_map(|&q| {
+                let p = pre(q as *mut c_void);
+                let target = p.signalled.load(Acquire);
+                let fence = p.fence.get()?.clone();
+                (target > 0 && unsafe { fence.GetCompletedValue() } < target).then_some((fence, target))
+            })
+            .collect()
+    };
+    if waits.is_empty() {
+        return;
+    }
+    let Ok(ev) = (unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }) else {
+        return;
+    };
+    for (fence, target) in waits {
+        if unsafe { fence.GetCompletedValue() } < target {
+            if unsafe { fence.SetEventOnCompletion(target, ev) }.is_ok() {
+                unsafe { windows::Win32::System::Threading::WaitForSingleObject(ev, 5000) };
+            }
+        }
+    }
+    let _ = unsafe { CloseHandle(ev) };
+}
+
+pub(crate) fn track_gfx_home_raw(raw: usize) {
+    GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(raw);
+}
+
+pub(crate) fn untrack_gfx_home_raw(raw: usize) {
+    if let Some(s) = GFX_HOMES.write().unwrap().as_mut() {
+        s.remove(&raw);
+    }
+    shared_area_remove(raw);
+}
+
+pub(crate) fn release_extra_obj_ref(o: *mut Obj) {
+    unsafe { release(o as *mut c_void) };
+}
+
+/// Replay a saved O3 buffer descriptor slot over the range's current `mem` home.
+pub(crate) fn replay_o3_view(game: usize, saved: o3::SavedView) {
+    let dev = DEVICE.load(Acquire);
+    if dev.is_null() {
+        return;
+    }
+    // Verify the descriptor handle still belongs to the live view table or a live CPU heap.
+    let live = views::get().is_some_and(|v| v.host_cpu(game).is_some()) || in_heaps(game).is_some();
+    if !live {
+        return;
+    }
+    let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: game };
+    const _: () = assert!(std::mem::size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>() == 40);
+    const _: () = assert!(std::mem::size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>() == 40);
+    match saved {
+        o3::SavedView::Srv { base_va, view_va, buf_len, mut desc } => {
+            let shift = view_va.saturating_sub(base_va);
+            let r = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: buf_len.saturating_sub(shift),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            unsafe { desc.Anonymous.Buffer.FirstElement = 0 };
+            let mut packed = [0u64; 6];
+            unsafe {
+                std::ptr::copy_nonoverlapping(&desc as *const _ as *const u8, packed.as_mut_ptr() as *mut u8, 40);
+                packed[5] = view_va;
+                dev_view_at(dev as *mut c_void, &r, packed.as_ptr() as *const D3D12_SHADER_RESOURCE_VIEW_DESC, h);
+            }
+        }
+        o3::SavedView::Uav { base_va, view_va, buf_len, mut desc } => {
+            let shift = view_va.saturating_sub(base_va);
+            let r = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: buf_len.saturating_sub(shift),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            unsafe { desc.Anonymous.Buffer.FirstElement = 0 };
+            let mut packed = [0u64; 6];
+            unsafe {
+                std::ptr::copy_nonoverlapping(&desc as *const _ as *const u8, packed.as_mut_ptr() as *mut u8, 40);
+                packed[5] = view_va;
+                dev_uav_at(dev as *mut c_void, &r, packed.as_ptr() as *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h);
+            }
+        }
+        o3::SavedView::Cbv { va, bytes } => {
+            let d = (va, bytes);
+            unsafe { dev_create_cbv(dev as *mut c_void, &d, h) };
+        }
+    }
+}
+
 /// The real resource behind a resource the game holds.
 ///
 /// `game_resource` must be null or an object pointer the game got from us.
 pub fn real_resource(game_resource: *mut c_void) -> Option<ID3D12Resource> {
-    if is_split(game_resource) {
-        let ps = pre(game_resource).parts.get().unwrap();
+    if let Some(ps) = (kind_of(game_resource) == Some(Kind::Resource)).then(|| pre(game_resource).parts_arc()).flatten() {
         if ps.len() > 1 || ps[0].res_off != 0 {
             host::stop!("gfx: real_resource of a resource that is a part of a real one (ask gfx by offset)", return Some(ps[0].res.clone()));
         }
@@ -1605,6 +1733,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         }
         if unsafe { (*o).kind } == Kind::Resource {
             let at = pre(this).at.load(Relaxed);
+            o3::untrack_resource(at, o);
             let mut t = TEXTURES_AT.write().unwrap();
             if t.get(&at).is_some_and(|e| e.0 == this as usize) {
                 t.remove(&at);
@@ -1614,25 +1743,28 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             // The real object (and a split resource's parts) outlive every list recorded so far:
             // the game's release says it is done with it, not that the card is.
             let mut objs: Vec<windows::core::IUnknown> = Vec::new();
-            if !(*o).real.is_null() {
-                if let Some(t) = ((*o).kind == Kind::Resource).then(|| twin::remove((*o).real as usize)).flatten() {
+            let real_raw = AtomicPtr::from_ptr(&raw mut (*o).real).swap(std::ptr::null_mut(), AcqRel);
+            if !real_raw.is_null() {
+                if let Some(t) = ((*o).kind == Kind::Resource).then(|| twin::remove(real_raw as usize)).flatten() {
                     objs.extend(t.resources().map(|r| r.clone().into()));
                 }
                 if (*o).kind == Kind::Resource && pre(this).at.load(Relaxed) != 0 {
                     if let Some(s) = GFX_HOMES.write().unwrap().as_mut() {
-                        s.remove(&((*o).real as usize));
+                        s.remove(&(real_raw as usize));
                     }
-                    shared_area_remove((*o).real as usize);
+                    shared_area_remove(real_raw as usize);
                 }
-                objs.push(windows::core::IUnknown::from_raw((*o).real));
+                objs.push(windows::core::IUnknown::from_raw(real_raw));
             }
             // Our resources go first, then mem may reuse its range (lane B).
             let at = pre(this).at.load(Relaxed);
-            for p in (*((o as *mut u8).sub(PRE) as *mut Pre)).parts.take().unwrap_or_default() {
-                if p.card {
-                    mem::clear_home((at + p.offset) as usize, p.len as usize);
+            if let Some(ps) = pre(this).take_parts() {
+                for p in ps.iter() {
+                    if p.card {
+                        mem::clear_home((at + p.offset) as usize, p.len as usize);
+                    }
+                    objs.push(p.res.clone().into());
                 }
-                objs.push(p.res.into());
             }
             let hooked = pre(this).hooked.load(Relaxed);
             let own = pre(this).own_home.load(Relaxed);
@@ -2246,6 +2378,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     // B): shaders address that buffer by view offset, so no ring place of their own. A CBV always
     // views linear buffer memory (never a texture colocated at the same virtual address).
     tell_gpu_use(GpuUse::Buffer { va: addr, len: bytes as u64 });
+    o3::record_cbv(game, addr, bytes);
     let Some(home) = mem::home_covering(addr, bytes as u64, mem::Access::Read).or_else(|| mem::buffer_home(addr, mem::Access::Read)) else {
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home (a null view)", return viewcache::srv(&dev, std::ptr::null_mut(), Some(&raw(0, 0)), h));
@@ -2353,8 +2486,13 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             }
             let b = (*desc).Anonymous.Buffer;
             let elem = srv_elem(&*desc);
-            let va = pre(res).at.load(Relaxed) + b.FirstElement * elem;
+            let base_va = pre(res).at.load(Relaxed);
+            let va = base_va + b.FirstElement * elem;
             views::set_address(game, va);
+            if base_va != 0 {
+                let buf_len = pre(res).game_desc.get().map_or_else(|| rd.map_or(0, |d| d.Width), |g| g.0.Width);
+                o3::record_srv(game, base_va, va, buf_len, *desc);
+            }
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             // Engine runs: the title's own view (typed, structured or raw) where its start lies on
             // its element's line in the real buffer (or a 64 KiB phase alias of its heap).
@@ -2453,9 +2591,14 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             }
             let b = (*desc).Anonymous.Buffer;
             let elem = uav_elem(&*desc);
-            let va = pre(res).at.load(Relaxed) + b.FirstElement * elem;
+            let base_va = pre(res).at.load(Relaxed);
+            let va = base_va + b.FirstElement * elem;
             let span = b.NumElements as u64 * elem;
             views::set_address(game, va);
+            if base_va != 0 {
+                let buf_len = pre(res).game_desc.get().map_or_else(|| rd.map_or(0, |d| d.Width), |g| g.0.Width);
+                o3::record_uav(game, base_va, va, buf_len, *desc);
+            }
             pool_uav(va, span);
             bufwrites::record(va, span, bufwrites::KIND_UAV_VIEW);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
@@ -3374,7 +3517,7 @@ struct Part {
 }
 
 /// A buffer's parts from the homes over its bytes, in order; None where a byte has no home.
-fn home_parts(va: u64, len: u64) -> Option<Vec<Part>> {
+pub(crate) fn home_parts(va: u64, len: u64) -> Option<Vec<Part>> {
     let mut ps = Vec::new();
     let mut at = 0;
     while at < len {
@@ -3419,13 +3562,12 @@ fn make_parts(dev: &ID3D12Device10, va: u64, d: &D3D12_RESOURCE_DESC1, layout: D
 }
 
 fn is_split(res: *mut c_void) -> bool {
-    kind_of(res) == Some(Kind::Resource) && pre(res).parts.get().is_some()
+    kind_of(res) == Some(Kind::Resource) && pre(res).has_parts.load(Acquire)
 }
 
 /// Where byte `off` of a game resource is: (the real resource, the offset in it, bytes left there).
 fn part_at(res: *mut c_void, off: u64) -> (*mut c_void, u64, u64) {
-    if is_split(res) {
-        let ps = pre(res).parts.get().unwrap();
+    if let Some(ps) = (kind_of(res) == Some(Kind::Resource)).then(|| pre(res).parts_arc()).flatten() {
         let Some(p) = ps.iter().find(|p| (p.offset..p.offset + p.len).contains(&off)) else {
             host::log!("gfx: offset {off:#x} in a split resource");
             let p = &ps[ps.len() - 1];
@@ -3738,6 +3880,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
             let va = addr + b.FirstElement * elem;
             views::set_address(game, va);
+            o3::record_srv(game, addr, va, r.Width, v);
             mem::viewed(va, b.NumElements as u64 * elem);
             if engine::on() && !structured_on_host_raw(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
@@ -3832,6 +3975,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             let va = addr + b.FirstElement * elem;
             let span = b.NumElements as u64 * elem;
             views::set_address(game, va);
+            o3::record_uav(game, addr, va, r.Width, v);
             mem::viewed(va, span);
             bufwrites::record(va, span, bufwrites::KIND_UAV_VIEW);
             if engine::on() && !structured_on_host_raw(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
@@ -5174,7 +5318,7 @@ fn shared_area_add(real: usize, heap_raw: usize, offset: u64, bytes: u64) {
     SHARED_AREA_SPANS.write().unwrap().get_or_insert_with(Default::default).insert(real, (heap_raw, lo, hi));
 }
 
-fn shared_area_remove(real: usize) {
+pub(crate) fn shared_area_remove(real: usize) {
     if let Some(m) = SHARED_AREA_SPANS.write().unwrap().as_mut() {
         m.remove(&real);
     }
@@ -5184,7 +5328,7 @@ fn shared_area_home(real: usize) -> bool {
     SHARED_AREA_SPANS.read().unwrap().as_ref().is_some_and(|m| m.contains_key(&real))
 }
 
-fn note_shared_area_barrier(real: usize) {
+pub(crate) fn note_shared_area_barrier(real: usize) {
     let Some((heap_raw, lo, hi)) = SHARED_AREA_SPANS.read().unwrap().as_ref().and_then(|m| m.get(&real).copied()) else {
         return;
     };
@@ -5245,19 +5389,24 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let mut own_home = 0u64;
     let cast = casts(&d);
     // A streamed texture: `stream` made it at the use above and registered it as the address's home.
-    let streamed = match mem::home(va) {
-        // The texture already at the address is this one only if it has this one's shape: the
-        // game makes several depth textures of different sizes at one address (128x128x6,
-        // 512x512x1, 256x256x3 in gate4u), and taking the first for all of them put a view of six
-        // slices on a twin of three (error 345, then the device was removed).
-        // Only stream's own: a texture gfx made there for an earlier creation is the game's old
-        // texture (its barriers are the game's, its twin its own), not a streamed one.
-        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && !gfx_home(h.resource.as_raw()) && adopts(&unsafe { h.resource.GetDesc() }, &d) => Some(h.resource),
-        Some(h) if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => {
-            OTHER_SHAPE.hit();
-            None
+    // Use `registered_home` (never opens PC memory or counts a slow bind) and skip buffers entirely.
+    let streamed = if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        match mem::registered_home(va) {
+            // The texture already at the address is this one only if it has this one's shape: the
+            // game makes several depth textures of different sizes at one address (128x128x6,
+            // 512x512x1, 256x256x3 in gate4u), and taking the first for all of them put a view of six
+            // slices on a twin of three (error 345, then the device was removed).
+            // Only stream's own: a texture gfx made there for an earlier creation is the game's old
+            // texture (its barriers are the game's, its twin its own), not a streamed one.
+            Some(h) if h.offset == 0 && !gfx_home(h.resource.as_raw()) && adopts(&unsafe { h.resource.GetDesc() }, &d) => Some(h.resource),
+            Some(h) if h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == d.Dimension => {
+                OTHER_SHAPE.hit();
+                None
+            }
+            _ => None,
         }
-        _ => None,
+    } else {
+        None
     };
     let mut is_streamed = streamed.is_some();
     // A texture the card never writes (no target or unordered flag) gets its bytes from the
@@ -5284,14 +5433,17 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         layout
     };
     is_streamed |= cpu_fed;
+    let init_layout = if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { D3D12_BARRIER_LAYOUT_UNDEFINED } else { layout };
+    let home_len = if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { d.Width } else { len };
+    let mut o3b_arm_alloc: Option<u64> = None;
     // A resource at an address gfx cannot place where the game asked: a card resource of its
     // own as the address's home (counted by the caller's go-on).
     let own = |real: &mut *mut c_void| -> HRESULT {
         let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, real) };
+        let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, init_layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, real) };
         if hr.is_ok() {
             card_owned("the game's resources", *real);
-            mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&*real) }.unwrap(), 0);
+            mem::set_home(va as usize, home_len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&*real) }.unwrap(), 0);
             GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(*real as usize);
         }
         hr
@@ -5319,7 +5471,11 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                     && offset % alloc.Alignment == 0;
                 if !fits {
                     mem::area_shared_fallback(va, mem::AreaFallback::LargerOrUnaligned);
-                    own(&mut real)
+                    let hr = own(&mut real);
+                    if hr.is_ok() && d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && mem::o3::area_card_on() {
+                        o3b_arm_alloc = Some(len);
+                    }
+                    hr
                 } else {
                     let hr = unsafe {
                         (Interface::vtable(&dev).CreatePlacedResource2)(
@@ -5327,7 +5483,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                             heap.as_raw(),
                             offset,
                             &d,
-                            layout,
+                            init_layout,
                             clear,
                             cast.len() as u32,
                             cast_ptr(&cast),
@@ -5339,25 +5495,39 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                         if twin.is_some() {
                             mem::area_shared_twinned();
                         }
-                        mem::area_shared_placed();
-                        mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                        if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+                            mem::area_shared_placed();
+                        } else if mem::o3::area_card_on() {
+                            o3b_arm_alloc = Some(alloc.SizeInBytes);
+                        }
+                        mem::set_home(va as usize, home_len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
                         GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
                         shared_area_add(real as usize, heap.as_raw() as usize, offset, alloc.SizeInBytes);
                         hr
                     } else {
                         mem::area_shared_fallback(va, mem::AreaFallback::LargerOrUnaligned);
-                        own(&mut real)
+                        let hr = own(&mut real);
+                        if hr.is_ok() && d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && mem::o3::area_card_on() {
+                            o3b_arm_alloc = Some(len);
+                        }
+                        hr
                     }
                 }
             }
         }
         mem::ResourceHome::Card => {
             let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
+            let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, init_layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
             if hr.is_ok() {
                 card_owned("the game's resources", real);
-                mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                mem::set_home(va as usize, home_len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
                 GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
+                if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                    && mem::o3::area_card_on()
+                    && mem::region_at(va as usize).is_some_and(|r| r.what == "write-only placeholder area")
+                {
+                    o3b_arm_alloc = Some(len);
+                }
             }
             hr
         }
@@ -5460,9 +5630,18 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     pre(o as *mut c_void).own_home.store(own_home, Relaxed);
     let _ = pre(o as *mut c_void).game_desc.set(GameDesc::of1(unsafe { &*desc }));
     if let Some(ps) = parts {
-        let _ = pre(o as *mut c_void).parts.set(ps);
+        pre(o as *mut c_void).set_parts(ps);
     }
-    if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        let card_res = o3b_arm_alloc
+            .is_some()
+            .then(|| unsafe { ID3D12Resource::from_raw_borrowed(&real) }.cloned())
+            .flatten();
+        o3::track_resource(va, d.Width, o, card_res);
+        if let Some(alloc_len) = o3b_arm_alloc {
+            mem::o3::arm_area_card(va, d.Width, alloc_len);
+        }
+    } else {
         TEXTURES_AT.write().unwrap().insert(va, (o as usize, len));
     }
     unsafe { *out = o as *mut c_void };
@@ -6280,6 +6459,9 @@ unsafe extern "system" fn resource_map(this: *mut c_void, sub: u32, range: *cons
         }
         return unsafe { textures::map(this, sub, range, out) };
     }
+    if let Some(hr) = o3::map_buffer(this, range, out) {
+        return hr;
+    }
     // A split resource is the game's own memory where the processor reaches it.
     if is_split(this) {
         if !out.is_null() {
@@ -6297,7 +6479,7 @@ unsafe extern "system" fn resource_unmap(this: *mut c_void, sub: u32, range: *co
     if unsafe { typed::<ID3D12Resource>(this).GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         return unsafe { textures::unmap(this, sub, range) };
     }
-    if is_split(this) {
+    if o3::unmap_buffer(this) || is_split(this) {
         return;
     }
     unsafe {
@@ -7628,6 +7810,9 @@ unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c
             // the debug layer holds, from the one model.
             states::read(this, s, D3D12_RESOURCE_STATE_COPY_SOURCE.0);
             states::write(this, d, D3D12_RESOURCE_STATE_COPY_DEST.0);
+            if !is_split(dst) {
+                note_shared_area_barrier(d as usize);
+            }
             (v.CopyBufferRegion)(r, d, doff, s, soff, k);
 
             done += k;
@@ -7640,10 +7825,12 @@ unsafe fn location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_COPY_
     unsafe {
         let mut c = std::ptr::read(l);
         let p = &mut c.pResource as *mut _ as *mut *mut c_void;
-        if is_split(*p) {
-            host::go_on("gfx: a texture copy with a split resource (its first part)");
-            *p = pre(*p).parts.get().unwrap()[0].res.as_raw();
-            return c;
+        if kind_of(*p) == Some(Kind::Resource) {
+            if let Some(ps) = pre(*p).parts_arc() {
+                host::go_on("gfx: a texture copy with a split resource (its first part)");
+                *p = ps[0].res.as_raw();
+                return c;
+            }
         }
         *p = real_of(*p);
         c
@@ -7725,6 +7912,7 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
         states::read(this, real_of(src), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         states::write(this, real_of(dst), D3D12_RESOURCE_STATE_COPY_DEST.0);
         writers::touch(r, real_of(dst));
+        note_shared_area_barrier(real_of(dst) as usize);
         (v.CopyResource)(r, real_of(dst), real_of(src));
     }
 }
@@ -7946,18 +8134,20 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
             STREAMED_BARRIERS.hit();
             continue;
         }
-        if !aliasing && is_split(w[1] as *mut c_void) {
-            let uav = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as u32;
-            // (A part on an upload heap keeps GENERIC_READ for life: no transition there.)
-            for p in pre(w[1] as *mut c_void).parts.get().unwrap().iter().filter(|p| p.card || uav || states::holds(this, p.res.as_raw())) {
-                w[1] = p.res.as_raw() as usize;
-                if !uav {
-                    let Some(b) = states::game_transition(this, w[1] as *mut c_void, (w[2] >> 32) as u32 as i32, w[3] as u32 as i32) else { continue };
-                    w[2] = w[2] & 0xffff_ffff | (b as u32 as usize) << 32;
+        if !aliasing && kind_of(w[1] as *mut c_void) == Some(Kind::Resource) {
+            if let Some(parts) = pre(w[1] as *mut c_void).parts_arc() {
+                let uav = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as u32;
+                // (A part on an upload heap keeps GENERIC_READ for life: no transition there.)
+                for p in parts.iter().filter(|p| p.card || uav || states::holds(this, p.res.as_raw())) {
+                    w[1] = p.res.as_raw() as usize;
+                    if !uav {
+                        let Some(b) = states::game_transition(this, w[1] as *mut c_void, (w[2] >> 32) as u32 as i32, w[3] as u32 as i32) else { continue };
+                        w[2] = w[2] & 0xffff_ffff | (b as u32 as usize) << 32;
+                    }
+                    raw.push(w);
                 }
-                raw.push(w);
+                continue;
             }
-            continue;
         }
         // A game texture's legacy transition: sent as the enhanced barrier the console's driver
         // makes of every legacy one (lane S's round-3 hand-back), through slot 146's path and the
@@ -7989,6 +8179,9 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         }
         let game_buffer = kind_of(w[1] as *mut c_void) == Some(Kind::Resource) && pre(w[1] as *mut c_void).game_desc.get().is_some_and(|d| d.0.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
         w[1] = real_of(w[1] as *mut c_void) as usize;
+        if !aliasing && game_buffer {
+            note_shared_area_barrier(w[1]);
+        }
         // A buffer's transition from the state the debug layer holds for it (states.rs): the
         // game's before-state is about its own window; the home has one state.
         if game_buffer && w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0 as u32 {
@@ -8000,6 +8193,9 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
             let on_shared = |r: usize| r == 0 || shared_area_home(r);
             if on_shared(w[1]) && on_shared(w[2]) && (w[1] != 0 || w[2] != 0) {
                 SHARED_AREA_ALIASING.hit();
+                if w[2] != 0 {
+                    note_shared_area_barrier(w[2]);
+                }
             } else {
                 // Most of ours are committed resources, which the PC refuses in an aliasing barrier
                 // (Close fails): the barrier for every resource instead.
@@ -8295,51 +8491,55 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 STREAMED_BARRIERS.hit();
                 continue;
             }
-            if ty == 2 && is_split(o) {
-                // A card part takes the game's buffer barrier as given. A part in PC memory (the
-                // game's pools opened for the card, mem's pieces; lane I2's F21, F23: where the
-                // argument and record buffers live) is a window of a home many game buffers
-                // share, which gfx's own legacy moves (states.rs) also name: the game's barrier
-                // there is sent as a global one with its own sync and access (lane S, round 3h).
-                // Round 3g sent it on the home itself, and run 33 had 1351 (the home in a legacy
-                // state from states.rs's moves), 1417 (two windows' different pairs on the one
-                // home in one submission) and 901 (a reserved home asked for its heap). Before
-                // round 3g these barriers were dropped: the order the console's ExecuteIndirect
-                // relies on (it adds no wait of its own) never reached the card.
-                let parts = pre(o).parts.get().unwrap();
-                if BUFFER_BARRIER_LINES.fetch_add(1, Relaxed) < 32 {
-                    let ps: Vec<String> = parts.iter().map(|p| format!("+{:#x} {} bytes {} {:p}", p.offset, p.len, if p.card { "card" } else { "PC home" }, p.res.as_raw())).collect();
-                    host::log!("gfx: the game's buffer barrier on {:#x} (list {}): sync {:#x} -> {:#x}, access {:#x} -> {:#x}; parts {ps:?}", pre(o).at.load(Relaxed), object_name(real_of(this)), e[0] as u32, (e[0] >> 32) as u32, e[1] as u32, (e[1] >> 32) as u32);
-                }
-                // One entry per real card resource (two parts can share one).
-                let mut sent: Vec<usize> = Vec::new();
-                for p in parts.iter().filter(|p| p.card) {
-                    if sent.contains(&(p.res.as_raw() as usize)) {
-                        continue;
+            if ty == 2 && kind_of(o) == Some(Kind::Resource) {
+                if let Some(parts) = pre(o).parts_arc() {
+                    // A card part takes the game's buffer barrier as given. A part in PC memory (the
+                    // game's pools opened for the card, mem's pieces; lane I2's F21, F23: where the
+                    // argument and record buffers live) is a window of a home many game buffers
+                    // share, which gfx's own legacy moves (states.rs) also name: the game's barrier
+                    // there is sent as a global one with its own sync and access (lane S, round 3h).
+                    // Round 3g sent it on the home itself, and run 33 had 1351 (the home in a legacy
+                    // state from states.rs's moves), 1417 (two windows' different pairs on the one
+                    // home in one submission) and 901 (a reserved home asked for its heap). Before
+                    // round 3g these barriers were dropped: the order the console's ExecuteIndirect
+                    // relies on (it adds no wait of its own) never reached the card.
+                    if BUFFER_BARRIER_LINES.fetch_add(1, Relaxed) < 32 {
+                        let ps: Vec<String> = parts.iter().map(|p| format!("+{:#x} {} bytes {} {:p}", p.offset, p.len, if p.card { "card" } else { "PC home" }, p.res.as_raw())).collect();
+                        host::log!("gfx: the game's buffer barrier on {:#x} (list {}): sync {:#x} -> {:#x}, access {:#x} -> {:#x}; parts {ps:?}", pre(o).at.load(Relaxed), object_name(real_of(this)), e[0] as u32, (e[0] >> 32) as u32, e[1] as u32, (e[1] >> 32) as u32);
                     }
-                    sent.push(p.res.as_raw() as usize);
-                    let mut e = e.to_vec();
-                    (e[2], e[3], e[4]) = (p.res.as_raw() as u64, 0, u64::MAX);
-                    v.extend_from_slice(&e);
-                }
-                if parts.iter().any(|p| !p.card) {
-                    BUFFER_BARRIERS_PC.hit();
-                    // A side with sync NONE takes SYNC_ALL, its access as given (as a buffer's
-                    // below): the home was accessed earlier in the submission through other windows.
-                    let mut g = [e[0], e[1]];
-                    for side in [0, 32] {
-                        if (g[0] >> side) as u32 == 0 {
-                            g[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
+                    // One entry per real card resource (two parts can share one).
+                    let mut sent: Vec<usize> = Vec::new();
+                    for p in parts.iter().filter(|p| p.card) {
+                        if sent.contains(&(p.res.as_raw() as usize)) {
+                            continue;
+                        }
+                        sent.push(p.res.as_raw() as usize);
+                        let mut e = e.to_vec();
+                        (e[2], e[3], e[4]) = (p.res.as_raw() as u64, 0, u64::MAX);
+                        v.extend_from_slice(&e);
+                    }
+                    if parts.iter().any(|p| !p.card) {
+                        BUFFER_BARRIERS_PC.hit();
+                        // A side with sync NONE takes SYNC_ALL, its access as given (as a buffer's
+                        // below): the home was accessed earlier in the submission through other windows.
+                        let mut g = [e[0], e[1]];
+                        for side in [0, 32] {
+                            if (g[0] >> side) as u32 == 0 {
+                                g[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
+                            }
+                        }
+                        if !globals.chunks(2).any(|x| x == g) {
+                            globals.extend_from_slice(&g);
                         }
                     }
-                    if !globals.chunks(2).any(|x| x == g) {
-                        globals.extend_from_slice(&g);
-                    }
+                    continue;
                 }
-                continue;
             }
             let mut e = e.to_vec();
             e[res] = real_of(o) as u64;
+            if ty == 2 {
+                note_shared_area_barrier(e[2] as usize);
+            }
             let game_words = e.clone();
             let mut leave_idx: Option<usize> = None;
             if ty == 1 {

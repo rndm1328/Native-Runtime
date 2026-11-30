@@ -222,6 +222,24 @@ pub(crate) fn section_for(base: usize) -> Option<usize> {
         .and_then(|m| m.get(&base).copied())
 }
 
+/// Lifetime `(reads, writes)` observed by `bufguard` for a live guarded buffer at `va`
+/// (used by O3c/O3d when `VICTORY_BUF_GUARD` is also enabled so both never double-protect).
+pub(crate) fn observed_stats(va: usize) -> Option<(u64, u64)> {
+    if !on() {
+        return None;
+    }
+    let g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let t = g.as_ref()?;
+    let &idx = t.live_by_va.get(&va)?;
+    let b = t.buffers.get(idx)?;
+    if !b.live || b.status != GuardStatus::Guarded {
+        return None;
+    }
+    let reads: u64 = b.ever.read_src.iter().map(|&x| x as u64).sum();
+    let writes: u64 = b.ever.write_src.iter().map(|&x| x as u64).sum();
+    Some((reads, writes))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     GpuOnly,

@@ -153,13 +153,14 @@ pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, ds
         }
         return;
     }
-    if pre(dst).parts.get().is_some() || pre(src).parts.get().is_some() {
+    if crate::is_split(dst) || crate::is_split(src) {
         host::stop!("gfx: a whole-resource copy of a resource in parts (left out)", return);
     }
     if crate::resources_unlike(real_of(dst), real_of(src)) {
         return;
     }
     crate::note_whole_buffer_copy(dst);
+    crate::note_shared_area_barrier(real_of(dst) as usize);
     unsafe {
         let (v, r) = pc::<List>(this);
         crate::states::read(this, real_of(src), D3D12_RESOURCE_STATE_COPY_SOURCE.0);

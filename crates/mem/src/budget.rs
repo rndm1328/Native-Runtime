@@ -20,8 +20,17 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 static SYSTEM: AtomicU64 = AtomicU64::new(0);
 static GRAPHICS_ON_CARD: AtomicU64 = AtomicU64::new(0);
+static CARD_USAGE: AtomicU64 = AtomicU64::new(0);
+static CARD_BUDGET: AtomicU64 = AtomicU64::new(0);
 static WORD: AtomicUsize = AtomicUsize::new(0);
 static STARTED: Once = Once::new();
+
+/// Latest DXGI local video-memory headroom (`budget.saturating_sub(usage)`), or `None` before the
+/// budget thread has reported (e.g. unit tests).
+pub(crate) fn card_headroom() -> Option<u64> {
+    let b = CARD_BUDGET.load(Ordering::Acquire);
+    (b != 0).then(|| b.saturating_sub(CARD_USAGE.load(Ordering::Relaxed)))
+}
 
 static LOWERED: host::Counter = host::Counter::new("mem: loader budget word lowered below the game's value");
 static RESTORED: host::Counter = host::Counter::new("mem: loader budget word restored to the game's value");
@@ -86,6 +95,7 @@ pub(crate) fn start(dev: &ID3D12Device) {
         crate::bufdetect::start();
         crate::bufguard::start();
         crate::cardtrim::start();
+        crate::o3::start();
         crate::ownership::start();
     });
 }
@@ -166,6 +176,8 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
         if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.is_err() {
             continue;
         }
+        CARD_USAGE.store(info.CurrentUsage, Ordering::Relaxed);
+        CARD_BUDGET.store(info.Budget, Ordering::Release);
         crate::residency::pressure(info.CurrentUsage, info.Budget);
         let kept = sites.is_some_and(|(at, total)| word.keep(at, total, &info));
         let held = sites.filter(|_| word.start != 0).map(|(_, total)| unsafe { &*(total as *const AtomicU64) }.load(Ordering::Relaxed));

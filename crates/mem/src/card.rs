@@ -150,7 +150,9 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     let dev = DEVICE.lock().unwrap().as_ref().map(|d| d.0.clone());
     // In PC memory (`in_pc`): the game's own memory, opened for the card at its first bind.
     let dev = dev.filter(|_| !in_pc());
-    let use_section = dev.is_none() && crate::bufguard::wants_section_backing("write-only pool");
+    let use_section = dev.is_none()
+        && (crate::bufguard::wants_section_backing("write-only pool")
+            || crate::o3::wants_pool_section_backing());
     let reserve_flags = if use_section {
         MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | VIRTUAL_ALLOCATION_TYPE(0x100000)
     } else {
@@ -306,6 +308,11 @@ pub(crate) fn upload_heap_type(dev: &ID3D12Device) -> D3D12_HEAP_TYPE {
     let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     let ok = unsafe { dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &mut o as *mut _ as _, size_of_val(&o) as u32) }.is_ok();
     if ok && o.GPUUploadHeapSupported.as_bool() { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_UPLOAD }
+}
+
+/// Whether `dev` supports native ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` heaps.
+pub fn supports_gpu_upload(dev: &ID3D12Device) -> bool {
+    upload_heap_type(dev) == D3D12_HEAP_TYPE_GPU_UPLOAD
 }
 
 /// One heap of `len` bytes, a buffer over all of it, mapped: (heap, buffer, processor address).

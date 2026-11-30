@@ -573,6 +573,26 @@ pub fn home(game: u64) -> Option<GpuHome> {
     home_for(game, Access::Unknown)
 }
 
+/// Read-only lookup among already-registered and enclosing homes (`TEXTURE_BASES`, `INNER`,
+/// `OUTER`): never opens PC memory as a heap (`region_home`) and never counts a slow bind.
+pub fn registered_home(game: u64) -> Option<GpuHome> {
+    let va = game as usize;
+    if let Some(e) = TEXTURE_BASES.read().unwrap().get(&va) {
+        return Some(e.at(va, va));
+    }
+    if let Some((&b, e)) = INNER.read().unwrap().range(..=va).next_back() {
+        if va < b + e.len {
+            return Some(e.at(b, va));
+        }
+    }
+    OUTER
+        .read()
+        .unwrap()
+        .iter()
+        .find(|(b, e)| va >= *b && va < b + e.len)
+        .map(|(b, e)| e.at(*b, va))
+}
+
 /// The home of game GPU address `game` for a bind of the given access. A home in PC memory is the
 /// slow form: every such bind is counted by class and access (`slow_line`), so a run proves zero.
 pub fn home_for(game: u64, access: Access) -> Option<GpuHome> {

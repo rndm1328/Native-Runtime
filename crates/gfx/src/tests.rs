@@ -499,7 +499,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let split_va = 0x5100_0000_0000u64;
     let split = wrap(Kind::Resource, parts[0].clone()) as P;
     pre(split).at.store(split_va, Relaxed);
-    let _ = pre(split).parts.set(parts.iter().enumerate().map(|(i, r)| Part { offset: i as u64 * 4096, len: 4096, res: r.clone(), res_off: 0, card: true }).collect());
+    pre(split).set_parts(parts.iter().enumerate().map(|(i, r)| Part { offset: i as u64 * 4096, len: 4096, res: r.clone(), res_off: 0, card: true }).collect());
     assert_eq!(call!(split, 11, fn() -> u64,), split_va, "a resource at a game address answers that address");
     let mut mapped: *mut c_void = std::ptr::null_mut();
     assert!(call!(split, 8, fn(u32, *const D3D12_RANGE, *mut *mut c_void) -> HRESULT, 0, std::ptr::null(), &mut mapped).is_ok());
@@ -526,7 +526,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     // A resource over two in-place parts (lane B from acd8b66: every graphics-heap part in place).
     let made_inplace = wrap(Kind::Resource, parts[0].clone()) as P;
     pre(made_inplace).at.store(0x5300_0000_0000, Relaxed);
-    let _ = pre(made_inplace).parts.set(parts.iter().enumerate().map(|(i, r)| Part { offset: i as u64 * 4096, len: 4096, res: r.clone(), res_off: 0, card: false }).collect());
+    pre(made_inplace).set_parts(parts.iter().enumerate().map(|(i, r)| Part { offset: i as u64 * 4096, len: 4096, res: r.clone(), res_off: 0, card: false }).collect());
     // make_parts as slot 133 calls it: a card part registered as its span's home, an in-place
     // part on its home's buffer at the home's offset; the card home goes with the resource.
     let made_va = 0x5200_0000_0000u64;
@@ -539,7 +539,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert_eq!(mem::home(made_va + 4096).map(|h| (h.resource.as_raw(), h.offset)), Some((ps[1].res.as_raw(), 0)));
     let made = wrap(Kind::Resource, ps[0].res.clone()) as P;
     pre(made).at.store(made_va, Relaxed);
-    let _ = pre(made).parts.set(ps);
+    pre(made).set_parts(ps);
     call!(made, 2, fn() -> u32,);
     assert!(mem::home(made_va + 4096).is_none(), "a card part's home goes with its resource");
     mem::clear_home(made_va as usize, 4096);
@@ -3403,7 +3403,7 @@ fn states_on_homes(k: StatesKit) {
         let mut o: P = std::ptr::null_mut();
         assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, home2_va as u64, &d1, -1, std::ptr::null(), &NO_IID, &mut o).is_ok());
         assert_eq!(real_of(o), home2.as_raw(), "the record over both pages: the home's one buffer");
-        assert_eq!(pre(o).parts.get().map_or(1, |p| p.len()), 1, "one part, not one per page");
+        assert_eq!(pre(o).parts_arc().map_or(1, |p| p.len()), 1, "one part, not one per page");
         o
     };
     let at = 0x10010u64;
@@ -5054,4 +5054,240 @@ fn depth_twin_handles_queue_specific_uav_layouts() {
     assert_eq!(twin::rewrite(&mut e, &t, &mut b, &mut a), None, "non-planar twin rewrites the barrier in place");
     assert_ne!(e[3], 0, "resource pointer rewritten to the twin");
     assert_eq!((b, a), (D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32));
+}
+
+/// End-to-end WARP test for O3b / O3c graphics plumbing:
+/// 1. Buffer created in PC memory (`is_split == true`) with live SRV, UAV, and CBV descriptors
+///    recorded in the view table (including a descriptor copy carrying O3 tracking).
+/// 2. `o3::promote_pool_card` uploads initial PC bytes onto a new `DEFAULT` card heap buffer,
+///    swaps the wrapped `ID3D12Resource` (`is_split` true -> false), updates `mem`'s home, and
+///    remakes all live SRV / UAV / CBV descriptors.
+/// 3. Live GPU `CopyBufferRegion` through the swapped wrapped `Obj` writes a new pattern onto the
+///    card buffer (leaving the underlying PC pages untouched while promoted).
+/// 4. `o3::demote_to_pc` waits for submitted queues, reads back the GPU-written bytes from the
+///    card buffer via the private `COPY` queue, restores them into PC memory, clears the card
+///    home, swaps `Obj` back to `is_split == true`, and remakes all live descriptors.
+/// 5. Shared-area aliasing invalidation: placing a texture and a buffer on the same shared tier-2
+///    heap span and issuing an enhanced buffer barrier (`ty == 2`) evicts the overlapping texture
+///    (`SHARED_AREA_REACQUIRED` increments and `layouts::first_discard` resets to `true`).
+/// 6. Zero D3D12 debug-layer errors across the entire sequence.
+#[test]
+fn o3_promotion_demotion_views_and_shared_aliasing_on_warp() {
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let errors_before = debug_errors();
+    use_warp();
+
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), [0u8; 0x40].as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+    let (table, _, _) = view_table(dev);
+
+    let mut queue: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 1], &NO_IID, &mut queue).is_ok());
+    let mut alloc: P = std::ptr::null_mut();
+    assert!(call!(dev, 9, fn(D3D12_COMMAND_LIST_TYPE, *const GUID, *mut P) -> HRESULT, D3D12_COMMAND_LIST_TYPE_DIRECT, &NO_IID, &mut alloc).is_ok());
+    let mut list: P = std::ptr::null_mut();
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 0], alloc, std::ptr::null_mut(), &NO_IID, &mut list).is_ok());
+    assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
+    let mut fence: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, D3D12_FENCE_FLAGS, *const GUID, *mut P) -> HRESULT, 0, D3D12_FENCE_FLAG_NONE, &NO_IID, &mut fence).is_ok());
+
+    let run_list = |fval: u64| {
+        assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
+        call!(queue, 35, fn(u32, *const P, u64, u32), 1, &list, 0, 0);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, fval).is_ok());
+        let ev = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        assert!(call!(fence, 9, fn(u64, HANDLE) -> HRESULT, fval, ev).is_ok());
+        unsafe {
+            WaitForSingleObject(ev, INFINITE);
+            let _ = CloseHandle(ev);
+        }
+        assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
+    };
+
+    // 1. Allocate 64 KiB of real PC memory backed by an opened D3D12 heap (like `write-only pool`).
+    let len = 64 * 1024usize;
+    let pc_ptr = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+    assert!(!pc_ptr.is_null());
+    let pc_va = pc_ptr as usize;
+    let init_words = unsafe { std::slice::from_raw_parts_mut(pc_ptr as *mut u32, len / 4) };
+    for (i, w) in init_words.iter_mut().enumerate() {
+        *w = 0x1111_0000u32 ^ (i as u32);
+    }
+
+    let pc_heap: ID3D12Heap = unsafe { dev12.cast::<ID3D12Device3>().unwrap().OpenExistingHeapFromAddress(pc_ptr as _) }.unwrap();
+    let pc_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut pc_buf_opt: Option<ID3D12Resource> = None;
+    unsafe { dev12.CreatePlacedResource(&pc_heap, 0, &pc_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut pc_buf_opt) }.unwrap();
+    let pc_buf = pc_buf_opt.unwrap();
+    mem::set_outer_home(pc_va, len, &pc_buf, 0);
+
+    o3::test_set_force_track(true);
+
+    // Create the wrapped title buffer through slot 133 (`dev_create_at`).
+    let buf_d1 = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut obj: P = std::ptr::null_mut();
+    assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, pc_va as u64, &buf_d1, -1, std::ptr::null(), &NO_IID, &mut obj).is_ok());
+    assert!(is_split(obj), "pool buffer starts split on its PC memory home");
+    let orig_real = real_of(obj);
+    assert_eq!(orig_real, pc_buf.as_raw());
+
+    // Record live SRV (with non-zero FirstElement!), UAV, CBV, and a copied descriptor slot.
+    let slot_srv = table + 1000 * 32;
+    let slot_srv_copy = table + 1001 * 32;
+    let slot_uav = table + 1002 * 32;
+    let slot_cbv = table + 1003 * 32;
+    let raw_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV { FirstElement: 4, NumElements: 16, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+        },
+    };
+    let raw_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 16, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW },
+        },
+    };
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), obj, &raw_srv, slot_srv);
+    call!(dev, 24, fn(u32, usize, usize, u32), 1, slot_srv_copy, slot_srv, 0);
+    call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), obj, std::ptr::null_mut(), &raw_uav, slot_uav);
+    call!(dev, 17, fn(*const (u64, u32), usize), &(pc_va as u64, 256u32), slot_cbv);
+
+    // 2. Promote PC -> DEFAULT card heap via `o3::promote_pool_card`.
+    let remade0 = o3::test_views_remade_count();
+    let swapped0 = o3::test_objs_swapped_count();
+    o3::test_promote_pool_card(pc_va, len, true).expect("promote_pool_card succeeded");
+
+    assert!(!is_split(obj), "promoted buffer wrapper is no longer split");
+    let card_real = real_of(obj);
+    assert_ne!(card_real, orig_real, "wrapper now points at the new DEFAULT card resource");
+    assert_eq!(o3::test_objs_swapped_count(), swapped0 + 1);
+    assert!(o3::test_views_remade_count() >= remade0 + 4, "all 4 live views (SRV, copied SRV, UAV, CBV) were remade");
+    let h_card = mem::registered_home(pc_va as u64).expect("card home registered");
+    assert_eq!(h_card.resource.as_raw(), card_real);
+    assert_eq!(h_card.pc, 0, "registered home is card-only");
+
+    // 3. Verify uploaded bytes on the card buffer, then overwrite the card buffer with a new GPU
+    //    pattern via `list_copy_buffer_region` through the swapped wrapped `Obj`!
+    let stage_desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..pc_desc };
+    let up_obj = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &stage_desc, D3D12_RESOURCE_STATE_GENERIC_READ);
+    let rb_obj = committed(dev, D3D12_HEAP_TYPE_READBACK, &stage_desc, D3D12_RESOURCE_STATE_COPY_DEST);
+    {
+        let mut p: P = std::ptr::null_mut();
+        assert!(call!(up_obj, 8, fn(u32, *const D3D12_RANGE, *mut P) -> HRESULT, 0, &D3D12_RANGE { Begin: 0, End: 0 }, &mut p).is_ok());
+        let ws = unsafe { std::slice::from_raw_parts_mut(p as *mut u32, len / 4) };
+        for (i, w) in ws.iter_mut().enumerate() {
+            *w = 0xCAFE_0000u32 ^ (i as u32);
+        }
+        call!(up_obj, 9, fn(u32, *const D3D12_RANGE), 0, std::ptr::null());
+    }
+    assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+    // First copy initial uploaded card contents to rb_obj to prove upload preserved PC bytes.
+    call!(list, 15, fn(P, u64, P, u64, u64), rb_obj, 0, obj, 0, len as u64);
+    run_list(1);
+    {
+        let mut p: P = std::ptr::null_mut();
+        assert!(call!(rb_obj, 8, fn(u32, *const D3D12_RANGE, *mut P) -> HRESULT, 0, std::ptr::null(), &mut p).is_ok());
+        let ws = unsafe { std::slice::from_raw_parts(p as *const u32, len / 4) };
+        assert_eq!(ws[0], 0x1111_0000, "initial PC byte 0 uploaded to card");
+        assert_eq!(ws[len / 4 - 1], 0x1111_0000 ^ ((len / 4 - 1) as u32), "initial PC last word uploaded to card");
+        call!(rb_obj, 9, fn(u32, *const D3D12_RANGE), 0, &D3D12_RANGE { Begin: 0, End: 0 });
+    }
+    // Now overwrite card buffer with GPU pattern 0xCAFE_xxxx while PC memory still holds 0x1111_xxxx.
+    assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+    call!(list, 15, fn(P, u64, P, u64, u64), obj, 0, up_obj, 0, len as u64);
+    run_list(2);
+    assert_eq!(unsafe { *(pc_ptr as *const u32) }, 0x1111_0000, "PC pages still untouched while GPU wrote card buffer");
+
+    // 4. Demote back to PC via `o3::demote_to_pc`: GPU-written bytes MUST appear in PC memory,
+    //    `Obj` must swap back to `is_split == true` on `pc_buf`, and views must be remade again!
+    let remade1 = o3::test_views_remade_count();
+    let swapped1 = o3::test_objs_swapped_count();
+    o3::test_demote_to_pc(pc_va, len, 0, &|bytes| {
+        assert_eq!(bytes.len(), len);
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pc_ptr, len) };
+    })
+    .expect("demote_to_pc succeeded");
+
+    assert!(is_split(obj), "demoted wrapper swapped back to split PC home");
+    assert_eq!(real_of(obj), pc_buf.as_raw(), "demoted wrapper real_of points back to PC home");
+    assert_eq!(o3::test_objs_swapped_count(), swapped1 + 1);
+    assert!(o3::test_views_remade_count() >= remade1 + 4, "all 4 live views remade on demotion");
+    let pc_after = unsafe { std::slice::from_raw_parts(pc_ptr as *const u32, len / 4) };
+    assert_eq!(pc_after[0], 0xCAFE_0000, "GPU-written word 0 restored into PC memory");
+    assert_eq!(pc_after[len / 4 - 1], 0xCAFE_0000 ^ ((len / 4 - 1) as u32), "GPU-written last word restored into PC memory");
+
+    // Verify a subsequent CPU write into PC memory is immediately visible through `obj` on GPU!
+    unsafe { *(pc_ptr as *mut u32) = 0xDEAD_BEEF };
+    assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+    call!(list, 15, fn(P, u64, P, u64, u64), rb_obj, 0, obj, 0, 256);
+    run_list(3);
+    {
+        let mut p: P = std::ptr::null_mut();
+        assert!(call!(rb_obj, 8, fn(u32, *const D3D12_RANGE, *mut P) -> HRESULT, 0, std::ptr::null(), &mut p).is_ok());
+        assert_eq!(unsafe { *(p as *const u32) }, 0xDEAD_BEEF, "CPU write after demotion is visible to GPU through swapped Obj");
+        call!(rb_obj, 9, fn(u32, *const D3D12_RANGE), 0, &D3D12_RANGE { Begin: 0, End: 0 });
+    }
+
+    // 5. Shared-area aliasing invalidation: an enhanced buffer barrier on a shared-heap buffer
+    //    evicts an overlapping shared-heap texture so its next UNDEFINED activation gets DISCARD.
+    let fake_heap = 0x03B0_0000usize;
+    let fake_tex = 0x03B1_0000usize;
+    let fake_buf = 0x03B2_0000usize;
+    shared_area_add(fake_tex, fake_heap, 0, 64 * 1024);
+    shared_area_add(fake_buf, fake_heap, 0, 64 * 1024);
+    let sub_all = [u32::MAX as u64, 0, 0];
+    note_shared_area_barrier(fake_tex);
+    assert!(layouts::first_discard(fake_tex as *mut c_void, sub_all), "first activation of texture needs DISCARD");
+    assert!(!layouts::first_discard(fake_tex as *mut c_void, sub_all), "second activation without eviction keeps bytes");
+    let reacq_before = SHARED_AREA_REACQUIRED.get();
+    note_shared_area_barrier(fake_buf);
+    assert_eq!(SHARED_AREA_REACQUIRED.get(), reacq_before + 1, "overlapping buffer barrier evicted shared-area texture");
+    assert!(layouts::first_discard(fake_tex as *mut c_void, sub_all), "evicted texture gets DISCARD on next UNDEFINED activation");
+    shared_area_remove(fake_tex);
+    shared_area_remove(fake_buf);
+
+    o3::test_set_force_track(false);
+    call!(obj, 2, fn() -> u32,);
+    call!(up_obj, 2, fn() -> u32,);
+    call!(rb_obj, 2, fn() -> u32,);
+    call!(list, 2, fn() -> u32,);
+    call!(alloc, 2, fn() -> u32,);
+    call!(fence, 2, fn() -> u32,);
+    call!(queue, 2, fn() -> u32,);
+    mem::clear_outer_home(pc_va);
+    drop(pc_buf);
+    drop(pc_heap);
+    unsafe { let _ = VirtualFree(pc_ptr as _, 0, MEM_RELEASE); }
+
+    assert_eq!(debug_errors(), errors_before, "O3 promotion/demotion/view-remake WARP roundtrip produced D3D12 debug errors");
 }

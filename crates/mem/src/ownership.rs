@@ -568,10 +568,23 @@ pub(crate) fn start() {
 }
 
 /// Record an O3 fault-driven demotion (standing metric O5).
-#[allow(dead_code)]
 pub fn note_demotion() {
     DEMOTIONS.fetch_add(1, Ordering::Relaxed);
     host::meter::gauge("mem: ownership demotions", DEMOTIONS.load(Ordering::Relaxed) as f64);
+}
+
+/// Update a demoted O3 buffer's location back to `PcOpened` in the ownership table (if active).
+pub(crate) fn note_demoted_location(va: usize, len: usize) {
+    if !on() || len == 0 {
+        return;
+    }
+    let mut g = OWNERSHIP.write().unwrap_or_else(|e| e.into_inner());
+    let Some(t) = g.as_mut() else { return };
+    if let Some(&idx) = t.live_buffers.get(&va) {
+        t.records[idx].location = Location::PcOpened;
+    }
+    let end = va.saturating_add(len);
+    t.wc_ranges.retain(|&(b, s)| !(b == va && b.saturating_add(s) == end));
 }
 
 pub fn demotions() -> u64 {
