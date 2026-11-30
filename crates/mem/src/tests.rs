@@ -1563,3 +1563,50 @@ fn split_fault_handler_never_deadlocks_while_state_held_and_expires_recent_range
         let _ = VirtualFree(a as _, 0, MEM_RELEASE);
     }
 }
+
+/// Concurrent reads of a live middle page survive a single `XMemMapPhysicalPagesScatter` call
+/// that performs multiple consecutive view splits on the same view while holding `mem::STATE`,
+/// plus >16 splits in one batch (requiring `SPLIT_RECENT_CAP > 16` and lock-free STATE wait).
+#[test]
+fn concurrent_reads_survive_multi_split_scatter_batch() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _serial = crate::serial();
+    let a = va(8 * PAGE, 0x2040_2000, 0x21, 0x04);
+    assert_ne!(a, 0);
+    let p = pages(4);
+    assert_eq!(map(a, &p), a);
+    let sentinel: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+    let live_page = a + 2 * PAGE;
+    unsafe { *(live_page as *mut u64) = sentinel };
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_r = stop.clone();
+    let reader = std::thread::spawn(move || {
+        let mut reads = 0u64;
+        while !stop_r.load(Ordering::Relaxed) {
+            let v = unsafe { std::ptr::read_volatile(live_page as *const u64) };
+            assert_eq!(v, sentinel, "live page 2 must keep its bytes across back-to-back scatter splits");
+            reads += 1;
+        }
+        reads
+    });
+
+    // Each scatter call splits [0,1,2,3] by unmapping page 1 (-> [0] + [2,3]), then immediately
+    // splits [2,3] by unmapping page 3 (-> [2]), all under one mem::STATE hold.
+    let unmap_vas = [(a + PAGE) as u64, (a + 3 * PAGE) as u64];
+    let unmap_pages = [0u64, 0u64];
+    for _ in 0..200 {
+        assert_eq!(unsafe { map_physical_pages_scatter(unmap_vas.as_ptr(), unmap_vas.len(), unmap_pages.as_ptr()) }, 1);
+        assert_eq!(map(a, &p), a);
+    }
+    stop.store(true, Ordering::Relaxed);
+    let reads = reader.join().expect("reader thread must survive consecutive scatter view splits");
+    assert!(reads > 0);
+
+    assert_eq!(unsafe { map_physical_pages(a, 4, std::ptr::null()) }, a);
+    freed(a, 8 * PAGE, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(4, p.as_ptr());
+        let _ = VirtualFree(a as _, 0, MEM_RELEASE);
+    }
+}

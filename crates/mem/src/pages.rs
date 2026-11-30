@@ -42,15 +42,17 @@ pub(crate) static PLACEHOLDERS_COALESCED: host::Counter = host::Counter::new("me
 pub(crate) static TRACKED_MAP_FALLBACK: host::Counter = host::Counter::new("mem: tracked placeholder maps that fell back to try/split/retry (expected 0)");
 pub(crate) static SPLIT_FAULT_RETRIED: host::Counter = host::Counter::new("mem: concurrent faults during partial-unmap view split or live remap retried once the view returned");
 
-const SPLIT_RECENT_CAP: usize = 16;
+const SPLIT_RECENT_CAP: usize = 256;
 /// Grace window after a split/remap completes during which a thread whose `#PF` entered kernel
 /// dispatch just before `MapViewOfFile3` finished can still retry cleanly; stale ranges expire
 /// automatically so later faults (e.g. buffer-guard faults) never enter the retry path.
-const SPLIT_RECENT_TTL_MS: u64 = 250;
-/// Upper bound waiting for an in-flight `UnmapViewOfFile2` -> `MapViewOfFile3` split to finish.
-const SPLIT_WAIT_CAP_MS: u64 = 200;
-/// Upper bound retrying non-blocking `VIEWS_CACHE.try_read()` in the VEH handler.
-const SPLIT_VIEW_TRY_CAP_MS: u64 = 5;
+const SPLIT_RECENT_TTL_MS: u64 = 500;
+/// Upper bound waiting lock-free for an in-flight `UnmapViewOfFile2` -> `MapViewOfFile3` split
+/// (or multi-split scatter batch holding `mem::STATE`) to finish.
+const SPLIT_WAIT_CAP_MS: u64 = 250;
+/// Upper bound retrying non-blocking `VIEWS_CACHE.try_read()` in the VEH handler (>= 3
+/// `GetTickCount64` ticks so a single timer tick cannot expire the retry immediately).
+const SPLIT_VIEW_TRY_CAP_MS: u64 = 50;
 
 struct RecentSplitSlot {
     lo: AtomicUsize,
@@ -149,10 +151,10 @@ fn view_is_mapped_nonblocking(va: usize) -> bool {
                     .is_some_and(|(&b, v)| !v.virtual_only && va < b + v.len);
             }
             Err(std::sync::TryLockError::WouldBlock) => {
-                if now_tick_ms() > deadline {
+                spins = spins.wrapping_add(1);
+                if spins >= 64 && now_tick_ms() > deadline {
                     return false;
                 }
-                spins = spins.wrapping_add(1);
                 if spins < 64 {
                     std::hint::spin_loop();
                 } else {
@@ -186,33 +188,49 @@ unsafe extern "system" fn split_remap_fault(info: *mut EXCEPTION_POINTERS) -> i3
     if !in_active && !va_in_recent_at(fault_va, now_tick_ms()) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    // Wait lock-free while another thread is mid-flight between `UnmapViewOfFile2` and
-    // `MapViewOfFile3` for `fault_va`. Never acquire blocking `mem::STATE` inside a VEH.
-    if in_active {
-        let deadline = now_tick_ms().saturating_add(SPLIT_WAIT_CAP_MS);
-        let mut spins = 0u32;
-        while SPLIT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 && va_in_slots(fault_va, &SPLIT_ACTIVE) {
-            if now_tick_ms() > deadline {
+    // Wait lock-free while another thread is mid-flight inside `mem::STATE` (e.g. a multi-split
+    // scatter batch) or between `UnmapViewOfFile2` and `MapViewOfFile3` for `fault_va`. Never
+    // acquire blocking `mem::STATE` inside a VEH.
+    let deadline = now_tick_ms().saturating_add(SPLIT_WAIT_CAP_MS);
+    let mut spins = 0u32;
+    loop {
+        while crate::state_is_held()
+            || (SPLIT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 && va_in_slots(fault_va, &SPLIT_ACTIVE))
+        {
+            spins = spins.wrapping_add(1);
+            if spins >= 64 && now_tick_ms() > deadline {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
-            spins = spins.wrapping_add(1);
             if spins < 64 {
                 std::hint::spin_loop();
             } else {
                 unsafe { let _ = SwitchToThread(); }
             }
         }
+        if view_is_mapped_nonblocking(fault_va) {
+            let mut m = MEMORY_BASIC_INFORMATION::default();
+            let n = unsafe { VirtualQuery(Some(fault_va as _), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if n != 0 && m.State == MEM_COMMIT && (m.Protect == PAGE_READWRITE || (!is_write && m.Protect == PAGE_READONLY)) {
+                SPLIT_FAULT_RETRIED.hit();
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            // Live view deliberately protected NOACCESS/GUARD (e.g. bufguard): pass straight through.
+            if n != 0 && m.State == MEM_COMMIT && (m.Protect.0 & (PAGE_NOACCESS.0 | PAGE_GUARD.0)) != 0 {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+        }
+        // Only retry if another split/STATE hold started between our wait and VIEWS_CACHE/VirtualQuery.
+        if !crate::state_is_held()
+            && !(SPLIT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 && va_in_slots(fault_va, &SPLIT_ACTIVE))
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        spins = spins.wrapping_add(1);
+        if spins >= 64 && now_tick_ms() > deadline {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        unsafe { let _ = SwitchToThread(); }
     }
-    if !view_is_mapped_nonblocking(fault_va) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    let mut m = MEMORY_BASIC_INFORMATION::default();
-    let n = unsafe { VirtualQuery(Some(fault_va as _), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
-    if n != 0 && m.State == MEM_COMMIT && (m.Protect == PAGE_READWRITE || (!is_write && m.Protect == PAGE_READONLY)) {
-        SPLIT_FAULT_RETRIED.hit();
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
-    EXCEPTION_CONTINUE_SEARCH
 }
 
 /// Scoped guard publishing a transiently-unmapped kept or replaced range while `mem::STATE` is

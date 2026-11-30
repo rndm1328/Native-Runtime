@@ -354,6 +354,11 @@ pub(crate) fn state_owned_by_current_thread() -> bool {
     owner != 0 && owner == unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
 }
 
+#[inline]
+pub(crate) fn state_is_held() -> bool {
+    STATE_OWNER_TID.load(Ordering::Acquire) != 0
+}
+
 struct StateGuard {
     guard: std::mem::ManuallyDrop<std::sync::MutexGuard<'static, State>>,
     file: &'static str,
