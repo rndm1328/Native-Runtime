@@ -68,9 +68,9 @@ pub fn write_combined_range(base: usize, size: usize) {
     }
 }
 
-/// Whether `va` lies in memory mem placed on a GPU upload heap (see `WRITE_COMBINED`). Not
-/// covered: the placeholder area's pieces and the ring's blocks (no request is known to land
-/// there; one that did would decode in place, slowly and correctly).
+/// Whether `va` lies in memory mem placed on a GPU upload heap (see `WRITE_COMBINED`), including
+/// the write-only pool, write-only uncached commits, placeholder-area / graphics-heap pieces, and
+/// GPU-upload ring blocks.
 pub fn write_combined(va: usize) -> bool {
     WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(base, size)| va >= base && va - base < size)
 }
@@ -389,6 +389,7 @@ pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
         };
         crate::set_home(at, len, &res, 0);
         write_combined_range(at, len);
+        crate::ownership::note_write_combined(at, len, crate::ownership::RangeKind::WriteCombinedPiece, "write-only commit, uncached");
         COMMITS.lock().unwrap().push(Heaps(vec![(at, heap, res)]));
         Some(at)
     })();
@@ -523,6 +524,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) -> bool {
     pool.card = ty == D3D12_HEAP_TYPE_GPU_UPLOAD;
     if pool.card {
         write_combined_range(base, size);
+        crate::ownership::note_write_combined(base, size, crate::ownership::RangeKind::WriteCombinedPiece, "write-only pool");
     }
     true
 }

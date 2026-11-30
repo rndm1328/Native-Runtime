@@ -164,10 +164,38 @@ fn meter() -> std::sync::MutexGuard<'static, Option<Meter>> {
 }
 
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static FIRST_WORLD_PRESENT: AtomicU64 = AtomicU64::new(0);
+static FIRST_WORLD_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 /// Presents so far (the frame number recorded input is played back by).
 pub fn presents() -> u64 {
     PRESENTS.load(Ordering::Relaxed)
+}
+
+/// Record that a world frame (a present with > 100 draws) has occurred. The first call stamps
+/// the start of world rendering so memory instruments can key world resets and periodic re-arms
+/// to the real first world present rather than a fixed wall-clock guess.
+pub fn note_world_present() {
+    note_world_present_at(presents().saturating_add(1));
+}
+
+fn note_world_present_at(p: u64) {
+    if FIRST_WORLD_AT.set(Instant::now()).is_ok() {
+        let p = p.max(1);
+        FIRST_WORLD_PRESENT.store(p, Ordering::Release);
+        boot(&format!("first world present (present {p})"));
+    }
+}
+
+/// The present number at which world rendering began, or `None` before the first world present.
+pub fn first_world_present() -> Option<u64> {
+    let p = FIRST_WORLD_PRESENT.load(Ordering::Acquire);
+    (p != 0).then_some(p)
+}
+
+/// Seconds elapsed since the first world present, or `None` before world rendering begins.
+pub fn world_secs() -> Option<f64> {
+    FIRST_WORLD_AT.get().map(|t| t.elapsed().as_secs_f64())
 }
 
 /// Seconds since the process was created (the launch), from Windows' own clock.
@@ -394,7 +422,9 @@ pub(crate) fn scorecard() {
     let mut ms: Vec<f64> = fs.iter().map(|f| f.ms).collect();
     let mut card: Vec<f64> = fs.iter().map(|f| f.card).collect();
     let mut rt: Vec<f64> = fs.iter().map(|f| f.rt).collect();
-    let (median, p99, worst) = (pct(&mut ms, 0.5), pct(&mut ms, 0.99), ms.iter().cloned().fold(f64::NAN, f64::max));
+    let (median, p99, p999, worst) = (pct(&mut ms, 0.5), pct(&mut ms, 0.99), pct(&mut ms, 0.999), ms.iter().cloned().fold(f64::NAN, f64::max));
+    let fps_of = |frame_ms: f64| if frame_ms.is_finite() && frame_ms > 0.0 { 1000.0 / frame_ms } else { f64::NAN };
+    let (fps_median, fps_low_1pct, fps_low_0_1pct) = (fps_of(median), fps_of(p99), fps_of(p999));
     let paced = fs.iter().filter(|f| (f.ms - 33.333).abs() <= 2.0).count() as f64 / fs.len().max(1) as f64;
     let within40 = fs.iter().filter(|f| f.ms <= 40.0).count() as f64 / fs.len().max(1) as f64;
     let share = |l| fs.iter().filter(|f| f.label() == l).count() as f64 / fs.len().max(1) as f64;
@@ -410,8 +440,8 @@ pub(crate) fn scorecard() {
     let num = |x: f64| if x.is_finite() { format!("{x:.3}") } else { "null".into() };
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let json = format!(
-        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"worst\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"game_sleeps\": {{ \"calls\": {}, \"of_0_ms\": {}, \"asked_ms\": {:.1}, \"took_ms\": {:.1} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"gauges\": {{ {} }},\n{}  \"counts\": {{ {} }}\n}}\n",
-        esc(&run.to_string_lossy()), secs, num(cpu / secs.max(1e-9)), fs.len(), num(median), num(p99), num(worst), num(first), num(second), settled, num(within40), num(paced), card_reports,
+        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"p999\": {}, \"worst\": {} }},\n  \"fps\": {{ \"median\": {}, \"low_1_percent\": {}, \"low_0_1_percent\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"game_sleeps\": {{ \"calls\": {}, \"of_0_ms\": {}, \"asked_ms\": {:.1}, \"took_ms\": {:.1} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"gauges\": {{ {} }},\n{}  \"counts\": {{ {} }}\n}}\n",
+        esc(&run.to_string_lossy()), secs, num(cpu / secs.max(1e-9)), fs.len(), num(median), num(p99), num(p999), num(worst), num(fps_median), num(fps_low_1pct), num(fps_low_0_1pct), num(first), num(second), settled, num(within40), num(paced), card_reports,
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
         ours.iter().map(|(k, v)| format!("\"{k}\": {}", num(*v))).collect::<Vec<_>>().join(", "),
         num(share(Label::Card)), num(share(Label::Processor)), num(share(Label::Ours)),
@@ -422,8 +452,8 @@ pub(crate) fn scorecard() {
         frames_json,
         counts.iter().map(|(k, v)| format!("\"{}\": {v}", esc(k))).collect::<Vec<_>>().join(", "));
     let md = format!(
-        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / worst | {} / {} / {} |\n{}| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n| Game sleeps (of 0 ms; asked, took) | {} ({}; {:.1} ms, {:.1} ms) |\n\n## Named counts\n\n{}\n\n## Gauges (last, max)\n\n{}\n\n## Counts\n\n{}\n",
-        run.to_string_lossy(), secs, fs.len(), card_reports, num(median), num(p99), num(worst), frames_md,
+        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / p99.9 / worst | {} / {} / {} / {} |\n| Frame rate median / 1% low / 0.1% low (fps) | {} / {} / {} |\n{}| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n| Game sleeps (of 0 ms; asked, took) | {} ({}; {:.1} ms, {:.1} ms) |\n\n## Named counts\n\n{}\n\n## Gauges (last, max)\n\n{}\n\n## Counts\n\n{}\n",
+        run.to_string_lossy(), secs, fs.len(), card_reports, num(median), num(p99), num(p999), num(worst), num(fps_median), num(fps_low_1pct), num(fps_low_0_1pct), frames_md,
         if settled { "yes" } else { "no" }, num(first), num(second), num(within40), num(paced),
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
         ours.iter().map(|(k, v)| format!("{k} {}", num(*v))).collect::<Vec<_>>().join(", "),
@@ -458,7 +488,13 @@ pub(crate) fn scorecard() {
             crate::log!("host: scorecard {}: {e}", p.display());
         }
     }
-    crate::log!("host: scorecard written ({} frames)", fs.len());
+    crate::log!(
+        "host: scorecard written ({} frames; fps median {} / 1% low {} / 0.1% low {})",
+        fs.len(),
+        num(fps_median),
+        num(fps_low_1pct),
+        num(fps_low_0_1pct)
+    );
 }
 
 #[cfg(test)]
@@ -491,5 +527,29 @@ mod tests {
         assert!(o < 5.0 && p >= 30.0, "ours {o} ms, paced {p} ms");
         let f = Frame { ms: 33.3, card: 0.4, ours: [0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], paced: 0.8, ..Default::default() };
         assert_eq!(headline(&[f], Some(5.1)), "frame 33.3 ms = game 31.9 + ours 0.6 + paced wait 0.8; card 0.4, display 5.1");
+    }
+
+    #[test]
+    fn percentiles_give_1pct_and_0_1pct_lows_and_world_clock_stamps_once() {
+        // 1,001 frames (indices 0..=1000): 0..990 at 33.333 ms, 990..999 at 100.0 ms, 999..1001 at 250.0 ms.
+        let mut ms = vec![33.333; 990];
+        ms.extend(std::iter::repeat_n(100.0, 9));
+        ms.extend(std::iter::repeat_n(250.0, 2));
+        let p50 = pct(&mut ms, 0.5);
+        let p99 = pct(&mut ms, 0.99);
+        let p999 = pct(&mut ms, 0.999);
+        assert!((p50 - 33.333).abs() < 1e-3);
+        assert!((p99 - 100.0).abs() < 1e-3, "p99={p99}");
+        assert!((p999 - 250.0).abs() < 1e-3, "p999={p999}");
+        assert!(((1000.0 / p99) - 10.0).abs() < 1e-3);
+        assert!(((1000.0 / p999) - 4.0).abs() < 1e-3);
+
+        // World present stamp is idempotent once set (does not mutate global `PRESENTS`).
+        note_world_present_at(42);
+        let first = first_world_present().expect("first world present stamped");
+        assert_eq!(first, 42);
+        assert!(world_secs().is_some_and(|s| s >= 0.0));
+        note_world_present_at(99);
+        assert_eq!(first_world_present(), Some(42), "subsequent world presents do not overwrite the first");
     }
 }

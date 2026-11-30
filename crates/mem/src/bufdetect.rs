@@ -16,15 +16,15 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::ownership::{CardResultsDetectSync, DetectSync};
 use crate::pages::PAGE;
 
 const SYS_PAGE: usize = 4096;
+const ONE_MIB: usize = 1 << 20;
 /// Settling delay after a buffer is created or first GPU-written before its initial working-set drop.
 const CREATE_SETTLE: Duration = Duration::from_millis(1000);
 /// Poll interval (2 Hz).
 const POLL_EVERY: Duration = Duration::from_millis(500);
-/// Seconds since launch at which startup ends and the post-startup (world) window begins.
-const WORLD_AT_SECS: f64 = 45.0;
 /// Cap on 4 KiB pages queried per single buffer so one multi-GiB arena never stalls a 2 Hz poll.
 const MAX_PAGES_PER_BUFFER: usize = 16384;
 
@@ -65,11 +65,22 @@ struct WatchedBuf {
     ever_back: Vec<bool>,
     world_back: Vec<bool>,
     world_polls_seen: u32,
+    last_touch_secs: f64,
 }
 
 impl WatchedBuf {
     fn is_gpu_written(&self) -> bool {
         self.uav_flag || self.gpu_write_mask != 0
+    }
+
+    /// Watch all GPU-written buffers plus any `>= 1 MiB` buffer when the unified ownership table
+    /// is active (O2 gate: no buffer `>= 1 MiB` left unclassified).
+    fn should_watch(&self) -> bool {
+        self.is_gpu_written() || (crate::ownership::on() && self.len >= ONE_MIB)
+    }
+
+    fn ever_touched_pages(&self) -> usize {
+        self.ever_back.iter().zip(&self.pinned).filter(|&(&b, &p)| b && !p).count()
     }
 
     fn unpinned_count(&self) -> usize {
@@ -140,7 +151,7 @@ pub(crate) fn buffer_made(va: usize, byte_len: usize, uav_flag: bool, what: &'st
     }
     let addrs = sample_addrs(va, byte_len);
     let n = addrs.len();
-    let in_world = host::meter::since_launch() >= WORLD_AT_SECS;
+    let in_world = host::meter::world_secs().is_some();
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.get_or_insert_with(Default::default);
     s.pc_buffers_seen += 1;
@@ -171,6 +182,7 @@ pub(crate) fn buffer_made(va: usize, byte_len: usize, uav_flag: bool, what: &'st
         ever_back: vec![false; n],
         world_back: vec![false; n],
         world_polls_seen: 0,
+        last_touch_secs: 0.0,
     });
     s.live_by_va.insert(va, idx);
 }
@@ -212,7 +224,7 @@ pub(crate) fn card_results_region(base: usize, size: usize, what: &'static str) 
     if !on() || size == 0 {
         return;
     }
-    let in_world = host::meter::since_launch() >= WORLD_AT_SECS;
+    let in_world = host::meter::world_secs().is_some();
     let now = Instant::now();
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.get_or_insert_with(Default::default);
@@ -267,7 +279,7 @@ pub fn note_gpu_write(va: u64, len: u64, kind: u8) {
         }
     }
     WRITE_NOTES.hit();
-    let in_world = host::meter::since_launch() >= WORLD_AT_SECS;
+    let in_world = host::meter::world_secs().is_some();
     let now = Instant::now();
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.get_or_insert_with(Default::default);
@@ -339,6 +351,69 @@ pub struct Summary {
     pub gpu_bufs_untouched_ever_mb: u64,
 }
 
+fn build_detect_sync(s: &State, in_world: bool) -> (Vec<DetectSync>, CardResultsDetectSync) {
+    let mut items = Vec::with_capacity(s.buffers.len());
+    for b in &s.buffers {
+        if !b.dropped_initial {
+            continue;
+        }
+        let world_touched_pages = b.world_touched_pages();
+        let world_touched_addrs = if world_touched_pages > 0 {
+            b.addrs
+                .iter()
+                .zip(&b.world_back)
+                .zip(&b.pinned)
+                .filter_map(|((&addr, &wb), &pin)| (wb && !pin).then_some(addr))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        items.push(DetectSync {
+            va: b.va,
+            len: b.len,
+            what: b.what,
+            uav_flag: b.uav_flag,
+            gpu_write_mask: b.gpu_write_mask,
+            live: b.live,
+            dropped_initial: b.dropped_initial,
+            dropped_world: b.dropped_world,
+            pinned: b.all_pinned(),
+            total_pages: b.unpinned_count() as u32,
+            ever_touched_pages: b.ever_touched_pages() as u32,
+            world_touched_pages: world_touched_pages as u32,
+            world_touched_addrs,
+            last_touch_secs: b.last_touch_secs,
+        });
+    }
+    let mut cr = CardResultsDetectSync::default();
+    for rp in s.raw_pages.values().filter(|rp| rp.dropped_initial && rp.card_results) {
+        let touched = rp.world_back || (!in_world && rp.ever_back);
+        if rp.pinned {
+            cr.pinned_bytes += PAGE as u64;
+        } else if touched {
+            cr.touched_bytes += PAGE as u64;
+        } else {
+            cr.untouched_bytes += PAGE as u64;
+        }
+    }
+    (items, cr)
+}
+
+/// Push current `bufdetect` observations into `crate::ownership` (strict lock order: drops `STATE`
+/// before calling `ownership::sync_detect_batch`).
+pub(crate) fn flush_to_ownership(in_world: bool) {
+    if !on() || !crate::ownership::on() {
+        return;
+    }
+    let snapshot = {
+        let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|s| build_detect_sync(s, in_world))
+    };
+    if let Some((items, cr)) = snapshot {
+        crate::ownership::sync_detect_batch(&items, cr, in_world);
+    }
+}
+
 fn tick(now: Instant, in_world: bool) -> (Summary, String, Option<String>) {
     let t0 = Instant::now();
     let (drop_buf_idxs, drop_raw_keys, world_reset_now) = {
@@ -350,7 +425,7 @@ fn tick(now: Instant, in_world: bool) -> (Summary, String, Option<String>) {
         }
         let mut bi = Vec::new();
         for (i, b) in s.buffers.iter().enumerate() {
-            if !b.live || !b.is_gpu_written() {
+            if !b.live || !b.should_watch() {
                 continue;
             }
             let ready = now.saturating_duration_since(b.created) >= CREATE_SETTLE;
@@ -414,7 +489,7 @@ fn tick(now: Instant, in_world: bool) -> (Summary, String, Option<String>) {
         }
         let mut pb: Vec<(usize, Vec<usize>)> = Vec::new();
         for (i, b) in s.buffers.iter().enumerate() {
-            if b.live && b.dropped_initial && b.is_gpu_written() && !b.all_pinned() {
+            if b.live && b.dropped_initial && b.should_watch() && !b.all_pinned() {
                 let all_seen = in_world && b.dropped_world && b.world_back.iter().zip(&b.pinned).all(|(&wb, &p)| p || wb);
                 if !all_seen || b.world_polls_seen < 4 {
                     pb.push((i, b.addrs.clone()));
@@ -438,6 +513,7 @@ fn tick(now: Instant, in_world: bool) -> (Summary, String, Option<String>) {
     flat_addrs.extend_from_slice(&poll_raws);
     let valid = if flat_addrs.is_empty() { Vec::new() } else { crate::in_working_set(&flat_addrs) };
 
+    let now_s = host::meter::since_launch();
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.as_mut().unwrap();
     let mut cursor = 0;
@@ -445,18 +521,27 @@ fn tick(now: Instant, in_world: bool) -> (Summary, String, Option<String>) {
         let slice = &valid[cursor..cursor + a.len()];
         cursor += a.len();
         let b = &mut s.buffers[i];
+        let mut any_ever = false;
         let mut any_world = false;
         for ((eb, wb), (&pin, &v)) in b.ever_back.iter_mut().zip(&mut b.world_back).zip(b.pinned.iter().zip(slice)) {
             if v && !pin {
+                if !*eb {
+                    any_ever = true;
+                }
                 *eb = true;
                 if in_world && b.dropped_world {
+                    if !*wb {
+                        any_world = true;
+                    }
                     *wb = true;
-                    any_world = true;
                 }
             }
         }
         if any_world {
             b.world_polls_seen += 1;
+        }
+        if (any_ever || any_world) && now_s > b.last_touch_secs {
+            b.last_touch_secs = now_s;
         }
     }
     for (&p, &v) in poll_raws.iter().zip(&valid[raw_start..]) {
@@ -551,6 +636,13 @@ fn tick(now: Instant, in_world: bool) -> (Summary, String, Option<String>) {
         }
     }
 
+    let sync_snap = crate::ownership::on().then(|| build_detect_sync(s, in_world));
+    drop(g);
+    if let Some((items, cr)) = sync_snap {
+        crate::ownership::sync_detect_batch(&items, cr, in_world);
+        crate::ownership::publish_gauges(in_world);
+    }
+
     let ms = t0.elapsed().as_millis() as u64;
     POLLS.hit();
     POLL_MS.add(ms);
@@ -606,7 +698,7 @@ pub(crate) fn start() {
         return;
     }
     let _ = host::GPU_WRITE_HOOK.set(crate::note_gpu_write);
-    host::log!("mem: GPU-written buffer working-set detector on (2 Hz, world reset at {WORLD_AT_SECS:.0} s; VICTORY_BUF_READ_DETECT=1)");
+    host::log!("mem: GPU-written buffer working-set detector on (2 Hz, world reset at first world present; VICTORY_BUF_READ_DETECT=1)");
     for r in crate::regions().into_iter().filter(|r| r.kind == crate::Kind::CardResults) {
         card_results_region(r.base, r.size, r.what);
     }
@@ -615,7 +707,7 @@ pub(crate) fn start() {
         .spawn(move || {
             for round in 0u64.. {
                 std::thread::sleep(POLL_EVERY);
-                let in_world = host::meter::since_launch() >= WORLD_AT_SECS;
+                let in_world = host::meter::world_secs().is_some();
                 let (sum, line, detail) = tick(Instant::now(), in_world);
                 host::meter::gauge("mem: bufdetect GPU-written buffers watched", sum.gpu_bufs_total as f64);
                 host::meter::gauge("mem: bufdetect GPU-written buffers unpinned", sum.gpu_bufs_unpinned as f64);
@@ -632,6 +724,26 @@ pub(crate) fn start() {
             }
         })
         .expect("the mem bufdetect thread");
+}
+
+#[cfg(test)]
+pub(crate) fn reset_for_test() -> u8 {
+    let prev = ENABLED.swap(2, Ordering::SeqCst);
+    *STATE.lock().unwrap() = Some(State::default());
+    *SEEN_WRITES.write().unwrap() = None;
+    prev
+}
+
+#[cfg(test)]
+pub(crate) fn restore_for_test(prev: u8) {
+    *STATE.lock().unwrap() = None;
+    *SEEN_WRITES.write().unwrap() = None;
+    ENABLED.store(prev, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn tick_for_test(now: Instant, in_world: bool) -> Summary {
+    tick(now, in_world).0
 }
 
 #[cfg(test)]
@@ -825,6 +937,7 @@ mod tests {
                     ever_back: vec![false; n],
                     world_back: vec![false; n],
                     world_polls_seen: 0,
+                    last_touch_secs: 0.0,
                 });
                 st.live_by_va.insert(va, k);
             }

@@ -2,22 +2,20 @@
 //! (`VICTORY_BUF_GUARD=<filter>`, default off).
 //!
 //! Unlike `bufdetect` (which uses `VirtualUnlock` and cannot tell a CPU read from a CPU write),
-//! `bufguard` places one-shot `PAGE_NOACCESS` guards on the 4 KiB interior pages of GPU-written
+//! `bufguard` places `PAGE_NOACCESS` guards on the 4 KiB exclusive interior pages of GPU-written
 //! buffers once their PC region/section has been opened for the card (`homes::is_opened`):
 //! - First CPU **read** faults (`ExceptionInformation[0] == 0`) -> records buffer offset, source
 //!   (`game`/`ours`/`other`), and faulting RIP, upgrades that 4 KiB page to `PAGE_READONLY`, and
 //!   resumes execution.
 //! - First CPU **write** faults (`ExceptionInformation[0] == 1`) -> records offset, source, and
 //!   RIP, upgrades that 4 KiB page to `PAGE_READWRITE`, and resumes execution.
-//! - One world reset at `WORLD_AT_SECS` (45 s) re-arms live guarded buffers once so startup init
-//!   writes are separated from steady-state world reads/writes.
+//! - Keyed to the first world present (`host::meter::world_secs()`): re-arms at world start (0 s
+//!   of world, separating startup init from steady-state world) and periodically every 30 s of
+//!   world (`VICTORY_BUF_GUARD_REARM_SECS`, default 30) while accumulating world stats so a late
+//!   CPU read on a page previously opened by a CPU write is still caught.
 //!
-//! Every 10 seconds and at exit (`host::on_write`), live guarded buffers are classified into:
-//! - `GPU-only` (0 reads, 0 writes)
-//! - `CPU-write-only` (0 reads, >0 writes)
-//! - `CPU-readback` (>0 reads, 0 writes)
-//! - `CPU-read-write` (>0 reads, >0 writes)
-//! along with byte-offset spans and symbolized `exe+offset` faulting RIPs.
+//! Pushes per-buffer observations and exact skip reasons into `crate::ownership` out of lock for
+//! O1/O2 reconciliation against `bufdetect`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -32,9 +30,11 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 
+use crate::ownership::{GuardStatus, GuardSync};
+
 const SYS_PAGE: usize = 4096;
 const TICK_EVERY: Duration = Duration::from_millis(500);
-const WORLD_AT_SECS: f64 = 45.0;
+const DEFAULT_REARM_SECS: f64 = 30.0;
 const MAX_RIPS_PER_PHASE: usize = 8;
 
 const HELD_NOACCESS: u8 = 0;
@@ -51,6 +51,7 @@ static WRITE_FAULTS: host::Counter = host::Counter::new("mem: bufguard: first CP
 static AGAIN: host::Counter = host::Counter::new("mem: bufguard: concurrent faults on a page another thread had just opened");
 static ARMED_PAGES: host::Counter = host::Counter::new("mem: bufguard: 4 KiB pages armed with PAGE_NOACCESS");
 static PROTECT_FAILED: host::Counter = host::Counter::new("mem: bufguard: VirtualProtect calls refused by Windows");
+static WORLD_REARMS: host::Counter = host::Counter::new("mem: bufguard: world re-arm epochs triggered");
 
 /// Cached filter bitmask: `0` = uninitialized, `0x80` = off, `0x80 | mask` = enabled with `mask`.
 static FILTER_CACHE: AtomicU8 = AtomicU8::new(0);
@@ -101,6 +102,17 @@ fn min_bytes() -> usize {
             .unwrap_or(64)
             .saturating_mul(1024)
             .max(SYS_PAGE)
+    })
+}
+
+fn rearm_secs() -> f64 {
+    static SECS: OnceLock<f64> = OnceLock::new();
+    *SECS.get_or_init(|| {
+        std::env::var("VICTORY_BUF_GUARD_REARM_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .unwrap_or(DEFAULT_REARM_SECS)
     })
 }
 
@@ -274,12 +286,17 @@ struct GuardedBuf {
     uav_flag: bool,
     gpu_write_mask: u8,
     live: bool,
+    status: GuardStatus,
     armed_initial: bool,
     armed_world: bool,
+    last_rearm_epoch: u32,
+    rearm_count: u32,
     guard_lo: usize,
     guard_hi: usize,
     ever: PhaseStats,
     world: PhaseStats,
+    last_seen_faults: u64,
+    last_touch_secs: f64,
 }
 
 impl GuardedBuf {
@@ -290,6 +307,38 @@ impl GuardedBuf {
     fn armed_pages(&self) -> usize {
         self.guard_hi.saturating_sub(self.guard_lo) / SYS_PAGE
     }
+
+    fn refresh_last_touch(&mut self, now_secs: f64) {
+        let total = (self.ever.read_pages as u64).saturating_add(self.ever.write_pages as u64);
+        if total > self.last_seen_faults {
+            self.last_seen_faults = total;
+            if now_secs > self.last_touch_secs {
+                self.last_touch_secs = now_secs;
+            }
+        }
+    }
+
+    fn to_sync(&self) -> GuardSync {
+        let u32_to_u64 = |a: [u32; 3]| [a[0] as u64, a[1] as u64, a[2] as u64];
+        GuardSync {
+            va: self.va,
+            len: self.len,
+            what: self.what,
+            uav_flag: self.uav_flag,
+            gpu_write_mask: self.gpu_write_mask,
+            live: self.live,
+            status: self.status,
+            guard_lo: self.guard_lo,
+            guard_hi: self.guard_hi,
+            rearm_count: self.rearm_count,
+            armed_world: self.armed_world,
+            ever_reads: u32_to_u64(self.ever.read_src),
+            ever_writes: u32_to_u64(self.ever.write_src),
+            world_reads: u32_to_u64(self.world.read_src),
+            world_writes: u32_to_u64(self.world.write_src),
+            last_touch_secs: self.last_touch_secs,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -298,7 +347,7 @@ struct GuardTable {
     live_by_va: BTreeMap<usize, usize>,
     max_buf_len: usize,
     pages: HashMap<usize, PageEntry>,
-    world_reset_done: bool,
+    world_epoch: u32,
 }
 
 static GUARD: Mutex<Option<GuardTable>> = Mutex::new(None);
@@ -432,11 +481,20 @@ fn disarm_buffer(t: &mut GuardTable, idx: usize) {
 }
 
 /// Record a PC-memory buffer created by the game (`resources::buffer_made`).
+/// Tracks all PC-memory buffers (including skipped ones) so `crate::ownership` gets exact skip
+/// reasons for O2 reconciliation against `bufdetect`.
 pub(crate) fn buffer_made(va: usize, byte_len: usize, uav_flag: bool, what: &'static str) {
     let mask = filter_mask();
-    if mask == 0 || byte_len == 0 || !matches_region(mask, what) {
+    if mask == 0 || byte_len == 0 {
         return;
     }
+    let init_status = if !matches_region(mask, what) {
+        GuardStatus::SkippedFiltered
+    } else if byte_len < min_bytes() {
+        GuardStatus::SkippedSmall
+    } else {
+        GuardStatus::Pending
+    };
     let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let t = g.get_or_insert_with(Default::default);
     t.max_buf_len = t.max_buf_len.max(byte_len);
@@ -452,12 +510,17 @@ pub(crate) fn buffer_made(va: usize, byte_len: usize, uav_flag: bool, what: &'st
         uav_flag,
         gpu_write_mask: 0,
         live: true,
+        status: init_status,
         armed_initial: false,
         armed_world: false,
+        last_rearm_epoch: 0,
+        rearm_count: 0,
         guard_lo: 0,
         guard_hi: 0,
         ever: PhaseStats::default(),
         world: PhaseStats::default(),
+        last_seen_faults: 0,
+        last_touch_secs: 0.0,
     });
     t.live_by_va.insert(va, idx);
 }
@@ -538,13 +601,13 @@ pub fn note_gpu_write(va: u64, len: u64, kind: u8) {
 }
 
 /// Compute the 4 KiB-aligned interior `[lo, hi)` wholly inside `[va, va + len)` and not
-/// overlapping any other live buffer's 4 KiB pages.
-fn exclusive_interior(t: &GuardTable, idx: usize) -> (usize, usize) {
+/// overlapping any other live buffer's 4 KiB pages, or the exact `GuardStatus` skip reason.
+fn exclusive_interior(t: &GuardTable, idx: usize) -> Result<(usize, usize), GuardStatus> {
     let b = &t.buffers[idx];
     let mut lo = b.va.next_multiple_of(SYS_PAGE);
     let mut hi = b.va.saturating_add(b.len) & !(SYS_PAGE - 1);
     if hi <= lo {
-        return (0, 0);
+        return Err(GuardStatus::SkippedNoInterior);
     }
     // Trim away any 4 KiB page that overlaps another live buffer (neighbor or sub-buffer).
     for (&o_va, &o_idx) in t.live_by_va.range(..hi).rev() {
@@ -562,7 +625,7 @@ fn exclusive_interior(t: &GuardTable, idx: usize) -> (usize, usize) {
         }
         // If another buffer covers our interior, trim from the nearer end; if nested completely, skip.
         if o_lo <= lo && o_hi >= hi {
-            return (0, 0);
+            return Err(GuardStatus::SkippedNoInterior);
         }
         if o_lo <= lo {
             lo = o_hi.min(hi);
@@ -571,68 +634,93 @@ fn exclusive_interior(t: &GuardTable, idx: usize) -> (usize, usize) {
         } else {
             // Another buffer sits strictly inside `[lo, hi)`: skip this enclosing arena to avoid
             // trapping sub-allocations on a mixed arena.
-            return (0, 0);
+            return Err(GuardStatus::SkippedNestedArena);
         }
     }
-    if hi <= lo { (0, 0) } else { (lo, hi) }
+    if hi <= lo { Err(GuardStatus::SkippedNoInterior) } else { Ok((lo, hi)) }
 }
 
-/// Arm buffer `idx` over `[lo, hi)` with `PAGE_NOACCESS`. Caller holds `GUARD`.
-fn arm_buffer(t: &mut GuardTable, idx: usize, lo: usize, hi: usize, is_world: bool) -> usize {
+/// Arm or re-arm buffer `idx` over `[lo, hi)` with `PAGE_NOACCESS`. Caller holds `GUARD`.
+fn arm_buffer(t: &mut GuardTable, idx: usize, lo: usize, hi: usize, target_epoch: u32) -> usize {
     if hi <= lo {
+        t.buffers[idx].status = GuardStatus::SkippedNoInterior;
         return 0;
+    }
+    if t.buffers[idx].guard_hi > t.buffers[idx].guard_lo
+        && (t.buffers[idx].guard_lo != lo || t.buffers[idx].guard_hi != hi)
+    {
+        disarm_buffer(t, idx);
     }
     install_veh();
     let idx_u32 = idx as u32;
     // Register page entries BEFORE calling VirtualProtect so a concurrent thread faulting
-    // immediately after VirtualProtect already sees the entry in `t.pages`.
-    let mut newly_registered = Vec::new();
+    // immediately after VirtualProtect already sees the entry in `t.pages`. Pages already held
+    // at `HELD_NOACCESS` for this buffer need no redundant VirtualProtect syscall.
+    let mut already_armed = 0usize;
+    let mut to_protect = Vec::new();
     for p in (lo..hi).step_by(SYS_PAGE) {
-        if t.pages.get(&p).is_none_or(|e| e.buf_idx == idx_u32) {
-            t.pages.insert(p, PageEntry { buf_idx: idx_u32, held: HELD_NOACCESS });
-            newly_registered.push(p);
+        match t.pages.get(&p) {
+            Some(e) if e.buf_idx == idx_u32 && e.held == HELD_NOACCESS => {
+                already_armed += 1;
+            }
+            None => {
+                t.pages.insert(p, PageEntry { buf_idx: idx_u32, held: HELD_NOACCESS });
+                to_protect.push(p);
+            }
+            Some(e) if e.buf_idx == idx_u32 => {
+                t.pages.insert(p, PageEntry { buf_idx: idx_u32, held: HELD_NOACCESS });
+                to_protect.push(p);
+            }
+            Some(_) => {}
         }
-    }
-    if newly_registered.is_empty() {
-        return 0;
     }
     // Protect contiguous runs capped to 64 KiB (`PAGE`) chunks so VirtualProtect never spans
     // across two adjacent `MapViewOfFile3` placeholder views (separate VADs); roll back any chunk
     // Windows refuses to protect.
-    let mut armed = 0usize;
+    let mut newly_armed = 0usize;
     let mut i = 0;
-    while i < newly_registered.len() {
-        let start = newly_registered[i];
+    while i < to_protect.len() {
+        let start = to_protect[i];
         let chunk = start & !(crate::pages::PAGE - 1);
         let mut j = i + 1;
-        while j < newly_registered.len()
-            && newly_registered[j] == start + (j - i) * SYS_PAGE
-            && (newly_registered[j] & !(crate::pages::PAGE - 1)) == chunk
+        while j < to_protect.len()
+            && to_protect[j] == start + (j - i) * SYS_PAGE
+            && (to_protect[j] & !(crate::pages::PAGE - 1)) == chunk
         {
             j += 1;
         }
         let run_pages = j - i;
         if protect(start, run_pages * SYS_PAGE, PAGE_NOACCESS) {
-            armed += run_pages;
+            newly_armed += run_pages;
         } else {
             PROTECT_FAILED.hit();
-            for &p in &newly_registered[i..j] {
+            for &p in &to_protect[i..j] {
                 t.pages.remove(&p);
             }
         }
         i = j;
     }
+    let total_armed = already_armed + newly_armed;
     let b = &mut t.buffers[idx];
-    if armed > 0 {
+    if total_armed > 0 {
         b.guard_lo = lo;
         b.guard_hi = hi;
         b.armed_initial = true;
-        if is_world {
+        b.status = GuardStatus::Guarded;
+        if target_epoch >= 1 && !b.armed_world {
+            // First world entry: start world counters clean while keeping lifetime (`ever`) intact.
+            b.world = PhaseStats::default();
             b.armed_world = true;
         }
-        ARMED_PAGES.add(armed as u64);
+        b.last_rearm_epoch = target_epoch;
+        b.rearm_count = b.rearm_count.saturating_add(1);
+        if newly_armed > 0 {
+            ARMED_PAGES.add(newly_armed as u64);
+        }
+    } else {
+        b.status = GuardStatus::ProtectFailed;
     }
-    armed
+    total_armed
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -647,6 +735,11 @@ pub struct Summary {
     pub readback_mb: u64,
     pub read_write: usize,
     pub read_write_mb: u64,
+    pub small_skipped: usize,
+    pub small_skipped_kb: u64,
+    pub world_epoch: u32,
+    pub caller_reads: [u64; 3],
+    pub caller_writes: [u64; 3],
 }
 
 fn summarize(in_world: bool) -> (Summary, String, Vec<String>) {
@@ -654,14 +747,26 @@ fn summarize(in_world: bool) -> (Summary, String, Vec<String>) {
     let Some(t) = g.as_ref() else {
         return (Summary::default(), String::new(), Vec::new());
     };
-    let mut sum = Summary::default();
-    let (mut live_b, mut go_b, mut wo_b, mut rb_b, mut rw_b) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut sum = Summary { world_epoch: t.world_epoch, ..Default::default() };
+    let (mut live_b, mut go_b, mut wo_b, mut rb_b, mut rw_b, mut small_b) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut by_class: BTreeMap<&'static str, [(usize, u64); 4]> = BTreeMap::new();
     let mut read_samples: Vec<(usize, &'static str, Class, u32, u32, usize, usize, usize, usize, Vec<RipSample>)> = Vec::new();
     let mut write_only_samples: Vec<(usize, &'static str, u32, usize, usize, usize, Vec<RipSample>)> = Vec::new();
 
-    for b in t.buffers.iter().filter(|b| b.live && b.armed_initial) {
+    for b in t.buffers.iter().filter(|b| b.live && b.is_gpu_written()) {
+        if b.status == GuardStatus::SkippedSmall {
+            sum.small_skipped += 1;
+            small_b += b.len as u64;
+            continue;
+        }
+        if !b.armed_initial || b.status != GuardStatus::Guarded {
+            continue;
+        }
         let st = if in_world && b.armed_world { &b.world } else { &b.ever };
+        for s in 0..3 {
+            sum.caller_reads[s] += st.read_src[s] as u64;
+            sum.caller_writes[s] += st.write_src[s] as u64;
+        }
         let cls = st.class();
         let bytes = b.len as u64;
         sum.live_guarded += 1;
@@ -732,6 +837,7 @@ fn summarize(in_world: bool) -> (Summary, String, Vec<String>) {
     sum.write_only_mb = wo_b >> 20;
     sum.readback_mb = rb_b >> 20;
     sum.read_write_mb = rw_b >> 20;
+    sum.small_skipped_kb = small_b >> 10;
 
     let cls_parts: Vec<String> = by_class
         .into_iter()
@@ -743,9 +849,10 @@ fn summarize(in_world: bool) -> (Summary, String, Vec<String>) {
         })
         .collect();
     let line = format!(
-        "mem bufguard at {:.0} s ({}): {} live guarded GPU-written buffers ({} MB) -> gpu-only {} ({} MB), cpu-write-only {} ({} MB), cpu-readback {} ({} MB), cpu-read-write {} ({} MB) [{}]",
+        "mem bufguard at {:.0} s ({}, epoch {}): {} live guarded GPU-written buffers ({} MB) -> gpu-only {} ({} MB), cpu-write-only {} ({} MB), cpu-readback {} ({} MB), cpu-read-write {} ({} MB) | callers R/W game {}/{}, ours {}/{}, other {}/{} | under-min skipped {} ({} KiB) [{}]",
         host::meter::since_launch(),
         if in_world { "world" } else { "startup" },
+        sum.world_epoch,
         sum.live_guarded,
         sum.live_mb,
         sum.gpu_only,
@@ -756,6 +863,14 @@ fn summarize(in_world: bool) -> (Summary, String, Vec<String>) {
         sum.readback_mb,
         sum.read_write,
         sum.read_write_mb,
+        sum.caller_reads[0],
+        sum.caller_writes[0],
+        sum.caller_reads[1],
+        sum.caller_writes[1],
+        sum.caller_reads[2],
+        sum.caller_writes[2],
+        sum.small_skipped,
+        sum.small_skipped_kb,
         cls_parts.join("; "),
     );
 
@@ -801,30 +916,84 @@ fn summarize(in_world: bool) -> (Summary, String, Vec<String>) {
     (sum, line, details)
 }
 
-fn tick(in_world: bool, require_opened: bool) -> (Summary, String, Vec<String>) {
+fn snapshot_guard_sync() -> Vec<GuardSync> {
+    let now_s = host::meter::since_launch();
+    let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(t) = g.as_mut() else { return Vec::new() };
+    for b in &mut t.buffers {
+        b.refresh_last_touch(now_s);
+    }
+    t.buffers.iter().map(GuardedBuf::to_sync).collect()
+}
+
+/// Push current `bufguard` observations into `crate::ownership` (strict lock order: drops `GUARD`
+/// before calling `ownership::sync_guard_batch`).
+pub(crate) fn flush_to_ownership(in_world: bool) {
+    if !on() || !crate::ownership::on() {
+        return;
+    }
+    let items = snapshot_guard_sync();
+    crate::ownership::sync_guard_batch(&items, in_world);
+}
+
+fn tick(world_secs: Option<f64>, require_opened: bool) -> (Summary, String, Vec<String>) {
+    tick_with_period(world_secs, rearm_secs(), require_opened)
+}
+
+fn tick_with_period(world_secs: Option<f64>, rearm_period: f64, require_opened: bool) -> (Summary, String, Vec<String>) {
+    let in_world = world_secs.is_some();
     IN_WORLD.store(in_world, Ordering::Relaxed);
+    let target_epoch: u32 = match world_secs {
+        None => 0,
+        Some(ws) => 1 + (ws.max(0.0) / rearm_period.max(1.0)) as u32,
+    };
+    let mask = filter_mask();
     let min_b = min_bytes();
-    let candidates: Vec<(usize, usize, bool)> = {
+    let now_s = host::meter::since_launch();
+    let candidates: Vec<(usize, usize)> = {
         let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let t = g.get_or_insert_with(Default::default);
-        let reset = in_world && !t.world_reset_done;
-        if reset {
-            t.world_reset_done = true;
+        if target_epoch > t.world_epoch {
+            t.world_epoch = target_epoch;
+            if target_epoch >= 1 {
+                WORLD_REARMS.hit();
+            }
         }
         let mut out = Vec::new();
-        for (i, b) in t.buffers.iter().enumerate() {
-            if !b.live || b.len < min_b || !b.is_gpu_written() {
+        for (i, b) in t.buffers.iter_mut().enumerate() {
+            b.refresh_last_touch(now_s);
+            if !b.live {
                 continue;
             }
-            if !b.armed_initial || (reset && b.armed_initial && !b.armed_world) {
-                out.push((i, b.va, in_world || reset));
+            if !b.is_gpu_written() {
+                b.status = GuardStatus::SkippedNotGpuWritten;
+                continue;
+            }
+            if !matches_region(mask, b.what) {
+                b.status = GuardStatus::SkippedFiltered;
+                continue;
+            }
+            if b.len < min_b {
+                b.status = GuardStatus::SkippedSmall;
+                continue;
+            }
+            if !b.armed_initial || b.last_rearm_epoch < target_epoch {
+                out.push((i, b.va));
             }
         }
         out
     };
 
-    for (idx, va, is_world) in candidates {
+    for (idx, va) in candidates {
         if require_opened && !crate::homes::is_opened(va) {
+            let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = g.as_mut() {
+                if let Some(b) = t.buffers.get_mut(idx) {
+                    if b.live && !b.armed_initial {
+                        b.status = GuardStatus::SkippedNotOpened;
+                    }
+                }
+            }
             continue;
         }
         let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
@@ -832,11 +1001,20 @@ fn tick(in_world: bool, require_opened: bool) -> (Summary, String, Vec<String>) 
         if !t.buffers.get(idx).is_some_and(|b| b.live) {
             continue;
         }
-        let (lo, hi) = exclusive_interior(t, idx);
-        if hi > lo {
-            arm_buffer(t, idx, lo, hi, is_world);
+        match exclusive_interior(t, idx) {
+            Ok((lo, hi)) => {
+                arm_buffer(t, idx, lo, hi, target_epoch);
+            }
+            Err(status) => {
+                if t.buffers[idx].guard_hi > t.buffers[idx].guard_lo {
+                    disarm_buffer(t, idx);
+                }
+                t.buffers[idx].armed_initial = false;
+                t.buffers[idx].status = status;
+            }
         }
     }
+    flush_to_ownership(in_world);
     summarize(in_world)
 }
 
@@ -856,8 +1034,9 @@ pub(crate) fn start() {
     }
     let _ = host::GPU_WRITE_HOOK.set(crate::note_gpu_write);
     REGISTER_EXIT.call_once(|| host::on_write(write_report));
+    let period = rearm_secs();
     host::log!(
-        "mem: GPU-written buffer read-vs-write guard on (VICTORY_BUF_GUARD filter={:#x}, min={} KiB, world reset at {WORLD_AT_SECS:.0} s)",
+        "mem: GPU-written buffer read-vs-write guard on (VICTORY_BUF_GUARD filter={:#x}, min={} KiB, world re-arm every {period:.0} s from first world present)",
         filter_mask(),
         min_bytes() >> 10
     );
@@ -866,8 +1045,7 @@ pub(crate) fn start() {
         .spawn(move || {
             for round in 0u64.. {
                 std::thread::sleep(TICK_EVERY);
-                let in_world = host::meter::since_launch() >= WORLD_AT_SECS;
-                let (sum, line, details) = tick(in_world, true);
+                let (sum, line, details) = tick(host::meter::world_secs(), true);
                 host::meter::gauge("mem: bufguard live guarded GPU-written buffers", sum.live_guarded as f64);
                 host::meter::gauge("mem: bufguard GPU-only buffers MB", sum.gpu_only_mb as f64);
                 host::meter::gauge("mem: bufguard CPU-write-only buffers MB", sum.write_only_mb as f64);
@@ -947,7 +1125,7 @@ mod tests {
         for i in 0..4 {
             buffer_made(base + i * PAGE, PAGE, true, "write-only pool");
         }
-        let (sum0, _, _) = tick(false, false);
+        let (sum0, _, _) = tick(None, false);
         assert_eq!((sum0.live_guarded, sum0.gpu_only), (4, 4));
 
         // Startup touches: write buf 1, read buf 2, read+write buf 3.
@@ -975,8 +1153,8 @@ mod tests {
             assert!(t.buffers[3].ever.rip_count >= 2);
         }
 
-        // World reset re-arms all 4 buffers once; now only buf 2 is read in world.
-        let (sum2, _, _) = tick(true, false);
+        // First world present (0 s of world) re-arms all 4 buffers cleanly; now only buf 2 is read in world.
+        let (sum2, _, _) = tick(Some(0.0), false);
         assert_eq!(sum2.gpu_only, 4, "world reset starts clean");
         let _ = unsafe { std::ptr::read_volatile((base + 2 * PAGE + 0x300) as *const u8) };
         let (sum3, _, _) = summarize(true);
@@ -988,6 +1166,151 @@ mod tests {
         assert_eq!(prot, PAGE_READWRITE, "release restores PAGE_READWRITE");
 
         restore_guard(prev);
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) }.unwrap();
+    }
+
+    #[test]
+    fn guard_periodic_world_rearm_catches_late_read_after_earlier_write() {
+        let _serial = crate::serial();
+        let prev = reset_guard(FILTER_POOL);
+        let base = unsafe { VirtualAlloc(None, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        unsafe { std::slice::from_raw_parts_mut(base as *mut u8, PAGE) }.fill(0x11);
+
+        buffer_made(base, PAGE, true, "write-only pool");
+        let (s0, _, _) = tick_with_period(None, 30.0, false);
+        assert_eq!((s0.live_guarded, s0.gpu_only, s0.world_epoch), (1, 1, 0));
+
+        // Epoch 1 (0 s world): a CPU write opens page 0 to PAGE_READWRITE -> CpuWriteOnly.
+        let (s1, _, _) = tick_with_period(Some(0.0), 30.0, false);
+        assert_eq!((s1.gpu_only, s1.world_epoch), (1, 1));
+        unsafe { std::ptr::write_volatile((base + 0x40) as *mut u8, 0xaa) };
+        let (s1_after, _, _) = summarize(true);
+        assert_eq!((s1_after.write_only, s1_after.read_write), (1, 0));
+        assert_eq!(protection(base).1, PAGE_READWRITE);
+
+        // Still inside epoch 1 (15 s world): does not re-arm yet.
+        let (s1_mid, _, _) = tick_with_period(Some(15.0), 30.0, false);
+        assert_eq!((s1_mid.write_only, s1_mid.world_epoch), (1, 1));
+        assert_eq!(protection(base).1, PAGE_READWRITE);
+
+        // Epoch 2 (30 s world): re-arms page 0 to PAGE_NOACCESS while KEEPING epoch-1 write count!
+        let (s2, _, _) = tick_with_period(Some(30.0), 30.0, false);
+        assert_eq!((s2.write_only, s2.read_write, s2.world_epoch), (1, 0, 2), "epoch 2 preserves earlier world writes");
+        assert_eq!(protection(base).1, PAGE_NOACCESS, "epoch 2 re-arms opened page back to PAGE_NOACCESS");
+
+        // Now a late CPU read on the same page faults and promotes CpuWriteOnly -> CpuReadWrite.
+        let got = unsafe { std::ptr::read_volatile((base + 0x40) as *const u8) };
+        assert_eq!(got, 0xaa);
+        let (s2_after, _, _) = summarize(true);
+        assert_eq!((s2_after.write_only, s2_after.read_write), (0, 1), "late read caught after periodic re-arm");
+
+        restore_guard(prev);
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) }.unwrap();
+    }
+
+    #[test]
+    fn guard_records_exact_skip_reasons_for_ownership_reconciliation() {
+        let _serial = crate::serial();
+        let prev_g = reset_guard(FILTER_POOL);
+        let prev_o = crate::ownership::reset_for_test();
+        let base = unsafe { VirtualAlloc(None, 6 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+
+        // 0: small (< 64 KiB) UAV buffer -> SkippedSmall
+        let va_small = base;
+        // 1: filtered region (`streaming GPU window`) UAV buffer -> SkippedFiltered
+        let va_filt = base + PAGE;
+        // 2+3: enclosing arena + nested sub-buffer -> arena gets SkippedNestedArena
+        let va_arena = base + 2 * PAGE;
+        let va_inner = base + 3 * PAGE;
+
+        crate::ownership::buffer_made(va_small, 16 << 10, true, "write-only pool", &crate::resources::ResourceHome::PcMemory);
+        buffer_made(va_small, 16 << 10, true, "write-only pool");
+        crate::ownership::buffer_made(va_filt, PAGE, true, "streaming GPU window", &crate::resources::ResourceHome::PcMemory);
+        buffer_made(va_filt, PAGE, true, "streaming GPU window");
+        crate::ownership::buffer_made(va_arena, 4 * PAGE, true, "write-only pool", &crate::resources::ResourceHome::PcMemory);
+        buffer_made(va_arena, 4 * PAGE, true, "write-only pool");
+        crate::ownership::buffer_made(va_inner, PAGE, false, "write-only pool", &crate::resources::ResourceHome::PcMemory);
+        buffer_made(va_inner, PAGE, false, "write-only pool");
+
+        let (gsum, _, _) = tick(Some(0.0), false);
+        assert_eq!(gsum.live_guarded, 0);
+        assert_eq!(gsum.small_skipped, 1);
+        assert_eq!(gsum.small_skipped_kb, 16);
+
+        let osum = crate::ownership::summarize(true, true, true);
+        assert_eq!(osum.reconcile_counts[crate::ownership::REC_SKIP_SMALL], 1);
+        assert_eq!(osum.reconcile_counts[crate::ownership::REC_SKIP_FILTERED], 1);
+        assert_eq!(osum.reconcile_counts[crate::ownership::REC_SKIP_NESTED], 1);
+
+        restore_guard(prev_g);
+        crate::ownership::restore_for_test(prev_o);
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) }.unwrap();
+    }
+
+    #[test]
+    fn guard_and_detector_agree_simultaneously_on_same_buffer() {
+        let _serial = crate::serial();
+        let prev_g = reset_guard(FILTER_POOL);
+        let prev_d = crate::bufdetect::reset_for_test();
+        let prev_o = crate::ownership::reset_for_test();
+
+        let base = unsafe { VirtualAlloc(None, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        unsafe { std::slice::from_raw_parts_mut(base as *mut u8, 2 * PAGE) }.fill(0x44);
+        {
+            let mut s = crate::state();
+            s.regions.push(crate::Region {
+                base,
+                size: 2 * PAGE,
+                ty: 0x20003000,
+                flags: 0x283,
+                protect: 0x2404,
+                kind: crate::Kind::PerFrame,
+                home: crate::Home::WriteOnlyPool,
+                what: "write-only pool",
+            });
+            crate::sync_regions_cache(&s.regions);
+        }
+
+        let va_a = base;
+        let va_b = base + PAGE;
+        for va in [va_a, va_b] {
+            crate::ownership::buffer_made(va, PAGE, true, "write-only pool", &crate::resources::ResourceHome::PcMemory);
+            crate::bufdetect::buffer_made(va, PAGE, true, "write-only pool");
+            buffer_made(va, PAGE, true, "write-only pool");
+        }
+
+        // Settle bufdetect (> 1 s) and arm bufguard, then enter world together.
+        let now = std::time::Instant::now() + Duration::from_secs(5);
+        let _ = crate::bufdetect::tick_for_test(now, false);
+        let _ = tick(None, false);
+        let _ = crate::bufdetect::tick_for_test(now + Duration::from_millis(500), true);
+        let _ = tick(Some(0.0), false);
+        // Verify VirtualUnlock did not disturb PAGE_NOACCESS.
+        assert_eq!(protection(va_a).1, PAGE_NOACCESS);
+        assert_eq!(protection(va_b).1, PAGE_NOACCESS);
+
+        // Touch only buffer B in world (write).
+        unsafe { std::ptr::write_volatile((va_b + 0x100) as *mut u8, 0x99) };
+        let _ = crate::bufdetect::tick_for_test(now + Duration::from_secs(1), true);
+        flush_to_ownership(true);
+
+        let osum = crate::ownership::summarize(true, true, true);
+        assert_eq!(osum.reconcile_counts[crate::ownership::REC_AGREE_UNTOUCHED], 1, "untouched buffer agrees across guard + detector");
+        assert_eq!(osum.reconcile_counts[crate::ownership::REC_AGREE_TOUCHED], 1, "written buffer agrees across guard + detector");
+        assert_eq!(osum.reconcile_counts[crate::ownership::REC_DISAGREE_GUARD_MISSED], 0);
+        assert_eq!(osum.reconcile_counts[crate::ownership::REC_DISAGREE_DETECT_MISSED], 0);
+
+        restore_guard(prev_g);
+        crate::bufdetect::restore_for_test(prev_d);
+        crate::ownership::restore_for_test(prev_o);
+        {
+            let mut s = crate::state();
+            s.regions.retain(|r| r.base != base);
+            crate::sync_regions_cache(&s.regions);
+        }
         unsafe { VirtualFree(base as _, 0, MEM_RELEASE) }.unwrap();
     }
 
@@ -1026,7 +1349,7 @@ mod tests {
 
         let fails_before = PROTECT_FAILED.get();
         buffer_made(base, total, true, "write-only placeholder area");
-        let (sum0, _, _) = tick(false, false);
+        let (sum0, _, _) = tick(None, false);
         assert_eq!(sum0.live_guarded, 1, "buffer spanning two 64 KiB MapViewOfFile3 views must arm");
         assert_eq!(PROTECT_FAILED.get(), fails_before, "64 KiB chunking must not cross VAD boundaries");
         assert_eq!(protection(base).1, PAGE_NOACCESS);
@@ -1057,7 +1380,7 @@ mod tests {
 
         buffer_made(base, 4 * PAGE, true, "write-only pool");
         buffer_made(base + PAGE, PAGE, false, "write-only pool");
-        let (sum, _, _) = tick(false, false);
+        let (sum, _, _) = tick(None, false);
         assert_eq!(sum.live_guarded, 0, "enclosing arena containing a nested buffer is not guarded");
 
         restore_guard(prev);
@@ -1155,7 +1478,7 @@ mod tests {
         let _addr_guard = try_prot("OpenExistingHeapFromAddress PAGE_GUARD", va, PAGE_READWRITE | PAGE_GUARD);
         if addr_noaccess {
             buffer_made(va, size, true, "write-only pool");
-            let (s0, _, _) = tick(false, false);
+            let (s0, _, _) = tick(None, false);
             assert_eq!(s0.live_guarded, 1);
             gpu_write_page1(&dev.cast::<ID3D12Device>().unwrap(), &buf_addr);
             let (s_gpu, _, _) = summarize(false);
@@ -1196,7 +1519,7 @@ mod tests {
         let _sec_guard = try_prot("OpenExistingHeapFromFileMapping PAGE_GUARD", view, PAGE_READWRITE | PAGE_GUARD);
         if sec_noaccess {
             buffer_made(view, size, true, "write-only pool");
-            let (s1, _, _) = tick(false, false);
+            let (s1, _, _) = tick(None, false);
             assert_eq!(s1.live_guarded, 1);
             gpu_write_page1(&dev.cast::<ID3D12Device>().unwrap(), &buf_sec);
             let (s_sec_gpu, _, _) = summarize(false);

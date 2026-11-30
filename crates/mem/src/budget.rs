@@ -85,6 +85,7 @@ pub(crate) fn start(dev: &ID3D12Device) {
         crate::resident::start();
         crate::bufdetect::start();
         crate::bufguard::start();
+        crate::ownership::start();
     });
 }
 
@@ -203,6 +204,13 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
             let slow = crate::homes::slow_line();
             if !slow.is_empty() {
                 host::log!("mem: card bound PC memory (slow form) so far: {slow}");
+            }
+            if crate::ownership::on() {
+                let slow_owner = crate::ownership::slow_by_owner_line();
+                if !slow_owner.is_empty() {
+                    host::log!("mem: card bound PC memory (slow form) by owner: {slow_owner}");
+                }
+                crate::ownership::publish_gauges(host::meter::world_secs().is_some());
             }
         }
     }
