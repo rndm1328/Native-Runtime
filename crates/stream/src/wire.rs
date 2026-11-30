@@ -299,9 +299,10 @@ struct PendingWork {
     sent_pages: Vec<u32>,
 }
 
-/// Window-copy tiles grouped per urgent worker job: amortizes `wire_lock!(task)` and worker wakeups
-/// across multi-page arrivals while keeping individual batch latency low (~25-40 us).
+/// Window-copy tiles and range sends grouped per worker job: amortizes `wire_lock!(task)` and
+/// worker wakeups across multi-range arrivals while keeping individual batch latency low.
 const PAGE_BATCH: usize = 8;
+const SEND_BATCH: usize = 8;
 
 impl PendingWork {
     fn empty() -> Self {
@@ -310,11 +311,20 @@ impl PendingWork {
 
     fn dispatch(self) {
         if !self.queued.is_empty() || !self.page_queue.is_empty() {
-            let tasks: Vec<Box<dyn FnOnce() + Send>> = self
-                .queued
-                .into_iter()
-                .map(|(range, gpu, len, ticket)| -> Box<dyn FnOnce() + Send> { Box::new(move || convert(range, gpu, len, ticket)) })
-                .collect();
+            let tasks: Vec<Box<dyn FnOnce() + Send>> = if self.queued.is_empty() {
+                Vec::new()
+            } else {
+                let mut out = Vec::with_capacity(self.queued.len().div_ceil(SEND_BATCH));
+                let mut iter = self.queued.into_iter();
+                loop {
+                    let chunk: Vec<_> = iter.by_ref().take(SEND_BATCH).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    out.push(Box::new(move || convert_batch(chunk)) as Box<dyn FnOnce() + Send>);
+                }
+                out
+            };
             let urgent: Vec<Box<dyn FnOnce() + Send>> = match self.page_ctx {
                 Some(ctx) if !self.page_queue.is_empty() => {
                     let mut out = Vec::with_capacity(self.page_queue.len().div_ceil(PAGE_BATCH));
@@ -419,7 +429,11 @@ fn flusher() {
                 make_heaps_ahead();
             }
             if GIVE.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                let freed = live(&mut wire_lock!()).and_then(|l| l.card.as_mut()).map_or(0, |c| c.give_spares());
+                let (freed, _dropped_heaps) = {
+                    let mut g = wire_lock!();
+                    live(&mut g).and_then(|l| l.card.as_mut()).map_or((0, Vec::new()), |c| c.give_spares_with_drops())
+                };
+                // `_dropped_heaps` released here, outside `wire_lock!()`.
                 GIVEN.fetch_add(freed, std::sync::atomic::Ordering::AcqRel);
             }
             if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -792,31 +806,47 @@ pub fn console_size(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DES
     Some(s)
 }
 
-/// A queued send, on a stream worker: its objects made under the pool's lock, its bytes
-/// converted without it, read through mem's own view of the pool's pages (which stays mapped
-/// whatever the game unmaps meanwhile; a range unmapped or sent again is dropped at the finish),
-/// then put on the copy queue under the lock.
-fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
-    let (plan, pages): (crate::card::Plan, Vec<u32>) = {
+/// A batch of queued sends, on a stream worker: all plans are made under one `wire_lock!(task)`
+/// hold, all staging allocations and conversions run without the lock (reading through mem's own
+/// view of the pool's pages), then all ready jobs are recorded on the copy queue under a single
+/// `wire_lock!(task)` hold.
+fn convert_batch(batch: Vec<(u64, u64, u64, u64)>) {
+    let planned: Vec<(crate::card::Plan, Vec<u32>, u64, u64)> = {
         let mut g = wire_lock!(task);
         let Some(l) = live(&mut g) else { return };
-        if !l.pool.complete(gpu, len) {
-            return;
+        let mut out = Vec::with_capacity(batch.len());
+        for (range, gpu, len, ticket) in batch {
+            if !l.pool.complete(gpu, len) {
+                continue;
+            }
+            let (Some(pages), Some(c)) = (l.pool.pages_of(gpu, len), l.card.as_mut()) else { continue };
+            if let Some(p) = c.plan(range, gpu, len, ticket) {
+                out.push((p, pages, gpu, len));
+            }
         }
-        let (Some(pages), Some(c)) = (l.pool.pages_of(gpu, len), l.card.as_mut()) else { return };
-        let Some(p) = c.plan(range, gpu, len, ticket) else { return };
-        (p, pages)
+        out
     };
-    // The footprints, staging and a buffer's card copy, without the lock.
-    let Some(mut job) = plan.make() else { return };
-    let Some(src) = source(&pages, gpu, len) else {
-        host::stub!("stream: a pool page with no view of mem's (send dropped)");
+    if planned.is_empty() {
         return;
-    };
-    job.fill(&src);
-    let mut g = wire_lock!(task);
-    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-        c.finish(job);
+    }
+    // The footprints, staging and conversions, all outside the lock.
+    let mut ready = Vec::with_capacity(planned.len());
+    for (plan, pages, gpu, len) in planned {
+        let Some(mut job) = plan.make() else { continue };
+        let Some(src) = source(&pages, gpu, len) else {
+            host::stub!("stream: a pool page with no view of mem's (send dropped)");
+            continue;
+        };
+        job.fill(&src);
+        ready.push(job);
+    }
+    if !ready.is_empty() {
+        let mut g = wire_lock!(task);
+        if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+            for job in ready {
+                c.finish(job);
+            }
+        }
     }
 }
 

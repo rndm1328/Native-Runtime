@@ -1276,6 +1276,11 @@ pub(crate) fn readable(va: u64, len: u64) -> bool {
             return true;
         }
     }
+    if mem::in_write_only_pool(va as usize, len as usize) {
+        FROM_WO_POOL.hit();
+        host::meter::count("stream: microseconds checking the game's bytes are readable", t.elapsed().as_micros() as u64, false);
+        return true;
+    }
     let r = readable_now(va, len);
     let us = t.elapsed().as_micros() as u64;
     host::meter::count("stream: microseconds checking the game's bytes are readable", us, false);
@@ -1297,6 +1302,7 @@ thread_local! {
 }
 
 static FROM_POOL: host::Counter = host::Counter::new("stream: readable checks answered from the pool's own map (every tile under the bytes in the processor's view: no query)");
+static FROM_WO_POOL: host::Counter = host::Counter::new("stream: readable checks answered from the write-only pool range (end-to-end mapped: no query, no WC PCIe read)");
 /// The pool's processor window (base, size) and its tiles' bits (`pool::Pool::cpu_bits`).
 static POOL_CPU: std::sync::OnceLock<(u64, u64, std::sync::Arc<[std::sync::atomic::AtomicU64]>)> = std::sync::OnceLock::new();
 
@@ -1318,72 +1324,51 @@ fn tiles_mapped(bits: &[std::sync::atomic::AtomicU64], base: u64, size: u64, va:
     (first..=last).all(|t| bits.get(t as usize / 64).is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) >> (t % 64) & 1 != 0))
 }
 
-/// Whether every byte of `[va, va+len)` can be read now: Windows copies them (64 KiB at a
-/// time, into a scratch buffer) and says whether it could. The cost is that of the bytes asked
-/// about. A query of the region instead (`readable_by_query`, `VICTORY_READABLE_COPY=0`) costs
-/// what the whole run of like pages after the address is long: the kernel walks it to give the
-/// region's size, and in the game's title memory, committed in runs of gigabytes, one query of
-/// 4 KiB took 6 to 20 ms (run aw1: 11,455 checks, one query each, 71.7 s of a 240 s run, on the
-/// game's threads at their texture unmaps).
+/// Whether every byte of `[va, va+len)` can be read now: Windows probes 1 byte in each 4 KiB
+/// page overlapping `[va, va+len)` via `ReadProcessMemory`. Because Windows commit and protection
+/// flags are strictly 4 KiB page-granular, probing 1 byte per page is identical in safety to
+/// copying every byte while avoiding 4,096x PCIe read amplification on write-combined `GPU_UPLOAD`
+/// VRAM (~20 MB/s on full 64 KiB copies). A query of the region instead (`readable_by_query`,
+/// `VICTORY_READABLE_COPY=0`) costs what the whole run of like pages after the address is long:
+/// the kernel walks it to give the region's size, and in the game's title memory, committed in
+/// runs of gigabytes, one query of 4 KiB took 6 to 20 ms.
 fn readable_now(va: u64, len: u64) -> bool {
     static COPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*COPY.get_or_init(|| std::env::var("VICTORY_READABLE_COPY").as_deref() != Ok("0")) {
         return readable_by_query(va, len);
     }
-    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    if len == 0 {
+        return true;
     }
-    const STEP: u64 = 64 << 10;
-    let Some(end) = va.checked_add(len) else { return false };
-    SCRATCH.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.is_empty() {
-            s.resize(STEP as usize, 0);
-        }
-        let mut at = va;
-        while at < end {
-            let n = (end - at).min(STEP) as usize;
-            let mut got = 0usize;
-            // SAFETY: a copy by the kernel into our own buffer; an unreadable source fails the call.
-            if (unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, s.as_mut_ptr() as *mut _, n, Some(&mut got)) }.is_err() || got != n) && !census_held(at, n as u64, &mut s) {
-                return false;
-            }
-            at += n as u64;
-        }
-        true
-    })
-}
-
-static CENSUS_HELD: host::Counter = host::Counter::new("stream: readable checks over pages only mem's read census held closed (answered readable: a read there is served)");
-
-/// A copy by Windows failed in `[at, at + n)`: whether every 64 KiB page of it either copies or
-/// is closed only by mem's read census (`VICTORY_MEM_RESIDUE=read`), which opens it at the first
-/// read by an instruction. Without the census this is one failed copy more and false.
-fn census_held(at: u64, n: u64, scratch: &mut [u8]) -> bool {
     use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows::Win32::System::Threading::GetCurrentProcess;
+    const SYS_PAGE: u64 = 4096;
+    let Some(end) = va.checked_add(len) else { return false };
+    let proc = unsafe { GetCurrentProcess() };
+    let mut byte = 0u8;
+    let mut at = va;
     let mut held = false;
-    let mut page = at & !(crate::pool::TILE - 1);
-    while page < at + n {
-        let (lo, hi) = (page.max(at), (page + crate::pool::TILE).min(at + n));
-        if mem::read_census_holds(lo as usize) {
-            held = true;
-        } else {
-            let mut got = 0usize;
-            // SAFETY: as in `readable_now`.
-            if unsafe { ReadProcessMemory(GetCurrentProcess(), lo as *const _, scratch.as_mut_ptr() as *mut _, (hi - lo) as usize, Some(&mut got)) }.is_err() || got != (hi - lo) as usize {
+    while at < end {
+        let mut got = 0usize;
+        // SAFETY: 1-byte probe by the kernel into our own stack byte; an unreadable page fails.
+        let ok = unsafe { ReadProcessMemory(proc, at as *const _, &mut byte as *mut u8 as *mut _, 1, Some(&mut got)) }.is_ok() && got == 1;
+        if !ok {
+            if mem::read_census_holds(at as usize) {
+                held = true;
+            } else {
                 return false;
             }
         }
-        page += crate::pool::TILE;
+        let Some(next) = (at & !(SYS_PAGE - 1)).checked_add(SYS_PAGE) else { break };
+        at = next;
     }
     if held {
         CENSUS_HELD.hit();
     }
-    held
+    true
 }
+
+static CENSUS_HELD: host::Counter = host::Counter::new("stream: readable checks over pages only mem's read census held closed (answered readable: a read there is served)");
 
 fn readable_by_query(va: u64, len: u64) -> bool {
     use windows::Win32::System::Memory::*;
@@ -2639,8 +2624,9 @@ impl D3dCard {
     /// spares too (texture tiles, the window's, small textures'). A heap is wholly free only
     /// when every run in it came back, and a run comes back only once the copy queue and the
     /// game's lists are past its last use (`reclaim`): no mapped tile, no placed texture, no
-    /// copy in flight. Bytes released.
-    pub fn give_spares(&mut self) -> u64 {
+    /// copy in flight. Returns `(bytes_released, dropped_heaps)` so callers can drop the
+    /// `ID3D12Heap` COM objects outside the wire lock.
+    pub fn give_spares_with_drops(&mut self) -> (u64, Vec<ID3D12Heap>) {
         self.reclaim();
         // What the heaps hold unused at this ask, before anything goes (a line every five seconds).
         static LINE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -2651,24 +2637,36 @@ impl D3dCard {
         }
         drop(line);
         let mut bytes = 0;
+        let mut dropped = Vec::new();
         for (c, n) in self.tiles.release_empties(0) {
-            self.tile_heaps[c] = None;
+            if let Some(h) = self.tile_heaps[c].take() {
+                dropped.push(h);
+            }
             bytes += n * crate::pool::TILE;
         }
         for (c, n) in self.page_tiles.release_empties(0) {
-            self.page_heaps[c] = None;
+            if let Some(h) = self.page_heaps[c].take() {
+                dropped.push(h);
+            }
             bytes += n * crate::pool::TILE;
         }
         for (c, n) in self.small_tiles.release_empties(0) {
-            self.small_heaps[c] = None;
+            if let Some(h) = self.small_heaps[c].take() {
+                dropped.push(h);
+            }
             bytes += n * 4096;
         }
-        if compact_on() && !self.compacting {
+        if compact_on() && !self.compacting && self.last_compact.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3)) {
             self.last_compact = Some(std::time::Instant::now());
             self.compact_heaps(4, 3, 0);
         }
         SPARES_GIVEN.add(bytes);
-        bytes
+        (bytes, dropped)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn give_spares(&mut self) -> u64 {
+        self.give_spares_with_drops().0
     }
 
     /// Take or create a 0-VRAM reserved texture shell matching `desc` for card-to-card compaction.
@@ -4466,6 +4464,28 @@ mod tests {
         }
         let ms = |x: f64| x * 1000.0 / n as f64;
         eprintln!("an unmap conversion of 4 MiB: begin {:.2} ms, fill {:.2} ms, finish {:.2} ms (WARP, no contention)", ms(begin), ms(fill), ms(finish));
+    }
+
+    /// 1-byte-per-4KiB probing catches an unreadable middle or tail page and handles unaligned spans.
+    #[test]
+    fn readable_probing_catches_noaccess_middle_page_and_handles_unaligned_spans() {
+        use windows::Win32::System::Memory::*;
+        let len = 4 * 4096usize;
+        let at = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(at != 0);
+        assert!(readable(at as u64, len as u64));
+        assert!(readable((at + 137) as u64, (len - 200) as u64));
+        assert!(readable(at as u64, 0));
+
+        // Mark page 2 (middle) PAGE_NOACCESS: any span touching it must fail, spans before/after pass.
+        let mut old = PAGE_PROTECTION_FLAGS(0);
+        unsafe { VirtualProtect((at + 2 * 4096) as *const _, 4096, PAGE_NOACCESS, &mut old) }.unwrap();
+        assert!(!readable(at as u64, len as u64));
+        assert!(!readable((at + 4096 + 500) as u64, 4096), "unaligned span crossing into PAGE_NOACCESS must fail");
+        assert!(readable((at + 100) as u64, (2 * 4096 - 100) as u64), "span ending right before PAGE_NOACCESS must pass");
+        assert!(readable((at + 3 * 4096 + 17) as u64, 100), "span after PAGE_NOACCESS must pass");
+
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }.unwrap();
     }
 
     /// What `readable` costs over 4 MiB that the system holds as 1,024 regions of a page each

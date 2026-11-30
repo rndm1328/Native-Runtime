@@ -52,7 +52,7 @@ mod watch;
 mod viewed;
 
 pub use budget::set_streamed;
-pub use card::{attach_device, write_only_heaps, WINDOW};
+pub use card::{attach_device, in_write_only_pool, write_only_heaps, WINDOW};
 
 /// Record a GPU write targeting `[va, va + len)` (`kind`: 0 UAV view, 1 root UAV, 2 copy dest,
 /// 3 query resolve, 4 `homes.rs` `Access::Write` slow-form lookup) for any enabled detector/guard.
@@ -212,6 +212,7 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
     let (len, regions_gone) = freed_range(addr, size, kind & RELEASE != 0);
     // Free listeners: every decommit or release, with no lock of mem's held (a copy of the list).
     if len != 0 {
+        card::range_freed(addr, len);
         bufdetect::range_freed(addr, len);
         bufguard::range_freed(addr, len);
         let l: Vec<fn(usize, usize)> = FREE_LISTENERS.read().unwrap_or_else(|e| e.into_inner()).clone();

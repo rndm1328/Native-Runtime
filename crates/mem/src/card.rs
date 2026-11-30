@@ -50,6 +50,36 @@ static DEVICE: Mutex<Option<Dev>> = Mutex::new(None);
 /// Extra heap flags for the pool's heaps: the probes try D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.
 static POOL_HEAP_FLAGS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+/// Lock-free mirror of the primary write-only pool's `[base, base + size)` while committed/mapped
+/// end-to-end; cleared immediately if `mem::freed` ever overlaps it.
+static POOL_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static POOL_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `[va, va + len)` lies wholly inside the live, end-to-end mapped write-only pool
+/// (without `bufguard` active). Avoids PCIe `ReadProcessMemory` stalls on `GPU_UPLOAD` WC VRAM.
+pub fn in_write_only_pool(va: usize, len: usize) -> bool {
+    if len == 0 || crate::bufguard::on() {
+        return false;
+    }
+    let size = POOL_SIZE.load(std::sync::atomic::Ordering::Acquire);
+    if size == 0 {
+        return false;
+    }
+    let base = POOL_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    va >= base && va - base <= size && len <= size - (va - base)
+}
+
+/// Called from `mem::freed`: invalidate the fast-path pool range if any free/decommit overlaps it.
+pub(crate) fn range_freed(addr: usize, len: usize) {
+    let size = POOL_SIZE.load(std::sync::atomic::Ordering::Acquire);
+    if size == 0 || len == 0 {
+        return;
+    }
+    let base = POOL_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    if addr < base.saturating_add(size) && addr.saturating_add(len) > base {
+        POOL_SIZE.store(0, std::sync::atomic::Ordering::Release);
+    }
+}
 
 /// The write-only pool's bytes on its heaps, and whether those are card memory (GPU upload).
 pub(crate) fn pool_bytes() -> (usize, bool) {
@@ -121,6 +151,8 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     if let Some(d) = dev {
         place(&d, pool.as_mut().unwrap(), true);
     }
+    POOL_BASE.store(base, std::sync::atomic::Ordering::Relaxed);
+    POOL_SIZE.store(size, std::sync::atomic::Ordering::Release);
     base
 }
 
@@ -139,7 +171,10 @@ pub fn attach_device(dev: &ID3D12Device) {
     crate::budget::start(dev);
     if let Some(p) = POOL.lock().unwrap().as_mut() {
         if p.heaps.0.is_empty() && !in_pc() {
+            POOL_SIZE.store(0, std::sync::atomic::Ordering::Release);
             place(dev, p, false);
+            POOL_BASE.store(p.base, std::sync::atomic::Ordering::Relaxed);
+            POOL_SIZE.store(p.size, std::sync::atomic::Ordering::Release);
         }
     }
     crate::resources::graphics_heap_mapped(None);
@@ -812,6 +847,35 @@ pub(crate) mod probe {
     #[ignore]
     fn warp_device_late() {
         run(true, false)
+    }
+
+    #[test]
+    fn in_write_only_pool_tracks_bounds_and_invalidates_on_free() {
+        let _serial = crate::serial();
+        let prev_base = super::POOL_BASE.load(std::sync::atomic::Ordering::Relaxed);
+        let prev_size = super::POOL_SIZE.load(std::sync::atomic::Ordering::Acquire);
+
+        let base = 0x1000_0000usize;
+        let size = 4 << 20;
+        super::POOL_BASE.store(base, std::sync::atomic::Ordering::Relaxed);
+        super::POOL_SIZE.store(size, std::sync::atomic::Ordering::Release);
+
+        assert!(super::in_write_only_pool(base, 4096));
+        assert!(super::in_write_only_pool(base + 123, size - 123));
+        assert!(!super::in_write_only_pool(base, 0));
+        assert!(!super::in_write_only_pool(base - 1, 16));
+        assert!(!super::in_write_only_pool(base + size - 16, 32));
+
+        // Non-overlapping free keeps the pool range valid.
+        super::range_freed(base + size, 4096);
+        assert!(super::in_write_only_pool(base, 4096));
+
+        // Overlapping free invalidates immediately.
+        super::range_freed(base + 4096, 4096);
+        assert!(!super::in_write_only_pool(base, 4096));
+
+        super::POOL_BASE.store(prev_base, std::sync::atomic::Ordering::Relaxed);
+        super::POOL_SIZE.store(prev_size, std::sync::atomic::Ordering::Release);
     }
 
     #[test]
