@@ -33,7 +33,7 @@ On this PC:
 - The 16-bit integer descriptor-table view bug that left cutscene facial animation weights zero has been fixed in
   `xlate` (requires rebuilding the engine shader cache). One character still draws without a head, and hands and arms
   show a speckled sheen.
-- Sound plays (XMA2 is decoded in software). It stops about 130 seconds into every run.
+- Sound plays (XMA2 is decoded in software).
 
 ### Performance (Windows 11, release build, 3840x2160, `VICTORY_RT_OFF=1`)
 
