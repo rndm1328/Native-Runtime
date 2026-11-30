@@ -412,7 +412,8 @@ fn disarm_buffer(t: &mut GuardTable, idx: usize) {
         }
         let e = t.pages.remove(&p).unwrap();
         if e.held != HELD_OPEN {
-            if run_len != 0 && run_start + run_len == p {
+            let same_chunk = (p & !(crate::pages::PAGE - 1)) == (run_start & !(crate::pages::PAGE - 1));
+            if run_len != 0 && run_start + run_len == p && same_chunk {
                 run_len += SYS_PAGE;
             } else {
                 flush(&mut run_start, &mut run_len);
@@ -591,13 +592,19 @@ fn arm_buffer(t: &mut GuardTable, idx: usize, lo: usize, hi: usize, is_world: bo
     if newly_registered.is_empty() {
         return 0;
     }
-    // Protect contiguous runs; roll back any page Windows refuses to protect.
+    // Protect contiguous runs capped to 64 KiB (`PAGE`) chunks so VirtualProtect never spans
+    // across two adjacent `MapViewOfFile3` placeholder views (separate VADs); roll back any chunk
+    // Windows refuses to protect.
     let mut armed = 0usize;
     let mut i = 0;
     while i < newly_registered.len() {
         let start = newly_registered[i];
+        let chunk = start & !(crate::pages::PAGE - 1);
         let mut j = i + 1;
-        while j < newly_registered.len() && newly_registered[j] == start + (j - i) * SYS_PAGE {
+        while j < newly_registered.len()
+            && newly_registered[j] == start + (j - i) * SYS_PAGE
+            && (newly_registered[j] & !(crate::pages::PAGE - 1)) == chunk
+        {
             j += 1;
         }
         let run_pages = j - i;
@@ -963,6 +970,62 @@ mod tests {
 
         restore_guard(prev);
         unsafe { VirtualFree(base as _, 0, MEM_RELEASE) }.unwrap();
+    }
+
+    #[test]
+    fn guard_arms_and_disarms_across_separate_64k_section_views() {
+        let _serial = crate::serial();
+        let prev = reset_guard(FILTER_AREA);
+        let total = 2 * PAGE;
+        // Reserve a 128 KiB placeholder, split into two 64 KiB placeholders, and map two separate
+        // MapViewOfFile3 views (two distinct VADs, mirroring write-only placeholder area).
+        let base = unsafe {
+            VirtualAlloc2(
+                None,
+                None,
+                total,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS.0,
+                None,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        unsafe { VirtualFree(base as _, PAGE, VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0)) }.unwrap();
+        let sec = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, total as u32, None)
+        }
+        .unwrap();
+        let v0 = unsafe {
+            MapViewOfFile3(sec, Some(GetCurrentProcess()), Some(base as _), 0, PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None)
+        };
+        let v1 = unsafe {
+            MapViewOfFile3(sec, Some(GetCurrentProcess()), Some((base + PAGE) as _), PAGE as u64, PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None)
+        };
+        assert_eq!(v0.Value as usize, base);
+        assert_eq!(v1.Value as usize, base + PAGE);
+        unsafe { std::slice::from_raw_parts_mut(base as *mut u8, total) }.fill(0x33);
+
+        let fails_before = PROTECT_FAILED.get();
+        buffer_made(base, total, true, "write-only placeholder area");
+        let (sum0, _, _) = tick(false, false);
+        assert_eq!(sum0.live_guarded, 1, "buffer spanning two 64 KiB MapViewOfFile3 views must arm");
+        assert_eq!(PROTECT_FAILED.get(), fails_before, "64 KiB chunking must not cross VAD boundaries");
+        assert_eq!(protection(base).1, PAGE_NOACCESS);
+        assert_eq!(protection(base + PAGE).1, PAGE_NOACCESS);
+
+        assert_eq!(unsafe { std::ptr::read_volatile((base + 0x10) as *const u8) }, 0x33);
+        unsafe { std::ptr::write_volatile((base + PAGE + 0x20) as *mut u8, 0x99) };
+        let (sum1, _, _) = summarize(false);
+        assert_eq!(sum1.read_write, 1);
+
+        buffer_released(base);
+        assert_eq!(protection(base).1, PAGE_READWRITE, "disarm restores view 0");
+        assert_eq!(protection(base + PAGE).1, PAGE_READWRITE, "disarm restores view 1");
+
+        restore_guard(prev);
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as _ }) }.unwrap();
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: (base + PAGE) as _ }) }.unwrap();
+        unsafe { CloseHandle(sec) }.unwrap();
     }
 
     #[test]
