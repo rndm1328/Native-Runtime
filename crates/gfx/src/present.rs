@@ -155,11 +155,97 @@ struct Plane {
     color_space: u32,
 }
 
+/// The parameters of the console's present (the call's last argument, 0x20 bytes; may be null):
+/// the share of one scan-out within which a late frame is still shown at once, the count of
+/// views in each plane's rectangles, extended descriptions, and the flags.
+#[repr(C)]
+struct PresentParams {
+    immediate_threshold_percent: f32,
+    view_count: u32,
+    extended_count: u32,
+    extended: *const c_void,
+    flags: u32,
+}
+const _: () = {
+    assert!(std::mem::size_of::<PresentParams>() == 0x20);
+    assert!(std::mem::offset_of!(PresentParams, immediate_threshold_percent) == 0);
+    assert!(std::mem::offset_of!(PresentParams, view_count) == 4);
+    assert!(std::mem::offset_of!(PresentParams, extended_count) == 8);
+    assert!(std::mem::offset_of!(PresentParams, extended) == 0x10);
+    assert!(std::mem::offset_of!(PresentParams, flags) == 0x18);
+    assert!(std::mem::size_of::<Plane>() == 0x48 - 0x18);
+    assert!(std::mem::offset_of!(Plane, resource_count) == 8);
+    assert!(std::mem::offset_of!(Plane, resources) == 0x10);
+    assert!(std::mem::offset_of!(Plane, source_rects) == 0x18);
+    assert!(std::mem::offset_of!(Plane, dest_placement) == 0x20);
+    assert!(std::mem::offset_of!(Plane, color_space) == 0x28);
+};
+
+static PRESENT_NO_PARAMS: host::Counter = host::Counter::new("gfx: presents with no parameters (the call's last argument null)");
+/// By flag: 1 immediate, 2 do not wait, 4 persist, 8 no variable refresh, and any bit past 8.
+static PRESENT_FLAGS: [host::Counter; 5] = [
+    host::Counter::new("gfx: presents asked immediate (flag 1; shown as any other present)"),
+    host::Counter::new("gfx: presents asked not to wait (flag 2; shown as any other present)"),
+    host::Counter::new("gfx: presents asked to persist (flag 4; shown as any other present)"),
+    host::Counter::new("gfx: presents asked without variable refresh (flag 8; shown as any other present)"),
+    host::Counter::new("gfx: presents with flag bits past 8"),
+];
+static PRESENT_THRESHOLDS: host::Counter = host::Counter::new("gfx: presents with an immediate threshold above zero (a late frame within it is shown at once on the console; not acted on)");
+static PRESENT_EXTENDED: host::Counter = host::Counter::new("gfx: presents with extended descriptions (not read)");
+
+/// What a present asks beside its planes: counted by flag, each distinct set logged once. The
+/// handler does not act on any of it.
+fn present_params_asked(params: *const c_void) {
+    let Some(p) = (unsafe { (params as *const PresentParams).as_ref() }) else {
+        PRESENT_NO_PARAMS.hit();
+        return;
+    };
+    for (bit, c) in PRESENT_FLAGS.iter().enumerate() {
+        if (bit < 4 && p.flags & (1 << bit) != 0) || (bit == 4 && p.flags & !0xf != 0) {
+            c.hit();
+        }
+    }
+    if p.immediate_threshold_percent > 0.0 {
+        PRESENT_THRESHOLDS.hit();
+    }
+    if p.extended_count != 0 {
+        PRESENT_EXTENDED.hit();
+    }
+    static SEEN: Mutex<Vec<(u32, u32, u32, u32)>> = Mutex::new(Vec::new());
+    if crate::first_seen(&SEEN, (p.flags, p.immediate_threshold_percent.to_bits(), p.view_count, p.extended_count)) {
+        host::log!("gfx: a present with flags {:#x}, immediate threshold {} %, {} views, {} extended descriptions (each distinct set logged once)",
+            p.flags, p.immediate_threshold_percent, p.view_count, p.extended_count);
+    }
+}
+
+/// The parameters are read where the console's layout puts them, and each flag counts once.
+#[cfg(test)]
+#[test]
+fn a_presents_parameters_are_read_and_counted_by_flag() {
+    let mut raw = [0u8; 0x20];
+    raw[0..4].copy_from_slice(&25.0f32.to_le_bytes());
+    raw[4..8].copy_from_slice(&1u32.to_le_bytes());
+    raw[0x18..0x1c].copy_from_slice(&0x9u32.to_le_bytes());
+    let p = unsafe { &*(raw.as_ptr() as *const PresentParams) };
+    assert_eq!((p.immediate_threshold_percent, p.view_count, p.extended_count, p.flags), (25.0, 1, 0, 9));
+    let before: Vec<u64> = PRESENT_FLAGS.iter().map(|c| c.get()).collect();
+    let (none, thresholds) = (PRESENT_NO_PARAMS.get(), PRESENT_THRESHOLDS.get());
+    present_params_asked(raw.as_ptr().cast());
+    present_params_asked(std::ptr::null());
+    let after: Vec<u64> = PRESENT_FLAGS.iter().map(|c| c.get()).collect();
+    assert_eq!(after[0] - before[0], 1, "immediate");
+    assert_eq!(after[3] - before[3], 1, "no variable refresh");
+    assert_eq!((after[1] - before[1], after[2] - before[2], after[4] - before[4]), (0, 0, 0));
+    assert_eq!(PRESENT_NO_PARAMS.get() - none, 1);
+    assert_eq!(PRESENT_THRESHOLDS.get() - thresholds, 1);
+}
+
 // exe: X-124
 /// Queue slot 32: (plane count, planes, parameters).
-pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes: *const u8, _params: *const c_void) -> HRESULT {
+pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes: *const u8, params: *const c_void) -> HRESULT {
     crate::drain_debug_messages();
     let _ours = crate::ours_at(109, "present");
+    present_params_asked(params);
     if n == 0 {
         EMPTY_PRESENTS.hit();
         return S_OK;

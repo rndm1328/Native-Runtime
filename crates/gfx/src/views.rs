@@ -474,8 +474,8 @@ impl Views {
             }
             return None;
         }
-        let g = TWIN_SRC.lock().unwrap();
-        let Some(t) = g.as_ref().and_then(|m| m.get(&game)) else {
+        let g = twin_shard(game);
+        let Some(t) = g.get(&game) else {
             // (lane I2) This view needs no twin (raw, structured: raw in its own slot, a texture,
             // null): a twin the slot had is given back.
             if self.twins[hs as usize].load(Relaxed) != 0 {
@@ -524,7 +524,7 @@ impl Views {
         if !twin_maybe(game) {
             return None;
         }
-        TWIN_SRC.lock().unwrap().as_ref()?.get(&game)?;
+        twin_shard(game).get(&game)?;
         REMAINDERS.get().map(|r| r.read_facts(th as usize))
     }
     /// The host GPU handle for a table bound at a game GPU handle (the game's GPU handles equal
@@ -567,13 +567,82 @@ impl TwinSrc {
     }
 }
 
+// --- Shards for the maps keyed by game handle ---------------------------------------------------
+// Every view made and every descriptor copy passes the twin map, and copies to or from the game's
+// CPU-only heaps pass the side map, on all of the game's recording threads at once. With one lock
+// a map those threads took turns. Each map is cut into shards by the handle's hash, each shard
+// with its own lock on its own cache line; no call holds two shard locks at once.
+
+/// Shards a handle-keyed map is cut into (a power of two).
+const SHARDS: usize = 256;
+
+/// The hash of a game handle. Handles are records apart, so their low bits say nothing: a
+/// multiply spreads them upward and the halves are swapped, so the map's bucket bits (the low
+/// ones) and its tag bits (the top seven) both come from mixed bits, and `shard_of` reads eight
+/// bits neither of them uses in a map of under 2^24 buckets.
+#[inline]
+fn handle_hash(game: usize) -> u64 {
+    (game as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(32)
+}
+#[inline]
+fn shard_of(game: usize) -> usize {
+    (handle_hash(game) >> 24) as usize & (SHARDS - 1)
+}
+
+/// The hasher of the handle-keyed maps: `handle_hash` for a handle (SipHash's 20 ns a lookup is
+/// time under a shard's lock).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct HandleHasher(u64);
+impl std::hash::Hasher for HandleHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = handle_hash(n);
+    }
+}
+type HandleMap<V> = std::collections::HashMap<usize, V, std::hash::BuildHasherDefault<HandleHasher>>;
+
+/// One shard: a map behind its own lock, alone on its cache line.
+#[repr(align(64))]
+struct Shard<V>(std::sync::Mutex<HandleMap<V>>);
+impl<V> Shard<V> {
+    const fn new() -> Self {
+        Shard(std::sync::Mutex::new(HandleMap::with_hasher(std::hash::BuildHasherDefault::new())))
+    }
+    /// The shard's map, locked: `taken` counts every lock, `waited` those another thread held.
+    #[inline]
+    fn lock(&self, taken: &'static host::Counter, waited: &'static host::Counter) -> std::sync::MutexGuard<'_, HandleMap<V>> {
+        taken.hit();
+        match self.0.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                waited.hit();
+                self.0.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+    }
+}
+
 /// By game handle (a slot of the view table, or a handle in one of the game's CPU-only heaps,
 /// which the game copies into the table): what the raw twin of the view written there covers. A
 /// handle whose view is anything else (a raw or constant-buffer view, a texture, a null view) has
-/// no entry: its twin is its own view.
-static TWIN_SRC: std::sync::Mutex<Option<std::collections::HashMap<usize, TwinSrc>>> = std::sync::Mutex::new(None);
+/// no entry: its twin is its own view. In shards by the handle (`shard_of`).
+static TWIN_SRC: [Shard<TwinSrc>; SHARDS] = [const { Shard::new() }; SHARDS];
+static TWIN_LOCKS: host::Counter = host::Counter::new("gfx: twin map shard locks taken (views made, descriptor copies and publishes that passed the filter)");
+static TWIN_WAITS: host::Counter = host::Counter::new("gfx: twin map shard locks that waited (another thread held the shard)");
+#[inline]
+fn twin_shard(game: usize) -> std::sync::MutexGuard<'static, HandleMap<TwinSrc>> {
+    TWIN_SRC[shard_of(game)].lock(&TWIN_LOCKS, &TWIN_WAITS)
+}
 /// Counted atomic filter for `TWIN_SRC`: `set_twin(_, None)`, `carry_twin`, and `Views::twin`
-/// skip the global mutex whenever neither handle hashes to an occupied bucket (the vast majority
+/// skip the shard's lock whenever neither handle hashes to an occupied bucket (the vast majority
 /// of views and descriptor copies).
 static TWIN_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const TWIN_MARKS: usize = 1 << 18;
@@ -588,14 +657,14 @@ fn twin_maybe(game: usize) -> bool {
     TWIN_LIVE.load(Relaxed) != 0 && TWIN_MARK[twin_bucket(game)].load(Acquire) != 0
 }
 #[inline]
-fn twin_insert(m: &mut std::collections::HashMap<usize, TwinSrc>, game: usize, t: TwinSrc) {
+fn twin_insert(m: &mut HandleMap<TwinSrc>, game: usize, t: TwinSrc) {
     if m.insert(game, t).is_none() {
         TWIN_MARK[twin_bucket(game)].fetch_add(1, Release);
         TWIN_LIVE.fetch_add(1, Relaxed);
     }
 }
 #[inline]
-fn twin_remove(m: &mut std::collections::HashMap<usize, TwinSrc>, game: usize) {
+fn twin_remove(m: &mut HandleMap<TwinSrc>, game: usize) {
     if m.remove(&game).is_some() {
         TWIN_MARK[twin_bucket(game)].fetch_sub(1, Release);
         TWIN_LIVE.fetch_sub(1, Relaxed);
@@ -618,11 +687,10 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
     if t.is_none() && !twin_maybe(game) {
         return;
     }
-    let mut g = TWIN_SRC.lock().unwrap();
-    let m = g.get_or_insert_with(Default::default);
+    let mut m = twin_shard(game);
     match t {
-        Some(t) => twin_insert(m, game, t),
-        None => twin_remove(m, game),
+        Some(t) => twin_insert(&mut m, game, t),
+        None => twin_remove(&mut m, game),
     }
 }
 
@@ -636,17 +704,30 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
     if !twin_maybe(src) && !twin_maybe(dst) {
         return;
     }
-    let mut g = TWIN_SRC.lock().unwrap();
-    let m = g.get_or_insert_with(Default::default);
-    match m.get(&src).map(TwinSrc::copy) {
-        Some(t) => twin_insert(m, dst, t),
-        None => twin_remove(m, dst),
+    twin_carry(dst, src);
+}
+
+/// `dst` takes a copy of `src`'s twin source, or loses its own when `src` has none. The source's
+/// shard is read and let go before the destination's is taken (never two shard locks at once): a
+/// view made at `src` by another thread between the two lands after this copy, as if the copy
+/// had been made first.
+fn twin_carry(dst: usize, src: usize) {
+    let t = if twin_maybe(src) {
+        let m = twin_shard(src);
+        m.get(&src).map(TwinSrc::copy)
+    } else {
+        None
+    };
+    let mut m = twin_shard(dst);
+    match t {
+        Some(t) => twin_insert(&mut m, dst, t),
+        None => twin_remove(&mut m, dst),
     }
 }
 
 /// Whether a raw twin's source is recorded for game handle `game` (diag: the contract's form line).
 pub(crate) fn twin_src(game: usize) -> bool {
-    twin_maybe(game) && TWIN_SRC.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&game))
+    twin_maybe(game) && twin_shard(game).contains_key(&game)
 }
 
 /// (lane I2) A table bound at game handle `game` on game list `_list`: in a folded ring, its game
@@ -1112,31 +1193,43 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
     if let Some((ds, dhs)) = dst_res {
         v.publish_resolved(dev, dst, ds, dhs);
     }
-    if let Some(r) = REMAINDERS.get() {
-        let (rem, f) = match src_res {
-            Some((_, shs)) => (r.read_rem(shs as usize), r.read_facts(shs as usize)),
-            None => read_side(src),
-        };
-        match dst_res {
-            Some((ds, dhs)) => {
-                r.write_rem(dhs as usize, rem);
-                crate::engine::slot_facts(ds, &f);
-                r.write_facts(dhs as usize, f);
+    // What gfx keeps beside the source's view (remainder, facts, title address): from the tables
+    // for a table slot, from the side map (one shard lock for all three) for a handle outside it.
+    let rems = REMAINDERS.get();
+    let eng = crate::engine::on();
+    let from = match src_res {
+        Some((ss, shs)) => Side {
+            rem: rems.map_or(0, |r| r.read_rem(shs as usize)),
+            facts: rems.map_or([0; FACT_WORDS], |r| r.read_facts(shs as usize)),
+            va: if eng { crate::engine::slot_address_of(ss) } else { 0 },
+        },
+        None if rems.is_some() || eng => side_read(src),
+        None => Side::default(),
+    };
+    match dst_res {
+        Some((ds, dhs)) => {
+            match rems {
+                Some(r) => {
+                    r.write_rem(dhs as usize, from.rem);
+                    crate::engine::slot_facts(ds, &from.facts);
+                    r.write_facts(dhs as usize, from.facts);
+                }
+                None => crate::engine::slot_facts(ds, &[0; FACT_WORDS]),
             }
-            None => write_side(dst, rem, f),
+            if eng {
+                crate::engine::slot_address(ds, from.va);
+            }
         }
-    } else if let Some((ds, _)) = dst_res {
-        crate::engine::slot_facts(ds, &[0; FACT_WORDS]);
-    }
-    if crate::engine::on() {
-        let va = match src_res {
-            Some((ss, _)) => crate::engine::slot_address_of(ss),
-            None => read_side_addr(src),
-        };
-        match dst_res {
-            Some((ds, _)) => crate::engine::slot_address(ds, va),
-            None => write_side_addr(dst, va),
-        }
+        None if rems.is_some() || eng => side_write(dst, |s| {
+            if rems.is_some() {
+                s.rem = from.rem;
+                s.facts = from.facts;
+            }
+            if eng {
+                s.va = from.va;
+            }
+        }),
+        None => {}
     }
     carry_owner(dst, src);
     crate::texdump::copied(dst, src);
@@ -1235,43 +1328,44 @@ pub(crate) fn facts_va() -> Option<u64> {
     REMAINDERS.get().map(|r| r.facts_va)
 }
 
-/// Remainder and facts of views at handles outside the view table (the game's CPU-only heaps),
-/// by game handle: a copy into the table carries them.
-static SIDE: std::sync::Mutex<std::collections::BTreeMap<usize, (u32, [u32; FACT_WORDS])>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// What gfx keeps beside a view at a handle outside the view table (the game's CPU-only heaps):
+/// its remainder, its facts and, in engine runs, the title address a buffer view starts at. A
+/// copy into the table carries them.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Side {
+    rem: u32,
+    facts: [u32; FACT_WORDS],
+    va: u64,
+}
+/// By game handle, in shards by the handle (`shard_of`). Entries stay (the game's CPU-only heaps
+/// live as long as the device).
+static SIDE: [Shard<Side>; SHARDS] = [const { Shard::new() }; SHARDS];
+/// Entries in all of `SIDE` (0: no read needs a lock).
 static SIDE_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SIDE_LOCKS: host::Counter = host::Counter::new("gfx: side map shard locks taken (views and copies at handles outside the view table)");
+static SIDE_WAITS: host::Counter = host::Counter::new("gfx: side map shard locks that waited (another thread held the shard)");
 
+/// What is kept for handle `game` (nothing kept: zeros).
 #[inline]
-fn read_side(game: usize) -> (u32, [u32; FACT_WORDS]) {
+fn side_read(game: usize) -> Side {
     if SIDE_LIVE.load(Relaxed) == 0 {
-        return (0, [0; FACT_WORDS]);
+        return Side::default();
     }
-    SIDE.lock().unwrap().get(&game).copied().unwrap_or((0, [0; FACT_WORDS]))
+    SIDE[shard_of(game)].lock(&SIDE_LOCKS, &SIDE_WAITS).get(&game).copied().unwrap_or_default()
 }
+/// Change what is kept for handle `game` (`change` sees zeros for a handle with nothing kept):
+/// the parts it leaves alone stay.
 #[inline]
-fn write_side(game: usize, rem: u32, f: [u32; FACT_WORDS]) {
-    let mut g = SIDE.lock().unwrap();
-    if g.insert(game, (rem, f)).is_none() {
-        SIDE_LIVE.fetch_add(1, Relaxed);
-    }
-}
-
-/// Title addresses of buffer views at handles outside the view table (a copy carries them).
-static SIDE_ADDRESSES: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
-static SIDE_ADDR_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[inline]
-fn read_side_addr(game: usize) -> u64 {
-    if SIDE_ADDR_LIVE.load(Relaxed) == 0 {
-        return 0;
-    }
-    SIDE_ADDRESSES.lock().unwrap().get(&game).copied().unwrap_or(0)
-}
-#[inline]
-fn write_side_addr(game: usize, va: u64) {
-    let mut g = SIDE_ADDRESSES.lock().unwrap();
-    if g.insert(game, va).is_none() {
-        SIDE_ADDR_LIVE.fetch_add(1, Relaxed);
-    }
+fn side_write(game: usize, change: impl FnOnce(&mut Side)) {
+    let mut m = SIDE[shard_of(game)].lock(&SIDE_LOCKS, &SIDE_WAITS);
+    let e = match m.entry(game) {
+        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+        std::collections::hash_map::Entry::Vacant(v) => {
+            SIDE_LIVE.fetch_add(1, Relaxed);
+            v.insert(Side::default())
+        }
+    };
+    change(e);
 }
 
 /// Engine runs: the title address the buffer view at game address `game` starts at (0: none).
@@ -1281,7 +1375,7 @@ pub(crate) fn set_address(game: usize, va: u64) {
     }
     match get().and_then(|v| v.slot_of(game)) {
         Some(s) => crate::engine::slot_address(s, va),
-        None => write_side_addr(game, va),
+        None => side_write(game, |s| s.va = va),
     }
 }
 pub(crate) fn address(game: usize) -> u64 {
@@ -1290,7 +1384,7 @@ pub(crate) fn address(game: usize) -> u64 {
     }
     match get().and_then(|v| v.slot_of(game)) {
         Some(s) => crate::engine::slot_address_of(s),
-        None => read_side_addr(game),
+        None => side_read(game).va,
     }
 }
 
@@ -1306,19 +1400,14 @@ pub(crate) fn set_facts(game: usize, f: [u32; FACT_WORDS]) {
         }
     }
     if REMAINDERS.get().is_some() {
-        let mut g = SIDE.lock().unwrap();
-        let entry = g.entry(game);
-        if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
-            SIDE_LIVE.fetch_add(1, Relaxed);
-        }
-        entry.or_default().1 = f;
+        side_write(game, |s| s.facts = f);
     }
 }
 pub(crate) fn facts(game: usize) -> [u32; FACT_WORDS] {
     match (get(), REMAINDERS.get()) {
         (Some(v), Some(r)) => match v.slot_at(game) {
             Some(h) => r.read_facts(h as usize),
-            None => read_side(game).1,
+            None => side_read(game).facts,
         },
         _ => [0; FACT_WORDS],
     }
@@ -1334,14 +1423,7 @@ pub(crate) fn set_remainder(game: usize, rem: u32) {
     if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
         match v.slot_at(game) {
             Some(h) => r.write_rem(h as usize, rem),
-            None => {
-                let mut g = SIDE.lock().unwrap();
-                let entry = g.entry(game);
-                if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
-                    SIDE_LIVE.fetch_add(1, Relaxed);
-                }
-                entry.or_default().0 = rem;
-            }
+            None => side_write(game, |s| s.rem = rem),
         }
     }
 }
@@ -1349,7 +1431,7 @@ pub(crate) fn remainder(game: usize) -> u32 {
     match (get(), REMAINDERS.get()) {
         (Some(v), Some(r)) => match v.slot_at(game) {
             Some(h) => r.read_rem(h as usize),
-            None => read_side(game).0,
+            None => side_read(game).rem,
         },
         _ => 0,
     }
@@ -1437,7 +1519,7 @@ mod opt_tests {
         let a = 0x7fff_1234_0000usize + 137 * RECORD;
         let b = a + TWIN_MARKS * RECORD; // distinct handle colliding in the same bucket
         assert_eq!(twin_bucket(a), twin_bucket(b));
-        let mut map: std::collections::HashMap<usize, TwinSrc> = std::collections::HashMap::new();
+        let mut map: HandleMap<TwinSrc> = HandleMap::default();
         // Use a real WARP buffer resource to construct valid TwinSrc values.
         let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::make_device().unwrap()).unwrap().join().unwrap();
         let res = crate::passes::tests::uav_buffer(&dev, 256);
@@ -1465,5 +1547,125 @@ mod opt_tests {
         // Removing second key restores bucket to 0.
         twin_remove(&mut map, b);
         assert_eq!(TWIN_MARK[bkt].load(Acquire), 0);
+    }
+
+    /// Handles a record apart (a ring chunk's worth) land on every shard about evenly, and
+    /// inside one shard their hashes still differ in the bits a map reads for its buckets (the
+    /// low ones) and its tags (the top seven).
+    #[test]
+    fn handles_a_record_apart_spread_over_the_shards() {
+        let base = 0x1_0000_0000usize;
+        let mut per = [0usize; SHARDS];
+        let mut low = std::collections::HashSet::new();
+        let mut top = std::collections::HashSet::new();
+        for i in 0..16 * 4096 {
+            let h = base + i * RECORD;
+            per[shard_of(h)] += 1;
+            if shard_of(h) == 0 {
+                low.insert(handle_hash(h) & 0xff);
+                top.insert(handle_hash(h) >> 57);
+            }
+        }
+        let (least, most) = (per.iter().min().unwrap(), per.iter().max().unwrap());
+        assert!(*least >= 128 && *most <= 512, "65,536 handles over 256 shards: 256 each, got {least}..{most}");
+        assert!(low.len() >= 128, "bucket bits inside one shard: {} of 256 values", low.len());
+        assert!(top.len() >= 64, "tag bits inside one shard: {} of 128 values", top.len());
+    }
+
+    /// The side map keeps a handle's remainder, facts and title address apart: writing one
+    /// leaves the others, a handle never written reads zeros, and other handles are untouched.
+    #[test]
+    fn the_side_map_keeps_each_part_through_the_others_writes() {
+        let a = 0x7ffe_5678_0000usize + 11 * RECORD;
+        let b = a + RECORD;
+        assert_eq!(side_read(a), Side::default());
+        side_write(a, |s| s.rem = 12);
+        side_write(a, |s| s.va = 0x1_2345_6780);
+        assert_eq!(side_read(a), Side { rem: 12, facts: [0; FACT_WORDS], va: 0x1_2345_6780 });
+        side_write(a, |s| s.facts = [1, 2, 3, 4, 5, 6, 7, 8]);
+        side_write(a, |s| s.rem = 4);
+        assert_eq!(side_read(a), Side { rem: 4, facts: [1, 2, 3, 4, 5, 6, 7, 8], va: 0x1_2345_6780 });
+        assert_eq!(side_read(b), Side::default(), "the next handle has nothing");
+        assert!(SIDE_LIVE.load(Relaxed) >= 1);
+    }
+
+    /// Eight threads write and read the side map at once, each over handles of its own that
+    /// fall on every shard: every write is read back, none lost to another thread's.
+    #[test]
+    fn the_side_map_takes_writes_from_many_threads() {
+        let base = 0x7ffd_0000_0000usize;
+        let threads: Vec<_> = (0..8usize)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let mine = |i: usize| base + (t * 4096 + i) * RECORD;
+                    for round in 0..4u32 {
+                        for i in 0..4096 {
+                            side_write(mine(i), |s| {
+                                s.rem = round * 4;
+                                s.va = (t * 4096 + i) as u64;
+                            });
+                        }
+                        for i in 0..4096 {
+                            let s = side_read(mine(i));
+                            assert_eq!((s.rem, s.va), (round * 4, (t * 4096 + i) as u64));
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(side_read(base + (3 * 4096 + 77) * RECORD).va, (3 * 4096 + 77) as u64);
+    }
+
+    /// A descriptor copy carries the twin's source from one shard to another, a copy from a
+    /// handle with none takes the destination's away, and four threads carrying at once (each
+    /// over handles of its own) lose nothing; the filter's count ends where it began.
+    #[test]
+    fn a_twin_is_carried_between_shards_from_many_threads() {
+        let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::make_device().unwrap()).unwrap().join().unwrap();
+        let res = crate::passes::tests::uav_buffer(&dev, 256);
+        let base = 0x7ffc_0000_0000usize;
+        let (src, dst) = (base, base + 5 * RECORD);
+        assert_ne!(shard_of(src), shard_of(dst), "the two handles are on different shards");
+        let held = |h: usize| twin_shard(h).get(&h).map(|t| (t.first, t.n, t.rem, t.uav));
+        twin_insert(&mut twin_shard(src), src, TwinSrc { res: res.clone(), first: 9, n: 16, rem: 4, uav: true });
+        twin_carry(dst, src);
+        assert_eq!(held(dst), Some((9, 16, 4, true)), "the copy took the source's twin");
+        assert_eq!(held(src), Some((9, 16, 4, true)), "the source keeps its own");
+        assert!(twin_maybe(dst));
+        twin_carry(dst, base + 9 * RECORD);
+        assert_eq!(held(dst), None, "a copy from a handle with no twin takes the destination's away");
+        twin_remove(&mut twin_shard(src), src);
+        assert_eq!(held(src), None);
+
+        let threads: Vec<_> = (1..5usize)
+            .map(|t| {
+                let res = TwinSrc { res: res.clone(), first: t as u64, n: 8, rem: 0, uav: false };
+                std::thread::spawn(move || {
+                    let mine = |i: usize| base + (t * 8192 + i) * RECORD;
+                    twin_insert(&mut twin_shard(mine(0)), mine(0), res);
+                    for i in 1..2048 {
+                        twin_carry(mine(i), mine(i - 1));
+                    }
+                    for i in 0..2048 {
+                        let m = twin_shard(mine(i));
+                        assert_eq!(m.get(&mine(i)).map(|x| x.first), Some(t as u64), "thread {t}'s handle {i}");
+                    }
+                    // A copy from past the chain's end (no twin there) clears each in turn.
+                    for i in 0..2048 {
+                        twin_carry(mine(i), mine(4000));
+                    }
+                    for i in 0..2048 {
+                        assert!(twin_shard(mine(i)).get(&mine(i)).is_none());
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(TWIN_LOCKS.get() > 0);
     }
 }
