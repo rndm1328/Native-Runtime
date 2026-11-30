@@ -85,6 +85,7 @@ pub(crate) fn start(dev: &ID3D12Device) {
         crate::resident::start();
         crate::bufdetect::start();
         crate::bufguard::start();
+        crate::cardtrim::start();
         crate::ownership::start();
     });
 }

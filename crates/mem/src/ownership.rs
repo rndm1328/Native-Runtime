@@ -219,7 +219,7 @@ pub(crate) struct DetectSync {
 }
 
 /// Card-results 64 KiB page summary pushed out-of-lock from `bufdetect::tick`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CardResultsDetectSync {
     pub untouched_bytes: u64,
     pub touched_bytes: u64,
@@ -910,6 +910,18 @@ fn sync_detect_batch_opt(items: &[DetectSync], cr: CardResultsDetectSync, in_wor
     }
     if !try_only {
         rebuild_slow_index_from(t, in_world);
+    }
+}
+
+/// Update card-results untouched/touched/pinned totals from O3a (`cardtrim`) when `bufdetect`
+/// is not active. Non-blocking (`try_write`) so it never contends with exit reporting.
+pub(crate) fn sync_card_results(cr: CardResultsDetectSync) {
+    if !on() {
+        return;
+    }
+    if let Ok(mut g) = OWNERSHIP.try_write() {
+        let t = g.get_or_insert_with(OwnershipTable::default);
+        t.card_results_detect = cr;
     }
 }
 

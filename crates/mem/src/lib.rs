@@ -34,6 +34,7 @@ mod budget;
 mod bufdetect;
 mod bufguard;
 mod card;
+mod cardtrim;
 mod contract;
 mod homes;
 pub mod ledger;
@@ -223,6 +224,7 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
     // Free listeners: every decommit or release, with no lock of mem's held (a copy of the list).
     if len != 0 {
         card::range_freed(addr, len);
+        cardtrim::range_freed(addr, len);
         bufdetect::range_freed(addr, len);
         bufguard::range_freed(addr, len);
         ownership::range_freed(addr, len);
@@ -599,6 +601,7 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
     }
     if c.kind == Kind::CardResults {
         bufdetect::card_results_region(base, size, c.what);
+        cardtrim::region_made(base, size);
     }
     ownership::region_made(base, size, c.kind, c.what);
     streaming::region_made(c.what, base, size);
