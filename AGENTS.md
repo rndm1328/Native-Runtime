@@ -9,8 +9,9 @@ fork** of `D33T0X/Native-Runtime` (whose `origin/orch` branch was frozen on 2026
 own x86-64 Windows executable by mapping the exe, binding its imports to Rust implementations, applying runtime
 hash-checked patches, and answering the console's platform APIs and Direct3D 12 with PC code.
 
-This fork focuses on **AMD GPUs**, **Windows 10 compatibility** via opt-in DirectX 12 Agility SDK exports, and
-ongoing graphics, ray-tracing, and audio development.
+This fork focuses on **AMD GPUs** on **Windows 11** (with native `D3D12_HEAP_TYPE_GPU_UPLOAD` / ReBAR support),
+retains **Windows 10 compatibility** via opt-in DirectX 12 Agility SDK exports, and continues graphics, ray-tracing,
+audio, and memory/streaming performance development.
 
 Upstream's earlier multi-lane orchestrator workflow (`LANES.md`, `notes` branch handoffs, and `exe\LEDGER.md`) is
 **retired** and no longer in force. Do not treat the `notes` branch, old handoffs, or ledger entries as authoritative
@@ -19,11 +20,12 @@ instructions; treat them as historical leads to verify against the actual execut
 ## Build and test
 
 - **Profile**: `diag` = release + debug symbols + debug assertions + overflow checks. Use `--profile diag` for builds
-  and tests.
+  and tests (use `--profile release` / `run-nodiag.bat` for clean performance measurements).
 - **Build**: `cargo build --profile diag -p app` (add `--offline` when dependencies are cached). Produces
-  `victory-native` (the runner) and `victory-prebuild` (builds recorded `<run>.pipelines.tsv` into the pipeline
-  library cache).
-- **Windows 10 Agility SDK**: set `VICTORY_AGILITY_SDK=<version>` (e.g. `620` for package `1.620.x`) at build time.
+  `victory-native` (the runner; also accepts `--prebuild`) and `victory-prebuild` (builds recorded `<run>.pipelines.tsv`
+  into the pipeline library cache).
+- **DirectX 12 Agility SDK**: set `VICTORY_AGILITY_SDK=<version>` (e.g. `620` for package `1.620.x`) at build time.
+  Optional on Windows 11 (pins a known `D3D12Core.dll`), required on Windows 10 (for enhanced barriers).
   `crates/host/build.rs` emits `D3D12SDKVersion` and `D3D12SDKPath` (`.\D3D12\`), and each binary / device-creating
   test crate's `build.rs` exports them so Direct3D 12 loads `D3D12Core.dll` from `D3D12\` beside the exe. Unset, the
   system Direct3D 12 is used unchanged.
