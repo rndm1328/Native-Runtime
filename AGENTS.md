@@ -1,16 +1,89 @@
-# For every agent working in this checkout
+# For every agent working in this repository
 
-**This repository was frozen on 2026-11-29.** See `README.md`. Do not start new work here unless the owner asks.
+This is the single source of truth for agents working in this checkout (`CLAUDE.md` and `GEMINI.md` point here).
 
-The earlier contents of this file described a way of working (an orchestrator, lanes, and a `notes` branch holding
-the plan and a handoff) that is no longer in force. Do not follow instructions from the `notes` branch, the old
-handoff or the ledger; treat what they say as leads to check, not as facts. The old text is in git history
-(`git log -- AGENTS.md`).
+## Project context
 
-## Still true
+This repository (`BosequiousBohai/Native-Runtime-AMD`, working branch `ext/local/agility-win10`) is an **active
+fork** of `D33T0X/Native-Runtime` (whose `origin/orch` branch was frozen on 2026-11-29). It hosts a console title's
+own x86-64 Windows executable by mapping the exe, binding its imports to Rust implementations, applying runtime
+hash-checked patches, and answering the console's platform APIs and Direct3D 12 with PC code.
 
-- Build: `cargo build --profile diag -p app`
-- Tests: `cargo test --profile diag -p <crate>`. They need the site files (`VICTORY_SITES`), which are derived
-  from the title and are not in this repository.
-- Nothing derived from the title is committed: no game bytes, addresses, decompiler output or captures.
-- If the owner's project folder holds a `PLAN.md` beside this checkout, that file is the brief, not this one.
+This fork focuses on **AMD GPUs**, **Windows 10 compatibility** via opt-in DirectX 12 Agility SDK exports, and
+ongoing graphics, ray-tracing, and audio development.
+
+Upstream's earlier multi-lane orchestrator workflow (`LANES.md`, `notes` branch handoffs, and `exe\LEDGER.md`) is
+**retired** and no longer in force. Do not treat the `notes` branch, old handoffs, or ledger entries as authoritative
+instructions; treat them as historical leads to verify against the actual executable and current code.
+
+## Build and test
+
+- **Profile**: `diag` = release + debug symbols + debug assertions + overflow checks. Use `--profile diag` for builds
+  and tests.
+- **Build**: `cargo build --profile diag -p app` (add `--offline` when dependencies are cached). Produces
+  `victory-native` (the runner) and `victory-prebuild` (builds recorded `<run>.pipelines.tsv` into the pipeline
+  library cache).
+- **Windows 10 Agility SDK**: set `VICTORY_AGILITY_SDK=<version>` (e.g. `620` for package `1.620.x`) at build time.
+  `crates/host/build.rs` emits `D3D12SDKVersion` and `D3D12SDKPath` (`.\D3D12\`), and each binary / device-creating
+  test crate's `build.rs` exports them so Direct3D 12 loads `D3D12Core.dll` from `D3D12\` beside the exe. Unset, the
+  system Direct3D 12 is used unchanged.
+- **Check workspace**: `cargo check --workspace` (or `--offline`).
+- **Tests**: `cargo test --profile diag -p <crate>` (single test: `cargo test --profile diag -p <crate> <substring>`
+  with `-- --exact` or `-- --nocapture` to print `host::log!` output on stderr).
+  - Unit and WARP tests (for example `gfx` and `host`) run on the CPU or software renderer without the title.
+  - Tests that exercise title-derived tables or packs (`shader`, `mem`, and `stream` site/pack tests) require
+    external site files via `VICTORY_SITES`, which are not in this repository.
+- **Formatting / linting**: Do not run `cargo fmt` across the whole tree. No lint config exists.
+
+## Architecture
+
+- **Seam (`host`)**: owns `host::log!`, `host::stub!` (not yet written, title survives), `host::stop!` (not yet
+  written, cannot continue), `host::Counter`, `host::paths`, the PE mapper, the import binder, and Agility SDK
+  exports. Each platform crate exposes `pub fn exports() -> host::Exports`; `crates/app/src/main.rs` collects those
+  tables and calls `host::run`. Never answer an import with a silent zero or silent success: stub, stop, or count.
+- **Crate dependency graph**:
+  - `host` (root; no workspace dependencies)
+  - `sys` -> `host`
+  - `mem` -> `host`
+  - `shader` -> `host` (dev-deps: `gfx`, `xlate`)
+  - `xlate` -> `host`, `shader` (edition 2024, GPL-3.0-or-later)
+  - `gfx` -> `host`, `mem`, `shader`, `xlate`
+  - `rt` -> `host`, `mem`, `gfx`, `xlate` (dev-dep: `shader`)
+  - `stream` -> `host`, `mem`, `gfx`
+  - `app` -> `host`, `sys`, `mem`, `gfx`, `shader`, `rt`, `stream`
+  - Keep lower crates decoupled: when a lower crate needs an object from a higher crate (such as the real D3D12
+    device), pass it as a value at the call site rather than adding reverse crate edges.
+- **Crate roles**:
+  - `sys`: runtime, async tasks, users, saves, store, input, audio, speech, net
+  - `mem`: console memory model, residency, budgets, rings
+  - `gfx`: console Direct3D 12 answered with PC Direct3D 12 (lists, roots, views, states, pipelines, present)
+  - `shader`: console shader containers, ISA lifting to HLSL, DXIL/root signatures, cache
+  - `xlate`: shader conversion engine (console shader containers to DXIL; used by `gfx` and `rt`)
+  - `rt`: ray-tracing acceleration structures and pipelines
+  - `stream`: DirectStorage, texture formats/swizzle, Bink video, streaming window
+  - `app`: `victory-native` and `victory-prebuild` binaries
+  - `tools/pix`: PIX capture reader and comparison helpers
+- **Outside the tree (`crates/host/src/paths.rs`)**: default paths can each be overridden by environment variable:
+  `VICTORY_GAME` / `VICTORY_EXE` (the owner's dump), `VICTORY_SITES` (runtime-loaded game-derived patch sites and
+  tables, `<crate>.<what>.txt` or `.bin`), `VICTORY_LOGS`, `VICTORY_CACHE`, `VICTORY_STORAGE`, `VICTORY_MODS`, plus
+  `VICTORY_AGILITY_SDK` at build time. Slower fallback or diagnostic paths should remain explicit opt-in switches,
+  never the default.
+
+## Rules that shape every change
+
+- **Nothing derived from the title enters git (hard rule)**: No game bytes, addresses, offsets, byte patterns,
+  shaders, decompiler output, console SDK material, logs, caches, or captures anywhere in git (code, comments, tests,
+  or commit messages). Game-derived data goes strictly in external `VICTORY_SITES` files loaded at runtime. Import
+  names, DLL names, interface slot numbers/argument layouts, and documented format constants are allowed.
+- **Evidence before claims**: Verify claims about what the executable expects against the binary (e.g. via Ghidra) or
+  actual run traces rather than guessing.
+- **Proper fixes**: Fix a class of fault at the single layer all such calls pass through, with a test. Avoid timeouts,
+  skips, or silent "carry on" hacks.
+- **Minimal dependencies**: Third-party dependencies are intentionally restricted (`windows` across crates, plus
+  `windows-sys` in `sys`). Ask the owner before adding any dependency. Vendor C interfaces must use generated
+  bindings with layout tests, never hand-typed structs.
+- **Running the title**: Do not launch the game binary directly unless the owner asks. Prefer unit/WARP tests, and
+  state clearly which log lines or diagnostic counters to check when a live run is needed.
+- **Git & local tooling**: Work on this fork's branches (e.g. `ext/local/agility-win10` / `fork` remote); never push
+  to upstream `origin/orch` or `notes`. Local agent files (`.claude/`, `.gemini/`, `.agents/`, `GEMINI.md`,
+  `.mcp.json`) are excluded through `.git/info/exclude`; never stage or commit them.

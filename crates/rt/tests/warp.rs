@@ -159,6 +159,66 @@ fn bytes<T: Copy>(v: &[T]) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)).to_vec() }
 }
 
+impl Gpu {
+    /// A game buffer homed at the address the processor reads it at (as the game's own memory
+    /// is: one address for the processor and the card), for geometry the builder unpacks from the
+    /// game's memory. Returns that address.
+    fn game_bytes_in_place(&mut self, bytes: &[u8]) -> u64 {
+        let (_, p) = self.game_buffer(bytes, 0);
+        let r = self.keep.last().unwrap().clone();
+        unsafe { mem::set_home(p as usize, bytes.len().max(256), &r, 0) };
+        p as u64
+    }
+}
+
+/// `quad(0.)` in the two forms only the game's builder reads: its indices as a cluster stream
+/// (index format R16_TYPELESS; one cluster, pool 0..4, triangles 0 1 2 and 0 2 3) and its
+/// vertices quantized (vertex format R32G32_FLOAT, 8 bytes each, the header just before them,
+/// axis order 0: the 16-bit part is x). `turned`: bit 15 of the stride. It names 2 vertices, as
+/// the game names counts below its indices (its builder is told no count).
+fn packed_quad(g: &mut Gpu, turned: bool) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+    let mut stream: Vec<u8> = Vec::new();
+    for w in [0x8000_0001u32, 2, 4, 0, 0, 0, 0, 2 << 14 | 1 << 7, 3 << 14 | 2 << 7] {
+        stream.extend_from_slice(&w.to_le_bytes());
+    }
+    for v in [0u16, 1, 2, 3] {
+        stream.extend_from_slice(&v.to_le_bytes());
+    }
+    // Before the vertices: 96 bytes of something else, then origin (z, y, x), the order word,
+    // scale (z, y, x) and a word not read.
+    let mut verts = vec![0xa5u8; 96];
+    for f in [0.0f32, -1.0, -1.0] {
+        verts.extend_from_slice(&f.to_le_bytes());
+    }
+    verts.extend_from_slice(&0u32.to_le_bytes());
+    for f in [1.0f32, 0.5, 0.5, 0.0] {
+        verts.extend_from_slice(&f.to_le_bytes());
+    }
+    // (x, y) in quarter steps of the scale: -1 is 0, 1 is 4; z stays 0.
+    for (qx, qy) in [(0u32, 0u32), (4, 0), (4, 4), (0, 4)] {
+        let (w0, w1) = (qy & 0xff, qx << 16 | qy >> 8);
+        verts.extend_from_slice(&w0.to_le_bytes());
+        verts.extend_from_slice(&w1.to_le_bytes());
+    }
+    let ib = g.game_bytes_in_place(&stream);
+    let vb = g.game_bytes_in_place(&verts) + 128;
+    D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                IndexFormat: DXGI_FORMAT_R16_TYPELESS,
+                VertexFormat: DXGI_FORMAT_R32G32_FLOAT,
+                IndexCount: 6,
+                VertexCount: 2,
+                IndexBuffer: ib,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vb, StrideInBytes: if turned { 0x8008 } else { 8 } },
+                ..Default::default()
+            },
+        },
+    }
+}
+
 // ---- the scene and its processor reference ----
 
 type V3 = [f32; 3];
@@ -796,9 +856,145 @@ fn the_far_rule_runs_as_a_ray_query() {
     eprintln!("far rule ok on {n} rays: facing kept as far {kept:?}, facing away committed");
 }
 
+/// The game's builder's own forms (`rt::packed`) build the triangles their plain twins build:
+/// the far rule's scene (an opaque wall at z 5, a non-opaque quad at z 2 whose winding decides
+/// what a ray reports) with the near quad once plain in each winding and once packed (a cluster
+/// stream over quantized vertices) with bit 15 of the stride clear and set. Every ray reports
+/// the same for a packed quad as for its plain twin, and the two windings differ.
+#[test]
+fn packed_geometry_builds_what_its_plain_form_builds() {
+    use shader::walks::{Hit, Mask, Region};
+    const V: u32 = 256;
+    const P: u64 = DEST + 0xa0_0000;
+    let _l = LOCK.lock().unwrap();
+    let mut g = Gpu::new();
+    let game = Game::new(&g);
+    let region = Region { mask: Mask::Known(0xff), hit: Hit::Closest, origin: [V, V + 1, V + 2], dir: [V + 3, V + 4, V + 5], tmin: None, tmax: V + 6, flags: None, hit_out: Some(V + 7), instance: None, geometry: None, primitive: None, bary: None, far: Some(V + 13) };
+    let q = Query::new(&mut g, &rays(), &far_shader(&region));
+    let (gw, _) = geometry(&mut g, &quad(0.));
+    let gw = [gw];
+    let plain = |g: &mut Gpu, i: Vec<u32>| {
+        let (mut d, _) = geometry(g, &Mesh { v: quad(0.).v, i: Some(i) });
+        d.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+        d
+    };
+    // Turned: first and third index of each triangle change places.
+    // The plain quad again where the processor reads it, 16-bit indices, naming 2 vertices.
+    let few = {
+        let m = quad(0.);
+        let i16: Vec<u16> = m.i.as_ref().unwrap().iter().map(|&i| i as u16).collect();
+        let (vb, ib) = (g.game_bytes_in_place(&bytes(&m.v)), g.game_bytes_in_place(&bytes(&i16)));
+        let mut d = plain(&mut g, vec![0, 1, 2, 0, 2, 3]);
+        d.Anonymous.Triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { IndexFormat: DXGI_FORMAT_R16_UINT, VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT, IndexCount: 6, VertexCount: 2, IndexBuffer: ib, VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vb, StrideInBytes: 12 }, ..Default::default() };
+        d
+    };
+    const RAISED: &str = "rt: geometries whose vertex count was raised to cover their largest index (the game's builder reads a vertex by its index, whatever the count)";
+    let raised = count(RAISED);
+    let nears = [plain(&mut g, vec![0, 1, 2, 0, 2, 3]), plain(&mut g, vec![2, 1, 0, 3, 2, 0]), packed_quad(&mut g, false), packed_quad(&mut g, true), few];
+    const UNPACKED: [&str; 2] = [
+        "rt: geometries whose cluster stream (index format R16_TYPELESS) was unpacked into 16-bit indices for the card",
+        "rt: geometries whose quantized vertices (vertex format R32G32_FLOAT) were unpacked into floats for the card",
+    ];
+    let before = UNPACKED.map(count);
+    let seen: Vec<Vec<[u32; 4]>> = nears
+        .iter()
+        .enumerate()
+        .map(|(k, near)| {
+            let (wall, blas, tlas) = (P + k as u64 * 0x30_0000, P + k as u64 * 0x30_0000 + 0x10_0000, P + k as u64 * 0x30_0000 + 0x20_0000);
+            let inst = [instance_desc(wall, [0., 0., 5.], 0), instance_desc(blas, [0., 0., 2.], 1)];
+            let gn = [*near];
+            let (ig, _) = g.game_buffer(&bytes(&inst), 0);
+            game.build(&g, &[batched(wall, 0, blas_inputs(&gw, 0), &[]), batched(blas, 0, blas_inputs(&gn, 0), &[]), batched(tlas, 0, tlas_inputs(ig, 2), &[])]);
+            g.submit();
+            q.raw(&mut g, tlas)
+        })
+        .collect();
+    assert_eq!(UNPACKED.map(count), [before[0] + 2, before[1] + 2], "both packed quads were unpacked, indices and vertices");
+    let on: Vec<usize> = (0..64).filter(|&k| rays()[k].0[0].abs() < 1. && rays()[k].0[1].abs() < 1.).collect();
+    assert!(on.len() >= 4, "rays on the quads: {}", on.len());
+    assert_eq!(seen[2], seen[0], "the packed quad reports what the plain one does on every ray");
+    assert_eq!(seen[3], seen[1], "turned (bit 15 of the stride), what the plain one turned does");
+    assert_eq!(seen[4], seen[0], "a plain quad naming fewer vertices than its indices reach is built whole");
+    assert_eq!(count(RAISED), raised + 3, "the three that named 2 vertices were told to the card with 4");
+    assert!(on.iter().all(|&k| seen[0][k] != seen[1][k]), "the two windings differ on every ray on the quads");
+    drop(game);
+    g.submit();
+}
+
+/// The game compacts a structure that allows updates and then refits the compacted copy in
+/// place, every frame. The copy allows updates as its source did, so the refit is a refit, in
+/// place. (It was made a full build sized as an uncompacted structure, about twice what the game
+/// holds at the copy's destination: the neighbours behind it were evicted, run n-rt2.) And a
+/// refit that must become a full build keeps the span the destination had.
+#[test]
+fn a_compacted_copy_of_an_updatable_structure_is_refitted_in_place() {
+    const K: u64 = DEST + 0x300_0000;
+    const REBUILT: &str = "rt: refit made a full build (source missing or not updatable)";
+    const EVICTED: &str = "rt: structures evicted by a new one over their range";
+    let _l = LOCK.lock().unwrap();
+    let mut g = Gpu::new();
+    let game = Game::new(&g);
+    let (d, _) = geometry(&mut g, &quad(0.));
+    let d = [d];
+    let (post_game, post_ptr) = g.game_buffer(&[], 256);
+    let post = [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC { DestBuffer: post_game, InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE }];
+    // Built allowing updates, its compacted size asked for; then copied at that size to K + 1 MiB,
+    // with a neighbour right behind the copy (where the game's allocator puts the next one).
+    game.build(&g, &[batched(K, 0, blas_inputs(&d, 1), &post)]);
+    g.submit();
+    let compacted = unsafe { (post_ptr as *const u64).read_volatile() };
+    assert!(compacted > 0);
+    let (copy, behind) = (K + 0x10_0000, K + 0x10_0000 + compacted.next_multiple_of(256));
+    game.copy(&g, copy, K);
+    game.build(&g, &[batched(behind, 0, blas_inputs(&d, 0), &[])]);
+    g.submit();
+    let (rebuilt, refits, evicted, at) = (count(REBUILT), count("rt: refits"), count(EVICTED), rt::structure(copy));
+    game.build(&g, &[batched(copy, copy, blas_inputs(&d, 1 | 0x20), &[])]);
+    g.submit();
+    assert_eq!((count(REBUILT), count("rt: refits")), (rebuilt, refits + 1), "the refit of the copy was a refit");
+    assert_eq!(rt::structure(copy), at, "in place");
+    assert!(rt::structure(behind).is_some() && count(EVICTED) == evicted, "the neighbour behind the copy stays");
+    // A refit of a structure built without updates (the neighbour) becomes a full build: it keeps
+    // the span it had, so what lies behind it (a third, 256 bytes on) stays too.
+    let third = behind + 0x1_0000;
+    game.build(&g, &[batched(third, 0, blas_inputs(&d, 0), &[])]);
+    g.submit();
+    let evicted = count(EVICTED);
+    game.build(&g, &[batched(behind, behind, blas_inputs(&d, 1 | 0x20), &[])]);
+    g.submit();
+    assert_eq!(count(REBUILT), rebuilt + 1);
+    assert!(rt::structure(third).is_some() && count(EVICTED) == evicted, "a refit made a full build evicts nothing");
+    drop(game);
+    g.submit();
+}
+
+/// Two destinations of one batch closer than the first one's size: placing the second evicts the
+/// first (a new structure evicts what it overlaps) after the first was planned. Nothing of the
+/// first is recorded (the record loop looked its structure up and panicked: the run that first
+/// got its builds through ended so); the second is built.
+#[test]
+fn a_build_evicted_by_a_later_one_of_its_batch_is_not_recorded() {
+    const K: u64 = DEST + 0x200_0000;
+    const NOT_RECORDED: &str = "rt: builds not recorded: a later description of the same batch was placed over their destination";
+    let _l = LOCK.lock().unwrap();
+    let mut g = Gpu::new();
+    let game = Game::new(&g);
+    let (d, _) = geometry(&mut g, &quad(0.));
+    let d = [d];
+    let before = count(NOT_RECORDED);
+    game.build(&g, &[batched(K, 0, blas_inputs(&d, 0), &[]), batched(K + 0x100, 0, blas_inputs(&d, 0), &[])]);
+    g.submit();
+    assert_eq!(count(NOT_RECORDED), before + 1);
+    assert!(rt::structure(K).is_none() && rt::structure(K + 0x100).is_some(), "the evicted one is gone, the later one built");
+    drop(game);
+    g.submit();
+}
+
 /// R11 (gate6a lost the card at a build): the run's errors as input, on WARP with the debug
-/// layer, whose errors fail the test. Index format 53 (the typeless 16-bit form) in the prebuild
-/// query (1162) and in a build (1158) is R16_UINT and builds; a geometry whose home is a texture
+/// layer, whose errors fail the test. Index format 53 (the typeless 16-bit form: a cluster stream
+/// to the game's builder) in the prebuild query (1162) and in a build (1158) reaches the card as
+/// R16_UINT over unpacked indices and builds; one whose stream cannot be read is left out and
+/// counted; a geometry whose home is a texture
 /// (card address 0: the null vertex and index buffers and the fault at 0x0) and one with a vertex
 /// format the PC lacks are left out and named, the builds beside them still made; the debug
 /// layer sees nothing wrong.
@@ -811,12 +1007,15 @@ fn the_runs_broken_geometry_never_reaches_the_card() {
     let (vb, _) = g.game_buffer(&bytes(&m.v), 0);
     let i16: Vec<u16> = m.i.as_ref().unwrap().iter().map(|&i| i as u16).collect();
     let (ib, _) = g.game_buffer(&bytes(&i16), 0);
-    let tri = |ib: u64, vb: u64, vf: DXGI_FORMAT| D3D12_RAYTRACING_GEOMETRY_DESC {
+    // The quad's indices as a cluster stream, where the processor reads them.
+    let stream = packed_quad(&mut g, false);
+    let stream = unsafe { stream.Anonymous.Triangles.IndexBuffer };
+    let tri_as = |f: DXGI_FORMAT, ib: u64, vb: u64, vf: DXGI_FORMAT| D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
         Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
         Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
             Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                IndexFormat: DXGI_FORMAT_R16_TYPELESS,
+                IndexFormat: f,
                 VertexFormat: vf,
                 IndexCount: 6,
                 VertexCount: 4,
@@ -841,8 +1040,13 @@ fn the_runs_broken_geometry_never_reaches_the_card() {
         g.keep.push(r);
         at
     };
-    let (texture0, format0) = (count("rt: ranges a build reads whose home is a texture (no card address: that geometry is left out)"), count("rt: geometries left out: a console index or vertex format with no PC form"));
-    let good = [tri(ib, vb, DXGI_FORMAT_R32G32B32_FLOAT)];
+    let tri = |ib: u64, vb: u64, vf: DXGI_FORMAT| tri_as(DXGI_FORMAT_R16_UINT, ib, vb, vf);
+    const UNPACKED: &str = "rt: geometries whose cluster stream (index format R16_TYPELESS) was unpacked into 16-bit indices for the card";
+    const REFUSED: &str = "rt: geometries left out: packed indices or vertices that could not be read or do not hold what the description counts";
+    let (texture0, format0, unpacked0, refused0) = (count("rt: ranges a build reads whose home is a texture (no card address there: sent from the processor's memory, or the geometry left out)"), count("rt: geometries left out: a console index or vertex format with no PC form"), count(UNPACKED), count(REFUSED));
+    // Format 53 over a stream; the same format over an address the processor cannot read (the
+    // plain indices' game address is no memory of this process).
+    let good = [tri_as(DXGI_FORMAT_R16_TYPELESS, stream, vb, DXGI_FORMAT_R32G32B32_FLOAT), tri_as(DXGI_FORMAT_R16_TYPELESS, ib, vb, DXGI_FORMAT_R32G32B32_FLOAT)];
     let mixed = [tri(tex_game, tex_game + 0x100, DXGI_FORMAT_R32G32B32_FLOAT), tri(ib, vb, DXGI_FORMAT_R32G32B32_FLOAT)];
     let no_form = [tri(ib, vb, DXGI_FORMAT_R32G32B32A32_FLOAT)];
     let mut info = Default::default();
@@ -851,8 +1055,10 @@ fn the_runs_broken_geometry_never_reaches_the_card() {
     unsafe { (game.prebuild)(game.this(), &blas_inputs(&no_form, 0), std::ptr::null(), &mut info) };
     game.build(&g, &[batched(A, 0, blas_inputs(&good, 0), &[]), batched(B, 0, blas_inputs(&mixed, 0), &[]), batched(B2, 0, blas_inputs(&no_form, 0), &[])]);
     g.submit();
-    assert!(count("rt: ranges a build reads whose home is a texture (no card address: that geometry is left out)") > texture0, "the texture's home named");
+    assert!(count("rt: ranges a build reads whose home is a texture (no card address there: sent from the processor's memory, or the geometry left out)") > texture0, "the texture's home named");
     assert!(count("rt: geometries left out: a console index or vertex format with no PC form") > format0, "the format without a PC form named");
+    assert_eq!(count(UNPACKED), unpacked0 + 1, "the cluster stream reached the card as plain indices");
+    assert_eq!(count(REFUSED), refused0 + 1, "the stream that cannot be read is left out, counted");
     assert!(rt::structure(A).is_some() && rt::structure(B).is_some(), "the builds beside them still made");
     drop(game);
     g.submit();

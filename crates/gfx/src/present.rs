@@ -3,8 +3,9 @@
 //! rectangle of the given plane into the swap chain's buffer, then the flip. Pacing is the swap
 //! chain's frame-latency wait, answered at the game's own frame-wait method.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
 use windows::core::{Interface, HRESULT};
@@ -12,7 +13,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, WaitForSingleObjectEx, INFINITE};
+use windows::Win32::System::Threading::{CreateEventW, ReleaseSemaphore, SetEvent, WaitForMultipleObjectsEx, WaitForSingleObject, WaitForSingleObjectEx, INFINITE};
 
 use crate::typed;
 
@@ -275,6 +276,19 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
                 Ok(rb) => host::stills::give(n, Box::new(move || rb.take())),
                 Err(e) => host::log!("gfx: no read-back for the still at present {n}: {e}"),
             }
+            if dump_rtvs_on() {
+                dump_frame_rtvs(pr, list, &l7, n);
+            }
+            if crate::texdump::on() {
+                crate::texdump::dump_frame(pr.queue, list, &l7, pr.fence.clone(), pr.next + 1, n);
+            }
+        } else {
+            if dump_rtvs_on() {
+                clear_frame_rtvs();
+            }
+            if crate::texdump::on() {
+                crate::texdump::clear_frame();
+            }
         }
         match moved {
             Some(m) => {
@@ -308,6 +322,14 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         crate::frames::shown(k, &pr.swap);
         crate::tallies_to_meter();
         host::meter::present();
+        // Diag: the watched programs' last inputs every 300 presents, not only in a stall report
+        // (a run with no stall printed none).
+        if !crate::watch::keys().is_empty() && host::meter::presents() % 300 == 0 {
+            crate::watch::report(&format!("watch at present {}", host::meter::presents()));
+        }
+        if std::env::var_os("VICTORY_WATCH_RANGE").is_some() && host::meter::presents() % 300 == 0 {
+            crate::rangewatch::report(&format!("range watch at present {}", host::meter::presents()));
+        }
         crate::programs::frame_done();
         crate::viewcache::frame_done();
         crate::textures::frame();
@@ -609,40 +631,487 @@ fn paced_wait(timeout_ms: u32) -> bool {
     true
 }
 
-// exe: X-119, C-01#12
-/// Device slot 79: (event type, offset in microseconds, output, flags). Logged.
-pub(crate) unsafe extern "system" fn schedule_frame_event(_dev: *mut c_void, ty: u32, offset_us: u32, _output: *mut c_void, flags: u32) -> HRESULT {
+// ---- opt-in live G-buffer / HDR RTV BMP dumper (`VICTORY_DUMP_RTVS=1`) ----
+
+pub(crate) fn dump_rtvs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(debug_assertions) && std::env::var("VICTORY_DUMP_RTVS").as_deref() == Ok("1"))
+}
+
+struct RtvRef(ID3D12Resource);
+unsafe impl Send for RtvRef {}
+
+static RTV_VIEWS: Mutex<Option<HashMap<usize, RtvRef>>> = Mutex::new(None);
+#[derive(Default)]
+struct FrameRtvs {
+    gbuf: Vec<(usize, RtvRef)>,
+    extra: Vec<(usize, RtvRef)>,
+}
+static FRAME_RTVS: Mutex<Option<FrameRtvs>> = Mutex::new(None);
+
+pub(crate) fn note_rtv_view(handle: usize, real: *mut c_void) {
+    if !dump_rtvs_on() {
+        return;
+    }
+    let mut g = RTV_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    if real.is_null() {
+        map.remove(&handle);
+        return;
+    }
+    if let Some(r) = unsafe { ID3D12Resource::from_raw_borrowed(&real) } {
+        map.insert(handle, RtvRef(r.clone()));
+    }
+}
+
+pub(crate) fn note_bound_rtvs(handles: &[usize]) {
+    if !dump_rtvs_on() || handles.is_empty() {
+        return;
+    }
+    let resolved: Vec<(usize, ID3D12Resource)> = {
+        let g = RTV_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = g.as_ref() else { return };
+        handles.iter().filter_map(|h| m.get(h).map(|r| (r.0.as_raw() as usize, r.0.clone()))).collect()
+    };
+    if resolved.is_empty() {
+        return;
+    }
+    let mut fg = FRAME_RTVS.lock().unwrap_or_else(|e| e.into_inner());
+    let fr = fg.get_or_insert_with(FrameRtvs::default);
+    if resolved.len() >= 4 {
+        fr.gbuf = resolved.into_iter().map(|(p, r)| (p, RtvRef(r))).collect();
+        return;
+    }
+    for (p, r) in resolved {
+        if fr.extra.len() >= 6 || fr.gbuf.iter().any(|(q, _)| *q == p) || fr.extra.iter().any(|(q, _)| *q == p) {
+            continue;
+        }
+        let d = unsafe { r.GetDesc() };
+        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width >= 1280 && d.Height >= 720 {
+            fr.extra.push((p, RtvRef(r)));
+        }
+    }
+}
+
+fn clear_frame_rtvs() {
+    if let Some(fr) = FRAME_RTVS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        fr.gbuf.clear();
+        fr.extra.clear();
+    }
+}
+
+fn rtv_format_supported(f: DXGI_FORMAT) -> bool {
+    matches!(
+        f,
+        DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_R8G8B8A8_TYPELESS
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8A8_TYPELESS
+            | DXGI_FORMAT_R10G10B10A2_UNORM
+            | DXGI_FORMAT_R10G10B10A2_TYPELESS
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_TYPELESS
+            | DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R8_UNORM
+    )
+}
+
+fn f11(b: u32) -> f32 {
+    let e = (b >> 6) & 0x1f;
+    let m = (b & 0x3f) as f32;
+    match e {
+        0 => m * 2f32.powi(-20),
+        31 => if m != 0.0 { f32::NAN } else { f32::INFINITY },
+        _ => (1.0 + m / 64.0) * 2f32.powi(e as i32 - 15),
+    }
+}
+
+fn f10(b: u32) -> f32 {
+    let e = (b >> 5) & 0x1f;
+    let m = (b & 0x1f) as f32;
+    match e {
+        0 => m * 2f32.powi(-19),
+        31 => if m != 0.0 { f32::NAN } else { f32::INFINITY },
+        _ => (1.0 + m / 32.0) * 2f32.powi(e as i32 - 15),
+    }
+}
+
+fn half_ieee(h: u16) -> f32 {
+    let s = if h >> 15 != 0 { -1.0 } else { 1.0 };
+    let (e, m) = ((h >> 10 & 0x1f) as i32, (h & 0x3ff) as f32);
+    match e {
+        0 => s * m * 2f32.powi(-24),
+        31 => if m != 0.0 { f32::NAN } else { s * f32::INFINITY },
+        _ => s * (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+fn write_bgra_bmp(path: &std::path::Path, w: i32, h: i32, bgra: &[u8]) -> std::io::Result<()> {
+    let pixel_bytes = (w as u32) * (h as u32) * 4;
+    let file_size = 54 + pixel_bytes;
+    let mut hdr = [0u8; 54];
+    hdr[0..2].copy_from_slice(b"BM");
+    hdr[2..6].copy_from_slice(&file_size.to_le_bytes());
+    hdr[10..14].copy_from_slice(&54u32.to_le_bytes());
+    hdr[14..18].copy_from_slice(&40u32.to_le_bytes());
+    hdr[18..22].copy_from_slice(&w.to_le_bytes());
+    hdr[22..26].copy_from_slice(&(-h).to_le_bytes()); // top-down
+    hdr[26..28].copy_from_slice(&1u16.to_le_bytes());
+    hdr[28..30].copy_from_slice(&32u16.to_le_bytes());
+    hdr[34..38].copy_from_slice(&pixel_bytes.to_le_bytes());
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let mut f = std::fs::File::create(path)?;
+    use std::io::Write;
+    f.write_all(&hdr)?;
+    f.write_all(bgra)
+}
+
+unsafe fn dump_frame_rtvs(pr: &Presenter, list: &ID3D12GraphicsCommandList, l7: &ID3D12GraphicsCommandList7, present_n: u64) {
+    let items: Vec<(String, ID3D12Resource)> = {
+        let mut fg = FRAME_RTVS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fr) = fg.as_mut() else { return };
+        let mut out = Vec::new();
+        for (i, (_, r)) in fr.gbuf.drain(..).enumerate() {
+            out.push((format!("gbuf{i}"), r.0));
+        }
+        for (i, (_, r)) in fr.extra.drain(..).enumerate() {
+            out.push((format!("rtv{i}"), r.0));
+        }
+        out
+    };
+    if items.is_empty() {
+        return;
+    }
+    let mut jobs: Vec<(String, ReadBack, u32, u32)> = Vec::new();
+    for (tag, res) in items {
+        let d = unsafe { res.GetDesc() };
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Width < 1280 || d.Height < 720 || !rtv_format_supported(d.Format) {
+            continue;
+        }
+        let rect = RECT { left: 0, top: 0, right: d.Width as i32, bottom: d.Height as i32 };
+        let m = crate::layouts::own_move(l7, &res, Some(0), D3D12_BARRIER_LAYOUT_COPY_SOURCE, 0);
+        match unsafe { read_back(pr, list, &res, rect) } {
+            Ok(rb) => jobs.push((tag, rb, d.Width as u32, d.Height as u32)),
+            Err(e) => host::log!("gfx: rtv dump p{present_n} {tag} read_back failed: {e}"),
+        }
+        m.back(l7);
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    let run = std::env::var("VICTORY_RUN").unwrap_or_else(|_| "run".into());
+    let dir = host::paths::logs_dir().join(format!("{run}-stills"));
+    std::thread::spawn(move || {
+        for (tag, rb, w, h) in jobs {
+            let fmt = rb.format;
+            unsafe {
+                let Ok(ev) = CreateEventW(None, false, false, None) else { continue };
+                let ok = rb.fence.SetEventOnCompletion(rb.value, ev).is_ok() && WaitForSingleObject(ev, 10_000) == WAIT_OBJECT_0;
+                let _ = CloseHandle(ev);
+                if !ok {
+                    continue;
+                }
+                let mut p = std::ptr::null_mut();
+                if rb.buf.Map(0, None, Some(&mut p)).is_err() {
+                    continue;
+                }
+                let bytes = std::slice::from_raw_parts(p as *const u8, rb.pitch * h as usize);
+                let (mut nz, mut nan, mut inf, mut neg) = (0u64, 0u64, 0u64, 0u64);
+                let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+                let unit = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let bpp: usize = match fmt {
+                    DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => 8,
+                    DXGI_FORMAT_R8_UNORM => 1,
+                    _ => 4,
+                };
+                for y in 0..h as usize {
+                    let row = &bytes[y * rb.pitch..];
+                    let dst = &mut bgra[y * w as usize * 4..];
+                    for x in 0..w as usize {
+                        let px = &row[x * bpp..x * bpp + bpp];
+                        let [b, g, r] = match fmt {
+                            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_R8G8B8A8_TYPELESS => {
+                                if px[0] | px[1] | px[2] != 0 { nz += 1; }
+                                [px[2], px[1], px[0]]
+                            }
+                            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_TYPELESS => {
+                                if px[0] | px[1] | px[2] != 0 { nz += 1; }
+                                [px[0], px[1], px[2]]
+                            }
+                            DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS => {
+                                let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                                if v & 0x3fff_ffff != 0 { nz += 1; }
+                                [(v >> 22 & 0xff) as u8, (v >> 12 & 0xff) as u8, (v >> 2 & 0xff) as u8]
+                            }
+                            DXGI_FORMAT_R8_UNORM => {
+                                if px[0] != 0 { nz += 1; }
+                                [px[0], px[0], px[0]]
+                            }
+                            DXGI_FORMAT_R16G16_FLOAT => {
+                                let c0 = half_ieee(u16::from_le_bytes([px[0], px[1]]));
+                                let c1 = half_ieee(u16::from_le_bytes([px[2], px[3]]));
+                                if c0.is_nan() || c1.is_nan() { nan += 1; [255, 0, 255] }
+                                else if c0.is_infinite() || c1.is_infinite() { inf += 1; [255, 0, 255] }
+                                else {
+                                    if c0 < 0.0 || c1 < 0.0 { neg += 1; }
+                                    if c0 != 0.0 || c1 != 0.0 { nz += 1; }
+                                    [0, unit(c1), unit(c0)]
+                                }
+                            }
+                            DXGI_FORMAT_R11G11B10_FLOAT => {
+                                let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                                let (cr, cg, cb) = (f11(v & 0x7ff), f11((v >> 11) & 0x7ff), f10((v >> 22) & 0x3ff));
+                                if cr.is_nan() || cg.is_nan() || cb.is_nan() { nan += 1; [255, 0, 255] }
+                                else if cr.is_infinite() || cg.is_infinite() || cb.is_infinite() { inf += 1; [255, 0, 255] }
+                                else {
+                                    if cr != 0.0 || cg != 0.0 || cb != 0.0 { nz += 1; }
+                                    [unit(srgb(cb / (1.0 + cb))), unit(srgb(cg / (1.0 + cg))), unit(srgb(cr / (1.0 + cr)))]
+                                }
+                            }
+                            _ => {
+                                let cr = half_ieee(u16::from_le_bytes([px[0], px[1]]));
+                                let cg = half_ieee(u16::from_le_bytes([px[2], px[3]]));
+                                let cb = half_ieee(u16::from_le_bytes([px[4], px[5]]));
+                                if cr.is_nan() || cg.is_nan() || cb.is_nan() { nan += 1; [255, 0, 255] }
+                                else if cr.is_infinite() || cg.is_infinite() || cb.is_infinite() { inf += 1; [255, 0, 255] }
+                                else {
+                                    if cr < 0.0 || cg < 0.0 || cb < 0.0 { neg += 1; }
+                                    if cr != 0.0 || cg != 0.0 || cb != 0.0 { nz += 1; }
+                                    [unit(srgb(cb.max(0.0) / (1.0 + cb.max(0.0)))), unit(srgb(cg.max(0.0) / (1.0 + cg.max(0.0)))), unit(srgb(cr.max(0.0) / (1.0 + cr.max(0.0))))]
+                                }
+                            }
+                        };
+                        dst[x * 4] = b;
+                        dst[x * 4 + 1] = g;
+                        dst[x * 4 + 2] = r;
+                        dst[x * 4 + 3] = 255;
+                    }
+                }
+                rb.buf.Unmap(0, None);
+                let out_path = dir.join(format!("frame-{present_n:05}-{tag}-f{}.bmp", fmt.0));
+                let saved = write_bgra_bmp(&out_path, w as i32, h as i32, &bgra);
+                host::log!("gfx: rtv dump p{present_n} {tag} {w}x{h} fmt={}: nonzero={nz} nan={nan} inf={inf} neg={neg} -> {} ({saved:?})", fmt.0, out_path.display());
+            }
+        }
+    });
+}
+
+// D3D12XBOX_SCHEDULE_FRAME_OBJECT_LIST / D3D12XBOX_WAIT_FRAME_OBJECT_LIST layouts and flags.
+#[repr(C)]
+struct ScheduleFrameObjectList {
+    count: u32,
+    objects: *const HANDLE,
+}
+
+#[repr(C)]
+struct WaitFrameObjectList {
+    count: u32,
+    objects: *const HANDLE,
+    signaled_object_index: *mut u32,
+}
+
+const WAIT_FLAG_WAIT_ALL: u32 = 0x1;
+const WAIT_FLAG_PROCESS_TOKEN_ON_TIMEOUT: u32 = 0x2;
+const SIGNALED_OBJECT_NONE: u32 = 0xFFFF_FFFF;
+const SIGNALED_OBJECT_PRIMARY: u32 = 0xFFFF_FFFE;
+
+static SCHEDULED_HANDLES: Mutex<Option<HashMap<u32, Vec<usize>>>> = Mutex::new(None);
+static WAIT_FRAME_LOGS: AtomicU32 = AtomicU32::new(0);
+static WAITABLE_CAPPED: host::Counter = host::Counter::new("gfx: frame-event waits where DXGI frame-latency handle did not signal within cap (proceeded on interval timer)");
+static WAIT_TIMEOUTS: host::Counter = host::Counter::new("gfx: frame-event waits that timed out (returned S_FALSE)");
+
+const FRAME_EVENT_ORIGIN: u32 = 0;
+
+fn signal_scheduled(ty: u32) {
+    let handles: Vec<usize> = {
+        let g = SCHEDULED_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().and_then(|m| m.get(&ty)).cloned().unwrap_or_default()
+    };
+    for h in handles {
+        if h != 0 {
+            let handle = HANDLE(h as *mut c_void);
+            // Ancillary signal objects may be events or semaphores.
+            if unsafe { SetEvent(handle) }.is_err() {
+                let _ = unsafe { ReleaseSemaphore(handle, 1, None) };
+            }
+        }
+    }
+}
+
+/// Wait on the next frame-interval boundary AND ancillary wait handles together.
+/// Returns: `Ok(None)` if the primary frame event fired (or all fired under `wait_all`),
+/// `Ok(Some(i))` if ancillary handle `i` fired first (when `!wait_all`), or `Err(())` on timeout.
+fn wait_with_ancillary(timeout_ms: u32, ancillary: &[HANDLE], wait_all: bool) -> Result<Option<u32>, ()> {
+    use windows::Win32::System::Threading::*;
+    let len = INTERVAL_US.load(Relaxed) as u64;
+    let paced = len != 0 && pace_on();
+    if !paced {
+        if ancillary.is_empty() {
+            return Ok(None);
+        }
+        if !wait_all {
+            // Primary interval is immediate when pacing is off; check if an ancillary handle is already ready first.
+            let r = unsafe { WaitForMultipleObjectsEx(ancillary, false, 0, true) };
+            let idx = r.0.wrapping_sub(WAIT_OBJECT_0.0);
+            if (idx as usize) < ancillary.len() {
+                return Ok(Some(idx));
+            }
+            return Ok(None);
+        }
+        let r = {
+            let _wait = host::meter::waiting();
+            unsafe { WaitForMultipleObjectsEx(ancillary, true, timeout_ms, true) }
+        };
+        return if r == WAIT_TIMEOUT { Err(()) } else { Ok(None) };
+    }
+
+    let _wait = host::meter::waiting();
+    let now = clock_us();
+    let target = next_boundary(now, len, NEXT_US.load(Relaxed));
+    let rem_us = target.saturating_sub(now);
+    let timer = unsafe { CreateWaitableTimerExW(None, windows::core::PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }
+        .or_else(|_| unsafe { CreateWaitableTimerW(None, false, windows::core::PCWSTR::null()) });
+    let Ok(timer) = timer else {
+        return if paced_wait(timeout_ms) { Ok(None) } else { Err(()) };
+    };
+    let due = -((rem_us.max(1)) as i64 * 10);
+    let _ = unsafe { SetWaitableTimer(timer, &due, 0, None, None, false) };
+    let mut all = Vec::with_capacity(1 + ancillary.len());
+    all.push(timer);
+    all.extend_from_slice(ancillary);
+    let r = unsafe { WaitForMultipleObjectsEx(&all, wait_all, timeout_ms, true) };
+    let _ = unsafe { CloseHandle(timer) };
+    if r == WAIT_TIMEOUT {
+        return Err(());
+    }
+    let idx = r.0.wrapping_sub(WAIT_OBJECT_0.0);
+    if !wait_all && idx >= 1 && (idx as usize) <= ancillary.len() {
+        return Ok(Some(idx - 1));
+    }
+    PACED.hit();
+    NEXT_US.store(target + len, Relaxed);
+    Ok(None)
+}
+
+/// Device slot 79: ScheduleFrameEventX(type, offset_us, ancillary_signal_list, flags).
+pub(crate) unsafe extern "system" fn schedule_frame_event(_dev: *mut c_void, ty: u32, offset_us: u32, ancillary_list: *mut c_void, flags: u32) -> HRESULT {
     let _ours = crate::ours_at(111, "schedule_frame_event");
-    host::log!("gfx: frame event {ty} scheduled at {offset_us} us, flags {flags:#x}");
+    let mut handles = Vec::new();
+    if !ancillary_list.is_null() {
+        let list = unsafe { &*(ancillary_list as *const ScheduleFrameObjectList) };
+        if list.count > 0 && !list.objects.is_null() {
+            let slice = unsafe { std::slice::from_raw_parts(list.objects, list.count as usize) };
+            handles.extend(slice.iter().map(|h| h.0 as usize));
+        }
+    }
+    host::log!("gfx: frame event {ty} scheduled at {offset_us} us, ancillary {}, flags {flags:#x}", handles.len());
+    let mut g = SCHEDULED_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    if handles.is_empty() {
+        map.remove(&ty);
+    } else {
+        map.insert(ty, handles);
+    }
     S_OK
 }
 
-// exe: X-123
-/// Device slot 80: (event type, timeout in ms, output, flags, token out). The game asks with a
-/// zero timeout only for the next frame's token, and waits with a timeout before it presents:
-/// that wait is the swap chain's frame-latency wait.
-pub(crate) unsafe extern "system" fn wait_frame_event(_dev: *mut c_void, _ty: u32, timeout_ms: u32, _output: *mut c_void, _flags: u32, token: *mut u64) -> HRESULT {
+/// Device slot 80: WaitFrameEventX(type, timeout_ms, ancillary_wait_list, flags, token).
+/// Frame events tick on the console's frame-interval timer, not on Present: DXGI's frame-latency
+/// waitable object is drained with a short cap so a present thread waiting on this thread can
+/// never deadlock when `timeout_ms` is `INFINITE` (`0xFFFFFFFF`). Timeouts return `S_FALSE`.
+pub(crate) unsafe extern "system" fn wait_frame_event(_dev: *mut c_void, ty: u32, timeout_ms: u32, ancillary_list: *mut c_void, flags: u32, token: *mut u64) -> HRESULT {
     let _ours = crate::ours_at(112, "wait_frame_event");
-    if timeout_ms != 0 && !paced_wait(timeout_ms) {
-        return HRESULT::from_win32(WAIT_TIMEOUT.0);
+    let (ancillary, out_idx): (&[HANDLE], *mut u32) = if !ancillary_list.is_null() {
+        let list = unsafe { &*(ancillary_list as *const WaitFrameObjectList) };
+        let hs = if list.count > 0 && !list.objects.is_null() {
+            unsafe { std::slice::from_raw_parts(list.objects, list.count as usize) }
+        } else {
+            &[]
+        };
+        (hs, list.signaled_object_index)
+    } else {
+        (&[], std::ptr::null_mut())
+    };
+    if WAIT_FRAME_LOGS.fetch_add(1, Relaxed) < 16 {
+        host::log!("gfx: wait_frame_event(ty={ty}, timeout_ms={timeout_ms:#x}, ancillary={}, flags={flags:#x})", ancillary.len());
     }
+    let set_idx = |v: u32| {
+        if !out_idx.is_null() {
+            unsafe { *out_idx = v };
+        }
+    };
+    let write_token = || {
+        if !token.is_null() {
+            // Only ORIGIN (type 0) produces a new frame pipeline token; other event types observe
+            // the current token without double-incrementing.
+            let v = if ty == FRAME_EVENT_ORIGIN {
+                TOKEN.fetch_add(1, Relaxed) + 1
+            } else {
+                TOKEN.load(Relaxed)
+            };
+            unsafe { *token = v };
+        }
+    };
+
+    let wait_all = flags & WAIT_FLAG_WAIT_ALL != 0;
     if timeout_ms != 0 {
+        if !ancillary.is_empty() {
+            match wait_with_ancillary(timeout_ms, ancillary, wait_all) {
+                Err(()) => {
+                    WAIT_TIMEOUTS.hit();
+                    set_idx(SIGNALED_OBJECT_NONE);
+                    if flags & WAIT_FLAG_PROCESS_TOKEN_ON_TIMEOUT != 0 {
+                        write_token();
+                    }
+                    return S_FALSE;
+                }
+                Ok(Some(i)) => {
+                    set_idx(i);
+                    return S_OK;
+                }
+                Ok(None) => {}
+            }
+        } else if !paced_wait(timeout_ms) {
+            WAIT_TIMEOUTS.hit();
+            set_idx(SIGNALED_OBJECT_NONE);
+            if flags & WAIT_FLAG_PROCESS_TOKEN_ON_TIMEOUT != 0 {
+                write_token();
+            }
+            return S_FALSE;
+        }
+        // Drain DXGI's frame-latency waitable object if ready, with a short cap so a present
+        // thread blocked behind this wait can never deadlock (especially for timeout_ms=INFINITE).
         let h = WAITABLE.load(Acquire);
         if h == 0 {
             EARLY_WAITS.hit();
         } else {
+            let interval_ms = (INTERVAL_US.load(Relaxed) / 1000).clamp(16, 50);
+            let cap_ms = timeout_ms.min(interval_ms);
             let r = {
                 let _wait = host::meter::waiting();
-                unsafe { WaitForSingleObjectEx(HANDLE(h as *mut c_void), timeout_ms, true) }
+                unsafe { WaitForSingleObjectEx(HANDLE(h as *mut c_void), cap_ms, true) }
             };
             if r == WAIT_TIMEOUT {
-                return HRESULT::from_win32(WAIT_TIMEOUT.0);
+                WAITABLE_CAPPED.hit();
             }
         }
+    } else if !ancillary.is_empty() && !wait_all {
+        let r = unsafe { WaitForMultipleObjectsEx(ancillary, false, 0, true) };
+        let idx = r.0.wrapping_sub(WAIT_OBJECT_0.0);
+        if (idx as usize) < ancillary.len() {
+            set_idx(idx);
+            return S_OK;
+        }
     }
-    if !token.is_null() {
-        unsafe { *token = TOKEN.fetch_add(1, Relaxed) + 1 };
-    }
+
+    signal_scheduled(ty);
+    set_idx(SIGNALED_OBJECT_PRIMARY);
+    write_token();
     S_OK
 }
 
@@ -655,4 +1124,88 @@ pub(crate) unsafe extern "system" fn frame_statistics(_dev: *mut c_void, _token:
         unsafe { *count = 0 };
     }
     S_OK
+}
+
+#[cfg(test)]
+#[test]
+fn wait_frame_event_never_deadlocks_and_honors_timeout_and_ancillary() {
+    use windows::Win32::System::Threading::{CreateEventW, CreateSemaphoreW, ResetEvent, SetEvent, WaitForSingleObject};
+    let prev_waitable = WAITABLE.load(Acquire);
+    let prev_interval = INTERVAL_US.load(Relaxed);
+
+    // 1. An unsignaled DXGI WAITABLE handle with INFINITE timeout must NOT deadlock, and
+    //    scheduled ancillary objects work for both events and semaphores.
+    let unsignaled = unsafe { CreateEventW(None, true, false, windows::core::PCWSTR::null()) }.unwrap();
+    let sched_ev = unsafe { CreateEventW(None, true, false, windows::core::PCWSTR::null()) }.unwrap();
+    let sched_sem = unsafe { CreateSemaphoreW(None, 0, 4, windows::core::PCWSTR::null()) }.unwrap();
+    let sched_arr = [sched_ev, sched_sem];
+    WAITABLE.store(unsignaled.0 as usize, Release);
+    INTERVAL_US.store(16_000, Relaxed);
+    NEXT_US.store(0, Relaxed);
+
+    let mut sched = ScheduleFrameObjectList { count: 2, objects: sched_arr.as_ptr() };
+    let hr = unsafe { schedule_frame_event(std::ptr::null_mut(), 0, 0, (&mut sched as *mut ScheduleFrameObjectList).cast(), 0) };
+    assert_eq!(hr, S_OK);
+
+    let mut tok = 0u64;
+    let mut out_idx = 0u32;
+    let mut wl = WaitFrameObjectList { count: 0, objects: std::ptr::null(), signaled_object_index: &mut out_idx };
+    let t0 = std::time::Instant::now();
+    let hr = unsafe { wait_frame_event(std::ptr::null_mut(), 0, INFINITE, (&mut wl as *mut WaitFrameObjectList).cast(), 0, &mut tok) };
+    assert_eq!(hr, S_OK);
+    assert!(tok > 0);
+    assert_eq!(out_idx, SIGNALED_OBJECT_PRIMARY);
+    assert!(t0.elapsed().as_millis() < 500, "wait_frame_event blocked too long on unsignaled WAITABLE");
+    assert_eq!(unsafe { WaitForSingleObject(sched_ev, 0) }, WAIT_OBJECT_0, "scheduled ancillary event must be signaled");
+    assert_eq!(unsafe { WaitForSingleObject(sched_sem, 0) }, WAIT_OBJECT_0, "scheduled ancillary semaphore must be released");
+
+    // 1b. Non-origin event type (DISPLAY_FLIP = 2) does not advance TOKEN.
+    let mut tok_flip = 0u64;
+    let hr = unsafe { wait_frame_event(std::ptr::null_mut(), 2, 0, std::ptr::null_mut(), 0, &mut tok_flip) };
+    assert_eq!(hr, S_OK);
+    assert_eq!(tok_flip, tok, "non-origin frame event must not double-increment token");
+
+    // 2. Timeout shorter than remaining interval returns S_FALSE (success), not failure HRESULT.
+    let _ = unsafe { ResetEvent(sched_ev) };
+    INTERVAL_US.store(500_000, Relaxed);
+    NEXT_US.store(clock_us() + 500_000, Relaxed);
+    let tok_before = tok;
+    out_idx = 0;
+    let hr = unsafe { wait_frame_event(std::ptr::null_mut(), 0, 5, (&mut wl as *mut WaitFrameObjectList).cast(), 0, &mut tok) };
+    assert_eq!(hr, S_FALSE, "timeout must return S_FALSE");
+    assert_eq!(out_idx, SIGNALED_OBJECT_NONE);
+    assert_eq!(tok, tok_before, "token unchanged without PROCESS_TOKEN_ON_TIMEOUT");
+
+    // 3. PROCESS_TOKEN_ON_TIMEOUT writes a new token even on S_FALSE timeout.
+    let hr = unsafe {
+        wait_frame_event(
+            std::ptr::null_mut(),
+            0,
+            5,
+            (&mut wl as *mut WaitFrameObjectList).cast(),
+            WAIT_FLAG_PROCESS_TOKEN_ON_TIMEOUT,
+            &mut tok,
+        )
+    };
+    assert_eq!(hr, S_FALSE);
+    assert_eq!(tok, tok_before + 1);
+
+    // 4. Signaled ancillary wait handle wakes WaitFrameEventX immediately and reports index 0.
+    let anc = unsafe { CreateEventW(None, true, true, windows::core::PCWSTR::null()) }.unwrap();
+    let mut wl_anc = WaitFrameObjectList { count: 1, objects: &anc, signaled_object_index: &mut out_idx };
+    out_idx = SIGNALED_OBJECT_NONE;
+    let hr = unsafe { wait_frame_event(std::ptr::null_mut(), 0, 100, (&mut wl_anc as *mut WaitFrameObjectList).cast(), 0, &mut tok) };
+    assert_eq!(hr, S_OK);
+    assert_eq!(out_idx, 0);
+
+    // Clean up global state.
+    let _ = unsafe { SetEvent(unsignaled) };
+    let _ = unsafe { CloseHandle(unsignaled) };
+    let _ = unsafe { CloseHandle(sched_ev) };
+    let _ = unsafe { CloseHandle(sched_sem) };
+    let _ = unsafe { CloseHandle(anc) };
+    let _ = unsafe { schedule_frame_event(std::ptr::null_mut(), 0, 0, std::ptr::null_mut(), 0) };
+    WAITABLE.store(prev_waitable, Release);
+    INTERVAL_US.store(prev_interval, Relaxed);
+    NEXT_US.store(0, Relaxed);
 }

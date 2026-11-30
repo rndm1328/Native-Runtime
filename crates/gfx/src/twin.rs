@@ -166,7 +166,18 @@ pub(crate) enum Op {
     Inside,
 }
 
-const IN: [u32; 2] = [D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32];
+const IN: [u32; 4] = [
+    D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32,
+    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32,
+    D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32,
+    D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32,
+];
+
+/// Whether `l` is a render-target or unordered-access layout (generic or queue-specific) handled
+/// by a depth texture's colour twin.
+pub(crate) fn is_twin_layout(l: u32) -> bool {
+    IN.contains(&l)
+}
 
 fn set(w: &mut u64, side: u32, v: i32) {
     *w = *w & !(0xffff_ffffu64 << side) | (v as u32 as u64) << side;
@@ -317,9 +328,31 @@ pub(crate) fn enter(l: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, t: &
 }
 
 /// Before a batch with a barrier out of the unordered or target layout: twin -> depth.
-pub(crate) fn leave(l: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, t: &Twin, sub: [u64; 3]) {
+/// `before_subs` gives the list-tracked `(subresource, current_layout)` pairs returned by
+/// `layouts::note` so `depth` is transitioned from its actual current layout (e.g.
+/// `DEPTH_STENCIL_WRITE`) into `COMMON` / `COPY_DEST` before `CopyTextureRegion`.
+pub(crate) fn leave(l: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, t: &Twin, sub: [u64; 3], before_subs: &[([u64; 3], u32)]) {
     LEFT.hit();
-    barrier(l, &[entry(depth, (COPY, COPY), (CS, CD), (LC, LC), sub)]);
+    if before_subs.is_empty() {
+        barrier(l, &[entry(depth, (COPY, COPY), (CS, CD), (LC, LC), sub)]);
+    } else {
+        let es: Vec<[u64; 8]> = before_subs
+            .iter()
+            .map(|&(s, b)| {
+                if b == LC.0 as u32 {
+                    entry(depth, (COPY, COPY), (CS, CD), (LC, LC), s)
+                } else {
+                    let acc = if b == u32::MAX {
+                        D3D12_BARRIER_ACCESS_NO_ACCESS
+                    } else {
+                        crate::layout_access(b).unwrap_or(D3D12_BARRIER_ACCESS_COMMON)
+                    };
+                    entry(depth, (ALL, COPY), (acc, CD), (D3D12_BARRIER_LAYOUT(b as i32), LC), s)
+                }
+            })
+            .collect();
+        barrier(l, &es);
+    }
     for (plane, twin) in &t.planes {
         let idx = named(t, *plane, sub);
         if idx.is_empty() {

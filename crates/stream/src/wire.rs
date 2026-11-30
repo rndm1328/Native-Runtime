@@ -404,6 +404,7 @@ pub fn start() {
         std::thread::Builder::new().name("stream flusher".into()).spawn(flusher).expect("the flusher thread");
         mem::residency::on_over_budget("stream: wholly free card heaps", give);
         mem::on_pool(on_pool);
+        mem::on_homes_changed(on_homes_changed);
         gfx::on_console_size(console_size);
         gfx::on_processor_textures(texture_mapped, mapped_frame);
         gfx::on_texture_read_back(crate::readback::texture_read);
@@ -434,9 +435,19 @@ fn known_on() -> bool {
 static FILLED_AT_BIND: host::Counter = host::Counter::new("stream: window tiles given card memory at a bind (the bytes the game's memory holds where a buffer bind reads)");
 static NOT_FILLED_AT_BIND: host::Counter = host::Counter::new("stream: window tiles a bind asked for that are not in the GPU view or hold no page (left with no card memory)");
 
+/// Called outside `mem`'s locks whenever homes change in `[va, va + len)`: drop any cached
+/// `Known` texture descriptions in that range so a texture whose home was cleared or overwritten
+/// re-registers on its next view (never taking `wire_lock!()`).
+fn on_homes_changed(va: usize, len: usize) {
+    if let Some(k) = KNOWN.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        k.forget_range(va as u64, (va.saturating_add(len)) as u64);
+    }
+}
+
 /// gfx's `before_submits`: the window tiles binds found without card memory since the last
 /// submission get their pages' bytes (pool.rs `window_fill`), then every window copy queued
-/// before now is recorded (card.rs `settle_window_copies`), so the lists about to run read them.
+/// before now is recorded (card.rs `settle_window_copies`), and any open copy batch is flushed
+/// at once so the game's submission does not wait for the background flusher to submit it.
 fn before_submits() {
     let wanted = crate::card::take_wanted();
     if !wanted.is_empty() {
@@ -456,6 +467,14 @@ fn before_submits() {
         }
     }
     crate::card::settle_window_copies();
+    if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        flush_step();
+    }
+}
+
+fn texture_diag(va: u64) -> Option<String> {
+    let g = wire_lock!();
+    g.as_ref()?.card.as_ref()?.texture_diag(va)
 }
 
 /// The pool exists from the first event on, when both windows and the pages do.
@@ -465,6 +484,7 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
         host::log!("stream: pool windows: processor {:#x}, GPU {:#x}, {} GiB each, {} pages", w.cpu, w.gpu, w.window >> 30, w.pages);
         gfx::on_gpu_use(w.gpu as u64, (w.gpu + w.window) as u64, on_gpu_use);
         gfx::before_submits(before_submits);
+        gfx::set_texture_diag(texture_diag);
         let pool = Pool::new(w.gpu as u64, w.window as u64, w.pages);
         crate::card::set_pool_cpu(w.cpu as u64, w.window as u64, pool.cpu_bits());
         *KNOWN.write().unwrap_or_else(|e| e.into_inner()) = None;
@@ -533,7 +553,13 @@ fn on_gpu_use(u: gfx::GpuUse) {
             let Some(l) = live(&mut g) else { return };
             let id = id_of(&mut l.ids, &mut l.keys, &mut l.next_id, (va, len, false));
             match l.card.as_mut() {
-                Some(c) => l.pool.describe(id, va, len, &at, c),
+                Some(c) => {
+                    let filled = l.pool.fill_range(va, len, c);
+                    l.pool.describe(id, va, len, &at, c);
+                    if filled {
+                        crate::card::settle_ask();
+                    }
+                }
                 None => l.pool.describe(id, va, len, &at, &mut NoCard),
             }
             report(l);

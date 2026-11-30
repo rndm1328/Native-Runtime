@@ -428,7 +428,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     mem::clear_home(tex_va, 0x10000);
     // Slot 61 (X-350..X-352): the console's sampler description, as the WARP run's first one:
     // linear everywhere, wrap, LOD 0..12, anisotropy 1, no comparison.
-    let mut cs = [0u32; 0x54 / 4];
+    let mut cs = [0u32; 0x6c / 4];
     cs[1] = 1;
     cs[2] = 1;
     cs[3] = 2;
@@ -450,6 +450,14 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     cs[5] = 0;
     cs[16] = 4;
     assert_eq!(console_sampler(cs.as_ptr() as *const u8).Filter, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT);
+    // The bias, in either of the console's two fields: the kit's helper fills +0x2c, the
+    // game's builder +0x30 (X-351).
+    cs[0x2c / 4] = (-1.0f32).to_bits();
+    assert_eq!(console_sampler(cs.as_ptr() as *const u8).MipLODBias, -1.0, "the kit's MipLODBias");
+    cs[0x2c / 4] = 0;
+    cs[0x30 / 4] = (-0.5f32).to_bits();
+    assert_eq!(console_sampler(cs.as_ptr() as *const u8).MipLODBias, -0.5, "the game's place for it");
+    cs[0x30 / 4] = 0;
     // Slot 25 in the console's return form (X-113): return buffer, then the device.
     let mut info = D3D12_RESOURCE_ALLOCATION_INFO::default();
     let tex25 = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(0x300005), ..tex };
@@ -1214,12 +1222,13 @@ fn d3d_errors_are_a_ledger_and_the_run_goes_on() {
 
 #[test]
 fn engine_buffer_views_keep_the_titles_form_on_their_line() {
-    // structured, stride 24: on its line, and past what the buffer holds
-    assert_eq!(title_first(48, 1000, 24, 10, false), Some(2));
+    // structured, stride 24: on its line, and clamped when past what the buffer holds
+    assert_eq!(title_first(48, 1000, 24, 10, false), Some((2, 10)));
     assert_eq!(title_first(40, 1000, 24, 10, false), None);
-    assert_eq!(title_first(48, 200, 24, 10, false), None);
+    assert_eq!(title_first(48, 200, 24, 10, false), Some((2, 8)));
+    assert_eq!(title_first(48, 20, 24, 10, false), None);
     // raw: 16-byte line, first element in 4-byte units
-    assert_eq!(title_first(32, u64::MAX, 4, 8, true), Some(8));
+    assert_eq!(title_first(32, u64::MAX, 4, 8, true), Some((8, 8)));
     assert_eq!(title_first(36, u64::MAX, 4, 8, true), None);
     // the console's views carry a format and a stride: typed where they agree, else structured
     // The host ring (the fixed fold, VICTORY_RING_FOLD=1): the game's (X-715: 216 chunks of 4,096
@@ -1232,6 +1241,45 @@ fn engine_buffer_views_keep_the_titles_form_on_their_line() {
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 4), (DXGI_FORMAT_R8G8B8A8_UNORM, 0));
     assert_eq!(title_buffer_form(DXGI_FORMAT_R8G8B8A8_UNORM, 16), (DXGI_FORMAT_UNKNOWN, 16));
     assert_eq!(title_buffer_form(DXGI_FORMAT_UNKNOWN, 24), (DXGI_FORMAT_UNKNOWN, 24));
+}
+
+/// A cube-array view of a depth texture (the lights' shadow cubes) is made a 2D-array view of
+/// the same faces, which is how the console's light programs read it; a colour texture's stays
+/// a cube array. Neither raises a debug-layer error.
+#[test]
+fn a_depth_textures_cube_array_view_is_made_a_view_of_its_faces() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().unwrap()).unwrap().join().unwrap();
+    let errors = || d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
+    let was = errors();
+    let texture = |format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+        let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 12, MipLevels: 1, Format: format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: flags, ..Default::default() };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let heap: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, ..Default::default() }) }.unwrap();
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let view = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 1, First2DArrayFace: 0, NumCubes: 2, ResourceMinLODClamp: 0.0 } },
+    };
+    let n = viewcache::FACES.get();
+    let colour = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    viewcache::srv(&dev, colour.as_raw(), Some(&view(DXGI_FORMAT_R8G8B8A8_UNORM)), at);
+    assert_eq!(viewcache::FACES.get(), n, "a colour texture's cube-array view stays one");
+    let depth = texture(DXGI_FORMAT_R16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    viewcache::srv(&dev, depth.as_raw(), Some(&view(DXGI_FORMAT_R16_UNORM)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize });
+    assert_eq!(viewcache::FACES.get(), n + 1, "the depth texture's is made a view of its faces");
+    let rd = unsafe { depth.GetDesc() };
+    assert_eq!(view_dim(Some(rd), Some(D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0)), D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32, "and recorded as a 2D array");
+    assert_eq!(view_dim(Some(unsafe { colour.GetDesc() }), Some(D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0)), D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32);
+    if debug_layer_on() {
+        assert_eq!(errors(), was, "no debug-layer error from either view");
+    }
 }
 
 /// The depth twin (twin.rs) on an R16 depth cube: the game's barriers into the unordered layout,
@@ -1296,7 +1344,7 @@ fn a_depth_twin_carries_the_bytes_at_the_games_barriers() {
             let op = twin::rewrite(&mut e, &tw, &mut b, &mut af);
             e[2] = b as u64 | (af as u64) << 32;
             if op == Some(twin::Op::Leave) {
-                twin::leave(&l, &depth, &tw, sub);
+                twin::leave(&l, &depth, &tw, sub, &[]);
             }
             let g = [1u64 | 1 << 32, e.as_ptr() as u64];
             (Interface::vtable(&l).Barrier)(l.as_raw(), 1, g.as_ptr() as *const D3D12_BARRIER_GROUP);
@@ -1539,7 +1587,7 @@ fn depth_twin_bytes_go_across_both_ways() {
                 let op = twin::rewrite(&mut e, &tw, &mut b, &mut af);
                 e[2] = b as u64 | (af as u64) << 32;
                 if op == Some(twin::Op::Leave) {
-                    twin::leave(&l, &depth, &tw, [u32::MAX as u64, 0, 0]);
+                    twin::leave(&l, &depth, &tw, [u32::MAX as u64, 0, 0], &[]);
                 }
                 let g = [1u64 | 1 << 32, e.as_ptr() as u64];
                 (Interface::vtable(&l).Barrier)(l.as_raw(), 1, g.as_ptr() as *const D3D12_BARRIER_GROUP);
@@ -4815,4 +4863,144 @@ fn a_fault_list_names_program_hashes() {
     assert_eq!(list.len(), 2);
     assert!(list.contains("0123456789abcdef0123456789abcdef"), "lower case, as a description names it");
     assert!(list.contains("00000000000000000000000000000001"));
+}
+
+/// A constant buffer view at an address colocated with a texture home must resolve the underlying
+/// buffer home (via `home_covering`/`buffer_home`) instead of handing the texture to `viewcache::srv`
+/// and producing a null view (`viewcache::MISFITS`).
+#[test]
+fn cbv_over_texture_home_resolves_underlying_buffer() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::the_device().unwrap()).unwrap().join().unwrap();
+    let buf = {
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 1 << 16,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let tex = {
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let a = 0x7ff3_0000_0000usize;
+    mem::set_outer_home(a, 1 << 16, &buf, 0);
+    mem::set_home(a, 1 << 14, &tex, 0);
+    // `home_for` returns the colocated texture, whereas `home_covering`/`buffer_home` resolves the buffer.
+    assert!(!mem::home_for(a as u64, mem::Access::Read).unwrap().is_buffer());
+    let h = mem::home_covering(a as u64, 0x70, mem::Access::Read).or_else(|| mem::buffer_home(a as u64, mem::Access::Read)).unwrap();
+    assert!(h.is_buffer() && h.resource == buf && h.offset == 0);
+    mem::clear_home(a, 1 << 14);
+    mem::clear_outer_home(a);
+}
+
+/// Fix 2A: single-mip BC7 probe cube-arrays (e.g. 32x32x156 BC7_UNORM) are rewritten to
+/// `TEXTURE2DARRAY` in both `viewcache::srv` and `view_dim`, while RGBA8 and multi-mip BC7 stay
+/// `TEXTURECUBEARRAY`.
+#[test]
+fn single_mip_bc7_cube_array_reads_as_2d_array() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::the_device().unwrap()).unwrap().join().unwrap();
+    let d_bc7 = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 32,
+        Height: 32,
+        DepthOrArraySize: 156,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_BC7_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d_bc7, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+    let probe = r.unwrap();
+    let heap: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() }) }.unwrap();
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let v = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_BC7_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV { MostDetailedMip: 0, MipLevels: 1, First2DArrayFace: 0, NumCubes: 26, ResourceMinLODClamp: 0.0 },
+        },
+    };
+    let errors = || d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
+    let was = errors();
+    let n = viewcache::FACES.get();
+    viewcache::srv(&dev, probe.as_raw(), Some(&v), at);
+    assert_eq!(viewcache::FACES.get(), n + 1, "single-mip BC7 cube-array must be rewritten to 2D-array");
+    assert_eq!(view_dim(Some(d_bc7), Some(D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0)), D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32);
+    let d_multi = D3D12_RESOURCE_DESC { MipLevels: 4, ..d_bc7 };
+    assert_eq!(view_dim(Some(d_multi), Some(D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0)), D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32);
+    if debug_layer_on() {
+        assert_eq!(errors(), was, "no debug-layer error from rewritten BC7 probe array view");
+    }
+}
+
+/// Fix 2B: `title_first` clamps element-aligned typed/structured views whose length runs past
+/// `left` instead of returning `None` and forcing a `RAW` downgrade; unaligned offsets still return
+/// `None`.
+#[test]
+fn title_first_clamps_aligned_typed_views_instead_of_forcing_raw() {
+    // 8-byte typed element (e.g. R16G16B16A16_SNORM) aligned at +0x10, 40 bytes left (5 elements), asks 16.
+    assert_eq!(title_first(0x10, 40, 8, 16, false), Some((2, 5)));
+    // Exact fit: unchanged.
+    assert_eq!(title_first(0x10, 128, 8, 16, false), Some((2, 16)));
+    // Unaligned start: rejected (must stay None).
+    assert_eq!(title_first(0x14, 128, 8, 16, false), None);
+    // Fewer than 1 element left when n > 0: rejected so we never make a 0-element typed view.
+    assert_eq!(title_first(0x10, 4, 8, 16, false), None);
+    // Zero-length view on aligned offset stays valid.
+    assert_eq!(title_first(0x10, 0, 8, 0, false), Some((2, 0)));
+}
+
+/// Fix 2C: depth-twin barrier rewrite recognizes Scarlett queue-specific UAV layouts (20, 26)
+/// alongside generic UAV (3) and render-target (2).
+#[test]
+fn depth_twin_handles_queue_specific_uav_layouts() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let dev: ID3D12Device10 = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::the_device().unwrap()).unwrap().join().unwrap().cast().unwrap();
+    let d = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 32,
+        Height: 32,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        ..Default::default()
+    };
+    let t = twin::make(&dev, &d).expect("twin made for R32 depth");
+    let mut e = [0u64; 8];
+    let (mut b, mut a) = (D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32);
+    assert_eq!(twin::rewrite(&mut e, &t, &mut b, &mut a), Some(twin::Op::Enter));
+    let (mut b, mut a) = (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32);
+    assert_eq!(twin::rewrite(&mut e, &t, &mut b, &mut a), Some(twin::Op::Leave));
+    let (mut b, mut a) = (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32);
+    assert_eq!(twin::rewrite(&mut e, &t, &mut b, &mut a), None, "non-planar twin rewrites the barrier in place");
+    assert_ne!(e[3], 0, "resource pointer rewritten to the twin");
+    assert_eq!((b, a), (D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32));
 }

@@ -25,6 +25,7 @@ static MONO: host::Counter = host::Counter::new("sys: sound: mono packets (from 
 static SHORT_ROOM: host::Counter = host::Counter::new("sys: sound: packets whose record gives less room than a packet's 960 frames (the first logged)");
 static STEREO: host::Counter = host::Counter::new("sys: sound: stereo packets (interleaved from the buffer's start)");
 static FAILED: host::Counter = host::Counter::new("sys: sound: packets not decoded (0 bytes reported; the first of each logged)");
+static CUT: host::Counter = host::Counter::new("sys: sound: packets handed back short of their decoded frames (the record's first frame or frame count: preroll, or a stream's or loop's end)");
 static RESETS: host::Counter = host::Counter::new("sys: sound: voice decoders reset by a start");
 
 /// The game's output buffer per voice: two 0xf00 halves (X-493).
@@ -38,18 +39,26 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_SOUND").as_deref() == Ok("1"))
 }
 
+type Id = [u8; super::ID_BYTES];
+fn stream(id: &Id) -> u32 {
+    u32::from_le_bytes(id[4..8].try_into().unwrap())
+}
+
 enum Cmd {
-    Start(u32),
-    /// `room`: the output buffer's bytes, as the record names them.
-    Submit { id: u32, src: usize, len: usize, out: usize, room: usize },
-    Stop(u32),
+    Start(Id),
+    /// `room`: the output buffer's bytes, as the record names them. `first` and `frames`: the
+    /// kit's firstFrameIndex and frameCount (the output is the packet's frames from `first`
+    /// up to `frames`: a preroll packet names all of its frames as skipped and makes none;
+    /// 0xffffffff frames: no cut). `pitch`: the record's target pitch, handed back.
+    Submit { id: Id, src: usize, len: usize, out: usize, room: usize, first: usize, frames: usize, pitch: f32 },
+    Stop(Id),
 }
 
 /// Takes command `cmd` (the record the game enqueues) onto the worker. True when taken; false
 /// for a type the decode does not run (the silent unit answers it).
 pub(super) fn enqueue(cmd: *const u8) -> bool {
     // SAFETY: the game's command record (0x38..0x40 bytes, X-493..X-495).
-    let (kind, id) = unsafe { (*(cmd as *const u32), *(cmd.add(4) as *const u32)) };
+    let (kind, id) = unsafe { (*(cmd as *const u32), std::ptr::read_unaligned(cmd as *const Id)) };
     let c = match kind {
         1 => Cmd::Start(id),
         3 => unsafe {
@@ -64,6 +73,9 @@ pub(super) fn enqueue(cmd: *const u8) -> bool {
             }
             Cmd::Submit {
                 id,
+                pitch: std::ptr::read_unaligned(cmd.add(0x1c) as *const f32),
+                first: std::ptr::read_unaligned(cmd.add(0x20) as *const u32) as usize,
+                frames: std::ptr::read_unaligned(cmd.add(0x24) as *const u32) as usize,
                 len: *(cmd.add(0x28) as *const u32) as usize,
                 src: std::ptr::read_unaligned(cmd.add(0x2c) as *const u64) as usize,
                 room: *(cmd.add(0x34) as *const u32) as usize,
@@ -97,21 +109,25 @@ pub(super) fn enqueue(cmd: *const u8) -> bool {
     true
 }
 
-/// Runs one command, posting its results (type, voice id, bytes written) with `post`.
-fn run(voices: &mut HashMap<u32, Voice>, c: Cmd, post: &mut dyn FnMut(u32, u32, u32)) {
+/// Runs one command, posting its results with `post`.
+fn run(voices: &mut HashMap<u32, Voice>, c: Cmd, post: &mut dyn FnMut(super::Done)) {
     match c {
         Cmd::Start(id) => {
-            if voices.remove(&id).is_some() {
+            if voices.remove(&stream(&id)).is_some() {
                 RESETS.hit();
             }
-            post(1, id, 0);
+            post(super::Done::of(id));
         }
+        // The kit's Reset (type 5): the stream's decoder back in its activated state. Its one
+        // result; the id is freed by the game's own Deactivate (type 2, answered in mod.rs),
+        // which run bt1 shows it sends for every stream it activates (12,022 for 12,103).
         Cmd::Stop(id) => {
-            voices.remove(&id);
-            post(5, id, 0);
-            post(2, id, 0);
+            voices.remove(&stream(&id));
+            post(super::Done::of(id));
         }
-        Cmd::Submit { id, src, len, out, room } => {
+        Cmd::Submit { id: head, src, len, out, room, first, frames, pitch } => {
+            let id = stream(&head);
+            let mut made = 0usize;
             let bytes = if len == 0 || len > PACKET_MAX || src == 0 || out == 0 {
                 fail(&format!("voice {id}: packet of {len} bytes at {src:#x}, output {out:#x}"));
                 0
@@ -126,15 +142,29 @@ fn run(voices: &mut HashMap<u32, Voice>, c: Cmd, post: &mut dyn FnMut(u32, u32, 
                     host::log!("sys: sound: voice {id}: a {ch}-channel packet with room for {room} bytes");
                 }
                 let dst = unsafe { std::slice::from_raw_parts_mut(out as *mut f32, room / 4) };
-                match voice(voices, id, ch).and_then(|v| v.decode(packet, dst)) {
+                // The whole packet is decoded (the decoder's state needs every one); what the
+                // game is handed is its frames from `first` up to `frames`.
+                let mut all = [0f32; 960 * 2];
+                match voice(voices, id, ch).and_then(|v| v.decode(packet, &mut all)) {
                     Ok(n) => {
                         DECODED.hit();
+                        let ch = ch as usize;
+                        let end = (n / ch).min(frames);
+                        let start = first.min(end);
+                        if start != 0 || end != n / ch {
+                            CUT.hit();
+                        }
+                        let kept = &all[start * ch..end * ch];
+                        let k = kept.len().min(dst.len());
+                        dst[..k].copy_from_slice(&kept[..k]);
+                        made = k / ch;
+                        super::OPUS_LEVEL.add(dst[..k].iter().copied());
                         if ch == 2 {
                             STEREO.hit();
                         } else {
                             MONO.hit();
                         }
-                        n * 4
+                        k * 4
                     }
                     Err(e) => {
                         voices.remove(&id);
@@ -143,7 +173,7 @@ fn run(voices: &mut HashMap<u32, Voice>, c: Cmd, post: &mut dyn FnMut(u32, u32, 
                     }
                 }
             };
-            post(3, id, bytes as u32);
+            post(super::Done { id: head, frames: made as u32, bytes: bytes as u32, out: out as u64, pitch, in_len: len as u32, input: src as u64 });
         }
     }
 }
@@ -321,9 +351,15 @@ mod tests {
         unsafe { std::ptr::copy_nonoverlapping(packets[1].as_ptr(), src as *mut u8, packets[1].len()) };
         let mut voices = HashMap::new();
         let mut posted = Vec::new();
-        let mut post = |k, i, b| posted.push((k, i, b));
-        run(&mut voices, Cmd::Start(9), &mut post);
-        run(&mut voices, Cmd::Submit { id: 9, src, len: packets[1].len(), out: outb, room: 0xf00 }, &mut post);
+        let mut post = |d: super::super::Done| posted.push((d.kind(), d.stream(), d.bytes));
+        let id = |kind: u32| {
+            let mut id = [0u8; super::super::ID_BYTES];
+            id[..4].copy_from_slice(&kind.to_le_bytes());
+            id[4] = 9;
+            id
+        };
+        run(&mut voices, Cmd::Start(id(1)), &mut post);
+        run(&mut voices, Cmd::Submit { id: id(3), src, len: packets[1].len(), out: outb, room: 0xf00, first: 0, frames: u32::MAX as usize, pitch: 1.0 }, &mut post);
         let written = unsafe { std::slice::from_raw_parts(outb as *const f32, OUT_BYTES / 4) };
         assert!(written[..960].iter().any(|&x| x != 0.0), "the samples are at the buffer's start");
         assert!(written[960..].iter().all(|&x| x == 0.0), "nothing past the room the record names");

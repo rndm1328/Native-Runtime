@@ -153,8 +153,27 @@ fn entry<'a>(m: &'a mut HashMap<usize, (Shape, Vec<u32>)>, real: usize, made: u3
     })
 }
 
+/// The subresource ranges of each texture that gfx has initialised with a discard of its own
+/// (lib.rs: the game's first barrier out of the undefined layout into a target layout).
+static INITIALISED: Mutex<Option<HashMap<usize, Vec<[u64; 3]>>>> = Mutex::new(None);
+
+/// Whether subresources `sub` (a barrier's range words) of texture `real` have not yet been
+/// initialised by a discard of gfx's own since the texture was made: true once per range.
+pub(crate) fn first_discard(real: *mut c_void, sub: [u64; 3]) -> bool {
+    let mut g = INITIALISED.lock().unwrap_or_else(|e| e.into_inner());
+    let ranges = g.get_or_insert_with(HashMap::new).entry(real as usize).or_default();
+    if ranges.contains(&sub) {
+        return false;
+    }
+    ranges.push(sub);
+    true
+}
+
 /// Texture `real` was made in layout `layout` (a new texture at that address: its old layouts gone).
 pub(crate) fn made(real: *mut c_void, layout: u32) {
+    if let Some(m) = INITIALISED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.remove(&(real as usize));
+    }
     if !on() {
         OFF.lock().unwrap().get_or_insert_with(HashMap::new).insert(real as usize, layout);
         return;
@@ -230,14 +249,26 @@ pub(crate) fn at(list: *mut c_void, real: *mut c_void) -> Option<u32> {
     own_at(list, real).or_else(|| submitted(real))
 }
 
-/// The layout `list`'s own last barrier left texture `real`'s subresource 0 in (None: the list
-/// has not moved it, or the model is off).
-pub(crate) fn own_at(list: *mut c_void, real: *mut c_void) -> Option<u32> {
+/// The layout `list`'s own last barrier left texture `real`'s subresource `sub` in (None: the
+/// list has not moved it, or the model is off).
+pub(crate) fn own_at_sub(list: *mut c_void, real: *mut c_void, sub: u32) -> Option<u32> {
     if !on() {
         return None;
     }
     let pc = crate::real_of(list) as usize;
-    LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&pc)).and_then(|l| l.iter().find(|t| t.0 == real as usize)).and_then(|t| t.1.first()?.1)
+    LISTS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&pc))
+        .and_then(|l| l.iter().find(|t| t.0 == real as usize))
+        .and_then(|t| t.1.get(sub as usize)?.1)
+}
+
+/// The layout `list`'s own last barrier left texture `real`'s subresource 0 in (None: the list
+/// has not moved it, or the model is off).
+pub(crate) fn own_at(list: *mut c_void, real: *mut c_void) -> Option<u32> {
+    own_at_sub(list, real, 0)
 }
 
 /// The submitted layout of texture `real`'s subresource 0 (None: not seen, or not known).

@@ -174,7 +174,7 @@ pub(crate) fn closed(list: *mut c_void) {
         return;
     }
     let Ok(q) = ring(list).0.try_lock() else { return };
-    let kept: Recording = q.iter().copied().collect();
+    let kept: Recording = q.0.iter().copied().collect();
     drop(q);
     keep(list as usize, kept);
 }

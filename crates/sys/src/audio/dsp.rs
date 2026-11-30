@@ -50,8 +50,8 @@ fn report() {
         if n == 0 {
             continue;
         }
-        let rms = ((s.energy.swap(0, Relaxed) as f64 / 1e6) / (n as f64 * 1024.0)).sqrt();
-        host::log!("sys: sound: DSP stream {i} (type {} channels {}): {n} submits, {} not silent, A rms {rms:.4}", s.kind, s.channels, s.loud.swap(0, Relaxed));
+        let rms = ((s.energy.swap(0, Relaxed) as f64 / 1e12) / (n as f64 * 1024.0)).sqrt();
+        host::log!("sys: sound: DSP stream {i} (type {} channels {}): {n} submits, {} not silent, A rms {rms:.6}", s.kind, s.channels, s.loud.swap(0, Relaxed));
     }
 }
 
@@ -107,7 +107,12 @@ pub(super) unsafe fn submit(handle: usize, cmd: *const u8, ticket: *mut u32) -> 
         let e: f64 = block.iter().map(|&x| (x as f64) * (x as f64)).sum();
         s.submits.fetch_add(1, Relaxed);
         s.loud.fetch_add((e > 0.0) as u64, Relaxed);
-        s.energy.fetch_add((e * 1e6) as u64, Relaxed);
+        s.energy.fetch_add((e * 1e12) as u64, Relaxed);
+        // Diag: the first submits whose block is not silence, with their two scales.
+        static SHOWN: AtomicU32 = AtomicU32::new(0);
+        if e > 0.0 && SHOWN.fetch_add(1, Relaxed) < 12 {
+            host::log!("sys: sound: DSP submit: scales {begin} and {end}, a block of {floats} floats with rms {:.6}, the command's fifth word {:#x}", (e / floats as f64).sqrt(), std::ptr::read_unaligned(cmd.add(24) as *const u64));
+        }
         if ALL_SUBMITS.fetch_add(1, Relaxed) % 4096 == 4095 {
             report();
         }

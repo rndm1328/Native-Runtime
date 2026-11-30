@@ -1000,6 +1000,7 @@ pub(crate) fn fill_null(dev: &ID3D12Device, game: usize, uav: bool, dim: u32) {
     set_facts(game, [0; FACT_WORDS]);
     set_address(game, 0);
     set_owner(game, 0, dim);
+    crate::texdump::clear(game);
 }
 
 /// The slot table's GPU address, for the root SRV at t2.
@@ -1045,6 +1046,7 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
     set_facts(dst, facts(src));
     set_address(dst, address(src));
     carry_owner(dst, src);
+    crate::texdump::copied(dst, src);
 }
 
 // --- Constant-buffer remainders (agreed with lane D) -------------------------------------------
@@ -1204,6 +1206,7 @@ pub(crate) fn copy_remainder(dst: usize, src: usize) {
     set_remainder(dst, remainder(src));
     set_facts(dst, facts(src));
     carry_owner(dst, src);
+    crate::texdump::copied(dst, src);
 }
 
 // --- Owners (diag builds) ----------------------------------------------------------------------

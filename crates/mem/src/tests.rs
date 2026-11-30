@@ -1124,3 +1124,84 @@ fn pool_in_pc_takes_unordered_access_and_waits_for_nothing() {
     }
     println!("pool of {} MiB answered in {ms:.0} ms in PC memory; the card read it and took the view", size >> 20);
 }
+
+/// 64 KiB placed buffer phase aliases (`aligned_home`) allow 12-byte typed views
+/// (`DXGI_FORMAT_R32G32B32_FLOAT`) at offsets with `off % 12 == 4` or `8` to land on an exact
+/// 12-byte element boundary without extra memory, and read the exact same underlying bytes.
+#[test]
+fn aligned_home_provides_64kib_phase_aliases_for_12_byte_elements() {
+    let _serial = crate::serial();
+    use windows::core::Interface;
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::Common::*, Dxgi::*};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    attach_device(&dev);
+    let base = va(1 << 20, 0x20003000, 0x183, 0x22004);
+    let p0 = home_for(base as u64, Access::Read).expect("opened heap phase 0");
+    let opened_before = homes::opened_bytes();
+
+    // Offsets at +128 KiB + 0x10 (mod 12 == 0), +128 KiB + 0x14 (mod 12 == 4 -> phase 1),
+    // and +128 KiB + 0x18... wait: 0x20000 % 12 == 8!
+    // Check explicit offsets matching real 16-byte-aligned game offsets:
+    //   0x20010 % 12 == 0,  0x20020 % 12 == 4 (phase 1: -0x10000 -> 0x10020 % 12 == 0),
+    //   0x20030 % 12 == 8 (phase 2: -0x20000 -> 0x00030 % 12 == 0).
+    let (off_m4, off_m8) = (0x20020usize, 0x20030usize);
+    assert_eq!(off_m4 % 12, 4);
+    assert_eq!(off_m8 % 12, 8);
+    unsafe {
+        std::ptr::write_unaligned((base + off_m4) as *mut [f32; 3], [1.25, 2.5, 3.75]);
+        std::ptr::write_unaligned((base + off_m8) as *mut [f32; 3], [4.5, 5.25, 6.0]);
+    }
+    let h1 = aligned_home((base + off_m4) as u64, 12).expect("phase 1 alias for mod-4 offset");
+    let h2 = aligned_home((base + off_m8) as u64, 12).expect("phase 2 alias for mod-8 offset");
+    assert_eq!(h1.offset, (off_m4 - 0x10000) as u64);
+    assert_eq!(h1.offset % 12, 0);
+    assert_eq!(h2.offset, (off_m8 - 0x20000) as u64);
+    assert_eq!(h2.offset % 12, 0);
+    assert_ne!(h1.resource.as_raw(), p0.resource.as_raw());
+    assert_ne!(h2.resource.as_raw(), p0.resource.as_raw());
+    assert_eq!(homes::opened_bytes(), opened_before, "phase aliases add zero opened memory");
+
+    // Create real R32G32B32_FLOAT SRVs and read back the bytes through the phase aliases on WARP.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, ..Default::default() }).unwrap();
+        let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let start = heap.GetCPUDescriptorHandleForHeapStart();
+        for (i, h) in [&h1, &h2].into_iter().enumerate() {
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32G32B32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: h.offset / 12, NumElements: 1, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_NONE },
+                },
+            };
+            dev.CreateShaderResourceView(&h.resource, Some(&srv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * inc });
+        }
+        let cq: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let al: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &al, None).unwrap();
+        let rd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 64, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut rb: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap();
+        let rb = rb.unwrap();
+        l.CopyBufferRegion(&rb, 0, &h1.resource, h1.offset, 12);
+        l.CopyBufferRegion(&rb, 16, &h2.resource, h2.offset, 12);
+        l.Close().unwrap();
+        cq.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+        let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        cq.Signal(&f, 1).unwrap();
+        let e = CreateEventW(None, false, false, None).unwrap();
+        f.SetEventOnCompletion(1, e).unwrap();
+        WaitForSingleObject(e, INFINITE);
+        let mut out = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut out)).unwrap();
+        assert_eq!(std::ptr::read_unaligned(out as *const [f32; 3]), [1.25, 2.5, 3.75]);
+        assert_eq!(std::ptr::read_unaligned((out as *const u8).add(16) as *const [f32; 3]), [4.5, 5.25, 6.0]);
+    }
+}

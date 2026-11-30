@@ -1,7 +1,9 @@
 # Lanes
 
-**Not in force.** This repository was frozen on 2026-11-29 (`README.md`).
+**Not in force.**
 
-The lane rules that stood here belonged to an earlier way of working. In particular these old instructions do not
-apply: "do not end a turn to ask whether to continue", any rule to keep going without checking, and any rule that
-forbids reporting a limit or a doubt. The old text is in git history (`git log -- LANES.md`).
+The multi-lane orchestrator workflow that once lived here belonged to upstream `D33T0X/Native-Runtime` before it was
+frozen on 2026-11-29 and is retired in this fork. In particular, old rules such as "do not end a turn to ask whether
+to continue", keeping going without checking, or forbidding reporting a limit or a doubt do not apply.
+
+See [AGENTS.md](AGENTS.md) for current project rules, or `git log -- LANES.md` for historical context.

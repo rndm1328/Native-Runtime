@@ -429,14 +429,24 @@ fn layout_ok(c: &Ctx, game: usize, at: &str, uav: bool) {
     // and lists submitted between that and this list's submission move it too (run 25: 7,517
     // judged with the model on that way against 267 off). So such an entry is counted as not
     // known and not judged (run 16: 9 of the 33 traced lines had no barrier of their own list).
-    let here = crate::layouts::own_at(c.list as *mut _, crate::real_of(owner as *mut _)).filter(|&l| l != u32::MAX);
-    let Some(l) = here.or_else(|| crate::own_layout(c.list as *mut _, owner as *mut _).filter(|&l| l != u32::MAX)) else {
+    // The view's mip slice (facts[6]: MostDetailedMip for SRV, MipSlice for UAV).
+    let mip = crate::views::facts(game)[6];
+    let here = crate::layouts::own_at_sub(c.list as *mut _, crate::real_of(owner as *mut _), mip).filter(|&l| l != u32::MAX);
+    let Some(l) = here.or_else(|| crate::own_layout_mip(c.list as *mut _, owner as *mut _, mip).filter(|&l| l != u32::MAX)) else {
         LAYOUT_NOT_KNOWN.hit();
         return;
     };
     let l = D3D12_BARRIER_LAYOUT(l as i32);
     let ok = if uav {
-        [D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS].contains(&l)
+        [
+            D3D12_BARRIER_LAYOUT_COMMON,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+        ]
+        .contains(&l)
     } else {
         [
             D3D12_BARRIER_LAYOUT_COMMON,
