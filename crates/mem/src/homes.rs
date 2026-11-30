@@ -129,13 +129,12 @@ static OUTER: RwLock<Vec<(usize, Entry)>> = RwLock::new(Vec::new());
 static TEXTURE_BASES: RwLock<BTreeMap<usize, Entry>> = RwLock::new(BTreeMap::new());
 
 /// One opened PC-memory heap and its placed buffer aliases at 0, +64 KiB, and +128 KiB.
-/// Phases 1 and 2 are created lazily on demand (zero extra memory) so non-power-of-two element
-/// views (such as 12-byte `DXGI_FORMAT_R32G32B32_FLOAT`) whose byte offset is not divisible by
-/// `elem` from heap byte 0 land on an exact element boundary (`65536 % 12 == 4`, `131072 % 12 == 8`).
+/// Each phase stores `(resource, gpu_va)` so `region_home` never calls `GetDesc()` or
+/// `GetGPUVirtualAddress()` on lookups.
 struct OpenedHeap {
     heap: ID3D12Heap,
     size: u64,
-    phases: [Option<Res>; 3],
+    phases: [Option<(Res, u64)>; 3],
 }
 unsafe impl Send for OpenedHeap {}
 unsafe impl Sync for OpenedHeap {}
@@ -148,7 +147,7 @@ struct Opened {
     sections: HashMap<usize, OpenedHeap>,
 }
 
-static OPENED_HEAPS: Mutex<Option<Opened>> = Mutex::new(None);
+static OPENED_HEAPS: RwLock<Option<Opened>> = RwLock::new(None);
 static UNFILLED: host::Counter = host::Counter::new("mem: binds into the streaming window over tiles with no bytes yet (they read zeros)");
 static UNFILLED_BYTES: host::Counter = host::Counter::new("mem: of those, binds where the game's own memory at the address holds bytes that are not zero (bytes the card never got: the first 48 logged)");
 static UNFILLED_ZERO: host::Counter = host::Counter::new("mem: of those, binds where the game's own memory at the address is zeros too, or not readable (nothing lost)");
@@ -429,7 +428,7 @@ pub(crate) fn forget_range(va: usize, len: usize) -> usize {
         gone
     };
     let opened: Vec<OpenedHeap> = {
-        let mut g = OPENED_HEAPS.lock().unwrap();
+        let mut g = OPENED_HEAPS.write().unwrap();
         match g.as_mut() {
             Some(h) => {
                 let keys: Vec<usize> = h.regions.keys().copied().filter(|&b| b >= va && b < end).collect();
@@ -623,6 +622,8 @@ fn find(va: usize, access: Access) -> Option<GpuHome> {
 }
 
 /// The slow form's home of `va`: its region's PC memory opened as a heap.
+/// Hot path uses read-only `RwLock` lookups (`VIEWS_CACHE` + `OPENED_HEAPS`) and cached GPU VAs,
+/// taking neither `mem::STATE` nor any write lock once the heap has been opened.
 fn region_home(va: usize, access: Access) -> Option<GpuHome> {
     let region = crate::region_at(va)?;
     // A commit only the card uses: its home is the card resource made over it, none before.
@@ -634,19 +635,24 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
         return None;
     };
     slow_bind(region.what, access);
+    let pc = (crate::class_index(region.what).min(31) as u8) + 1;
     match region.home {
         Home::Plain | Home::WriteOnlyPool => {
-            let r = opened(|h| &mut h.regions, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev)?;
-            Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc_class(va)))
+            let (r, gpu) = opened_fast(false, region.base)
+                .or_else(|| opened(false, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev))?;
+            let off = (va - region.base) as u64;
+            Some(GpuHome { resource: r, offset: off, gpu: if gpu != 0 { gpu + off } else { 0 }, contiguous: (region.base + region.size - va) as u64, pc })
         }
         Home::Placeholder | Home::Part => {
-            let (sec, off, left) = crate::state().pages.view_at(va)?;
-            let (handle, pages) = {
-                let s = crate::state();
-                (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
-            };
-            let r = opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev)?;
-            Some(at(&r, off, left as u64, pc_class(va)))
+            let (sec, off, left) = crate::pages::view_at_cached(va)?;
+            let (r, gpu) = opened_fast(true, sec).or_else(|| {
+                let (handle, pages) = {
+                    let s = crate::state();
+                    (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
+                };
+                opened(true, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev)
+            })?;
+            Some(GpuHome { resource: r, offset: off, gpu: if gpu != 0 { gpu + off } else { 0 }, contiguous: left as u64, pc })
         }
     }
 }
@@ -714,7 +720,7 @@ fn covering(game: u64, len: u64, access: Option<Access>) -> Option<GpuHome> {
 /// card that show there. A move onto the card checks this is 0 (they would go stale).
 pub(crate) fn homes_over(va: usize, len: usize) -> usize {
     let set = INNER.read().unwrap().iter().filter(|(&b, e)| b < va + len && b + e.len > va).count() + OUTER.read().unwrap().iter().filter(|(b, e)| *b < va + len && b + e.len > va).count();
-    let opened: Vec<usize> = OPENED_HEAPS.lock().unwrap().as_ref().map(|h| h.sections.keys().copied().collect()).unwrap_or_default();
+    let opened: Vec<usize> = OPENED_HEAPS.read().unwrap().as_ref().map(|h| h.sections.keys().copied().collect()).unwrap_or_default();
     let s = crate::state();
     let secs = s.pages.views_in(va, va + len).iter().filter(|(v, _)| s.pages.view_at(*v).is_some_and(|(sec, ..)| opened.contains(&sec))).count();
     set + secs
@@ -723,7 +729,7 @@ pub(crate) fn homes_over(va: usize, len: usize) -> usize {
 /// (lane I2) Bytes of PC memory opened as heaps for the card now (each heap counted once
 /// regardless of placed phase aliases): mem's part of the card's shared segment.
 pub(crate) fn opened_bytes() -> u64 {
-    let g = OPENED_HEAPS.lock().unwrap();
+    let g = OPENED_HEAPS.read().unwrap();
     g.as_ref().map_or(0, |h| h.regions.values().chain(h.sections.values()).map(|r| r.size).sum())
 }
 
@@ -742,10 +748,11 @@ pub fn aligned_home(game: u64, elem: u64) -> Option<GpuHome> {
         return None;
     }
     let dev = crate::card::device()?;
+    let pc = (crate::class_index(region.what).min(31) as u8) + 1;
     let (is_section, key, base_off, contiguous) = match region.home {
         Home::Plain | Home::WriteOnlyPool => (false, region.base, (va - region.base) as u64, (region.base + region.size - va) as u64),
         Home::Placeholder | Home::Part => {
-            let (sec, off, left) = crate::state().pages.view_at(va)?;
+            let (sec, off, left) = crate::pages::view_at_cached(va)?;
             (true, sec, off, left as u64)
         }
     };
@@ -754,7 +761,18 @@ pub fn aligned_home(game: u64, elem: u64) -> Option<GpuHome> {
         base_off >= shift && (base_off - shift) % elem == 0
     })?;
     let shift = phase as u64 * STEP;
-    let mut g = OPENED_HEAPS.lock().unwrap();
+    // Fast read-only path once this phase alias already exists.
+    if let Some((r, gpu)) = {
+        let g = OPENED_HEAPS.read().unwrap();
+        g.as_ref().and_then(|h| {
+            let entry = if is_section { h.sections.get(&key) } else { h.regions.get(&key) }?;
+            (entry.size > shift).then(|| entry.phases[phase].as_ref().map(|(r, gpu)| (r.0.clone(), *gpu))).flatten()
+        })
+    } {
+        let off = base_off - shift;
+        return Some(GpuHome { resource: r, offset: off, gpu: if gpu != 0 { gpu + off } else { 0 }, contiguous, pc });
+    }
+    let mut g = OPENED_HEAPS.write().unwrap();
     let h = g.as_mut()?;
     let entry = if is_section { h.sections.get_mut(&key) } else { h.regions.get_mut(&key) }?;
     if entry.size <= shift {
@@ -762,34 +780,47 @@ pub fn aligned_home(game: u64, elem: u64) -> Option<GpuHome> {
     }
     if entry.phases[phase].is_none() {
         let r = buffer_over_at(&dev, &entry.heap, shift, entry.size - shift).ok()?;
-        entry.phases[phase] = Some(Res(r));
+        let gpu = unsafe { r.GetGPUVirtualAddress() };
+        entry.phases[phase] = Some((Res(r), gpu));
     }
-    let r = entry.phases[phase].as_ref()?.0.clone();
-    Some(at(&r, base_off - shift, contiguous, pc_class(va)))
+    let (r, gpu) = entry.phases[phase].as_ref().map(|(r, gpu)| (r.0.clone(), *gpu))?;
+    let off = base_off - shift;
+    Some(GpuHome { resource: r, offset: off, gpu: if gpu != 0 { gpu + off } else { 0 }, contiguous, pc })
 }
 
-/// The buffer over an opened heap, opening it at the first ask.
+/// Read-only fast path for an already-opened heap's phase-0 buffer and cached GPU VA.
+#[inline]
+fn opened_fast(is_section: bool, key: usize) -> Option<(ID3D12Resource, u64)> {
+    let g = OPENED_HEAPS.read().unwrap();
+    let h = g.as_ref()?;
+    let e = if is_section { h.sections.get(&key) } else { h.regions.get(&key) }?;
+    e.phases[0].as_ref().map(|(r, gpu)| (r.0.clone(), *gpu))
+}
+
+/// The buffer and cached GPU VA over an opened heap, opening it at the first ask.
 fn opened(
-    map: fn(&mut Opened) -> &mut HashMap<usize, OpenedHeap>,
+    is_section: bool,
     key: usize,
     open: impl FnOnce() -> windows::core::Result<ID3D12Heap>,
     size: u64,
     dev: &ID3D12Device3,
-) -> Option<ID3D12Resource> {
-    let mut g = OPENED_HEAPS.lock().unwrap();
+) -> Option<(ID3D12Resource, u64)> {
+    let mut g = OPENED_HEAPS.write().unwrap();
     let h = g.get_or_insert_with(Default::default);
-    if let Some(e) = map(h).get(&key) {
-        return e.phases[0].as_ref().map(|r| r.0.clone());
+    let m = if is_section { &mut h.sections } else { &mut h.regions };
+    if let Some(e) = m.get(&key) {
+        return e.phases[0].as_ref().map(|(r, gpu)| (r.0.clone(), *gpu));
     }
     let made = open().and_then(|heap| {
         let r = buffer_over_at(dev, &heap, 0, size)?;
-        Ok((heap, r))
+        let gpu = unsafe { r.GetGPUVirtualAddress() };
+        Ok((heap, r, gpu))
     });
     match made {
-        Ok((heap, r)) => {
+        Ok((heap, r, gpu)) => {
             OPENED.hit();
-            map(h).insert(key, OpenedHeap { heap, size, phases: [Some(Res(r.clone())), None, None] });
-            Some(r)
+            m.insert(key, OpenedHeap { heap, size, phases: [Some((Res(r.clone()), gpu)), None, None] });
+            Some((r, gpu))
         }
         Err(e) => {
             if OPEN_FAILED.hit() <= 16 {

@@ -642,6 +642,12 @@ pub(crate) struct Layout {
     pub remainders: Option<u32>,
     /// The stages' bindings, for the contract check.
     pub binds: Vec<Arc<Bind>>,
+    /// Precomputed bitmask of title parameters (< 64) read by this layout's user data or root views.
+    pub reads_mask: u64,
+    /// Precomputed flat list of `(param, entry_idx, uav, dim, key_idx)` table entries checked in
+    /// `fill_holes` (flattens `expects` + `tables` once at layout creation instead of O(n*expects)
+    /// per draw).
+    pub fill_entries: Vec<(u8, u32, bool, u32, u16)>,
     /// A number no other layout of the process has (the contract's shape: a freed layout's
     /// address is taken again by another).
     pub id: u64,
@@ -705,6 +711,32 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
     }
     layout.memory = dir_p.zip(faults_p);
     layout.binds = stages.iter().map(|(_, b)| Arc::new((*b).clone())).collect();
+    layout.reads_mask = layout
+        .user
+        .iter()
+        .flat_map(|u| &u.1)
+        .filter(|u| matches!(u.kind, UserKind::Table | UserKind::ViewAddress { .. } | UserKind::Constants))
+        .map(|u| u.param)
+        .chain(layout.views.iter().map(|v| v.0))
+        .filter(|&p| p < 64)
+        .fold(0u64, |b, p| b | 1 << p);
+    for (bi, b) in layout.binds.iter().enumerate() {
+        let bi = bi as u16;
+        for e in &b.expects {
+            if let Entry::Table(i) = e.entry {
+                layout.fill_entries.push((e.param, i, e.access == Access::Uav, e.dim, bi));
+            }
+        }
+        for &(param, n) in &b.tables {
+            // ponytail: the first 4,096 entries (bindless ranges are heap-indexed); a raw SRV
+            // where no `view` line names the entry's kind.
+            for i in 0..n.min(4096) {
+                if !b.expects.iter().any(|e| e.param == param && e.entry == Entry::Table(i)) {
+                    layout.fill_entries.push((param, i, false, 1, bi));
+                }
+            }
+        }
+    }
     if memory.is_some() && layout.memory.is_none() {
         return Err("a title-memory program without its directory and faults views".into());
     }
@@ -1070,8 +1102,13 @@ pub(crate) struct ListState {
     views: Params,
     /// The last draw's user data, its buffers kept for the next (`before_draw`).
     pub user_buf: Vec<(u32, Vec<u32>)>,
+    /// The last draw's root views scratch buffer, kept for the next (`before_draw`).
+    pub views_buf: Vec<(u8, u32, u8, u64, u64, u32)>,
     /// The engine root signature on the PC list now (its pointer; 0: none).
     root: usize,
+    /// Last bound `(param, va)` for the immutable slot/remainder tables under `root`.
+    last_slots: Option<(u32, u64)>,
+    last_remainders: Option<(u32, u64)>,
     /// The dispatch part's first group in x (UserKind::GroupBase).
     pub group_base: u32,
     /// The draw's screen-door mask (UserKind::QuadMask; all ones: none).
@@ -1121,6 +1158,8 @@ impl ListState {
     /// again at the next draw.
     pub(crate) fn new_pc_list(&mut self) {
         self.root = 0;
+        self.last_slots = None;
+        self.last_remainders = None;
     }
     /// Set{Compute,Graphics}RootSignature. The console's rule (xgs12_10.dll, both functions):
     /// the list takes the signature's parameter-to-place map and writes the heap bases at its
@@ -1251,12 +1290,12 @@ impl ListState {
         self.other
     }
     pub(crate) fn reset(&mut self) {
-        let (mut consts, user_buf, mut store) = (std::mem::take(&mut self.consts), std::mem::take(&mut self.user_buf), self.store.take());
+        let (mut consts, user_buf, views_buf, mut store) = (std::mem::take(&mut self.consts), std::mem::take(&mut self.user_buf), std::mem::take(&mut self.views_buf), self.store.take());
         consts.iter_mut().for_each(Vec::clear);
         if let Some(st) = store.as_mut() {
             st.who = [0; DWORDS];
         }
-        *self = ListState { consts, user_buf, store, ..ListState::default() };
+        *self = ListState { consts, user_buf, views_buf, store, ..ListState::default() };
     }
     pub(crate) fn table(&mut self, param: u32, h: u64) {
         set(&mut self.tables, param, h);
@@ -1340,14 +1379,18 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
     }
     let new_root = (st.root != root.as_raw() as usize).then(|| {
         st.root = root.as_raw() as usize;
+        st.last_slots = None;
+        st.last_remainders = None;
         root.clone()
     });
     // The root views first: their card addresses and the bytes behind each (RootLimit). One the
     // title had not bound is the sink buffer with 0 bytes (a program's read there gives 0).
     // (title parameter, our parameter, kind, title address, card address, bytes behind it)
-    let views: Vec<(u8, u32, u8, u64, u64, u32)> = layout.views.iter().map(|&(gp, kind, i)| {
+    let mut views = std::mem::take(&mut st.views_buf);
+    views.clear();
+    for &(gp, kind, i) in &layout.views {
         let access = if kind == 2 { mem::Access::Write } else { mem::Access::Read };
-        match get(&st.views, gp as u32).filter(|&a| a != 0) {
+        let entry = match get(&st.views, gp as u32).filter(|&a| a != 0) {
             Some(a) => {
                 let (gpu, limit) = crate::root_view(a, access);
                 (gp, i, kind, a, gpu, limit)
@@ -1356,8 +1399,9 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 VIEWS_UNSET.hit();
                 (gp, i, kind, 0, crate::sink_va(), 0)
             }
-        }
-    }).collect();
+        };
+        views.push(entry);
+    }
     let limit_of = |param: u8| views.iter().find(|v| v.0 == param).map_or(0, |v| v.5);
     let mut bufs = std::mem::take(&mut st.user_buf);
     bufs.resize_with(layout.user.len(), Default::default);
@@ -1411,8 +1455,7 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
     });
     // The title parameters the programs read, against those read through an earlier
     // signature's place or another kind's.
-    let reads = layout.user.iter().flat_map(|u| &u.1).filter(|u| matches!(u.kind, UserKind::Table | UserKind::ViewAddress { .. } | UserKind::Constants)).map(|u| u.param)
-        .chain(layout.views.iter().map(|v| v.0)).filter(|&p| p < 64).fold(0u64, |b, p| b | 1 << p);
+    let reads = layout.reads_mask;
     if st.carried & reads != 0 {
         PLACES_CARRIED.hit();
     }
@@ -1421,18 +1464,30 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
     }
     contract::check(st, layout, &views);
     fill_holes(st, layout);
-    let remainders = layout.remainders.map(|i| {
+    let remainders_val = layout.remainders.map(|i| {
         (i, crate::views::remainders_va().unwrap_or_else(|| {
             ROOTS_ZERO.hit();
             zero_va()
         }))
     });
-    let slots = layout.slots.map(|i| {
+    let remainders = if remainders_val != st.last_remainders {
+        st.last_remainders = remainders_val;
+        remainders_val
+    } else {
+        None
+    };
+    let slots_val = layout.slots.map(|i| {
         (i, slot_table().map_or_else(|| {
             ROOTS_ZERO.hit();
             zero_va()
         }, |t| t.2))
     });
+    let slots = if slots_val != st.last_slots {
+        st.last_slots = slots_val;
+        slots_val
+    } else {
+        None
+    };
     Apply { root: new_root, user, slots, views, memory, rt, remainders }
 }
 
@@ -1497,56 +1552,48 @@ fn decoded(rec: [u64; 4], buffer: bool) -> String {
 /// counts) holds a view of its own; one that does not (never written, or its host slot since
 /// another slot's) is given a null view of the program's kind before the draw.
 fn fill_holes(st: &ListState, layout: &Layout) {
-    let Some(dev) = crate::device() else { return };
+    if layout.fill_entries.is_empty() {
+        return;
+    }
+    let Some(views) = crate::views::get() else { return };
+    let mut dev: Option<ID3D12Device> = None;
     let mut filled = false;
     let now = host::meter::presents();
-    for b in &layout.binds {
-        let mut fill = |param: u8, i: u32, uav: bool, dim: u32| {
-            let Some(h) = get(&st.tables, param as u32) else { return };
-            let game = h as usize + i as usize * crate::views::RECORD;
-            // A texture view made null before its texture was there, made again once it is.
-            crate::remake_pending(game, now);
-            if crate::views::holds_own(game) == Some(false) {
-                // What the console reads there: the game's own 32-byte record at the slot. Zero is
-                // a null descriptor on the console too (reads give 0, as our null view); bytes are
-                // a record gfx never saw made (the game wrote it itself) or another slot's.
-                // SAFETY: a slot of the view table (holds_own answered), the game's own memory.
-                let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(game as *const [u64; 4]) };
-                let buffer = dim <= 1;
-                // (r3k) gfx writes nothing into the game's records, so where the game made a view
-                // through the API (this handle has one on record, or a tag with VICTORY_SLOT_TRUTH)
-                // the record is zero here but the console's holds that view's descriptor: a lost
-                // view, whatever the bytes say. Only the rest are judged by the record.
-                let made_here = crate::views::dim(game).is_some() || crate::views::truth::is_tag(&unsafe { std::mem::transmute::<[u64; 4], [u32; 8]>(rec) });
-                let kind = if made_here { 3 } else { console_record(rec, buffer) };
-                [&NULLS_ZERO_RECORD, &NULLS_READS_ZERO, &NULLS_GAME_RECORD, &NULLS_MADE_HERE][kind as usize].hit();
-                // A lost view: what the console's descriptor names (the first 32).
-                static LOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if kind == 2 && LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
-                    host::log!("gfx: a console descriptor gfx never saw made at table {param} entry {i} of program {}: {} (record {rec:x?})", b.key, decoded(rec, buffer));
-                }
-                // Which programs and entries (the next run names the passes): the first 32.
-                static NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
-                    host::log!("gfx: a null view given at table {param} entry {i} ({}; game slot {:?}, the game's record {rec:x?}) of program {}", if crate::views::written(game) == Some(true) { "its host slot taken by another game slot" } else { "never written" }, crate::views::get().and_then(|v| v.game_slot(game)), b.key);
-                }
-                crate::views::fill_null(&dev, game, uav, dim);
-                filled = true;
+    for &(param, i, uav, dim, bi) in &layout.fill_entries {
+        let Some(h) = get(&st.tables, param as u32) else { continue };
+        let game = h as usize + i as usize * crate::views::RECORD;
+        // A texture view made null before its texture was there, made again once it is.
+        crate::remake_pending(game, now);
+        if views.holds_own(game) == Some(false) {
+            if dev.is_none() {
+                dev = crate::device();
             }
-        };
-        for e in &b.expects {
-            if let Entry::Table(i) = e.entry {
-                fill(e.param, i, e.access == Access::Uav, e.dim);
+            let Some(d) = dev.as_ref() else { continue };
+            // What the console reads there: the game's own 32-byte record at the slot. Zero is
+            // a null descriptor on the console too (reads give 0, as our null view); bytes are
+            // a record gfx never saw made (the game wrote it itself) or another slot's.
+            // SAFETY: a slot of the view table (holds_own answered), the game's own memory.
+            let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(game as *const [u64; 4]) };
+            let buffer = dim <= 1;
+            // (r3k) gfx writes nothing into the game's records, so where the game made a view
+            // through the API (this handle has one on record, or a tag with VICTORY_SLOT_TRUTH)
+            // the record is zero here but the console's holds that view's descriptor: a lost
+            // view, whatever the bytes say. Only the rest are judged by the record.
+            let made_here = crate::views::dim(game).is_some() || crate::views::truth::is_tag(&unsafe { std::mem::transmute::<[u64; 4], [u32; 8]>(rec) });
+            let kind = if made_here { 3 } else { console_record(rec, buffer) };
+            [&NULLS_ZERO_RECORD, &NULLS_READS_ZERO, &NULLS_GAME_RECORD, &NULLS_MADE_HERE][kind as usize].hit();
+            // A lost view: what the console's descriptor names (the first 32).
+            static LOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if kind == 2 && LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                host::log!("gfx: a console descriptor gfx never saw made at table {param} entry {i} of program {}: {} (record {rec:x?})", layout.binds[bi as usize].key, decoded(rec, buffer));
             }
-        }
-        for &(param, n) in &b.tables {
-            // ponytail: the first 4,096 entries (bindless ranges are heap-indexed); a raw SRV
-            // where no `view` line names the entry's kind.
-            for i in 0..n.min(4096) {
-                if !b.expects.iter().any(|e| e.param == param && e.entry == Entry::Table(i)) {
-                    fill(param, i, false, 1);
-                }
+            // Which programs and entries (the next run names the passes): the first 32.
+            static NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                host::log!("gfx: a null view given at table {param} entry {i} ({}; game slot {:?}, the game's record {rec:x?}) of program {}", if crate::views::written(game) == Some(true) { "its host slot taken by another game slot" } else { "never written" }, views.game_slot(game), layout.binds[bi as usize].key);
             }
+            crate::views::fill_null(d, game, uav, dim);
+            filled = true;
         }
     }
     if filled {

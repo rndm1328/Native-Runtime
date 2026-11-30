@@ -67,6 +67,8 @@ pub(crate) fn host_slots_on(dev: Option<&ID3D12Device>) -> u32 {
 pub(crate) struct Views {
     pub(crate) base: usize,
     slots: usize,
+    /// Cloned once at creation so hot paths (`copy_descriptor`) never lock or AddRef `crate::device()`.
+    dev: ID3D12Device,
     pub(crate) host: ID3D12DescriptorHeap,
     host_cpu: usize,
     /// Kept alive: the handles above point into it.
@@ -157,6 +159,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
     let v = Views {
         base,
         slots,
+        dev: dev.clone(),
         host_cpu: unsafe { host.GetCPUDescriptorHandleForHeapStart() }.ptr,
         host_gpu: unsafe { host.GetGPUDescriptorHandleForHeapStart() }.ptr,
         mirror_cpu: unsafe { mirror.GetCPUDescriptorHandleForHeapStart() }.ptr,
@@ -438,17 +441,22 @@ impl Views {
     pub(crate) fn publish(&self, dev: &ID3D12Device, game: usize) {
         if let Some(s) = self.slot_of(game) {
             let hs = self.host_slot(s);
-            self.chunk_written(s);
-            self.mark(hs);
-            self.by[hs as usize].store(s as u32 + 1, Relaxed);
-            self.when[hs as usize].store(host::meter::presents() as u32 + 1, Relaxed);
-            let twin = self.twin(dev, game, hs, s);
-            crate::engine::slot_mapped(s, hs, twin);
-            let h = hs as usize * self.incr;
-            let (to, from) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
-            unsafe { dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-            truth::published(game, hs, twin);
+            self.publish_resolved(dev, game, s, hs);
         }
+    }
+    /// Same as `publish`, when game slot `s` and host slot `hs` are already resolved.
+    #[inline]
+    fn publish_resolved(&self, dev: &ID3D12Device, game: usize, s: usize, hs: u32) {
+        self.chunk_written(s);
+        self.mark(hs);
+        self.by[hs as usize].store(s as u32 + 1, Relaxed);
+        self.when[hs as usize].store(host::meter::presents() as u32 + 1, Relaxed);
+        let twin = self.twin(dev, game, hs, s);
+        crate::engine::slot_mapped(s, hs, twin);
+        let h = hs as usize * self.incr;
+        let (to, from) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
+        unsafe { dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        truth::published(game, hs, twin);
     }
     /// The raw twin of the view just written at game handle `game` (host slot `hs`, game slot `s`):
     /// for a buffer view that is not raw, a raw view of the same bytes in the twin host slot of
@@ -457,13 +465,24 @@ impl Views {
         if !crate::engine::raw_twins() {
             return None;
         }
+        if !twin_maybe(game) {
+            if self.twins[hs as usize].load(Relaxed) != 0 {
+                if let Some(th) = self.twins[hs as usize].swap(0, AcqRel).checked_sub(1) {
+                    TWINS_GIVEN_BACK.hit();
+                    self.give_back(th);
+                }
+            }
+            return None;
+        }
         let g = TWIN_SRC.lock().unwrap();
         let Some(t) = g.as_ref().and_then(|m| m.get(&game)) else {
             // (lane I2) This view needs no twin (raw, structured: raw in its own slot, a texture,
             // null): a twin the slot had is given back.
-            if let Some(th) = self.twins[hs as usize].swap(0, AcqRel).checked_sub(1) {
-                TWINS_GIVEN_BACK.hit();
-                self.give_back(th);
+            if self.twins[hs as usize].load(Relaxed) != 0 {
+                if let Some(th) = self.twins[hs as usize].swap(0, AcqRel).checked_sub(1) {
+                    TWINS_GIVEN_BACK.hit();
+                    self.give_back(th);
+                }
             }
             return None;
         };
@@ -489,10 +508,8 @@ impl Views {
         self.mark(th);
         self.by[th as usize].store(s as u32 + 1, Relaxed);
         if let Some(r) = REMAINDERS.get() {
-            unsafe {
-                *(r.ptr as *mut u32).add(th as usize) = t.rem;
-                *(r.facts_ptr as *mut [u32; FACT_WORDS]).add(th as usize) = t.facts();
-            }
+            r.write_rem(th as usize, t.rem);
+            r.write_facts(th as usize, t.facts());
         }
         TWINS_MADE.hit();
         Some(th)
@@ -504,8 +521,11 @@ impl Views {
         let h = self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1))?;
         let th = self.twins[h as usize].load(Acquire).checked_sub(1)?;
         // A twin is the slot's only while the slot's view has one.
+        if !twin_maybe(game) {
+            return None;
+        }
         TWIN_SRC.lock().unwrap().as_ref()?.get(&game)?;
-        REMAINDERS.get().map(|r| unsafe { *(r.facts_ptr as *const [u32; FACT_WORDS]).add(th as usize) })
+        REMAINDERS.get().map(|r| r.read_facts(th as usize))
     }
     /// The host GPU handle for a table bound at a game GPU handle (the game's GPU handles equal
     /// its CPU addresses here: slot 10 answers the same start as slot 9). Tables are ring slots
@@ -552,6 +572,36 @@ impl TwinSrc {
 /// handle whose view is anything else (a raw or constant-buffer view, a texture, a null view) has
 /// no entry: its twin is its own view.
 static TWIN_SRC: std::sync::Mutex<Option<std::collections::HashMap<usize, TwinSrc>>> = std::sync::Mutex::new(None);
+/// Counted atomic filter for `TWIN_SRC`: `set_twin(_, None)`, `carry_twin`, and `Views::twin`
+/// skip the global mutex whenever neither handle hashes to an occupied bucket (the vast majority
+/// of views and descriptor copies).
+static TWIN_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const TWIN_MARKS: usize = 1 << 18;
+static TWIN_MARK: [AtomicU32; TWIN_MARKS] = [const { AtomicU32::new(0) }; TWIN_MARKS];
+
+#[inline]
+fn twin_bucket(game: usize) -> usize {
+    (game / RECORD) & (TWIN_MARKS - 1)
+}
+#[inline]
+fn twin_maybe(game: usize) -> bool {
+    TWIN_LIVE.load(Relaxed) != 0 && TWIN_MARK[twin_bucket(game)].load(Acquire) != 0
+}
+#[inline]
+fn twin_insert(m: &mut std::collections::HashMap<usize, TwinSrc>, game: usize, t: TwinSrc) {
+    if m.insert(game, t).is_none() {
+        TWIN_MARK[twin_bucket(game)].fetch_add(1, Release);
+        TWIN_LIVE.fetch_add(1, Relaxed);
+    }
+}
+#[inline]
+fn twin_remove(m: &mut std::collections::HashMap<usize, TwinSrc>, game: usize) {
+    if m.remove(&game).is_some() {
+        TWIN_MARK[twin_bucket(game)].fetch_sub(1, Release);
+        TWIN_LIVE.fetch_sub(1, Relaxed);
+    }
+}
+
 static TWINS_MADE: host::Counter = host::Counter::new("gfx: raw twins made for buffer views that are not raw (programs read them as raw bytes)");
 static TWIN_SLOTS: host::Counter = host::Counter::new("gfx: host slots given to raw twins");
 
@@ -565,15 +615,14 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
     if !crate::engine::raw_twins() {
         return;
     }
+    if t.is_none() && !twin_maybe(game) {
+        return;
+    }
     let mut g = TWIN_SRC.lock().unwrap();
     let m = g.get_or_insert_with(Default::default);
     match t {
-        Some(t) => {
-            m.insert(game, t);
-        }
-        None => {
-            m.remove(&game);
-        }
+        Some(t) => twin_insert(m, game, t),
+        None => twin_remove(m, game),
     }
 }
 
@@ -584,21 +633,20 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
     if !crate::engine::raw_twins() {
         return;
     }
+    if !twin_maybe(src) && !twin_maybe(dst) {
+        return;
+    }
     let mut g = TWIN_SRC.lock().unwrap();
     let m = g.get_or_insert_with(Default::default);
     match m.get(&src).map(TwinSrc::copy) {
-        Some(t) => {
-            m.insert(dst, t);
-        }
-        None => {
-            m.remove(&dst);
-        }
+        Some(t) => twin_insert(m, dst, t),
+        None => twin_remove(m, dst),
     }
 }
 
 /// Whether a raw twin's source is recorded for game handle `game` (diag: the contract's form line).
 pub(crate) fn twin_src(game: usize) -> bool {
-    TWIN_SRC.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&game))
+    twin_maybe(game) && TWIN_SRC.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&game))
 }
 
 /// (lane I2) A table bound at game handle `game` on game list `_list`: in a folded ring, its game
@@ -874,7 +922,7 @@ pub(crate) fn twin_remainder(game: usize) -> Option<u32> {
     let s = v.slot_of(game)?;
     let h = v.in_ring(s).or_else(|| v.map[s].load(Acquire).checked_sub(1))?;
     let th = v.twins[h as usize].load(Acquire).checked_sub(1)?;
-    REMAINDERS.get().map(|r| unsafe { *(r.ptr as *const u32).add(th as usize) })
+    REMAINDERS.get().map(|r| r.read_rem(th as usize))
 }
 
 /// A view of gfx's own in a persistent host slot (lane D's heap-indexed programs read it): its
@@ -924,7 +972,7 @@ impl Views {
 impl Views {
     /// Whether the host slot behind game handle `game` holds that slot's own view (None: not in
     /// the table). Gives no slot a host slot.
-    fn holds_own(&self, game: usize) -> Option<bool> {
+    pub(crate) fn holds_own(&self, game: usize) -> Option<bool> {
         let s = self.slot_of(game)?;
         let h = self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1));
         Some(h.is_some_and(|h| self.was_written(h) && self.by[h as usize].load(Relaxed) == s as u32 + 1))
@@ -1020,31 +1068,76 @@ pub fn host_slot_of(game_slot: usize) -> Option<u32> {
 /// # Safety
 /// Both are addresses inside the game's view table.
 pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
-    let (Some(v), Some(dev)) = (get(), crate::device()) else { return host::stop!("gfx: a descriptor copy before the view table exists (left out)", ()) };
-    // Either end may be a handle in a CPU-only heap the game made (it builds views there and
-    // copies them into its table).
-    let at = |h: usize| crate::in_heaps(h).map(|ptr| D3D12_CPU_DESCRIPTOR_HANDLE { ptr }).or_else(|| v.host_cpu(h));
-    let (Some(d), Some(s)) = (at(dst), at(src)) else {
-        host::log!("gfx: descriptor copy {src:#x} -> {dst:#x} outside the view table");
-        return host::stop!("gfx: a descriptor copy outside the view table (left out)", ());
+    let Some(v) = get() else { return host::stop!("gfx: a descriptor copy before the view table exists (left out)", ()) };
+    let dev = &v.dev;
+    // Resolve table slots once (pure range check, no lock) and only fall back to `in_heaps`
+    // for handles in CPU-only heaps outside the game's view table.
+    let dst_res = v.slot_of(dst).map(|s| (s, v.host_slot(s)));
+    let src_res = v.slot_of(src).map(|s| (s, v.host_slot(s)));
+    let d = match dst_res {
+        Some((_, hs)) => D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + hs as usize * v.incr },
+        None => match crate::in_heaps(dst) {
+            Some(ptr) => D3D12_CPU_DESCRIPTOR_HANDLE { ptr },
+            None => {
+                host::log!("gfx: descriptor copy {src:#x} -> {dst:#x} outside the view table");
+                return host::stop!("gfx: a descriptor copy outside the view table (left out)", ());
+            }
+        },
     };
-    // A source in the table that gfx never made a view in: the game wrote that record itself
-    // (the constants function's no-call path writes card address + tag and size + tag, X-569).
-    if crate::in_heaps(src).is_none() && v.slot_at(src).is_some_and(|h| !v.was_written(h)) {
-        UNWRITTEN_SOURCES.hit();
-        if UNWRITTEN_SOURCES.get() <= 8 {
-            let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(src as *const [u64; 4]) };
-            host::log!("gfx: a descriptor copy {src:#x} -> {dst:#x} from a slot gfx never wrote; the game's record there: {rec:x?}");
+    let s = match src_res {
+        Some((_, hs)) => {
+            // A source in the table that gfx never made a view in: the game wrote that record itself
+            // (the constants function's no-call path writes card address + tag and size + tag, X-569).
+            if !v.was_written(hs) {
+                UNWRITTEN_SOURCES.hit();
+                if UNWRITTEN_SOURCES.get() <= 8 {
+                    let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(src as *const [u64; 4]) };
+                    host::log!("gfx: a descriptor copy {src:#x} -> {dst:#x} from a slot gfx never wrote; the game's record there: {rec:x?}");
+                }
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + hs as usize * v.incr }
         }
-    }
+        None => match crate::in_heaps(src) {
+            Some(ptr) => D3D12_CPU_DESCRIPTOR_HANDLE { ptr },
+            None => {
+                host::log!("gfx: descriptor copy {src:#x} -> {dst:#x} outside the view table");
+                return host::stop!("gfx: a descriptor copy outside the view table (left out)", ());
+            }
+        },
+    };
     unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     crate::viewcache::live::copied(d.ptr, s.ptr);
     carry_twin(dst, src);
     truth::copied(dst, src);
-    v.publish(&dev, dst);
-    set_remainder(dst, remainder(src));
-    set_facts(dst, facts(src));
-    set_address(dst, address(src));
+    if let Some((ds, dhs)) = dst_res {
+        v.publish_resolved(dev, dst, ds, dhs);
+    }
+    if let Some(r) = REMAINDERS.get() {
+        let (rem, f) = match src_res {
+            Some((_, shs)) => (r.read_rem(shs as usize), r.read_facts(shs as usize)),
+            None => read_side(src),
+        };
+        match dst_res {
+            Some((ds, dhs)) => {
+                r.write_rem(dhs as usize, rem);
+                crate::engine::slot_facts(ds, &f);
+                r.write_facts(dhs as usize, f);
+            }
+            None => write_side(dst, rem, f),
+        }
+    } else if let Some((ds, _)) = dst_res {
+        crate::engine::slot_facts(ds, &[0; FACT_WORDS]);
+    }
+    if crate::engine::on() {
+        let va = match src_res {
+            Some((ss, _)) => crate::engine::slot_address_of(ss),
+            None => read_side_addr(src),
+        };
+        match dst_res {
+            Some((ds, _)) => crate::engine::slot_address(ds, va),
+            None => write_side_addr(dst, va),
+        }
+    }
     carry_owner(dst, src);
     crate::texdump::copied(dst, src);
 }
@@ -1057,11 +1150,42 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
 pub const REMAINDER_SPACE: u32 = 900;
 
 struct Remainders {
-    buf: ID3D12Resource,
+    _buf: ID3D12Resource,
+    buf_va: u64,
     ptr: usize,
+    /// Cached CPU shadow of `_buf` (UPLOAD heap is write-combined; never read from `ptr`).
+    rem_shadow: Box<[AtomicU32]>,
     /// The view facts (t1 in REMAINDER_SPACE): FACT_WORDS u32s per host slot.
-    facts: ID3D12Resource,
+    _facts: ID3D12Resource,
+    facts_va: u64,
     facts_ptr: usize,
+    /// Cached CPU shadow of `_facts` (UPLOAD heap is write-combined; never read from `facts_ptr`).
+    facts_shadow: Box<[[AtomicU32; FACT_WORDS]]>,
+}
+
+impl Remainders {
+    #[inline]
+    fn write_rem(&self, h: usize, rem: u32) {
+        self.rem_shadow[h].store(rem, Relaxed);
+        unsafe { *(self.ptr as *mut u32).add(h) = rem };
+    }
+    #[inline]
+    fn read_rem(&self, h: usize) -> u32 {
+        self.rem_shadow[h].load(Relaxed)
+    }
+    #[inline]
+    fn write_facts(&self, h: usize, f: [u32; FACT_WORDS]) {
+        let s = &self.facts_shadow[h];
+        for i in 0..FACT_WORDS {
+            s[i].store(f[i], Relaxed);
+        }
+        unsafe { *(self.facts_ptr as *mut [u32; FACT_WORDS]).add(h) = f };
+    }
+    #[inline]
+    fn read_facts(&self, h: usize) -> [u32; FACT_WORDS] {
+        let s = &self.facts_shadow[h];
+        std::array::from_fn(|i| s[i].load(Relaxed))
+    }
 }
 
 /// u32s per host slot in the view facts table (agreed with lane D). What a converted shader needs
@@ -1079,9 +1203,10 @@ static REMAINDERS: OnceLock<Remainders> = OnceLock::new();
 /// Make the remainder table (one u32 per host slot, in processor-written card memory).
 pub(crate) fn make_remainders(dev: &ID3D12Device) -> windows::core::Result<()> {
     host_slots_on(Some(dev));
+    let n = host_slots() as usize;
     let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: host_slots() as u64 * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: n as u64 * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
         SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
     };
     let mut buf: Option<ID3D12Resource> = None;
@@ -1089,29 +1214,65 @@ pub(crate) fn make_remainders(dev: &ID3D12Device) -> windows::core::Result<()> {
     let buf = buf.unwrap();
     let mut ptr = std::ptr::null_mut();
     unsafe { buf.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr)) }?;
-    unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, host_slots() as usize * 4) };
-    let fdesc = D3D12_RESOURCE_DESC { Width: host_slots() as u64 * FACT_WORDS as u64 * 4, ..desc };
+    unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, n * 4) };
+    let fdesc = D3D12_RESOURCE_DESC { Width: n as u64 * FACT_WORDS as u64 * 4, ..desc };
     let mut facts: Option<ID3D12Resource> = None;
     unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &fdesc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut facts) }?;
     let facts = facts.unwrap();
     let mut fptr = std::ptr::null_mut();
     unsafe { facts.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut fptr)) }?;
-    unsafe { std::ptr::write_bytes(fptr as *mut u8, 0, host_slots() as usize * FACT_WORDS * 4) };
-    let _ = REMAINDERS.set(Remainders { buf, ptr: ptr as usize, facts, facts_ptr: fptr as usize });
+    unsafe { std::ptr::write_bytes(fptr as *mut u8, 0, n * FACT_WORDS * 4) };
+    let rem_shadow: Box<[AtomicU32]> = (0..n).map(|_| AtomicU32::new(0)).collect();
+    let facts_shadow: Box<[[AtomicU32; FACT_WORDS]]> = (0..n).map(|_| std::array::from_fn(|_| AtomicU32::new(0))).collect();
+    let buf_va = unsafe { buf.GetGPUVirtualAddress() };
+    let facts_va = unsafe { facts.GetGPUVirtualAddress() };
+    let _ = REMAINDERS.set(Remainders { _buf: buf, buf_va, ptr: ptr as usize, rem_shadow, _facts: facts, facts_va, facts_ptr: fptr as usize, facts_shadow });
     Ok(())
 }
 
 /// The view facts table's GPU address, for the root SRV at t1.
 pub(crate) fn facts_va() -> Option<u64> {
-    REMAINDERS.get().map(|r| unsafe { r.facts.GetGPUVirtualAddress() })
+    REMAINDERS.get().map(|r| r.facts_va)
 }
 
 /// Remainder and facts of views at handles outside the view table (the game's CPU-only heaps),
 /// by game handle: a copy into the table carries them.
 static SIDE: std::sync::Mutex<std::collections::BTreeMap<usize, (u32, [u32; FACT_WORDS])>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static SIDE_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn read_side(game: usize) -> (u32, [u32; FACT_WORDS]) {
+    if SIDE_LIVE.load(Relaxed) == 0 {
+        return (0, [0; FACT_WORDS]);
+    }
+    SIDE.lock().unwrap().get(&game).copied().unwrap_or((0, [0; FACT_WORDS]))
+}
+#[inline]
+fn write_side(game: usize, rem: u32, f: [u32; FACT_WORDS]) {
+    let mut g = SIDE.lock().unwrap();
+    if g.insert(game, (rem, f)).is_none() {
+        SIDE_LIVE.fetch_add(1, Relaxed);
+    }
+}
 
 /// Title addresses of buffer views at handles outside the view table (a copy carries them).
 static SIDE_ADDRESSES: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static SIDE_ADDR_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn read_side_addr(game: usize) -> u64 {
+    if SIDE_ADDR_LIVE.load(Relaxed) == 0 {
+        return 0;
+    }
+    SIDE_ADDRESSES.lock().unwrap().get(&game).copied().unwrap_or(0)
+}
+#[inline]
+fn write_side_addr(game: usize, va: u64) {
+    let mut g = SIDE_ADDRESSES.lock().unwrap();
+    if g.insert(game, va).is_none() {
+        SIDE_ADDR_LIVE.fetch_add(1, Relaxed);
+    }
+}
 
 /// Engine runs: the title address the buffer view at game address `game` starts at (0: none).
 pub(crate) fn set_address(game: usize, va: u64) {
@@ -1120,9 +1281,7 @@ pub(crate) fn set_address(game: usize, va: u64) {
     }
     match get().and_then(|v| v.slot_of(game)) {
         Some(s) => crate::engine::slot_address(s, va),
-        None => {
-            SIDE_ADDRESSES.lock().unwrap().insert(game, va);
-        }
+        None => write_side_addr(game, va),
     }
 }
 pub(crate) fn address(game: usize) -> u64 {
@@ -1131,27 +1290,35 @@ pub(crate) fn address(game: usize) -> u64 {
     }
     match get().and_then(|v| v.slot_of(game)) {
         Some(s) => crate::engine::slot_address_of(s),
-        None => SIDE_ADDRESSES.lock().unwrap().get(&game).copied().unwrap_or(0),
+        None => read_side_addr(game),
     }
 }
 
 /// Set the facts of the view at game address `game`.
 pub(crate) fn set_facts(game: usize, f: [u32; FACT_WORDS]) {
-    if let Some(s) = get().and_then(|v| v.slot_of(game)) {
-        crate::engine::slot_facts(s, &f);
-    }
-    if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
-        match v.slot_at(game) {
-            Some(h) => unsafe { *(r.facts_ptr as *mut [u32; FACT_WORDS]).add(h as usize) = f },
-            None => SIDE.lock().unwrap().entry(game).or_default().1 = f,
+    if let Some(v) = get() {
+        if let Some(s) = v.slot_of(game) {
+            crate::engine::slot_facts(s, &f);
+            if let Some(r) = REMAINDERS.get() {
+                r.write_facts(v.host_slot(s) as usize, f);
+            }
+            return;
         }
+    }
+    if REMAINDERS.get().is_some() {
+        let mut g = SIDE.lock().unwrap();
+        let entry = g.entry(game);
+        if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
+            SIDE_LIVE.fetch_add(1, Relaxed);
+        }
+        entry.or_default().1 = f;
     }
 }
 pub(crate) fn facts(game: usize) -> [u32; FACT_WORDS] {
     match (get(), REMAINDERS.get()) {
         (Some(v), Some(r)) => match v.slot_at(game) {
-            Some(h) => unsafe { *(r.facts_ptr as *const [u32; FACT_WORDS]).add(h as usize) },
-            None => SIDE.lock().unwrap().get(&game).map_or([0; FACT_WORDS], |e| e.1),
+            Some(h) => r.read_facts(h as usize),
+            None => read_side(game).1,
         },
         _ => [0; FACT_WORDS],
     }
@@ -1159,23 +1326,30 @@ pub(crate) fn facts(game: usize) -> [u32; FACT_WORDS] {
 
 /// The remainder table's GPU address, for the root SRV.
 pub(crate) fn remainders_va() -> Option<u64> {
-    REMAINDERS.get().map(|r| unsafe { r.buf.GetGPUVirtualAddress() })
+    REMAINDERS.get().map(|r| r.buf_va)
 }
 
 /// Set the remainder of the view at game address `game`.
 pub(crate) fn set_remainder(game: usize, rem: u32) {
     if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
         match v.slot_at(game) {
-            Some(h) => unsafe { *(r.ptr as *mut u32).add(h as usize) = rem },
-            None => SIDE.lock().unwrap().entry(game).or_default().0 = rem,
+            Some(h) => r.write_rem(h as usize, rem),
+            None => {
+                let mut g = SIDE.lock().unwrap();
+                let entry = g.entry(game);
+                if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
+                    SIDE_LIVE.fetch_add(1, Relaxed);
+                }
+                entry.or_default().0 = rem;
+            }
         }
     }
 }
 pub(crate) fn remainder(game: usize) -> u32 {
     match (get(), REMAINDERS.get()) {
         (Some(v), Some(r)) => match v.slot_at(game) {
-            Some(h) => unsafe { *(r.ptr as *const u32).add(h as usize) },
-            None => SIDE.lock().unwrap().get(&game).map_or(0, |e| e.0),
+            Some(h) => r.read_rem(h as usize),
+            None => read_side(game).0,
         },
         _ => 0,
     }
@@ -1249,4 +1423,47 @@ pub(crate) fn owner(game: usize) -> usize {
 /// A slot-table entry, for the tests.
 pub(crate) fn slot_table_entry(s: usize) -> u32 {
     get().map_or(u32::MAX, |v| unsafe { *(v.slot_ptr as *const u32).add(s) })
+}
+
+#[cfg(test)]
+mod opt_tests {
+    use super::*;
+
+    /// The counted atomic filter for `TWIN_SRC` tracks inserts, updates, bucket collisions, and
+    /// removals accurately so empty buckets skip locking the global map. Uses a synthetic high
+    /// address so it never races with other parallel `gfx` tests.
+    #[test]
+    fn twin_filter_tracks_collisions_and_removals() {
+        let a = 0x7fff_1234_0000usize + 137 * RECORD;
+        let b = a + TWIN_MARKS * RECORD; // distinct handle colliding in the same bucket
+        assert_eq!(twin_bucket(a), twin_bucket(b));
+        let mut map: std::collections::HashMap<usize, TwinSrc> = std::collections::HashMap::new();
+        // Use a real WARP buffer resource to construct valid TwinSrc values.
+        let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::make_device().unwrap()).unwrap().join().unwrap();
+        let res = crate::passes::tests::uav_buffer(&dev, 256);
+        let mk = |first| TwinSrc { res: res.clone(), first, n: 16, rem: 0, uav: false };
+
+        let bkt = twin_bucket(a);
+        assert_eq!(TWIN_MARK[bkt].load(Acquire), 0);
+        twin_insert(&mut map, a, mk(1));
+        assert!(twin_maybe(a));
+        assert!(twin_maybe(b), "same bucket reports maybe");
+        assert_eq!(TWIN_MARK[bkt].load(Acquire), 1);
+        // Overwriting an existing key does not double-increment the bucket counter.
+        twin_insert(&mut map, a, mk(2));
+        assert_eq!(TWIN_MARK[bkt].load(Acquire), 1);
+        // Inserting colliding key increments to 2.
+        twin_insert(&mut map, b, mk(3));
+        assert_eq!(TWIN_MARK[bkt].load(Acquire), 2);
+        // Removing one leaves bucket at 1 so `b` is still visible.
+        twin_remove(&mut map, a);
+        assert_eq!(TWIN_MARK[bkt].load(Acquire), 1);
+        assert!(twin_maybe(b));
+        // Removing missing key does not underflow.
+        twin_remove(&mut map, a);
+        assert_eq!(TWIN_MARK[bkt].load(Acquire), 1);
+        // Removing second key restores bucket to 0.
+        twin_remove(&mut map, b);
+        assert_eq!(TWIN_MARK[bkt].load(Acquire), 0);
+    }
 }

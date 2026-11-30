@@ -1101,6 +1101,7 @@ pub fn restore_compute(game_list: *mut c_void) {
         host::stop!("gfx: restore_compute on something that is not one of our lists", return);
     }
     let p = pre(game_list);
+    p.ceng.lock().unwrap().new_pc_list();
     let (root, pipe) = (p.compute_root.load(Relaxed), p.pipeline.load(Relaxed));
     unsafe {
         let (v, r) = pc::<List>(game_list);
@@ -2053,11 +2054,13 @@ pub(crate) fn game_handle_of(real: usize) -> Option<usize> {
 /// and the game-slot to host-slot remap (PLAN section 6) is not written yet.
 /// None (counted, logged once): the write or use is left out.
 fn dest(h: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-    if let Some(r) = in_heaps(h.ptr) {
-        return Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: r });
-    }
+    // Check the game's view table first (pure range check, no RwLock) since the game's
+    // placed view table is disjoint from gfx's VirtualAlloc'd ordinary heaps.
     if let Some(r) = views::get().and_then(|v| v.host_cpu(h.ptr)) {
         return Some(r);
+    }
+    if let Some(r) = in_heaps(h.ptr) {
+        return Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: r });
     }
     if host::go_on("gfx: a descriptor handle outside our heaps and the game's view table (the view or its use left out)") {
         host::log!("gfx: descriptor handle {:#x} is in none of our heaps", h.ptr);
@@ -3604,6 +3607,17 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
             }
         };
     }
+    // Address 0 is an unplaced streaming texture (the console's T# reads nothing there either):
+    // answer as a null view immediately without acquiring stream's wire lock, querying mem twice,
+    // or writing ~50,000 synchronous log lines on the render threads.
+    if addr == 0 {
+        if NULL_TEXTURE_VIEWS.hit() <= 16 {
+            host::log!("gfx: a texture view at 0x0 (dim {} {}x{}x{} levels {} format {} layout {:#x}): home None (further 0x0 views counted only)", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.MipLevels, r.Format.0, r.Layout.0);
+        }
+        host::go_on("gfx: a texture view at a GPU address whose home is not that texture (a null view)");
+        host::meter::count("gfx: texture views with no texture (null views)", 1, true);
+        return AtHome::NoTexture;
+    }
     let desc1 = D3D12_RESOURCE_DESC1 {
         Dimension: r.Dimension, Alignment: r.Alignment, Width: r.Width, Height: r.Height, DepthOrArraySize: r.DepthOrArraySize, MipLevels: r.MipLevels,
         Format: r.Format, SampleDesc: r.SampleDesc, Layout: r.Layout, Flags: r.Flags, ..Default::default()
@@ -3611,7 +3625,7 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     // An address already holding a live gfx-owned texture at exact base `offset == 0` with the
     // matching dimension (e.g. a render target or dynamic composite texture viewed with Flags=0)
     // stays gfx's: never ask `stream` to create or re-home a streamed texture over it.
-    let existing = (addr != 0).then(|| mem::home_for(addr, access)).flatten();
+    let existing = mem::home_for(addr, access);
     let live_gfx_tex = existing.as_ref().is_some_and(|h| {
         h.offset == 0 && gfx_home(h.resource.as_raw()) && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension
     });
@@ -3634,9 +3648,10 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     match mem::home_for(addr, access) {
         Some(h) if h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension => AtHome::Texture(h.resource),
         h => {
-            host::log!("gfx: a texture view at {addr:#x} (dim {} {}x{}x{} levels {} format {} layout {:#x}): home (offset, dim, contiguous) {:?}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.MipLevels, r.Format.0, r.Layout.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0, h.contiguous)));
+            if NULL_TEXTURE_VIEWS.hit() <= 64 {
+                host::log!("gfx: a texture view at {addr:#x} (dim {} {}x{}x{} levels {} format {} layout {:#x}): home (offset, dim, contiguous) {:?}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.MipLevels, r.Format.0, r.Layout.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0, h.contiguous)));
+            }
             host::go_on("gfx: a texture view at a GPU address whose home is not that texture (a null view)");
-            NULL_TEXTURE_VIEWS.hit();
             host::meter::count("gfx: texture views with no texture (null views)", 1, true);
             AtHome::NoTexture
         }
@@ -6227,10 +6242,11 @@ fn engine_apply(list: *mut c_void, compute: bool) {
     if !compute && texdump::on() {
         texdump::on_draw(list, pre(p).number.load(Relaxed), &a.user);
     }
-    // The user data's buffers go back to the list for its next draw (no allocation per draw).
+    // The user data's and root views' buffers go back to the list for its next draw (no allocation per draw).
     let give_back = |a: engine::Apply| {
         let mut st = if compute { &pre(list).ceng } else { &pre(list).eng }.lock().unwrap();
         st.user_buf = a.user;
+        st.views_buf = a.views;
     };
     unsafe {
         let (v, r) = pc::<List>(list);

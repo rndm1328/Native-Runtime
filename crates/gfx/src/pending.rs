@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
 
 /// What the game asked at slot 70 or 71: the description of what lies at the address, its
@@ -46,17 +46,38 @@ impl Pending {
 static KEPT: Mutex<Option<HashMap<usize, Pending>>> = Mutex::new(None);
 /// Entries kept now: the draws' walk skips the lock while it is 0.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
-/// A bit per game slot (modulo its size) set where a view was ever kept: the draws' walk, the
-/// view makers and the copies take the lock only there. Never cleared, and 4M bits over the
-/// view table's 1.25M slots and the CPU-only heaps' handles: a bit set for nothing costs one
-/// locked lookup.
-// ponytail: bits never cleared; a count per bit if the lock shows in ours ms.
-const MARKS: usize = 1 << 22;
-static MARK: [AtomicU64; MARKS / 64] = [const { AtomicU64::new(0) }; MARKS / 64];
-fn mark(game: usize) -> (&'static AtomicU64, u64) {
-    let k = (game / 32) % MARKS;
-    (&MARK[k / 64], 1 << (k % 64))
+/// Separate counted atomic filters for `KEPT` and `OVER`: counts are incremented on new key
+/// insert and decremented on removal, so reused ring slots return to 0 and skip the global
+/// mutexes in `due()`, `forget()`, and `carry()`.
+const BUCKETS: usize = 1 << 18;
+static KEPT_MARK: [AtomicU32; BUCKETS] = [const { AtomicU32::new(0) }; BUCKETS];
+static OVER_MARK: [AtomicU32; BUCKETS] = [const { AtomicU32::new(0) }; BUCKETS];
+
+#[inline]
+fn bucket(game: usize) -> usize {
+    (game / 32) & (BUCKETS - 1)
 }
+#[inline]
+fn kept_maybe(game: usize) -> bool {
+    LIVE.load(Relaxed) != 0 && KEPT_MARK[bucket(game)].load(Acquire) != 0
+}
+#[inline]
+fn over_maybe(game: usize) -> bool {
+    OVER_LIVE.load(Relaxed) != 0 && OVER_MARK[bucket(game)].load(Acquire) != 0
+}
+#[inline]
+fn kept_insert(m: &mut HashMap<usize, Pending>, game: usize, p: Pending) {
+    if m.insert(game, p).is_none() {
+        KEPT_MARK[bucket(game)].fetch_add(1, Release);
+    }
+}
+#[inline]
+fn kept_remove(m: &mut HashMap<usize, Pending>, game: usize) {
+    if m.remove(&game).is_some() {
+        KEPT_MARK[bucket(game)].fetch_sub(1, Release);
+    }
+}
+
 pub(crate) static MADE_NULL: host::Counter = host::Counter::new("gfx: texture views made null at an address with no texture yet, kept to be made again (slots 70, 71)");
 pub(crate) static REPLACED: host::Counter = host::Counter::new("gfx: texture views made over a texture whose home at their address changed since, kept to be made again before a draw reads them");
 pub(crate) static REMADE: host::Counter = host::Counter::new("gfx: texture views made again over the texture now at their address (null until it was there)");
@@ -72,9 +93,7 @@ fn with<R>(f: impl FnOnce(&mut HashMap<usize, Pending>) -> R) -> R {
 /// The null view just made at game handle `game` waits for a texture at its address.
 pub(crate) fn keep(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: bool) {
     MADE_NULL.hit();
-    let (w, b) = mark(game);
-    w.fetch_or(b, Relaxed);
-    with(|m| m.insert(game, Pending { res, view, uav, checked: u64::MAX, replaced: false }));
+    with(|m| kept_insert(m, game, Pending { res, view, uav, checked: u64::MAX, replaced: false }));
 }
 
 /// Texture views made over a texture at their address: (address -> game handles, handle ->
@@ -98,6 +117,7 @@ fn over<R>(f: impl FnOnce(&mut Over) -> R) -> R {
 impl Over {
     fn remove(&mut self, game: usize) {
         if let Some(p) = self.by.remove(&game) {
+            OVER_MARK[bucket(game)].fetch_sub(1, Release);
             if let Some(s) = self.at.get_mut(&p.addr()) {
                 s.remove(&game);
                 if s.is_empty() {
@@ -110,6 +130,7 @@ impl Over {
         self.remove(game);
         self.at.entry(p.addr()).or_default().insert(game);
         self.by.insert(game, p);
+        OVER_MARK[bucket(game)].fetch_add(1, Release);
     }
 }
 
@@ -117,8 +138,6 @@ impl Over {
 pub(crate) fn made_over(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: bool) {
     static LISTEN: std::sync::Once = std::sync::Once::new();
     LISTEN.call_once(|| mem::on_homes_changed(homes_changed));
-    let (w, b) = mark(game);
-    w.fetch_or(b, Relaxed);
     over(|o| o.insert(game, Pending { res, view, uav, checked: u64::MAX, replaced: false }));
 }
 
@@ -143,60 +162,40 @@ fn homes_changed(va: usize, len: usize) {
     REPLACED.add(moved.len() as u64);
     with(|m| {
         for (g, p) in moved {
-            m.insert(g, Pending { checked: u64::MAX, replaced: true, ..p });
+            kept_insert(m, g, Pending { checked: u64::MAX, replaced: true, ..p });
         }
     });
 }
 
 /// A fresh write at `game` (a view made there): what was kept there is gone.
 pub(crate) fn forget(game: usize) {
-    let (w, b) = mark(game);
-    if w.load(Relaxed) & b == 0 {
-        return;
+    if kept_maybe(game) {
+        with(|m| kept_remove(m, game));
     }
-    if LIVE.load(Relaxed) != 0 {
-        with(|m| m.remove(&game));
-    }
-    if OVER_LIVE.load(Relaxed) != 0 {
+    if over_maybe(game) {
         over(|o| o.remove(game));
     }
 }
 
 /// A descriptor copy `src` -> `dst`: the kept view goes with it, or `dst`'s is gone.
 pub(crate) fn carry(dst: usize, src: usize) {
-    let marked = |g: usize| {
-        let (w, b) = mark(g);
-        w.load(Relaxed) & b != 0
-    };
-    if !(marked(src) || marked(dst)) {
-        return;
-    }
-    if OVER_LIVE.load(Relaxed) != 0 {
+    if over_maybe(src) || over_maybe(dst) {
         over(|o| match o.by.get(&src).copied() {
-            Some(p) => {
-                let (w, b) = mark(dst);
-                w.fetch_or(b, Relaxed);
-                o.insert(dst, p)
-            }
+            Some(p) => o.insert(dst, p),
             None => o.remove(dst),
         });
     }
-    if LIVE.load(Relaxed) != 0 {
+    if kept_maybe(src) || kept_maybe(dst) {
         with(|m| match m.get(&src).copied() {
-            Some(p) => {
-                let (w, b) = mark(dst);
-                w.fetch_or(b, Relaxed);
-                m.insert(dst, p)
-            }
-            None => m.remove(&dst),
+            Some(p) => kept_insert(m, dst, p),
+            None => kept_remove(m, dst),
         });
     }
 }
 
 /// The view kept at `game`, if it was not checked at present `now` (marked checked).
 pub(crate) fn due(game: usize, now: u64) -> Option<Pending> {
-    let (w, b) = mark(game);
-    if LIVE.load(Relaxed) == 0 || w.load(Relaxed) & b == 0 {
+    if !kept_maybe(game) {
         return None;
     }
     with(|m| {
