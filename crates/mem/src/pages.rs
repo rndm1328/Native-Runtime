@@ -7,9 +7,12 @@
 //! and uses 0 for "no page" (exe: X-73, X-76), so indices start at 1 and stay below 2^21.
 
 use std::collections::BTreeMap;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Once;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, EXCEPTION_ACCESS_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS};
+use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 
 pub const PAGE: usize = 0x10000;
 /// The game packs `page >> 4` into 21 bits: a real limit of the game's own encoding.
@@ -36,6 +39,122 @@ pub(crate) static GPU_WIN_UNMAPS_SKIPPED: host::Counter = host::Counter::new("me
 pub(crate) static NOOP_REMAPS: host::Counter = host::Counter::new("mem: no-op page remaps skipped (same section and offset already mapped)");
 pub(crate) static PLACEHOLDERS_COALESCED: host::Counter = host::Counter::new("mem: fragmented placeholders coalesced before MapViewOfFile3");
 pub(crate) static TRACKED_MAP_FALLBACK: host::Counter = host::Counter::new("mem: tracked placeholder maps that fell back to try/split/retry (expected 0)");
+pub(crate) static SPLIT_FAULT_RETRIED: host::Counter = host::Counter::new("mem: concurrent faults during partial-unmap view split or live remap retried once the view returned");
+
+const SPLIT_RECENT_CAP: usize = 16;
+static SPLIT_VEH: Once = Once::new();
+static SPLIT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static SPLIT_OWNER_TID: AtomicU32 = AtomicU32::new(0);
+static SPLIT_ACTIVE_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Active transiently-unmapped kept/remapped ranges (slot 0 = map replace, 1 = unmap left, 2 = unmap right).
+static SPLIT_ACTIVE: [(AtomicUsize, AtomicUsize); 3] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 3];
+/// Recent kept/remapped ranges so a thread whose `#PF` entered kernel dispatch just before
+/// `MapViewOfFile3` finished still retries cleanly once `VirtualQuery` confirms the view is back.
+static SPLIT_RECENT: [(AtomicUsize, AtomicUsize); SPLIT_RECENT_CAP] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; SPLIT_RECENT_CAP];
+static SPLIT_RECENT_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn va_in_slots(va: usize, slots: &[(AtomicUsize, AtomicUsize)]) -> bool {
+    for (a_lo, a_hi) in slots {
+        let hi = a_hi.load(Ordering::Acquire);
+        if hi == 0 || va >= hi {
+            continue;
+        }
+        let lo = a_lo.load(Ordering::Acquire);
+        if lo != 0 && va >= lo && a_hi.load(Ordering::Acquire) == hi {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe extern "system" fn split_remap_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+    let rec = unsafe { &*(*info).ExceptionRecord };
+    if rec.ExceptionCode != NTSTATUS(EXCEPTION_ACCESS_VIOLATION.0)
+        || rec.NumberParameters < 2
+        || rec.ExceptionInformation[0] > 1
+    {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if SPLIT_EPOCH.load(Ordering::Acquire) == 0 {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if unsafe { GetCurrentThreadId() } == SPLIT_OWNER_TID.load(Ordering::Relaxed) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let is_write = rec.ExceptionInformation[0] == 1;
+    let fault_va = rec.ExceptionInformation[1];
+    let hit = (SPLIT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 && va_in_slots(fault_va, &SPLIT_ACTIVE))
+        || va_in_slots(fault_va, &SPLIT_RECENT);
+    if !hit {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // Synchronize on `mem::STATE`: if a view split or in-place remap is mid-flight, this waits
+    // until `MapViewOfFile3` finishes re-mapping the kept/replaced pages.
+    let mapped = {
+        let s = crate::state();
+        s.pages.page_at(fault_va).is_some()
+    };
+    if !mapped {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    let n = unsafe { VirtualQuery(Some(fault_va as _), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if n != 0 && m.State == MEM_COMMIT && (m.Protect == PAGE_READWRITE || (!is_write && m.Protect == PAGE_READONLY)) {
+        SPLIT_FAULT_RETRIED.hit();
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Scoped guard publishing a transiently-unmapped kept or replaced range while `mem::STATE` is
+/// held across `UnmapViewOfFile2` -> `MapViewOfFile3`, so concurrent game threads reading live
+/// adjacent pages retry cleanly instead of crashing with `0xc0000005`.
+struct SplitGuard {
+    slot: usize,
+    active: bool,
+    prev_owner: u32,
+}
+
+impl SplitGuard {
+    fn enter(slot: usize, lo: usize, hi: usize) -> Self {
+        if hi <= lo {
+            return Self { slot, active: false, prev_owner: 0 };
+        }
+        SPLIT_VEH.call_once(|| unsafe {
+            AddVectoredExceptionHandler(1, Some(split_remap_fault));
+        });
+        let r = SPLIT_RECENT_NEXT.fetch_add(1, Ordering::Relaxed) % SPLIT_RECENT_CAP;
+        SPLIT_RECENT[r].1.store(0, Ordering::Release);
+        SPLIT_RECENT[r].0.store(lo, Ordering::Release);
+        SPLIT_RECENT[r].1.store(hi, Ordering::Release);
+
+        SPLIT_ACTIVE[slot].1.store(0, Ordering::Release);
+        SPLIT_ACTIVE[slot].0.store(lo, Ordering::Release);
+        SPLIT_ACTIVE[slot].1.store(hi, Ordering::Release);
+
+        let tid = unsafe { GetCurrentThreadId() };
+        let prev_owner = SPLIT_OWNER_TID.swap(tid, Ordering::Relaxed);
+        SPLIT_ACTIVE_COUNT.fetch_add(1, Ordering::Release);
+        SPLIT_EPOCH.fetch_add(1, Ordering::Release);
+        Self { slot, active: true, prev_owner }
+    }
+}
+
+impl Drop for SplitGuard {
+    fn drop(&mut self) {
+        if self.active {
+            SPLIT_ACTIVE[self.slot].1.store(0, Ordering::Release);
+            SPLIT_ACTIVE[self.slot].0.store(0, Ordering::Release);
+            SPLIT_ACTIVE_COUNT.fetch_sub(1, Ordering::Release);
+            SPLIT_OWNER_TID.store(self.prev_owner, Ordering::Relaxed);
+        }
+    }
+}
 
 /// A map or unmap, as lane E (`stream`) and anyone else listening sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -777,12 +896,20 @@ impl Pages {
             }
             let run_va = va + i * PAGE;
             let run_len = n * PAGE;
+            let replacing = !virtual_only
+                && self.views.range(..run_va + run_len).rev().next().is_some_and(|(&b, v)| b + v.len > run_va);
+            let _replace_guard = if replacing {
+                SplitGuard::enter(0, run_va, run_va + run_len)
+            } else {
+                SplitGuard::enter(0, 0, 0)
+            };
             self.unmap(run_va, run_len, ev);
             let ok = if virtual_only {
                 self.map_run_virtual(run_va, run_len, sec, off, ev)
             } else {
                 self.map_run(run_va, run_len, sec, off, ev)
             };
+            drop(_replace_guard);
             if !ok {
                 return false;
             }
@@ -885,6 +1012,10 @@ impl Pages {
             .map(|(&b, &v)| (b, v))
             .collect();
         for (b, v) in hit {
+            let split_left = if !v.virtual_only && b < va { (b, va) } else { (0, 0) };
+            let split_right = if !v.virtual_only && b + v.len > end { (end, b + v.len) } else { (0, 0) };
+            let _guard_left = SplitGuard::enter(1, split_left.0, split_left.1);
+            let _guard_right = SplitGuard::enter(2, split_right.0, split_right.1);
             self.views.remove(&b);
             VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner()).remove(&b);
             let (lo, hi) = (b.max(va), (b + v.len).min(end));

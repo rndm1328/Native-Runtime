@@ -1470,3 +1470,46 @@ fn noop_remap_skips_vm_calls_and_still_emits_mapped_event() {
         let _ = VirtualFree(a as _, 0, MEM_RELEASE);
     }
 }
+
+/// Concurrent reads of a live page inside a multi-page view survive partial unmaps of an adjacent
+/// page in the same view (`VIEWS_SPLIT`): `pages::SplitGuard` + `split_remap_fault` catches any
+/// transient fault during `UnmapViewOfFile2` -> `MapViewOfFile3` and retries once the view returns.
+#[test]
+fn concurrent_reads_survive_partial_unmap_view_splits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _serial = crate::serial();
+    let a = va(4 * PAGE, 0x2040_2000, 0x21, 0x04);
+    assert_ne!(a, 0);
+    let p = pages(2);
+    assert_eq!(map(a, &p), a);
+    let sentinel: u64 = 0x1122_3344_5566_7788;
+    unsafe { *(a as *mut u64) = sentinel };
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_r = stop.clone();
+    let reader = std::thread::spawn(move || {
+        let mut reads = 0u64;
+        while !stop_r.load(Ordering::Relaxed) {
+            let v = unsafe { std::ptr::read_volatile(a as *const u64) };
+            assert_eq!(v, sentinel, "live page 0 must keep its bytes across adjacent view splits");
+            reads += 1;
+        }
+        reads
+    });
+
+    // Repeatedly split the 2-page view by unmapping page 1, then remap both pages into one view again.
+    for _ in 0..200 {
+        assert_eq!(unsafe { map_physical_pages(a + PAGE, 1, std::ptr::null()) }, a + PAGE);
+        assert_eq!(map(a, &p), a);
+    }
+    stop.store(true, Ordering::Relaxed);
+    let reads = reader.join().expect("reader thread must survive partial unmap view splits without crashing");
+    assert!(reads > 0);
+
+    assert_eq!(unsafe { map_physical_pages(a, 2, std::ptr::null()) }, a);
+    freed(a, 4 * PAGE, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(2, p.as_ptr());
+        let _ = VirtualFree(a as _, 0, MEM_RELEASE);
+    }
+}
