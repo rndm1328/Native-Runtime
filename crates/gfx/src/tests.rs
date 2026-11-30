@@ -3254,6 +3254,12 @@ fn states_on_homes(k: StatesKit) {
     call!(list, 45, fn(u32, u64), 2, (home_va + 0x2000) as u64);
     set(0, 0);
     call!(list, 14, fn(u32, u32, u32), 1, 1, 1);
+    // The title's own transition of the buffer between the write and the read. gfx sends none
+    // of its own there: root views and index buffers are not fed to the state model
+    // (states.rs), so the order of a write through a root view and a later read on the same
+    // list is the title's barrier's to give. Without one WARP, which runs a dispatch on its
+    // worker threads, may read first on a loaded machine (the draw then read the old indices).
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(w3, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDEX_BUFFER)].as_ptr());
     call!(list, 25, fn(P), vpipe);
     call!(list, 20, fn(D3D_PRIMITIVE_TOPOLOGY), D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     call!(list, 46, fn(u32, u64), 2, call!(out, 11, fn() -> u64,));
@@ -3409,6 +3415,9 @@ fn states_on_homes(k: StatesKit) {
     call!(list, 45, fn(u32, u64), 2, home2_va as u64 + at);
     set(0, 1);
     call!(list, 14, fn(u32, u32, u32), 1, 1, 1);
+    // The title's own transition between the write and the read, as in case 2 (without it WARP
+    // read the record before its dispatch had written it in 7 runs of 12 on a loaded machine).
+    call!(list, 26, fn(u32, *const [usize; 4]), 1, [transition(record, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)].as_ptr());
     compute_binds(0);
     set(40, 3000);
     call!(list, 61, fn(P, u32, P, u64, P, u64), sigs[2], 1, record, at, std::ptr::null_mut(), 0);
