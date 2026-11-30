@@ -128,7 +128,7 @@ pub(crate) fn source_name(from: usize) -> &'static str {
     SOURCES[source(from)]
 }
 
-fn source(from: usize) -> usize {
+pub(crate) fn source(from: usize) -> usize {
     let (ob, os) = crate::residue::our_image();
     let (gb, gs) = game_image();
     if from.wrapping_sub(gb) < gs {

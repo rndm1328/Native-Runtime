@@ -54,8 +54,10 @@ static FOREGROUND_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 // normal thread waited, and the holders ran starved (a hold of the unmap's begin 17.7 ms).
 static PRIORITY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LONG_WAITS: host::Counter = host::Counter::new("stream: holds of the wire lock past 2 s while others waited");
-/// Held time by site: (takes, nanoseconds held, nanoseconds others waited to take it there).
-static HOLDS: Mutex<Vec<(&'static str, u64, u64, u64)>> = Mutex::new(Vec::new());
+/// Held time by site: (takes, nanoseconds held, nanoseconds waited to take it there, takes
+/// that waited over a millisecond, their nanoseconds).
+#[allow(clippy::type_complexity)]
+static HOLDS: Mutex<Vec<(&'static str, u64, u64, u64, u64, u64)>> = Mutex::new(Vec::new());
 
 /// The guard, its site, since when, and the holder's own priority when it was raised to normal
 /// for the hold (a stream worker runs below normal: preempted while it holds the lock, it would
@@ -159,6 +161,7 @@ impl Drop for WireGuard {
         HOLDER.lock().unwrap_or_else(|e| e.into_inner()).2 = None;
         // SAFETY: dropped once, here; the field is not used after.
         unsafe { std::mem::ManuallyDrop::drop(&mut self.0) };
+        let task = self.4.is_some();
         drop(self.4.take());
         if let Some(old) = self.3 {
             use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
@@ -166,17 +169,46 @@ impl Drop for WireGuard {
         }
         let waited = self.5;
         host::meter::count("stream: wire lock waited, microseconds", waited / 1000, false);
+        // The same wait by who waited: a conversion task of stream's workers stands in line behind
+        // the other tasks by design (`TASK_GATE`); every other taker is a thread the game or its
+        // storage waits on.
+        if task {
+            host::meter::count("stream: wire lock waited by stream's conversion tasks (their gate and the lock), microseconds", waited / 1000, false);
+        } else {
+            host::meter::count("stream: wire lock waited by other takers (the game's threads, arrivals, the converter), microseconds", waited / 1000, false);
+        }
         host::meter::count("stream: wire lock held, microseconds", held / 1000, false);
         let mut hs = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        let (long, long_ns) = long_wait(waited);
         match hs.iter_mut().find(|x| x.0 == self.1) {
             Some(x) => {
                 x.1 += 1;
                 x.2 += held;
                 x.3 += waited;
+                x.4 += long;
+                x.5 += long_ns;
             }
-            None => hs.push((self.1, 1, held, waited)),
+            None => hs.push((self.1, 1, held, waited, long, long_ns)),
         }
     }
+}
+
+/// A wait of `waited` nanoseconds as a long one: (1, its nanoseconds) past a millisecond, the
+/// length a frame's thread notices; (0, 0) under it.
+fn long_wait(waited: u64) -> (u64, u64) {
+    if waited > 1_000_000 {
+        (1, waited)
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_wait_past_a_millisecond_is_a_long_one() {
+    assert_eq!(long_wait(999_999), (0, 0));
+    assert_eq!(long_wait(1_000_000), (0, 0));
+    assert_eq!(long_wait(2_500_000), (1, 2_500_000));
 }
 
 /// The watcher: a hold past 2 s with others waiting is logged once, with its site and thread.
@@ -198,8 +230,8 @@ fn watch() {
 fn write_holds() {
     let Ok(mut hs) = HOLDS.try_lock().map(|h| h.clone()) else { return };
     hs.sort_by_key(|x| std::cmp::Reverse(x.2));
-    for (site, n, held, waited) in hs.iter().take(12) {
-        host::log!("stream: wire lock at {site}: {n} takes, held {:.0} ms, others waited {:.0} ms to take it there", *held as f64 / 1e6, *waited as f64 / 1e6);
+    for (site, n, held, waited, long, long_ns) in hs.iter().take(16) {
+        host::log!("stream: wire lock at {site}: {n} takes, held {:.0} ms, others waited {:.0} ms to take it there; {long} waits past 1 ms, {:.0} ms in them", *held as f64 / 1e6, *waited as f64 / 1e6, *long_ns as f64 / 1e6);
     }
 }
 
@@ -308,13 +340,38 @@ impl PendingWork {
     }
 }
 
+static IN_PAGE_BATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn on_page_batch(begin: bool) {
+    if !crate::submit::tile_opt_on() {
+        return;
+    }
+    if begin {
+        IN_PAGE_BATCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        crate::submit::set_page_batch(true);
+    } else {
+        let prev = IN_PAGE_BATCH.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 1 {
+            {
+                let mut g = wire_lock!();
+                if let Some(c) = g.as_mut().and_then(|l| l.card.as_mut()) {
+                    c.flush_tiles();
+                }
+            }
+        }
+        crate::submit::set_page_batch(false);
+    }
+}
+
 fn report(l: &mut Live) -> PendingWork {
     forget(l);
     let mut queued = Vec::new();
     let mut page_ctx = None;
     let mut page_queue = Vec::new();
     if let Some(c) = l.card.as_mut() {
-        c.flush_tiles();
+        if IN_PAGE_BATCH.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            c.flush_tiles();
+        }
         queued = c.take_queued();
         page_queue = c.take_page_queue();
         if !page_queue.is_empty() {
@@ -456,6 +513,7 @@ pub fn start() {
         std::thread::Builder::new().name("stream flusher".into()).spawn(flusher).expect("the flusher thread");
         mem::residency::on_over_budget("stream: wholly free card heaps", give);
         mem::on_pool(on_pool);
+        gfx::on_page_batch(on_page_batch);
         mem::on_homes_changed(on_homes_changed);
         gfx::on_console_size(console_size);
         gfx::on_processor_textures(texture_mapped, mapped_frame);

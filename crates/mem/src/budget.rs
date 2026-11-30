@@ -82,6 +82,8 @@ pub(crate) fn start(dev: &ID3D12Device) {
     let luid: LUID = unsafe { dev.GetAdapterLuid() };
     STARTED.call_once(|| {
         std::thread::Builder::new().name("mem budget".into()).spawn(move || run(sites, luid)).expect("the mem budget thread");
+        crate::resident::start();
+        crate::bufdetect::start();
     });
 }
 

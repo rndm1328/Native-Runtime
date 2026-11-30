@@ -53,16 +53,194 @@ static UNKNOWN_LAYOUT: host::Counter = host::Counter::new("stream: read-backs an
 static WRITE_LOCKS: host::Counter = host::Counter::new("stream: write locks of textures the card writes (mode 2): nothing read back, no wait on the card");
 static WRITE_FAILED: host::Counter = host::Counter::new("stream: write-backs that failed (the card keeps its bytes)");
 
+// --- The copy-back's counts, its switch and its detector ---------------------------------------
+// The copy-back: a lock that may read gets the card's bytes copied into the game's memory first
+// (and waits for the card to have them), and a lock that may write has the game's bytes copied
+// onto the card at the unmap. Whether the game reads what was copied back is not known from the
+// lock alone; the detector asks Windows.
+
+static BYTES: host::Counter = host::Counter::new("stream: read-back bytes copied into the game's memory");
+static WRITE_US: host::Counter = host::Counter::new("stream: write-back microseconds (console bytes onto the card at the unmap, waited for)");
+static WRITE_BYTES: host::Counter = host::Counter::new("stream: write-back bytes copied onto the card");
+static MODES: [host::Counter; 4] = [
+    host::Counter::new("stream: locks of textures the card writes whose mode's low byte is 0"),
+    host::Counter::new("stream: locks of textures the card writes whose mode's low byte is 1 (a read lock)"),
+    host::Counter::new("stream: locks of textures the card writes whose mode's low byte is 2 (a write lock)"),
+    host::Counter::new("stream: locks of textures the card writes whose mode's low byte is 3 or more"),
+];
+static MODE_ABOVE: host::Counter = host::Counter::new("stream: locks of textures the card writes whose mode word has bits above its low byte");
+static READ_LOCK_WRITTEN: host::Counter = host::Counter::new("stream: write-backs after a lock whose mode's low byte is 1 (a read lock by that byte, written back because the whole word is not 1)");
+static SKIPPED: host::Counter = host::Counter::new("stream: read locks answered with no copy-back (VICTORY_READ_BACK=0: the game's memory as it was, no wait on the card, nothing written back)");
+static SKIPPED_BYTES: host::Counter = host::Counter::new("stream: bytes not copied back (VICTORY_READ_BACK=0)");
+/// Addresses whose pending write-back follows a lock with mode byte 1.
+static READ_LOCKED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The copy-back is made unless `VICTORY_READ_BACK=0`. Off, a read lock (mode byte 1) of a
+/// texture the card writes reads the game's memory as it is: right only for memory the game
+/// does not read, which the detector shows.
+fn read_back_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_READ_BACK").as_deref() != Ok("0"))
+}
+
+/// `VICTORY_READ_BACK_DETECT=1`: the detector below. Off by default.
+fn detect_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_READ_BACK_DETECT").as_deref() == Ok("1"))
+}
+
+/// What a lock of a texture the card writes does.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Lock {
+    /// A write lock: nothing read back; the game's bytes go onto the card at the unmap.
+    Write,
+    /// A read lock with the copy-back switched off: nothing read back, nothing written back.
+    Skip,
+    /// The card's bytes are read back; `writes`: the game's go onto the card at the unmap.
+    Read { writes: bool },
+}
+
+/// The lock for the game's `mode` word. The rule in force is by the whole word (2 a write lock,
+/// 1 a read lock, anything else read back and written back); the skip takes a read lock by the
+/// word's low byte, which is what the words seen in runs carry (bits above it vary lock to lock).
+fn lock_for(mode: u32, read_back: bool) -> Lock {
+    if mode == 2 {
+        Lock::Write
+    } else if !read_back && mode & 0xff == 1 {
+        Lock::Skip
+    } else {
+        Lock::Read { writes: mode != 1 }
+    }
+}
+
+// The detector. Windows says for any page whether it is in the process's working set. After the
+// runtime's own copy into a locked texture's memory its pages are taken out of the working set
+// (no protection changes, no byte moves); a page that is in again at the unmap was touched by
+// something between the two, and the runtime touches that memory at neither end of that time:
+// its copy comes before the drop and its write-back's read after the question. The pages are
+// dropped again after the write-back and asked about at the texture's next lock, for touches
+// while it is not locked. A touch is a read or a write: the bytes are compared with those the
+// lock began with to tell a lock that changed them from one that only read (or did neither).
+static CHECKED: host::Counter = host::Counter::new("stream: detector: locks of card-written textures checked at their unmap (VICTORY_READ_BACK_DETECT=1)");
+static TOUCHED: host::Counter = host::Counter::new("stream: detector: locks during which a page of the texture's memory came back into the working set (touched by the game)");
+static TOUCHED_PAGES: host::Counter = host::Counter::new("stream: detector: pages that came back during a lock");
+static CHANGED: host::Counter = host::Counter::new("stream: detector: locks that ended with the texture's bytes changed (the game wrote)");
+static READ_ONLY: host::Counter = host::Counter::new("stream: detector: locks whose pages came back with the bytes unchanged (the game read, or wrote what was there)");
+static UNTOUCHED: host::Counter = host::Counter::new("stream: detector: locks during which no page came back (the game did not touch what was copied back)");
+static BETWEEN: host::Counter = host::Counter::new("stream: detector: textures whose pages came back between an unmap and the next lock (touched while not locked)");
+static NOT_COMPARED: host::Counter = host::Counter::new("stream: detector: locks of textures over 1 MiB (pages asked about, bytes not compared)");
+
+/// Of the 4 KiB pages of `[va, va + len)`: (how many there are, how many are in the working set).
+fn pages_in(va: usize, len: usize) -> (u32, u32) {
+    if len == 0 {
+        return (0, 0);
+    }
+    let pages: Vec<usize> = ((va & !0xfff)..va + len).step_by(0x1000).collect();
+    (pages.len() as u32, mem::in_working_set(&pages).iter().filter(|&&b| b).count() as u32)
+}
+
+/// A watched texture: its length, the bytes its lock began with (up to 1 MiB), and whether it
+/// is locked now.
+struct Watch {
+    len: usize,
+    began: Option<Vec<u8>>,
+    locked: bool,
+}
+static WATCHED: Mutex<Option<std::collections::HashMap<u64, Watch>>> = Mutex::new(None);
+
+/// Before the runtime touches the memory at a lock: were its pages touched since the last unmap.
+fn detect_before_lock(at: u64) {
+    let g = WATCHED.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(w) = g.as_ref().and_then(|m| m.get(&at)).filter(|w| !w.locked) {
+        let (pages, back) = pages_in(at as usize, w.len);
+        if back != 0 && BETWEEN.hit() <= 8 {
+            host::log!("stream: detector: the texture at {at:#x} ({} bytes): {back} of {pages} pages came back while it was not locked", w.len);
+        }
+    }
+}
+
+/// After the runtime's copy (or none) at a lock: the bytes kept, the pages dropped.
+fn detect_at_lock(at: u64, len: usize) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: the texture's own memory in the game's address space, as the copy-back writes it.
+    let began = (len <= 1 << 20).then(|| unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec());
+    mem::drop_from_working_set(at as usize, len);
+    WATCHED.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(Default::default).insert(at, Watch { len, began, locked: true });
+}
+
+/// At the unmap, before the runtime reads the memory: which pages came back, and whether the
+/// bytes changed. (touched, changed) for a watched lock.
+fn detect_at_unmap(at: u64) -> Option<(bool, bool)> {
+    let mut g = WATCHED.lock().unwrap_or_else(|p| p.into_inner());
+    let w = g.as_mut()?.get_mut(&at).filter(|w| w.locked)?;
+    w.locked = false;
+    let (pages, back) = pages_in(at as usize, w.len);
+    let n = CHECKED.hit();
+    let changed = match &w.began {
+        // SAFETY: as in `detect_at_lock`.
+        Some(b) => (unsafe { std::slice::from_raw_parts(at as *const u8, w.len) }) != &b[..],
+        None => {
+            NOT_COMPARED.hit();
+            false
+        }
+    };
+    if back != 0 {
+        TOUCHED.hit();
+        TOUCHED_PAGES.add(back as u64);
+    } else {
+        UNTOUCHED.hit();
+    }
+    if changed {
+        CHANGED.hit();
+    } else if back != 0 {
+        READ_ONLY.hit();
+    }
+    if n <= 24 {
+        host::log!("stream: detector: the texture at {at:#x} ({} bytes) unmapped: {back} of {pages} pages came back during the lock, bytes {}", w.len, if changed { "changed" } else { "unchanged" });
+    }
+    Some((back != 0, changed))
+}
+
+/// After the runtime's write-back (its read of the memory): the pages dropped again.
+fn detect_after_unmap(at: u64) {
+    let g = WATCHED.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(w) = g.as_ref().and_then(|m| m.get(&at)) {
+        mem::drop_from_working_set(at as usize, w.len);
+    }
+}
+
 /// gfx's hook: the texture at game address `at` (the real resource `res`, the game's
 /// description `game`, its last layout `at_layout`) is mapped by the processor. True when its
 /// console bytes are in the game's memory.
 // exe: X-704 (the lock's modes), X-480; X-722 (the write lock's filler), X-723 (the lock modes)
 pub fn texture_read(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, at_layout: u32, mode: u32) -> bool {
+    MODES[(mode & 0xff).min(3) as usize].hit();
+    if mode > 0xff {
+        MODE_ABOVE.hit();
+    }
+    let lock = lock_for(mode, read_back_on());
+    if detect_on() {
+        detect_before_lock(at);
+    }
+    if lock == Lock::Skip {
+        let d = desc1(game);
+        let size = layout::console_size(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0 as u32, console_layout(&d), d.SampleDesc.Count.max(1)).map_or(0, |s| s.0);
+        skipped(at, size);
+        return true;
+    }
     // A lock that may write (X-704 mode 2; unknown as well): its bytes go back at the unmap.
     if mode != 1 {
         let mut w = WRITING.lock().unwrap_or_else(|p| p.into_inner());
         if !w.contains(&at) {
             w.push(at);
+        }
+        if mode & 0xff == 1 {
+            let mut r = READ_LOCKED.lock().unwrap_or_else(|p| p.into_inner());
+            if !r.contains(&at) {
+                r.push(at);
+            }
         }
     }
     // A write lock (mode 2) reads nothing: the game fills the subresource it locked and the
@@ -101,6 +279,10 @@ pub fn texture_read(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, a
             let n = READ_BACKS.hit();
             CARD_US.add(card);
             CONVERT_US.add(convert);
+            BYTES.add(size);
+            if detect_on() {
+                detect_at_lock(at, size as usize);
+            }
             if n <= 8 {
                 host::log!("stream: read back the texture at {at:#x} ({}x{}x{} format {} layout {:#x}, {size} bytes): {card} us on the card, {convert} us converting", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Layout.0);
             }
@@ -115,10 +297,29 @@ pub fn texture_read(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, a
     }
 }
 
+/// A read lock answered with no copy-back: counted; the detector, when on, watches the lock.
+fn skipped(at: u64, size: u64) {
+    SKIPPED.hit();
+    SKIPPED_BYTES.add(size);
+    if detect_on() {
+        detect_at_lock(at, size as usize);
+    }
+}
+
 /// gfx's hook at the unmap of a texture the card writes: if its map could write, the game's
 /// console bytes go onto the card (the console's card reads that memory; the map read it back
 /// first, so bytes the game left alone are the card's own).
 pub fn texture_unmapped(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, at_layout: u32) {
+    if detect_on() {
+        detect_at_unmap(at);
+    }
+    write_back_at_unmap(at, res, game, at_layout);
+    if detect_on() {
+        detect_after_unmap(at);
+    }
+}
+
+fn write_back_at_unmap(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, at_layout: u32) {
     {
         let mut w = WRITING.lock().unwrap_or_else(|p| p.into_inner());
         let Some(k) = w.iter().position(|&a| a == at) else { return };
@@ -134,8 +335,19 @@ pub fn texture_unmapped(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DES
         return;
     };
     let console = unsafe { std::slice::from_raw_parts(at as *const u8, size as usize) };
-    match write_from(&dev, &queue, res, &d, at_layout, console) {
+    {
+        let mut r = READ_LOCKED.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(k) = r.iter().position(|&a| a == at) {
+            r.swap_remove(k);
+            READ_LOCK_WRITTEN.hit();
+        }
+    }
+    let t = Instant::now();
+    let wrote = write_from(&dev, &queue, res, &d, at_layout, console);
+    WRITE_US.add(t.elapsed().as_micros() as u64);
+    match wrote {
         Ok(()) => {
+            WRITE_BYTES.add(size);
             if WRITE_BACKS.hit() <= 8 {
                 host::log!("stream: wrote the texture at {at:#x} back onto the card ({}x{}x{} format {}, {size} bytes)", d.Width, d.Height, d.DepthOrArraySize, d.Format.0);
             }
@@ -447,6 +659,70 @@ mod tests {
         w.swap_remove(k);
         let e = crate::testdev::errors(&dev);
         assert!(e.is_empty(), "the debug layer: {e:#?}");
+    }
+
+    /// The lock for each mode word, with the copy-back on and off: off, only a read lock (by the
+    /// word's low byte) skips; a write lock and an unknown mode are as before.
+    #[test]
+    fn the_copy_back_switch_skips_read_locks_only() {
+        assert_eq!(lock_for(2, true), Lock::Write);
+        assert_eq!(lock_for(2, false), Lock::Write);
+        assert_eq!(lock_for(1, true), Lock::Read { writes: false });
+        assert_eq!(lock_for(0x7700_5501, true), Lock::Read { writes: true }, "on: by the whole word, as before");
+        assert_eq!(lock_for(1, false), Lock::Skip);
+        assert_eq!(lock_for(0x7700_5501, false), Lock::Skip, "off: a read lock by its low byte");
+        assert_eq!(lock_for(0, false), Lock::Read { writes: true }, "an unknown mode is still read back and written back");
+        assert_eq!(lock_for(3, false), Lock::Read { writes: true });
+        assert_eq!(lock_for(0x102, false), Lock::Read { writes: true }, "a write by its low byte is not skipped");
+    }
+
+    /// The detector on memory of the test's own: after the lock's drop no page is in the working
+    /// set; a lock nothing touched is counted untouched; a read brings a page back with the bytes
+    /// unchanged; a write changes them; a touch after the unmap shows at the next lock.
+    #[test]
+    fn the_detector_tells_touched_locks_from_untouched_ones() {
+        use windows::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+        let base = unsafe { VirtualAlloc(None, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        unsafe { std::slice::from_raw_parts_mut(base as *mut u8, 0x10000) }.fill(0x11);
+        let (at, len) = (base as u64, 256usize);
+        // Untouched.
+        detect_at_lock(at, len);
+        assert_eq!(pages_in(base, len), (1, 0), "the lock's page is out of the working set");
+        assert_eq!(detect_at_unmap(at), Some((false, false)));
+        assert_eq!(detect_at_unmap(at), None, "an unmap with no lock before it is not a check");
+        // Read by the game.
+        detect_at_lock(at, len);
+        assert_eq!(unsafe { std::ptr::read_volatile((base + 17) as *const u8) }, 0x11);
+        assert_eq!(detect_at_unmap(at), Some((true, false)));
+        // Written by the game.
+        detect_at_lock(at, len);
+        unsafe { std::ptr::write_volatile((base + 17) as *mut u8, 0x22) };
+        assert_eq!(detect_at_unmap(at), Some((true, true)));
+        // Touched while not locked: seen at the next lock, before the runtime's own touch.
+        detect_after_unmap(at);
+        assert_eq!(pages_in(base, len), (1, 0));
+        let between = BETWEEN.get();
+        detect_before_lock(at);
+        assert_eq!(BETWEEN.get(), between, "not touched: not counted");
+        assert_eq!(unsafe { std::ptr::read_volatile((base + 200) as *const u8) }, 0x11);
+        detect_before_lock(at);
+        assert_eq!(BETWEEN.get(), between + 1);
+        // An address never locked is not watched.
+        assert_eq!(detect_at_unmap(at + 0x8000), None);
+    }
+
+    /// A read lock with the copy-back off, through `texture_read`'s own skip (no device is asked
+    /// for: a read-back would fail in this test): nothing is marked to go back at the unmap.
+    #[test]
+    fn a_skipped_read_lock_marks_nothing_to_go_back() {
+        let mem: &'static mut [u8] = Box::leak(vec![0x3cu8; 4096].into_boxed_slice());
+        let at = mem.as_ptr() as u64;
+        let before = (SKIPPED.get(), SKIPPED_BYTES.get());
+        skipped(at, 256);
+        assert_eq!((SKIPPED.get(), SKIPPED_BYTES.get()), (before.0 + 1, before.1 + 256));
+        assert!(mem.iter().all(|&b| b == 0x3c), "the game's memory as it was");
+        assert!(!WRITING.lock().unwrap().contains(&at) && !READ_LOCKED.lock().unwrap().contains(&at), "nothing goes back at the unmap");
     }
 
     #[test]

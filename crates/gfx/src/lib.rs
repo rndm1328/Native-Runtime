@@ -24,6 +24,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
 mod cbwatch;
+mod bufwrites;
 mod adapter;
 mod draw;
 mod frames;
@@ -1278,6 +1279,16 @@ pub fn before_submits(f: fn()) {
 }
 static BEFORE_SUBMITS: OnceLock<fn()> = OnceLock::new();
 
+/// `stream`'s bracket around one `queue_page_mappings` (`map_regions`) call (`true` on entry,
+/// `false` on exit) so all pool events of one page-mapping call can flush their tile mappings
+/// together instead of waking the copy-queue submitter on each pool event.
+pub fn on_page_batch(f: fn(bool)) {
+    if ON_PAGE_BATCH.set(f).is_err() {
+        host::stop!("gfx: on_page_batch registered twice", return);
+    }
+}
+static ON_PAGE_BATCH: OnceLock<fn(bool)> = OnceLock::new();
+
 /// Every queue waits for `fence` to reach `value` at its next execute, before the game's lists
 /// (stream's texture uploads on its own queue). Nothing on the processor waits. A fence's
 /// values only grow, so each queue keeps one wait per fence, at the largest value asked.
@@ -1399,6 +1410,7 @@ fn build(k: usize) -> Box<[usize]> {
             (119, dev_removed_dump as *const () as usize),
             (101, dev_create_state_object as *const () as usize),
             (55, dev_pipeline_variant as *const () as usize),
+            (72, dev_gpu_memory_priority as *const () as usize),
         ],
         Kind::Queue => &[
             (16, queue_signal as *const () as usize),
@@ -1472,6 +1484,9 @@ fn build(k: usize) -> Box<[usize]> {
             (38, list_graphics_constant as *const () as usize),
             (62, list_copy_memory as *const () as usize),
             (148, list_allocate as *const () as usize),
+            (99, list_compression_state as *const () as usize),
+            (135, list_prefetch_memory as *const () as usize),
+            (136, list_prefetch_pipeline as *const () as usize),
         ],
         Kind::Fence => &[(8, fence_completed as *const () as usize), (9, fence_set_event as *const () as usize), (10, fence_signal as *const () as usize), (12, fence_value_cell as *const () as usize)],
         Kind::Heap => &[(9, heap_cpu_start as *const () as usize), (10, heap_gpu_start as *const () as usize)],
@@ -2438,8 +2453,10 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let b = (*desc).Anonymous.Buffer;
             let elem = uav_elem(&*desc);
             let va = pre(res).at.load(Relaxed) + b.FirstElement * elem;
+            let span = b.NumElements as u64 * elem;
             views::set_address(game, va);
-            pool_uav(va, b.NumElements as u64 * elem);
+            pool_uav(va, span);
+            bufwrites::record(va, span, bufwrites::KIND_UAV_VIEW);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             if engine::on() && !structured_on_host_raw(buffer_format((*desc).Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
@@ -3812,8 +3829,10 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             let elem = uav_elem(&v);
             let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
             let va = addr + b.FirstElement * elem;
+            let span = b.NumElements as u64 * elem;
             views::set_address(game, va);
-            mem::viewed(va, b.NumElements as u64 * elem);
+            mem::viewed(va, span);
+            bufwrites::record(va, span, bufwrites::KIND_UAV_VIEW);
             if engine::on() && !structured_on_host_raw(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
                 if let Some((_held, use_real, use_off, first, clamped_n)) = resolve_title_buffer(va, home.resource.as_raw(), off, left, elem, b.NumElements, raw) {
@@ -4733,6 +4752,7 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value:
     match (at % 8 == 0).then(|| mem::home(at as u64)).flatten().filter(|h| h.pc != 0 && h.gpu != 0 && h.contiguous >= 8 && card_writes(&h.resource)) {
         Some(h) => {
             GPU_STAMPS.hit();
+            bufwrites::record(at as u64, 8, bufwrites::KIND_QUERY_RESOLVE);
             s.outs.push(0);
             s.gpu.push((i, h.resource, h.offset));
         }
@@ -5583,6 +5603,13 @@ pub(crate) struct PageRegion {
     count: u32,
     entries: *const [u32; 3],
 }
+const _: () = {
+    assert!(std::mem::size_of::<PageRegion>() == 24);
+    assert!(std::mem::offset_of!(PageRegion, va) == 0);
+    assert!(std::mem::offset_of!(PageRegion, count) == 8);
+    assert!(std::mem::offset_of!(PageRegion, entries) == 16);
+    assert!(std::mem::size_of::<[u32; 3]>() == 12);
+};
 const POOL_PAGE: usize = 64 << 10;
 static PAGE_MAPS: host::Counter = host::Counter::new("gfx: streaming pages mapped (copy queue slot 31)");
 static PAGE_UNMAPS: host::Counter = host::Counter::new("gfx: streaming pages unmapped (copy queue slot 31)");
@@ -5592,7 +5619,7 @@ static PAGE_UNMAPS: host::Counter = host::Counter::new("gfx: streaming pages unm
 /// mappings after each batch it maps on the processor; the return is not read. Each entry maps
 /// one pool page ({1, pool page index, 1}) or unmaps a run ({2, 0, count}) at the next place in
 /// the region. Answered inline through mem, whose map events reach stream (agreed with lanes B, E).
-unsafe extern "system" fn queue_page_mappings(this: *mut c_void, n: u32, regions: *const PageRegion, pool: u64, _pool_pages: u32, _flags: u32) -> HRESULT {
+unsafe extern "system" fn queue_page_mappings(this: *mut c_void, n: u32, regions: *const PageRegion, pool: u64, _pool_pages: u32, flags: u32) -> HRESULT {
     let _ours = crate::ours_at(43, "queue_page_mappings");
     if PAGE_POOL.get().is_none_or(|&(va, _)| va != pool) {
         host::log!("gfx: page mappings for pool {pool:#x}, registered {:?}", PAGE_POOL.get());
@@ -5601,6 +5628,7 @@ unsafe extern "system" fn queue_page_mappings(this: *mut c_void, n: u32, regions
     // The regions copied out of the game's call, so that behind held work on this queue they
     // follow it in order on the queue's worker and the game's call returns at once.
     let regions: Vec<(u64, Vec<[u32; 3]>)> = unsafe { params(regions, n) }.iter().map(|r| (r.va, unsafe { params(r.entries, r.count) })).collect();
+    page_mappings_asked(&regions, flags);
     if queued_work(this) {
         DEFERRED_MAPPINGS.hit();
     }
@@ -5610,8 +5638,249 @@ unsafe extern "system" fn queue_page_mappings(this: *mut c_void, n: u32, regions
 
 static DEFERRED_MAPPINGS: host::Counter = host::Counter::new("gfx: page mappings kept in order behind held work (on the queue worker)");
 
+// What the game asks of the page-mapping call, counted before anything is done with it. An
+// entry is {range type, pool page index, page count}; the range types are 0 pool pages in a
+// row, 1 one pool page (for every page of the entry), 2 no page, 3 pages left as they are; the
+// call's flags are 1 no hazard (no card work in flight uses the old mappings) and 2
+// two-megabyte pages.
+static PM_CALLS: host::Counter = host::Counter::new("gfx: page-mapping calls (copy queue slot 31)");
+static PM_REGIONS: host::Counter = host::Counter::new("gfx: page-mapping regions (all calls)");
+static PM_ENTRIES: [host::Counter; 5] = [
+    host::Counter::new("gfx: page-mapping entries of range type 0 (pool pages in a row)"),
+    host::Counter::new("gfx: page-mapping entries of range type 1 (one pool page)"),
+    host::Counter::new("gfx: page-mapping entries of range type 2 (no page)"),
+    host::Counter::new("gfx: page-mapping entries of range type 3 (pages left as they are)"),
+    host::Counter::new("gfx: page-mapping entries of a range type past 3"),
+];
+static PM_MANY: [host::Counter; 5] = [
+    host::Counter::new("gfx: page-mapping entries with a count above 1, range type 0"),
+    host::Counter::new("gfx: page-mapping entries with a count above 1, range type 1"),
+    host::Counter::new("gfx: page-mapping entries with a count above 1, range type 2"),
+    host::Counter::new("gfx: page-mapping entries with a count above 1, range type 3"),
+    host::Counter::new("gfx: page-mapping entries with a count above 1, a range type past 3"),
+];
+static PM_PAGES: [host::Counter; 5] = [
+    host::Counter::new("gfx: page-mapping pages asked by entries of range type 0"),
+    host::Counter::new("gfx: page-mapping pages asked by entries of range type 1"),
+    host::Counter::new("gfx: page-mapping pages asked by entries of range type 2"),
+    host::Counter::new("gfx: page-mapping pages asked by entries of range type 3"),
+    host::Counter::new("gfx: page-mapping pages asked by entries of a range type past 3"),
+];
+static PM_NO_HAZARD: host::Counter = host::Counter::new("gfx: page-mapping calls with flag 1 (no hazard)");
+static PM_BIG_PAGES: host::Counter = host::Counter::new("gfx: page-mapping calls with flag 2 (two-megabyte pages)");
+static PM_OTHER_FLAGS: host::Counter = host::Counter::new("gfx: page-mapping calls with flag bits past 2");
+static PM_SAME: host::Counter = host::Counter::new("gfx: page-mapping pages asked to map the pool page they already map (VICTORY_PAGE_MAP_CENSUS=1)");
+static PM_NONE_AGAIN: host::Counter = host::Counter::new("gfx: page-mapping pages asked to map no page that mapped none (VICTORY_PAGE_MAP_CENSUS=1)");
+
+/// Whether `v` is new to `seen` (at most 32 kept): a caller logs each distinct value once.
+pub(crate) fn first_seen<T: PartialEq + Copy>(seen: &Mutex<Vec<T>>, v: T) -> bool {
+    let mut s = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if s.contains(&v) || s.len() >= 32 {
+        return false;
+    }
+    s.push(v);
+    true
+}
+
+/// One page-mapping call's entries by range type (index 4: a type past 3): entries, entries
+/// with a count above 1, pages asked; and the most entries in one region.
+fn page_mapping_tally(regions: &[(u64, Vec<[u32; 3]>)]) -> ([[u64; 3]; 5], usize) {
+    let mut by = [[0u64; 3]; 5];
+    let mut most = 0;
+    for (_, entries) in regions {
+        most = most.max(entries.len());
+        for &[ty, _, count] in entries {
+            let t = &mut by[(ty as usize).min(4)];
+            t[0] += 1;
+            t[1] += (count > 1) as u64;
+            t[2] += count as u64;
+        }
+    }
+    (by, most)
+}
+
+/// The counts of one page-mapping call (no change to what is done with it).
+fn page_mappings_asked(regions: &[(u64, Vec<[u32; 3]>)], flags: u32) {
+    PM_CALLS.hit();
+    PM_REGIONS.add(regions.len() as u64);
+    let (by, most) = page_mapping_tally(regions);
+    for (t, [entries, many, pages]) in by.into_iter().enumerate() {
+        if entries != 0 {
+            PM_ENTRIES[t].add(entries);
+        }
+        if many != 0 {
+            PM_MANY[t].add(many);
+        }
+        if pages != 0 {
+            PM_PAGES[t].add(pages);
+        }
+    }
+    host::meter::gauge("gfx: regions in a page-mapping call", regions.len() as f64);
+    host::meter::gauge("gfx: most entries in one region of a page-mapping call", most as f64);
+    if flags & 1 != 0 {
+        PM_NO_HAZARD.hit();
+    }
+    if flags & 2 != 0 {
+        PM_BIG_PAGES.hit();
+    }
+    if flags & !3 != 0 {
+        PM_OTHER_FLAGS.hit();
+    }
+    static FLAGS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    if first_seen(&FLAGS, flags) {
+        host::log!("gfx: a page-mapping call with flags {flags:#x} ({} regions; each distinct value logged once)", regions.len());
+    }
+}
+
+/// `VICTORY_PAGE_MAP_CENSUS=1`: per window page, the pool page it was last asked to map, so
+/// that mappings asked again are counted (a hash-map step a page: opt-in).
+fn page_census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PAGE_MAP_CENSUS").as_deref() == Ok("1"))
+}
+
+/// The census: window page (address / 64 KiB) -> the pool page index it maps (absent: none).
+#[derive(Default)]
+struct PageCensus(std::collections::HashMap<u64, u32>);
+impl PageCensus {
+    /// Window page `page` is asked to map pool page `idx` (None: no page): whether it already
+    /// did.
+    fn asked(&mut self, page: u64, idx: Option<u32>) -> bool {
+        match idx {
+            Some(i) => self.0.insert(page, i) == Some(i),
+            None => self.0.remove(&page).is_none(),
+        }
+    }
+    /// One region's entries of the two forms `map_regions` acts on: (pages asked to map the
+    /// pool page they already map, pages asked to map none that mapped none).
+    fn region(&mut self, rva: u64, entries: &[[u32; 3]]) -> (u64, u64) {
+        let mut page = rva / POOL_PAGE as u64;
+        let (mut same, mut none_again) = (0, 0);
+        for &e in entries {
+            match e {
+                [1, idx, 1] => {
+                    same += self.asked(page, Some(idx)) as u64;
+                    page += 1;
+                }
+                [2, 0, count] => {
+                    for k in 0..count as u64 {
+                        none_again += self.asked(page + k, None) as u64;
+                    }
+                    page += count as u64;
+                }
+                // Any other form is left out by `map_regions` (a stop): the census ends with it.
+                _ => break,
+            }
+        }
+        (same, none_again)
+    }
+}
+static PAGE_CENSUS: Mutex<Option<PageCensus>> = Mutex::new(None);
+
+#[cfg(test)]
+mod page_mapping_tests {
+    use super::*;
+
+    /// A call's entries are told apart by range type, with those whose count is above 1 and the
+    /// pages they ask; a type past 3 has a row of its own.
+    #[test]
+    fn a_page_mapping_calls_entries_are_tallied_by_range_type() {
+        let regions = vec![
+            (0x4_0000_0000u64, vec![[1, 7, 1], [1, 8, 1], [2, 0, 5], [0, 40, 3]]),
+            (0x1_9000_0000, vec![[3, 0, 2], [1, 9, 4], [2, 0, 1], [9, 0, 6], [1, 9, 1]]),
+        ];
+        let (by, most) = page_mapping_tally(&regions);
+        assert_eq!(most, 5, "the most entries in one region");
+        assert_eq!(by[0], [1, 1, 3], "pool pages in a row");
+        assert_eq!(by[1], [4, 1, 7], "one pool page: four entries, one of them four times the page");
+        assert_eq!(by[2], [2, 1, 6], "no page");
+        assert_eq!(by[3], [1, 1, 2], "left as they are");
+        assert_eq!(by[4], [1, 1, 6], "a type past 3");
+        assert_eq!(page_mapping_tally(&[]).0, [[0; 3]; 5]);
+    }
+
+    /// The census counts a page asked to map the pool page it already maps, and a page asked
+    /// to map none that mapped none; a new pool page or a first mapping is neither.
+    #[test]
+    fn the_census_counts_mappings_asked_again() {
+        let mut c = PageCensus::default();
+        let va = 0x4_0000_0000u64;
+        // Three pages mapped for the first time, then two never-mapped pages asked to map none.
+        assert_eq!(c.region(va, &[[1, 5, 1], [1, 6, 1], [1, 7, 1], [2, 0, 2]]), (0, 2));
+        // The first two again (the same pool pages), the third to another pool page.
+        assert_eq!(c.region(va, &[[1, 5, 1], [1, 6, 1], [1, 9, 1]]), (2, 0));
+        // All five to none: three had a page, two had none already.
+        assert_eq!(c.region(va, &[[2, 0, 5]]), (0, 2));
+        // Mapped again after that: a first mapping once more.
+        assert_eq!(c.region(va + 2 * POOL_PAGE as u64, &[[1, 9, 1]]), (0, 0));
+        // A form `map_regions` leaves out ends the region's census: what follows is not read.
+        assert_eq!(c.region(va, &[[1, 5, 1], [0, 6, 2], [1, 9, 1]]), (0, 0));
+        assert!(c.asked(va / POOL_PAGE as u64, Some(5)), "the entry before the unknown form was kept");
+    }
+
+    /// Each distinct value is new once, and the list stops growing at 32.
+    #[test]
+    fn a_distinct_value_is_new_once() {
+        let seen = Mutex::new(Vec::new());
+        assert!(first_seen(&seen, 3u32));
+        assert!(!first_seen(&seen, 3));
+        assert!(first_seen(&seen, 0));
+        for v in 100..130 {
+            assert!(first_seen(&seen, v));
+        }
+        assert!(!first_seen(&seen, 999), "past 32 distinct values nothing is new");
+    }
+
+    /// The console-only memory calls have entries of their own in the tables (not the
+    /// unwritten slot's), count each call, and leave a list no holder.
+    #[test]
+    fn the_memory_priority_prefetch_and_compression_calls_are_counted() {
+        let dev = table(Kind::Device);
+        let list = table(Kind::List);
+        unsafe {
+            assert_ne!(*dev.add(72), unwritten::<0, 72> as *const () as usize);
+            for s in [99usize, 135, 136] {
+                assert!(NOT_RECORDING.contains(&s), "slot {s} puts nothing on the PC list");
+            }
+            let before = [GPU_MEMORY_PRIORITY.get(), PREFETCHES.get(), PIPELINE_PREFETCHES.get(), COMPRESSION_STATES.get(), DRIVER_HINTS.get()];
+            let priority: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT = std::mem::transmute(*dev.add(72));
+            assert_eq!(priority(std::ptr::null_mut(), 5), S_OK);
+            let prefetch: unsafe extern "system" fn(*mut c_void, u64, u64, u32) = std::mem::transmute(*list.add(135));
+            prefetch(std::ptr::null_mut(), 0x1000, 0x2000, 1);
+            let prefetch_pipeline: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, u32, u32) = std::mem::transmute(*list.add(136));
+            prefetch_pipeline(std::ptr::null_mut(), std::ptr::null_mut(), 0x100, 2, 0);
+            let compression: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32) = std::mem::transmute(*list.add(99));
+            compression(std::ptr::null_mut(), std::ptr::null_mut(), 1, 0);
+            assert_eq!(dev_config_knob(std::ptr::null_mut(), 12, 1), 0);
+            let after = [GPU_MEMORY_PRIORITY.get(), PREFETCHES.get(), PIPELINE_PREFETCHES.get(), COMPRESSION_STATES.get(), DRIVER_HINTS.get()];
+            for (a, b) in after.iter().zip(before) {
+                assert_eq!(a - b, 1);
+            }
+        }
+    }
+}
+
+struct PageBatchGuard(Option<fn(bool)>);
+impl Drop for PageBatchGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.0 {
+            f(false);
+        }
+    }
+}
+
 fn map_regions(regions: Vec<(u64, Vec<[u32; 3]>)>) {
+    let _batch = PageBatchGuard(ON_PAGE_BATCH.get().copied().inspect(|f| f(true)));
     for (rva, entries) in regions {
+        if page_census_on() {
+            let (same, none_again) = PAGE_CENSUS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).region(rva, &entries);
+            if same != 0 {
+                PM_SAME.add(same);
+            }
+            if none_again != 0 {
+                PM_NONE_AGAIN.add(none_again);
+            }
+        }
         let mut va = rva as usize;
         let mut run: Vec<u64> = Vec::new();
         let mut run_va = va;
@@ -5689,9 +5958,10 @@ extern "C" fn list_first(list: *mut c_void) {
 const RECORDING_FROM: usize = 11;
 /// The slots from 11 whose entries put nothing on the PC list and take no resource: the
 /// console's cache controls (131, 132: the game calls them on every list it makes, then leaves it
-/// idle), markers (71), the Z-order flag (75), the clear bracket (101) and the shading-rate group
-/// record (128). They make no list a holder.
-const NOT_RECORDING: [usize; 6] = [71, 75, 101, 128, 131, 132];
+/// idle), markers (71), the Z-order flag (75), the clear bracket (101), the shading-rate group
+/// record (128), the compression-state record (99) and the two prefetch hints (135, 136). They
+/// make no list a holder.
+const NOT_RECORDING: [usize; 9] = [71, 75, 99, 101, 128, 131, 132, 135, 136];
 std::arch::global_asm!(
     ".globl victory_list_record",
     ".p2align 4",
@@ -6911,6 +7181,7 @@ unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64
         if COPIES_OUT.get() <= 4 {
             host::log!("gfx: list slot 62: {bytes} bytes out of the texture at {:#x} (+{:#x}) -> {dst:#x}: read back in list order", pre(o).at.load(Relaxed), src - pre(o).at.load(Relaxed));
         }
+        bufwrites::record(dst, bytes, bufwrites::KIND_BUFFER_COPY);
         let c = CopyOut::new(o, src, dst, bytes);
         pre(this).copy_outs.lock().unwrap().push((0, c));
         return;
@@ -6951,6 +7222,7 @@ unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64
     if MEMORY_COPIES.hit() <= 8 {
         host::log!("gfx: list slot 62: {bytes} bytes {src:#x} -> {dst:#x} (flags {flags:#x})");
     }
+    bufwrites::record(dst, bytes, bufwrites::KIND_BUFFER_COPY);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.CopyBufferRegion)(r, d.resource.as_raw(), d.offset, s.resource.as_raw(), s.offset, bytes)
@@ -7053,6 +7325,12 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
     };
     if n == 0 {
         return;
+    }
+    if !dst.is_null() && kind_of(dst) == Some(Kind::Resource) {
+        let dst_va = pre(dst).at.load(Relaxed);
+        if dst_va != 0 {
+            bufwrites::record(dst_va + off, n as u64 * 8, bufwrites::KIND_QUERY_RESOLVE);
+        }
     }
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -7224,6 +7502,12 @@ unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c
     rangewatch::before(this, "copy"); // lane I2 (diag)
     still_home(dst, "a buffer copy into");
     still_home(src, "a buffer copy from");
+    if n != 0 && !dst.is_null() && kind_of(dst) == Some(Kind::Resource) {
+        let dst_va = pre(dst).at.load(Relaxed);
+        if dst_va != 0 {
+            bufwrites::record(dst_va + dst_off, n, bufwrites::KIND_BUFFER_COPY);
+        }
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         // A split resource's bytes are in several real ones: copy part by part.
@@ -7258,6 +7542,45 @@ unsafe fn location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_COPY_
         c
     }
 }
+pub(crate) unsafe fn note_placed_footprint_copy(dst: *const D3D12_TEXTURE_COPY_LOCATION) {
+    if dst.is_null() {
+        return;
+    }
+    let loc = unsafe { &*dst };
+    if loc.Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+        return;
+    }
+    let g_dst = unsafe { *(dst as *const *mut c_void) };
+    if g_dst.is_null() || kind_of(g_dst) != Some(Kind::Resource) {
+        return;
+    }
+    let dst_va = pre(g_dst).at.load(Relaxed);
+    if dst_va == 0 {
+        return;
+    }
+    let fp = unsafe { loc.Anonymous.PlacedFootprint };
+    let w = unsafe { typed::<ID3D12Resource>(g_dst).GetDesc().Width };
+    let foot = (fp.Footprint.RowPitch as u64)
+        .saturating_mul(fp.Footprint.Height.max(1) as u64)
+        .saturating_mul(fp.Footprint.Depth.max(1) as u64);
+    let span = w.saturating_sub(fp.Offset).min(foot.max(fp.Footprint.RowPitch as u64));
+    bufwrites::record(dst_va + fp.Offset, span, bufwrites::KIND_BUFFER_COPY);
+}
+
+pub(crate) fn note_whole_buffer_copy(dst: *mut c_void) {
+    if dst.is_null() || kind_of(dst) != Some(Kind::Resource) {
+        return;
+    }
+    let dst_va = pre(dst).at.load(Relaxed);
+    if dst_va == 0 {
+        return;
+    }
+    let d = unsafe { typed::<ID3D12Resource>(dst).GetDesc() };
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        bufwrites::record(dst_va, d.Width, bufwrites::KIND_BUFFER_COPY);
+    }
+}
+
 unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
     let _ours = crate::ours_at(79, "list_copy_texture_region");
     rangewatch::before(this, "copy"); // lane I2 (diag)
@@ -7269,6 +7592,7 @@ unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *cons
         if copy_unlike(&d, &s) {
             return;
         }
+        note_placed_footprint_copy(dst);
         let (v, r) = pc::<List>(this);
         let raw = |l: &D3D12_TEXTURE_COPY_LOCATION| l.pResource.as_ref().map_or(std::ptr::null_mut(), |p| p.as_raw());
         states::read(this, raw(&s), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
@@ -7289,6 +7613,7 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
         if resources_unlike(real_of(dst), real_of(src)) {
             return;
         }
+        note_whole_buffer_copy(dst);
         let (v, r) = pc::<List>(this);
         states::read(this, real_of(src), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         states::write(this, real_of(dst), D3D12_RESOURCE_STATE_COPY_DEST.0);
@@ -7391,6 +7716,95 @@ unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
 static LEGACY_ALIASING: host::Counter = host::Counter::new("gfx: legacy aliasing barriers made for every resource (the PC refuses committed ones)");
 static LEGACY_SAME: host::Counter = host::Counter::new("gfx: legacy transitions left out (the same state once the PC's flags are applied)");
 
+/// Counts only: what the game itself says about targets that share memory. Its legacy aliasing
+/// barriers by what each side is, and its enhanced texture barriers out of or into the undefined
+/// layout (the enhanced form of taking up and parking shared memory) and its own discards, on
+/// targets made in the placeholder area and on every other texture.
+static GAME_ALIASING: [host::Counter; 5] = [
+    host::Counter::new("gfx: the game's aliasing barriers: both sides placeholder-area targets"),
+    host::Counter::new("gfx: the game's aliasing barriers: a placeholder-area target and another resource"),
+    host::Counter::new("gfx: the game's aliasing barriers: a placeholder-area target and no resource named"),
+    host::Counter::new("gfx: the game's aliasing barriers: resources named, none a placeholder-area target"),
+    host::Counter::new("gfx: the game's aliasing barriers: no resource named on either side"),
+];
+static GAME_UNDEFINED: [host::Counter; 6] = [
+    host::Counter::new("gfx: the game's texture barriers out of the undefined layout on a placeholder-area target"),
+    host::Counter::new("gfx: the game's texture barriers out of the undefined layout on another texture"),
+    host::Counter::new("gfx: the game's texture barriers into the undefined layout on a placeholder-area target"),
+    host::Counter::new("gfx: the game's texture barriers into the undefined layout on another texture"),
+    host::Counter::new("gfx: the game's texture barriers with its own DISCARD on a placeholder-area target"),
+    host::Counter::new("gfx: the game's texture barriers with its own DISCARD on another texture"),
+];
+
+/// Whether the game's resource `o` is a target made in the placeholder area with a card resource
+/// of its own (mem's record of it, by the address it was made at).
+fn area_target(o: *mut c_void) -> bool {
+    if kind_of(o) != Some(Kind::Resource) {
+        return false;
+    }
+    let at = pre(o).at.load(Relaxed);
+    at != 0 && mem::live_resource_at(at).is_some_and(|(base, _, card)| card && base == at) && mem::region_at(at as usize).is_some_and(|r| r.what == "write-only placeholder area")
+}
+
+/// The `GAME_ALIASING` count of an aliasing barrier: each side as (a resource is named, it is a
+/// placeholder-area target).
+fn aliasing_kind(a: (bool, bool), b: (bool, bool)) -> usize {
+    match (a.1, b.1) {
+        (true, true) => 0,
+        (true, false) | (false, true) if a.0 && b.0 => 1,
+        (true, false) | (false, true) => 2,
+        (false, false) if a.0 || b.0 => 3,
+        (false, false) => 4,
+    }
+}
+
+/// One of the game's aliasing barriers (its two resources, either may be null): counted by side.
+fn count_aliasing(a: *mut c_void, b: *mut c_void) {
+    let k = aliasing_kind((!a.is_null(), area_target(a)), (!b.is_null(), area_target(b)));
+    if GAME_ALIASING[k].hit() <= 4 {
+        let at = |o: *mut c_void| if kind_of(o) == Some(Kind::Resource) { pre(o).at.load(Relaxed) } else { 0 };
+        host::log!("gfx: the game's aliasing barrier (count {k}): before {a:p} made at {:#x}, after {b:p} made at {:#x}", at(a), at(b));
+    }
+}
+
+/// Which of a texture barrier's three facts hold: out of the undefined layout, into it, DISCARD set.
+fn undefined_facts(before: u32, after: u32, flags: u32) -> [bool; 3] {
+    let undefined = D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32;
+    [before == undefined, after == undefined, flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32 != 0]
+}
+
+/// One of the game's enhanced texture barriers on `o`, PC layouts `before` and `after`, its flags
+/// word: counted when a side is the undefined layout or the game set DISCARD.
+fn count_undefined(o: *mut c_void, before: u32, after: u32, flags: u32) {
+    let facts = undefined_facts(before, after, flags);
+    if facts == [false; 3] {
+        return;
+    }
+    let other = !area_target(o) as usize;
+    for (k, _) in facts.into_iter().enumerate().filter(|f| f.1) {
+        GAME_UNDEFINED[2 * k + other].hit();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_games_aliasing_and_undefined_barriers_are_sorted_by_side() {
+    let (none, other, area) = ((false, false), (true, false), (true, true));
+    assert_eq!([aliasing_kind(area, area), aliasing_kind(area, other), aliasing_kind(other, area), aliasing_kind(area, none), aliasing_kind(none, area)], [0, 1, 1, 2, 2]);
+    assert_eq!([aliasing_kind(other, other), aliasing_kind(other, none), aliasing_kind(none, none)], [3, 3, 4]);
+    let (undefined, target) = (D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32, D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32);
+    let discard = D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32;
+    assert_eq!(undefined_facts(undefined, target, 0), [true, false, false]);
+    assert_eq!(undefined_facts(target, undefined, 0), [false, true, false]);
+    assert_eq!(undefined_facts(undefined, target, discard), [true, false, true]);
+    assert_eq!(undefined_facts(target, target, 0), [false; 3]);
+    // No object, or one that is not a resource made at an address: not a placeholder-area target.
+    assert!(!area_target(std::ptr::null_mut()));
+    let n = GAME_ALIASING[4].get();
+    count_aliasing(std::ptr::null_mut(), std::ptr::null_mut());
+    assert!(GAME_ALIASING[4].get() > n);
+}
+
 unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D12_RESOURCE_BARRIER) -> u64 {
     let _ours = crate::ours_at(87, "list_barrier");
     for k in 0..n as usize {
@@ -7414,6 +7828,9 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
             w[3] = w[3] & !0xffff_ffff | pcrange::state(w[3] as u32 as i32) as u32 as usize;
         }
         let aliasing = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_ALIASING.0 as u32;
+        if aliasing {
+            count_aliasing(w[1] as *mut c_void, w[2] as *mut c_void);
+        }
         if aliasing && (is_split(w[1] as *mut c_void) || is_split(w[2] as *mut c_void)) {
             host::go_on("gfx: an aliasing barrier on a split resource (made for every resource)");
             (w[1], w[2]) = (0, 0);
@@ -7822,6 +8239,7 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 // the read-backs and the out-of-31 check.
                 let (gb, ga) = (e[2] as u32, (e[2] >> 32) as u32);
                 let (mut before, mut after) = (console_layout(gb), console_layout(ga));
+                count_undefined(o, before, after, e[7] as u32);
                 // The same depth textures: a barrier into or out of the unordered or target layout
                 // names depth-write on that side (sync all, access and layout depth-stencil write).
                 // ponytail: the shader writes the console makes there do not reach the texture; the
@@ -8272,9 +8690,13 @@ unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, ad
     if engine::on() {
         return pre(this).ceng.lock().unwrap().view(root, addr);
     }
+    let (gpu, limit) = if addr == 0 { (0, 0) } else { root_view(addr, mem::Access::Write) };
+    if limit != 0 {
+        bufwrites::record(addr, limit as u64, bufwrites::KIND_ROOT_UAV);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetComputeRootUnorderedAccessView)(r, root, root_view_address(addr, mem::Access::Write))
+        (v.SetComputeRootUnorderedAccessView)(r, root, gpu)
     }
 }
 unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, addr: u64) {
@@ -8283,9 +8705,13 @@ unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, a
     if engine::on() {
         return pre(this).eng.lock().unwrap().view(root, addr);
     }
+    let (gpu, limit) = if addr == 0 { (0, 0) } else { root_view(addr, mem::Access::Write) };
+    if limit != 0 {
+        bufwrites::record(addr, limit as u64, bufwrites::KIND_ROOT_UAV);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootUnorderedAccessView)(r, root, root_view_address(addr, mem::Access::Write))
+        (v.SetGraphicsRootUnorderedAccessView)(r, root, gpu)
     }
 }
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
@@ -8441,13 +8867,63 @@ unsafe extern "system" fn list_cache_control(_this: *mut c_void, a: u32, b: u32,
 
 // --- Device, queue and runtime calls with nothing to do on a PC. -----------------------------
 
-/// Device slot 49: (device, setting, value), called once at device set-up with (0x11f, 1) when
-/// the system's version is new enough; the result is not read. A console runtime setting with no
-/// Direct3D 12 counterpart: accepted.
+static DRIVER_HINTS: host::Counter = host::Counter::new("gfx: driver hint calls (device slot 49) answered with nothing");
+
+/// Device slot 49, the console's driver hint: (device, hint, value), called once at device
+/// set-up with (0x11f, 1) when the system's version is new enough; the result is not read. Hint
+/// 1 would let card memory spill and 12 would rank the card's memory blocks; none has a
+/// Direct3D 12 counterpart: accepted, counted, each distinct pair logged.
 unsafe extern "system" fn dev_config_knob(_this: *mut c_void, setting: u64, value: u64) -> u64 {
     let _ours = crate::ours_at(104, "dev_config_knob");
-    host::log!("gfx: console runtime setting {setting:#x} = {value} (device slot 49; no PC counterpart)");
+    DRIVER_HINTS.hit();
+    static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    if first_seen(&SEEN, (setting, value)) {
+        host::log!("gfx: console runtime setting {setting:#x} = {value} (device slot 49, a driver hint; no PC counterpart)");
+    }
     0
+}
+
+static GPU_MEMORY_PRIORITY: host::Counter = host::Counter::new("gfx: GPU memory priority calls (device slot 72) answered with nothing");
+static PREFETCHES: host::Counter = host::Counter::new("gfx: list memory prefetch calls (slot 135) answered with nothing");
+static PIPELINE_PREFETCHES: host::Counter = host::Counter::new("gfx: list pipeline prefetch calls (slot 136) answered with nothing");
+static COMPRESSION_STATES: host::Counter = host::Counter::new("gfx: list resource compression state calls (slot 99) answered with nothing");
+
+/// Device slot 72: (device, priority), one priority for all of the card's memory traffic
+/// against the processor's, sound's and storage's in the console's shared memory. A PC card's
+/// memory is its own: nothing to weigh. Counted, each distinct value logged.
+unsafe extern "system" fn dev_gpu_memory_priority(_this: *mut c_void, priority: u32) -> HRESULT {
+    GPU_MEMORY_PRIORITY.hit();
+    static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    if first_seen(&SEEN, priority) {
+        host::log!("gfx: GPU memory priority {priority} asked (device slot 72; no PC counterpart)");
+    }
+    S_OK
+}
+
+/// List slot 135: (list, card address, bytes, flags), a hint to load a range into the console
+/// card's cache ahead of its use. Nothing goes on the PC list. Counted, the first eight logged.
+unsafe extern "system" fn list_prefetch_memory(_this: *mut c_void, at: u64, bytes: u64, flags: u32) {
+    if PREFETCHES.hit() <= 8 {
+        host::log!("gfx: a list memory prefetch of {bytes:#x} bytes at {at:#x}, flags {flags:#x} (slot 135; answered with nothing)");
+    }
+}
+
+/// List slot 136: (list, pipeline, bytes, stage flags, flags), the same hint for a pipeline's
+/// programs. Counted, the first eight logged.
+unsafe extern "system" fn list_prefetch_pipeline(_this: *mut c_void, _pipeline: *mut c_void, bytes: u64, stages: u32, flags: u32) {
+    if PIPELINE_PREFETCHES.hit() <= 8 {
+        host::log!("gfx: a list pipeline prefetch of {bytes:#x} bytes, stages {stages:#x}, flags {flags:#x} (slot 136; answered with nothing)");
+    }
+}
+
+/// List slot 99: (list, resource, compression flags, states kept), the title telling the
+/// console's runtime that it compressed or expanded a colour, depth or stencil surface by
+/// hand. Direct3D 12 keeps that record itself: nothing goes on the PC list. Counted, the first
+/// eight logged.
+unsafe extern "system" fn list_compression_state(_this: *mut c_void, resource: *mut c_void, flags: u32, keep: u32) {
+    if COMPRESSION_STATES.hit() <= 8 {
+        host::log!("gfx: a list compression state {flags:#x} (states kept {keep:#x}) for resource {resource:p} (slot 99; answered with nothing)");
+    }
 }
 
 /// Device slot 119: (device, buffer, 0x80, 0), called only from the game's device-removal

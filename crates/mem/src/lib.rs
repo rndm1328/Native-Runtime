@@ -31,6 +31,7 @@ macro_rules! gap {
 }
 
 mod budget;
+mod bufdetect;
 mod card;
 mod contract;
 mod homes;
@@ -38,20 +39,26 @@ pub mod ledger;
 pub mod residency;
 mod honest;
 mod pages;
+mod release;
+mod resident;
 mod residue;
 mod resources;
 mod ring;
+mod space;
 mod streaming;
 pub mod census;
 mod watch;
 mod viewed;
 
 pub use budget::set_streamed;
+pub use bufdetect::note_gpu_write;
 pub use card::{attach_device, write_only_heaps, WINDOW};
 pub use homes::{aligned_home, outer_filled, has_any_texture_home, has_texture_home, buffer_home, buffer_homes, card_reads, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
 pub use pages::{MapEvent, PAGE};
-pub use resources::{buffer_made, live_resource_at, resource_made, resource_released, resource_spans, ResourceHome, Span};
-pub use residue::graphics_page_sent;
+pub use resources::{area_shared_fallback, area_shared_home, area_shared_placed, area_shared_twinned, buffer_made, live_resource_at, resource_made, resource_released, resource_spans, AreaFallback, ResourceHome, Span};
+pub use release::{drop_from_working_set, pool_page_wholly, pool_page_window_filled};
+pub use resident::in_working_set;
+pub use residue::{graphics_page_sent, read_census_holds};
 pub use viewed::viewed;
 pub use ring::{chunk_handed, ring_address, ring_flush, ring_home};
 pub use streaming::{on_pool, pool_page, pool_page_number, pool_windows, PoolEvent, PoolView, PoolWindows};
@@ -198,6 +205,7 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
     let (len, regions_gone) = freed_range(addr, size, kind & RELEASE != 0);
     // Free listeners: every decommit or release, with no lock of mem's held (a copy of the list).
     if len != 0 {
+        bufdetect::range_freed(addr, len);
         let l: Vec<fn(usize, usize)> = FREE_LISTENERS.read().unwrap_or_else(|e| e.into_inner()).clone();
         for f in l {
             f(addr, len);
@@ -449,6 +457,9 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
         contract::check("5.3 below 4 GiB", from, "flag bit 2: the region below 4 GiB (B-01.16)", flags & FLAG_32BIT == 0 || base + size <= 1 << 32, || format!("{} at {base:#x}", c.what));
     }
     state().record(Region { base, size, ty, flags, protect, kind: c.kind, home: c.home, what: c.what });
+    if c.kind == Kind::CardResults {
+        bufdetect::card_results_region(base, size, c.what);
+    }
     streaming::region_made(c.what, base, size);
     census::region(c.what, base, size);
     base
@@ -735,6 +746,32 @@ pub(crate) struct WorkingSet {
 /// The kernel pool's limit we answer: fixed, so the game's headroom test (16 MiB, X-422) passes.
 const KERNEL_POOL_LIMIT: u32 = 256 << 20;
 
+static WS_CALLS: host::Counter = host::Counter::new("mem: XMemGetWorkingSetStatistics calls (every one; by selector and calling module in the named counts)");
+
+/// The named count of a statistics call: one per selector and calling module (`place` is
+/// `module+offset`; the offset is left out), made once and kept.
+fn ws_count_name(selector: u32, place: &str) -> &'static str {
+    static NAMES: Mutex<Vec<(u32, String, &'static str)>> = Mutex::new(Vec::new());
+    let module = place.split('+').next().unwrap_or(place);
+    let mut n = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(x) = n.iter().find(|x| x.0 == selector && x.1 == module) {
+        return x.2;
+    }
+    let name: &'static str = Box::leak(format!("mem: XMemGetWorkingSetStatistics calls, selector {selector:#x}, from {module}").into_boxed_str());
+    n.push((selector, module.to_string(), name));
+    name
+}
+
+#[cfg(test)]
+#[test]
+fn statistics_calls_are_named_by_selector_and_module() {
+    let a = ws_count_name(0x11, "some.dll+0x1234");
+    assert_eq!(a, "mem: XMemGetWorkingSetStatistics calls, selector 0x11, from some.dll");
+    assert!(std::ptr::eq(a, ws_count_name(0x11, "some.dll+0x99")), "one name per selector and module");
+    assert_ne!(a, ws_count_name(0x12, "some.dll+0x1234"));
+    assert_ne!(a, ws_count_name(0x11, "other.exe+0x1234"));
+}
+
 /// Each field by the kit's meaning, from this PC: the game's limit and use are physical memory
 /// (B-01.7: the device-removed handler wants 100 MiB free); there is no tools partition (0 of 0:
 /// the tools-to-system transfer FUN_142215fd0 asks is 0 bytes, X-422); the kernel pool a fixed
@@ -752,6 +789,8 @@ unsafe extern "system" fn working_set_statistics(selector: u32, out: *mut u64) -
         ..Default::default()
     };
     unsafe { std::ptr::write_unaligned(out as *mut WorkingSet, ws) };
+    WS_CALLS.hit();
+    host::meter::count(ws_count_name(selector, &host::place(caller())), 1, false);
     if QUESTIONS.hit() <= 16 {
         host::log!("mem: XMemGetWorkingSetStatistics({selector:#x}) from {:#x}: physical {} of {} MiB in use, no tools partition", caller(), used >> 20, m.ullTotalPhys >> 20);
     }

@@ -377,6 +377,49 @@ pub struct Queue {
     /// (sequence, request, its archive record number or 0). Locked before `order` (enqueue).
     pending: Arc<Mutex<Vec<(u64, Request, u64)>>>,
     order: Arc<Mutex<Order>>,
+    /// The priority the game made the queue with (-1 low, 0 normal, 1 high, 2 realtime): the
+    /// only place the console's storage takes one. Counted with each request; the workers do
+    /// not order by it.
+    priority: i8,
+}
+
+/// The description a queue is made from: where its requests come from (0 a file, 1 memory),
+/// how many it holds, its priority and an optional name. These are its first 24 bytes; the
+/// newer of the factory's two calls (the one the game uses) takes a description with an
+/// options word after them, which is not read.
+#[repr(C)]
+struct QueueDesc {
+    source_type: u64,
+    capacity: u16,
+    priority: i8,
+    name: *const u8,
+}
+const _: () = {
+    assert!(std::mem::size_of::<QueueDesc>() == 24);
+    assert!(std::mem::offset_of!(QueueDesc, source_type) == 0);
+    assert!(std::mem::offset_of!(QueueDesc, capacity) == 8);
+    assert!(std::mem::offset_of!(QueueDesc, priority) == 10);
+    assert!(std::mem::offset_of!(QueueDesc, name) == 16);
+};
+
+/// By the queue's priority: low, normal, high, realtime, and any other value.
+static REQUESTS_BY_PRIORITY: [host::Counter; 5] = [
+    host::Counter::new("stream: DirectStorage requests on a low-priority queue"),
+    host::Counter::new("stream: DirectStorage requests on a normal-priority queue"),
+    host::Counter::new("stream: DirectStorage requests on a high-priority queue"),
+    host::Counter::new("stream: DirectStorage requests on a realtime-priority queue"),
+    host::Counter::new("stream: DirectStorage requests on a queue of a priority outside low to realtime"),
+];
+static SOURCE_BYTES_BY_PRIORITY: [host::Counter; 5] = [
+    host::Counter::new("stream: DirectStorage source bytes asked on a low-priority queue"),
+    host::Counter::new("stream: DirectStorage source bytes asked on a normal-priority queue"),
+    host::Counter::new("stream: DirectStorage source bytes asked on a high-priority queue"),
+    host::Counter::new("stream: DirectStorage source bytes asked on a realtime-priority queue"),
+    host::Counter::new("stream: DirectStorage source bytes asked on a queue of a priority outside low to realtime"),
+];
+/// The counters' index of a queue priority.
+fn priority_index(p: i8) -> usize {
+    if (-1..=2).contains(&p) { (p + 1) as usize } else { 4 }
 }
 
 fn queue_vt() -> &'static VTable {
@@ -396,15 +439,27 @@ fn queue_vt() -> &'static VTable {
     })
 }
 
-extern "system" fn create_queue(_this: *mut c_void, _desc: *const c_void, riid: *const Guid, out: *mut *mut c_void) -> Hr {
+extern "system" fn create_queue(_this: *mut c_void, desc: *const c_void, riid: *const Guid, out: *mut *mut c_void) -> Hr {
     if out.is_null() {
         return E_INVALIDARG;
     }
     if !riid.is_null() && unsafe { *riid } != IID_QUEUE {
         return E_NOINTERFACE;
     }
+    // The description is read for the log and the counts only (no description: normal).
+    let priority = match unsafe { (desc as *const QueueDesc).as_ref() } {
+        Some(d) => {
+            let name = if d.name.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(d.name.cast()) }.to_string_lossy().into_owned() };
+            host::log!("stream: a DirectStorage queue made: source type {} (0 file, 1 memory), capacity {}, priority {} (-1 low, 0 normal, 1 high, 2 realtime), name {name:?}", d.source_type, d.capacity, d.priority);
+            d.priority
+        }
+        None => {
+            host::log!("stream: a DirectStorage queue made with no description (counted as normal priority)");
+            0
+        }
+    };
     let order = Order { next: 0, low: 0, above: BTreeSet::new(), statuses: VecDeque::new(), failed: S_OK, logged: BTreeMap::new(), open: BTreeMap::new(), signals: VecDeque::new(), cancels: Vec::new() };
-    let q = Queue { pending: Arc::new(Mutex::new(Vec::new())), order: Arc::new(Mutex::new(order)) };
+    let q = Queue { pending: Arc::new(Mutex::new(Vec::new())), order: Arc::new(Mutex::new(order)), priority };
     QUEUES.lock().unwrap().push((Arc::downgrade(&q.order), Arc::downgrade(&q.pending)));
     unsafe { *out = make(queue_vt(), q) };
     S_OK
@@ -413,6 +468,8 @@ extern "system" fn create_queue(_this: *mut c_void, _desc: *const c_void, riid: 
 extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
     let q = &unsafe { obj::<Queue>(this) }.inner;
     let r = unsafe { *req };
+    REQUESTS_BY_PRIORITY[priority_index(q.priority)].hit();
+    SOURCE_BYTES_BY_PRIORITY[priority_index(q.priority)].add(u64::from(r.source_size));
     let mut log = 0;
     if r.options & OPT_MEMORY == 0 && r.source != 0 {
         if host::archlog::name(r.source as usize).is_some() {
@@ -1425,6 +1482,47 @@ mod tests {
             intermediate_size: 0,
             tag: 0,
             name: 0,
+        }
+    }
+
+    /// A queue's priority is read from its description (the byte after the capacity; signed),
+    /// and each request counts under it with its source bytes. The workers still run every
+    /// request (no ordering by priority).
+    #[test]
+    fn requests_count_under_their_queues_priority() {
+        assert_eq!([-1i8, 0, 1, 2, 3, -2, 127].map(priority_index), [0, 1, 2, 3, 4, 4, 4]);
+        unsafe {
+            let mut factory = std::ptr::null_mut();
+            assert_eq!(get_factory(&IID_FACTORY, &mut factory), S_OK);
+            let mk_status: extern "system" fn(*mut c_void, u32, *const u8, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x28));
+            let mut status = std::ptr::null_mut();
+            assert_eq!(mk_status(factory, 1, b"priority\0".as_ptr(), &IID_STATUS, &mut status), S_OK);
+            let mk_queue: extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x50));
+            // The description as raw bytes: source type 1 (memory), capacity 0x80, priority 2
+            // (realtime), no name, no options. No other test makes a realtime queue.
+            let mut desc = [0u8; 32];
+            desc[0] = 1;
+            desc[8] = 0x80;
+            desc[10] = 2;
+            let mut queue = std::ptr::null_mut();
+            assert_eq!(mk_queue(factory, desc.as_ptr().cast(), &IID_QUEUE, &mut queue), S_OK);
+            let enqueue: extern "system" fn(*mut c_void, *const Request) = std::mem::transmute(slot(queue, 0x18));
+            let enqueue_status: extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(slot(queue, 0x20));
+            let submit: extern "system" fn(*mut c_void) = std::mem::transmute(slot(queue, 0x30));
+            let is_complete: extern "system" fn(*mut c_void, u32) -> u32 = std::mem::transmute(slot(status, 0x18));
+            let (n, bytes) = (REQUESTS_BY_PRIORITY[3].get(), SOURCE_BYTES_BY_PRIORITY[3].get());
+            let src: Vec<u8> = (0..3000u32).map(|b| b as u8).collect();
+            let mut dst = vec![0u8; src.len()];
+            enqueue(queue, &memory_request(&src, &mut dst));
+            enqueue_status(queue, status, 0);
+            submit(queue);
+            wait_complete(queue, status, is_complete, "a realtime queue's request");
+            assert!(src == dst, "the request ran");
+            assert_eq!(REQUESTS_BY_PRIORITY[3].get() - n, 1, "counted as realtime");
+            assert_eq!(SOURCE_BYTES_BY_PRIORITY[3].get() - bytes, 3000);
+            // A low-priority description reads as -1, not 255.
+            desc[10] = 0xff;
+            assert_eq!((*(desc.as_ptr() as *const QueueDesc)).priority, -1);
         }
     }
 

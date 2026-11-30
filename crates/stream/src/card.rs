@@ -158,6 +158,18 @@ fn heap_gauge(kind: &'static str, what: &'static str) -> &'static str {
     g
 }
 
+/// The gauge name for the number of heaps of kind `kind` that are `what` (made once each).
+fn heap_count_gauge(kind: &'static str, what: &'static str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<(&'static str, &'static str, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut n = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, _, g)) = n.iter().find(|x| x.0 == kind && x.1 == what) {
+        return g;
+    }
+    let g: &'static str = Box::leak(format!("stream: card heaps for {kind}: heaps {what}").into_boxed_str());
+    n.push((kind, what, g));
+    g
+}
+
 /// A card heap of `tiles` 64 KiB tiles, in mem's ledger as stream's.
 pub fn make_heap(device: &ID3D12Device, tiles: u64, flags: D3D12_HEAP_FLAGS) -> windows::core::Result<ID3D12Heap> {
     let d = D3D12_HEAP_DESC {
@@ -421,6 +433,12 @@ pub struct D3dCard {
     /// Window tiles' card memory given back once the copy queue passes a value and the card is
     /// past every game list recorded before (they may read the tiles).
     retire_pages: VecDeque<(u64, gfx::CardMark, Run)>,
+    /// Lazy 64 MiB reserved scratch buffer for card-to-card window tile compaction (0 VRAM).
+    compact_buf: Option<ID3D12Resource>,
+    /// Last steady-state compaction check (`VICTORY_HEAP_COMPACT=1`).
+    last_compact: Option<std::time::Instant>,
+    /// Guard against re-entrant `compact_heaps` when `compact_heaps` allocates a copy `slot()`.
+    compacting: bool,
 }
 
 /// In tests: the debug layer said nothing against this card's calls (checked when the card
@@ -752,6 +770,16 @@ const TILE_CHUNK: u64 = 1024;
 const UPLOAD_CHUNK: u64 = 64 << 20;
 static TILE_HEAPS: host::Counter = host::Counter::new("stream: card heaps made for streamed textures' tiles (64 MiB, more as needed)");
 static SPARES_GIVEN: host::Counter = host::Counter::new("stream: bytes of wholly free card heaps released over the card's budget (the spares too)");
+static COMPACT_PASSES: host::Counter = host::Counter::new("stream: heap compaction passes run (VICTORY_HEAP_COMPACT=1)");
+static COMPACT_TEX_HEAPS: host::Counter = host::Counter::new("stream: texture tile heaps chosen for compaction");
+static COMPACT_TEX_TILES: host::Counter = host::Counter::new("stream: texture 64 KiB tiles moved by heap compaction");
+static COMPACT_WIN_HEAPS: host::Counter = host::Counter::new("stream: window tile heaps chosen for compaction");
+static COMPACT_WIN_TILES: host::Counter = host::Counter::new("stream: window 64 KiB tiles moved by heap compaction");
+
+fn compact_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HEAP_COMPACT").as_deref() == Ok("1"))
+}
 /// When mem last asked for card memory back (over Windows' budget): no heap is made ahead
 /// for 2 s after.
 pub static OVER_BUDGET: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -1319,13 +1347,42 @@ fn readable_now(va: u64, len: u64) -> bool {
             let n = (end - at).min(STEP) as usize;
             let mut got = 0usize;
             // SAFETY: a copy by the kernel into our own buffer; an unreadable source fails the call.
-            if unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, s.as_mut_ptr() as *mut _, n, Some(&mut got)) }.is_err() || got != n {
+            if (unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, s.as_mut_ptr() as *mut _, n, Some(&mut got)) }.is_err() || got != n) && !census_held(at, n as u64, &mut s) {
                 return false;
             }
             at += n as u64;
         }
         true
     })
+}
+
+static CENSUS_HELD: host::Counter = host::Counter::new("stream: readable checks over pages only mem's read census held closed (answered readable: a read there is served)");
+
+/// A copy by Windows failed in `[at, at + n)`: whether every 64 KiB page of it either copies or
+/// is closed only by mem's read census (`VICTORY_MEM_RESIDUE=read`), which opens it at the first
+/// read by an instruction. Without the census this is one failed copy more and false.
+fn census_held(at: u64, n: u64, scratch: &mut [u8]) -> bool {
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut held = false;
+    let mut page = at & !(crate::pool::TILE - 1);
+    while page < at + n {
+        let (lo, hi) = (page.max(at), (page + crate::pool::TILE).min(at + n));
+        if mem::read_census_holds(lo as usize) {
+            held = true;
+        } else {
+            let mut got = 0usize;
+            // SAFETY: as in `readable_now`.
+            if unsafe { ReadProcessMemory(GetCurrentProcess(), lo as *const _, scratch.as_mut_ptr() as *mut _, (hi - lo) as usize, Some(&mut got)) }.is_err() || got != (hi - lo) as usize {
+                return false;
+            }
+        }
+        page += crate::pool::TILE;
+    }
+    if held {
+        CENSUS_HELD.hit();
+    }
+    held
 }
 
 fn readable_by_query(va: u64, len: u64) -> bool {
@@ -1390,7 +1447,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), tile_buf: Vec::new(), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new(), known: Known::default() })
+        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), tile_buf: Vec::new(), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), compact_buf: None, last_compact: None, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new(), known: Known::default() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -1805,6 +1862,16 @@ impl D3dCard {
         for c in self.small_tiles.release_empty() {
             self.small_heaps[c] = None;
             HEAPS_GIVEN_UP.hit();
+        }
+        if compact_on() && !self.compacting && self.open.is_none() && self.last_compact.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(4)) {
+            let tf = self.tiles.fill();
+            let wf = self.page_tiles.fill();
+            let tex_sparse = (tf.quarters[0] + tf.quarters[1] > 0) && tf.partly_free >= 6 * TILE_CHUNK;
+            let win_sparse = (wf.quarters[0] + wf.quarters[1] > 0) && wf.partly_free >= 3 * TILE_CHUNK;
+            if tex_sparse || win_sparse {
+                self.last_compact = Some(std::time::Instant::now());
+                self.compact_heaps(2, 2, TILE_CHUNK);
+            }
         }
     }
 
@@ -2470,7 +2537,9 @@ impl D3dCard {
         if t.reserved {
             // Every tile mapped away first: its heap may be given up before the resource goes
             // (after the copies recorded before it).
-            let _ = self.flush();
+            if self.open.is_some() {
+                let _ = self.flush();
+            }
             self.push_tile(crate::submit::Op::Tiles { res: t.res.clone(), region: None, heap: None, start: 0 });
             if self.retire_reserved.len() < MAX_RESERVED_POOL {
                 self.retire_reserved.push_back((self.value + 1, gfx::card_mark(), reserved_key(&t.desc), t.res));
@@ -2510,7 +2579,9 @@ impl D3dCard {
         }
         let Some(runs) = runs else {
             // After the copies recorded before it.
-            let _ = self.flush();
+            if self.open.is_some() {
+                let _ = self.flush();
+            }
             let at = D3D12_TILED_RESOURCE_COORDINATE { X: 0, Y: 0, Z: 0, Subresource: sub };
             let size = D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() };
             self.push_tile(crate::submit::Op::Tiles { res: res.clone(), region: Some((at, size)), heap: None, start: 0 });
@@ -2571,6 +2642,14 @@ impl D3dCard {
     /// copy in flight. Bytes released.
     pub fn give_spares(&mut self) -> u64 {
         self.reclaim();
+        // What the heaps hold unused at this ask, before anything goes (a line every five seconds).
+        static LINE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+        if line.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+            *line = Some(std::time::Instant::now());
+            host::log!("stream: over the card's budget, tile heaps: {}", self.fill_line());
+        }
+        drop(line);
         let mut bytes = 0;
         for (c, n) in self.tiles.release_empties(0) {
             self.tile_heaps[c] = None;
@@ -2584,8 +2663,346 @@ impl D3dCard {
             self.small_heaps[c] = None;
             bytes += n * 4096;
         }
+        if compact_on() && !self.compacting {
+            self.last_compact = Some(std::time::Instant::now());
+            self.compact_heaps(4, 3, 0);
+        }
         SPARES_GIVEN.add(bytes);
         bytes
+    }
+
+    /// Take or create a 0-VRAM reserved texture shell matching `desc` for card-to-card compaction.
+    fn take_compact_shell(&mut self, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
+        let k = reserved_key(desc);
+        if let Some(res) = self.free_reserved.get_mut(&k).and_then(Vec::pop) {
+            self.free_reserved_count -= 1;
+            RESERVED_REUSED.hit();
+            return Ok(res);
+        }
+        RESERVED_CREATED.hit();
+        self.reserved(desc)
+    }
+
+    /// Map two scratch reserved shells onto `old_runs` and `new_runs` prior to `CopyTextureRegion`.
+    /// Separated from `submit.rs` so tile-mapping calls stay in standalone helpers.
+    fn map_compact_tex_scratch(
+        &mut self,
+        src: &ID3D12Resource,
+        dst: &ID3D12Resource,
+        target_sub: u32,
+        packed: bool,
+        w: u32,
+        h: u32,
+        n: u32,
+        old_runs: &[Run],
+        new_runs: &[Run],
+    ) {
+        self.map_tiles(src, target_sub, packed, w, h, n, Some(old_runs));
+        self.map_tiles(dst, target_sub, packed, w, h, n, Some(new_runs));
+    }
+
+    /// Remap live texture `res` onto `new_runs` and unmap both scratch shells after the copy batch.
+    fn remap_compacted_tex(
+        &mut self,
+        res: &ID3D12Resource,
+        src: &ID3D12Resource,
+        dst: &ID3D12Resource,
+        target_sub: u32,
+        packed: bool,
+        w: u32,
+        h: u32,
+        n: u32,
+        new_runs: &[Run],
+    ) {
+        self.map_tiles(res, target_sub, packed, w, h, n, Some(new_runs));
+        self.push_tile(crate::submit::Op::Tiles { res: src.clone(), region: None, heap: None, start: 0 });
+        self.push_tile(crate::submit::Op::Tiles { res: dst.clone(), region: None, heap: None, start: 0 });
+    }
+
+    /// Map tiles `0..moves.len()` of `scratch` onto the destination window tile runs.
+    fn map_compact_win_scratch(&mut self, scratch: &ID3D12Resource, moves: &[(u32, Run, Run)]) {
+        for (i, &(_, _, new_run)) in moves.iter().enumerate() {
+            let heap = self.page_heaps[new_run.0].clone().expect("a tile's heap is held while it is");
+            let coord = D3D12_TILED_RESOURCE_COORDINATE { X: i as u32, ..Default::default() };
+            let size = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
+            self.push_tile(crate::submit::Op::Tiles { res: scratch.clone(), region: Some((coord, size)), heap: Some(heap), start: new_run.1 as u32 });
+        }
+    }
+
+    /// Remap every window part holding each moved tile onto its new run and unmap `scratch`.
+    fn remap_compacted_win_tiles(&mut self, scratch: &ID3D12Resource, moves: &[(u32, Run, Run)]) {
+        if let Some(w) = self.window.as_ref() {
+            let mut ops = Vec::with_capacity(moves.len() * 2);
+            for &(tile, _, new_run) in moves {
+                let heap = self.page_heaps[new_run.0].clone().expect("a tile's heap is held while it is");
+                for (part, at) in w.holding(tile) {
+                    let coord = D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() };
+                    let size = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
+                    ops.push(crate::submit::Op::Tiles { res: part.clone(), region: Some((coord, size)), heap: Some(heap.clone()), start: new_run.1 as u32 });
+                }
+            }
+            for op in ops {
+                self.push_tile(op);
+            }
+        }
+        self.push_tile(crate::submit::Op::Tiles { res: scratch.clone(), region: None, heap: None, start: 0 });
+    }
+
+    /// Evacuate up to `max_heaps` emptiest partly-used texture and window tile heaps into fuller
+    /// ones on `stream`'s copy queue (`VICTORY_HEAP_COMPACT=1`), retiring old runs behind the copy
+    /// fence and `gfx::card_mark()` so no in-flight copy or game read is overtaken. Returns total
+    /// 64 KiB tiles moved.
+    pub fn compact_heaps(&mut self, max_heaps: usize, max_used_quarters: u64, keep_free: u64) -> u64 {
+        if self.compacting || max_heaps == 0 {
+            return 0;
+        }
+        self.compacting = true;
+        let tex_moved = self.compact_texture_heaps(max_heaps, max_used_quarters, keep_free).unwrap_or(0);
+        let win_moved = self.compact_window_heaps(max_heaps, max_used_quarters, keep_free / 2).unwrap_or(0);
+        if tex_moved + win_moved > 0 {
+            COMPACT_PASSES.hit();
+        }
+        self.compacting = false;
+        tex_moved + win_moved
+    }
+
+    fn compact_texture_heaps(&mut self, max_heaps: usize, max_used_quarters: u64, keep_free: u64) -> windows::core::Result<u64> {
+        let mut live = vec![0u64; self.tiles.chunk_len()];
+        for t in self.textures.values().filter(|t| t.reserved) {
+            for &(c, _, k) in t.heaps.values().flatten().chain(t.packed_heap.iter().flatten()) {
+                if let Some(slot) = live.get_mut(c) {
+                    *slot += k;
+                }
+            }
+        }
+        let evac = self.tiles.compact_candidates(&live, max_heaps, max_used_quarters, keep_free);
+        if evac.is_empty() {
+            return Ok(0);
+        }
+        COMPACT_TEX_HEAPS.add(evac.len() as u64);
+        // Flush any open copy batch first so copies into `old_runs` run on `self.sub` before our copy.
+        self.flush()?;
+
+        // Collect subresources / packed tails touching `evac`.
+        let mut items: Vec<(u64, Option<u32>)> = Vec::new();
+        for (&va, t) in &self.textures {
+            if !t.reserved {
+                continue;
+            }
+            for (&sub, runs) in &t.heaps {
+                if runs.iter().any(|r| evac.contains(&r.0)) {
+                    items.push((va, Some(sub)));
+                }
+            }
+            if t.packed_heap.as_ref().is_some_and(|runs| runs.iter().any(|r| evac.contains(&r.0))) {
+                items.push((va, None));
+            }
+        }
+        items.sort_unstable();
+
+        struct TexMove {
+            va: u64,
+            sub_opt: Option<u32>,
+            res: ID3D12Resource,
+            desc: D3D12_RESOURCE_DESC,
+            src: ID3D12Resource,
+            dst: ID3D12Resource,
+            target_sub: u32,
+            packed: bool,
+            w: u32,
+            h: u32,
+            n: u32,
+            old_runs: Vec<Run>,
+            new_runs: Vec<Run>,
+        }
+        let mut planned: Vec<TexMove> = Vec::with_capacity(items.len());
+        for (va, sub_opt) in items {
+            let (res, desc, target_sub, packed, w, h, n, copy_end, old_runs) = {
+                let t = &self.textures[&va];
+                match sub_opt {
+                    Some(sub) => {
+                        let s = t.tiling[sub as usize];
+                        let n = s.WidthInTiles * s.HeightInTiles as u32 * s.DepthInTiles as u32;
+                        (t.res.clone(), t.desc, sub, false, s.WidthInTiles, s.HeightInTiles as u32, n, sub + 1, t.heaps[&sub].clone())
+                    }
+                    None => {
+                        let ts = t.packed.NumStandardMips as u32;
+                        let n = t.packed.NumTilesForPackedMips;
+                        (t.res.clone(), t.desc, ts, true, n, 1, n, t.desc.MipLevels as u32, t.packed_heap.clone().unwrap())
+                    }
+                }
+            };
+            if n == 0 {
+                continue;
+            }
+            let Some(new_runs) = self.tiles.take_pieces_for_compact(n as u64, &evac) else { break };
+            let (src, dst) = match (self.take_compact_shell(&desc), self.take_compact_shell(&desc)) {
+                (Ok(a), Ok(b)) => (a, b),
+                (a, b) => {
+                    for (c, s, k) in new_runs {
+                        self.tiles.give(c, s, k);
+                    }
+                    if let Ok(r) = a {
+                        self.let_go(r);
+                    }
+                    if let Ok(r) = b {
+                        self.let_go(r);
+                    }
+                    break;
+                }
+            };
+            self.map_compact_tex_scratch(&src, &dst, target_sub, packed, w, h, n, &old_runs, &new_runs);
+            let mut s = self.slot()?;
+            for m in target_sub..copy_end {
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(&dst) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: m },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(&src) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: m },
+                };
+                unsafe { s.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None) };
+            }
+            s.held.push(src.clone().into());
+            s.held.push(dst.clone().into());
+            s.held.append(&mut self.dropped);
+            self.batched += 1;
+            self.open = Some(s);
+            if self.batched >= BATCH {
+                self.flush()?;
+            }
+            planned.push(TexMove { va, sub_opt, res, desc, src, dst, target_sub, packed, w, h, n, old_runs, new_runs });
+        }
+        if planned.is_empty() {
+            return Ok(0);
+        }
+        self.flush()?;
+        let mut moved_tiles = 0u64;
+        for m in &planned {
+            self.remap_compacted_tex(&m.res, &m.src, &m.dst, m.target_sub, m.packed, m.w, m.h, m.n, &m.new_runs);
+            moved_tiles += m.n as u64;
+        }
+        self.value += 1;
+        let val = self.value;
+        self.signal_after(&self.fence.clone(), val);
+        (self.wait)(&self.fence, val);
+        for m in planned {
+            if let Some(t) = self.textures.get_mut(&m.va) {
+                match m.sub_opt {
+                    Some(sub) => {
+                        t.heaps.insert(sub, m.new_runs);
+                    }
+                    None => {
+                        t.packed_heap = Some(m.new_runs);
+                    }
+                }
+            }
+            for shell in [m.src, m.dst] {
+                if self.retire_reserved.len() < MAX_RESERVED_POOL {
+                    self.retire_reserved.push_back((val, gfx::card_mark(), reserved_key(&m.desc), shell));
+                } else {
+                    self.let_go(shell);
+                }
+            }
+            for old in m.old_runs {
+                self.retire.push_back((val, gfx::card_mark(), true, old));
+            }
+        }
+        COMPACT_TEX_TILES.add(moved_tiles);
+        Ok(moved_tiles)
+    }
+
+    fn ensure_compact_buf(&mut self) -> windows::core::Result<ID3D12Resource> {
+        if let Some(b) = &self.compact_buf {
+            return Ok(b.clone());
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: TILE_CHUNK * crate::pool::TILE,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
+        let r = r.unwrap();
+        self.compact_buf = Some(r.clone());
+        Ok(r)
+    }
+
+    fn compact_window_heaps(&mut self, max_heaps: usize, max_used_quarters: u64, keep_free: u64) -> windows::core::Result<u64> {
+        let Some(w) = self.window.as_ref() else { return Ok(0) };
+        let mut live = vec![0u64; self.page_tiles.chunk_len()];
+        for (&tile, &(c, _, k)) in &w.runs {
+            let unrecorded = w.filled.queued.get(tile as usize).map_or(0, |q| q.load(std::sync::atomic::Ordering::Acquire)) != 0;
+            if let Some(slot) = live.get_mut(c) {
+                *slot = if unrecorded { u64::MAX } else { slot.saturating_add(k) };
+            }
+        }
+        let evac = self.page_tiles.compact_candidates(&live, max_heaps, max_used_quarters, keep_free);
+        if evac.is_empty() {
+            return Ok(0);
+        }
+        COMPACT_WIN_HEAPS.add(evac.len() as u64);
+        self.flush()?;
+        let scratch = self.ensure_compact_buf()?;
+        let mut tiles: Vec<(u32, Run)> = self
+            .window
+            .as_ref()
+            .unwrap()
+            .runs
+            .iter()
+            .filter(|(_, r)| evac.contains(&r.0))
+            .map(|(&t, &r)| (t, r))
+            .collect();
+        tiles.sort_unstable_by_key(|x| x.0);
+
+        let mut total_moved = 0u64;
+        for chunk in tiles.chunks(TILE_CHUNK as usize) {
+            let mut moves: Vec<(u32, Run, Run)> = Vec::with_capacity(chunk.len());
+            for &(tile, old_run) in chunk {
+                let Some((nc, ns)) = self.page_tiles.take_one_for_compact(&evac) else { break };
+                moves.push((tile, old_run, (nc, ns, 1)));
+            }
+            if moves.is_empty() {
+                break;
+            }
+            self.map_compact_win_scratch(&scratch, &moves);
+            let mut s = self.slot()?;
+            {
+                let w = self.window.as_ref().unwrap();
+                for (i, &(tile, _, _)) in moves.iter().enumerate() {
+                    let (part, at) = w.holding(tile).first().map(|&(p, k)| (p.clone(), k as u64 * crate::pool::TILE)).expect("window tile in a part");
+                    unsafe { s.list.CopyBufferRegion(&scratch, i as u64 * crate::pool::TILE, &part, at, crate::pool::TILE) };
+                }
+            }
+            s.held.push(scratch.clone().into());
+            s.held.append(&mut self.dropped);
+            self.batched += 1;
+            self.open = Some(s);
+            self.flush()?;
+
+            self.remap_compacted_win_tiles(&scratch, &moves);
+            self.value += 1;
+            let val = self.value;
+            self.signal_after(&self.fence.clone(), val);
+            (self.wait)(&self.fence, val);
+            let w = self.window.as_mut().unwrap();
+            for (tile, old_run, new_run) in moves {
+                w.runs.insert(tile, new_run);
+                self.retire_pages.push_back((val, gfx::card_mark(), old_run));
+                total_moved += 1;
+            }
+        }
+        COMPACT_WIN_TILES.add(total_moved);
+        Ok(total_moved)
     }
 
     /// Once a second (wire's flusher, the lock tried, never waited for): card memory held against
@@ -2614,7 +3031,38 @@ impl D3dCard {
             host::meter::gauge(heap_gauge(kind, "free"), mb(free, unit));
             host::meter::gauge(heap_gauge(kind, "coming back"), mb(waiting, unit));
             host::meter::gauge(heap_gauge(kind, "coming back, past the copy fence, waiting for a card mark"), mb(on_mark, unit));
+            // What a heap that is not wholly free holds unused (it cannot be released as it is),
+            // and the heaps by how much of them is used.
+            let f = runs.fill();
+            host::meter::gauge(heap_gauge(kind, "free inside heaps not wholly free"), mb(f.partly_free, unit));
+            host::meter::gauge(heap_gauge(kind, "in wholly free heaps"), mb(f.empty_units, unit));
+            for (q, what) in ["under a quarter used", "a quarter to a half used", "a half to three quarters used", "over three quarters used"].into_iter().enumerate() {
+                host::meter::gauge(heap_count_gauge(kind, what), f.quarters[q] as f64);
+            }
         }
+    }
+
+    /// The tile heaps in words, for the log when the card is over its budget: by kind, MB held,
+    /// free, free inside heaps not wholly free, and the heaps by used quarter.
+    pub fn fill_line(&self) -> String {
+        let tile = crate::pool::TILE;
+        [("textures", &self.tiles, tile), ("window", &self.page_tiles, tile), ("small textures", &self.small_tiles, 4096)]
+            .into_iter()
+            .map(|(kind, runs, unit)| {
+                let (f, mb) = (runs.fill(), |units: u64| units * unit >> 20);
+                format!(
+                    "{kind} held {} MB, free {} MB, of it {} MB inside {} heaps not wholly free (by used quarter {:?}) and {} MB in {} wholly free",
+                    mb(runs.held()),
+                    mb(runs.free_now()),
+                    mb(f.partly_free),
+                    f.quarters.iter().sum::<usize>(),
+                    f.quarters,
+                    mb(f.empty_units),
+                    f.empty
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     /// Before a take that may give up to `n` window tiles card memory (a DirectStorage arrival, a
@@ -3271,7 +3719,7 @@ mod tests {
         (m, va)
     }
 
-    fn wait_idle(card: &mut D3dCard) {
+    pub(super) fn wait_idle(card: &mut D3dCard) {
         card.flush().unwrap();
         let t = std::time::Instant::now();
         while !card.idle() {
@@ -3454,7 +3902,7 @@ mod tests {
     }
 
     /// Every subresource of `res`, read back, rows packed tight (`row` bytes of `rows` each).
-    fn read_back(card: &mut D3dCard, res: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC, subs: u32) -> Vec<Vec<u8>> {
+    pub(super) fn read_back(card: &mut D3dCard, res: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC, subs: u32) -> Vec<Vec<u8>> {
         let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subs as usize];
         let (mut rows, mut row, mut total) = (vec![0u32; subs as usize], vec![0u64; subs as usize], 0u64);
         unsafe { card.device.GetCopyableFootprints(desc, 0, subs, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), Some(row.as_mut_ptr()), Some(&mut total)) };
@@ -3838,6 +4286,11 @@ mod tests {
         let _full = card.tile_run(TILE_CHUNK as u32).unwrap();
         let one = card.tile_run(1).unwrap();
         assert_eq!(card.tile_heaps.iter().filter(|h| h.is_some()).count(), 2);
+        // The second heap's free tiles are inside a heap that is not wholly free: held, unused,
+        // and not releasable as they are (what moving its one tile away would give back).
+        let f = card.tiles.fill();
+        assert_eq!((f.empty, f.partly_free, f.quarters), (0, TILE_CHUNK - 1, [1, 0, 0, 1]));
+        assert!(card.fill_line().starts_with("textures held 128 MB, free 63 MB, of it 63 MB inside 2 heaps not wholly free (by used quarter [1, 0, 0, 1]) and 0 MB in 0 wholly free; window held 0 MB"), "{}", card.fill_line());
         assert_eq!(card.give_spares(), 0, "a heap with one live tile stays");
         assert!(card.tile_heaps.iter().all(|h| h.is_some()));
         // Its tile let go behind a copy not yet passed (the fence's next value).
@@ -4813,6 +5266,157 @@ mod fill_tests {
         card.texture(va2, &d, &mut |_, _| { ids += 1; ids });
         assert_eq!(RESERVED_REUSED.get(), before + 1, "second texture reused pooled reserved shell");
         assert_eq!(card.free_reserved_count, 0);
+        mem::clear_home(0, 0);
+    }
+
+    /// M2 (`compact_heaps`): evacuates the emptiest partly-used texture and window tile heaps into
+    /// fuller ones on `stream`'s copy queue, preserving both settled bytes and an unsubmitted
+    /// open-batch copy in flight (`!overtaken`), then releases the emptied 64 MiB heaps cleanly
+    /// with 0 D3D12 debug-layer errors.
+    #[test]
+    fn compaction_preserves_texture_and_window_bytes_and_in_flight_copies() {
+        use super::tests::{read_back, wait_idle};
+        let dev = crate::testdev::warp();
+        let mut card = D3dCard::new(dev.clone(), |_, _| {}).unwrap();
+        let src_slice: &'static mut [u8] = Box::leak(vec![0u8; 6 << 20].into_boxed_slice());
+        let pool_va = src_slice.as_ptr() as u64;
+
+        // --- 1. Reserved textures across two partly-used heaps, with an open-batch rewrite in flight ---
+        let d1 = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 4,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        let mut ids = 0u64;
+        // Put two real textures (32 live tiles) into heap 0 so heap 0 is fuller, and one real
+        // texture `va` (16 live tiles) into heap 1 so heap 1 is emptier and chosen for evacuation.
+        let va_keep0 = pool_va;
+        let va_keep1 = pool_va + (2 << 20);
+        let va = pool_va + (4 << 20);
+        let r_keep0 = card.texture(va_keep0, &d1, &mut |_, _| { ids += 1; ids });
+        let r_keep1 = card.texture(va_keep1, &d1, &mut |_, _| { ids += 1; ids });
+        let ranges = card.texture(va, &d1, &mut |_, _| { ids += 1; ids });
+        let tex_res = card.textures[&va].res.clone();
+        let tex_desc = card.textures[&va].desc;
+
+        let h0 = card.heap(TILE_CHUNK).unwrap();
+        let h1 = card.heap(TILE_CHUNK).unwrap();
+        card.add_heap(h0, TILE_CHUNK, false);
+        card.add_heap(h1, TILE_CHUNK, false);
+
+        src_slice.fill(0x33);
+        for rs in [&r_keep0, &r_keep1] {
+            let m0 = rs.iter().find(|&&(_, _, id)| card.tex_ranges[&id].subs.contains(&0)).copied().unwrap();
+            card.send(m0.2, m0.0, &src_slice[..m0.1 as usize]);
+        }
+        for (rid, gpu, len, ticket) in card.take_queued() {
+            let mut j = card.begin(rid, gpu, len, ticket).unwrap();
+            j.fill(&src_slice[..len as usize]);
+            card.finish(j);
+        }
+        // Temporarily exhaust heap 0's remaining tiles so `va`'s mip 0 lands in heap 1, then return them!
+        let hold_rest0 = card.tiles.take_pieces(TILE_CHUNK - 32).unwrap();
+        let r0 = ranges.iter().find(|&&(_, _, id)| card.tex_ranges[&id].subs.contains(&0)).copied().unwrap();
+        card.send(r0.2, r0.0, &src_slice[..r0.1 as usize]);
+        for (rid, gpu, len, ticket) in card.take_queued() {
+            let mut j = card.begin(rid, gpu, len, ticket).unwrap();
+            j.fill(&src_slice[..len as usize]);
+            card.finish(j);
+        }
+        wait_idle(&mut card);
+        assert_eq!(card.textures[&va].heaps[&0][0].0, 1, "mip 0 initially lives in heap 1");
+        for &(c, s, k) in &hold_rest0 {
+            card.tiles.give(c, s, k);
+        }
+
+        // Now record an in-flight update (pattern 0x77) into `card.open` WITHOUT flushing or waiting!
+        src_slice.fill(0x77);
+        card.send(r0.2, r0.0, &src_slice[..r0.1 as usize]);
+        for (rid, gpu, len, ticket) in card.take_queued() {
+            let mut j = card.begin(rid, gpu, len, ticket).unwrap();
+            j.fill(&src_slice[..len as usize]);
+            card.finish(j);
+        }
+        assert!(card.open_batch().is_some(), "rewrite to 0x77 is sitting in the open batch in flight");
+
+        // --- 2. Window tiles across two partly-used window heaps, with an open-batch write in flight ---
+        let win_base = 0x7777_0000_0000u64;
+        card.make_window(win_base, 16 * crate::pool::TILE).unwrap();
+        let wh0 = make_heap(&dev, TILE_CHUNK, WINDOW_HEAP).unwrap();
+        let wh1 = make_heap(&dev, TILE_CHUNK, WINDOW_HEAP).unwrap();
+        card.add_heap(wh0, TILE_CHUNK, true);
+        card.add_heap(wh1, TILE_CHUNK, true);
+        // Put two real window tiles (0 and 1) into window heap 0 so heap 0 is fuller (2 live > 1 live).
+        card.window_bytes(0, 0, 0, crate::pool::TILE);
+        card.window_bytes(1, 0, 0, crate::pool::TILE);
+        for (tile, gen, _, lo, hi) in card.take_page_queue() {
+            let mut j = card.begin_page(tile, gen, lo, hi).unwrap();
+            j.fill(&vec![0x11u8; crate::pool::TILE as usize]);
+            assert!(card.finish_page(j));
+        }
+        let win_rest0 = card.page_tiles.take_pieces(TILE_CHUNK - 2).unwrap();
+
+        // Map window tile 3 into window heap 1, write 0x22, then leave an in-flight rewrite 0x99 in `card.open`!
+        card.window_bytes(3, 0, 0, crate::pool::TILE);
+        for (tile, gen, _, lo, hi) in card.take_page_queue() {
+            let mut j = card.begin_page(tile, gen, lo, hi).unwrap();
+            j.fill(&vec![0x22u8; crate::pool::TILE as usize]);
+            assert!(card.finish_page(j));
+        }
+        wait_idle(&mut card);
+        assert_eq!(card.window.as_ref().unwrap().runs[&3].0, 1, "window tile 3 initially lives in window heap 1");
+        for &(c, s, k) in &win_rest0 {
+            card.page_tiles.give(c, s, k);
+        }
+
+        // Leave an unsubmitted copy of 0x99 into window tile 3 in `card.open` right as compaction runs!
+        card.window_bytes(3, 0, 0, crate::pool::TILE);
+        for (tile, gen, _, lo, hi) in card.take_page_queue() {
+            let mut j = card.begin_page(tile, gen, lo, hi).unwrap();
+            j.fill(&vec![0x99u8; crate::pool::TILE as usize]);
+            assert!(card.finish_page(j));
+        }
+        assert!(card.open_batch().is_some());
+
+        // --- 3. Compact both texture heaps and window heaps while both 0x77 and 0x99 are in flight! ---
+        let moved = card.compact_heaps(4, 3, 0);
+        assert_eq!(moved, 16 + 1, "16 texture tiles + 1 window tile evacuated from heap 1 into heap 0");
+        assert_eq!(card.textures[&va].heaps[&0][0].0, 0, "mip 0 moved into fuller heap 0");
+        assert_eq!(card.window.as_ref().unwrap().runs[&3].0, 0, "window tile 3 moved into fuller window heap 0");
+
+        wait_idle(&mut card);
+        let freed = card.give_spares();
+        assert_eq!(freed, 2 * TILE_CHUNK * crate::pool::TILE, "both evacuated 64 MiB heaps (texture + window) released");
+        assert!(card.tile_heaps[1].is_none() && card.page_heaps[1].is_none());
+
+        // Verify texture mip 0 holds the in-flight 0x77 bytes (not stale 0x33, not zeros).
+        let got_tex = read_back(&mut card, &tex_res, &tex_desc, 1);
+        assert!(got_tex[0].iter().all(|&b| b == 0x77), "texture mip 0 preserved in-flight 0x77 across compaction");
+
+        // Verify window tile 3 holds the in-flight 0x99 bytes via GPU readback.
+        let win_part = card.window.as_ref().unwrap().parts[0].clone();
+        let rb = buffer(&dev, D3D12_HEAP_TYPE_READBACK, crate::pool::TILE, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+        {
+            let s = card.slot().unwrap();
+            unsafe { s.list.CopyBufferRegion(&rb, 0, &win_part, 3 * crate::pool::TILE, crate::pool::TILE) };
+            let dummy_up = buffer(&dev, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ).unwrap();
+            card.submit(s, dummy_up, false).unwrap();
+            card.flush().unwrap();
+        }
+        wait_idle(&mut card);
+        let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+        unsafe { rb.Map(0, None, Some(&mut p)) }.unwrap();
+        let win_bytes = unsafe { std::slice::from_raw_parts(p as *const u8, crate::pool::TILE as usize) };
+        assert!(win_bytes.iter().all(|&b| b == 0x99), "window tile 3 preserved in-flight 0x99 across compaction");
+        unsafe { rb.Unmap(0, None) };
+
+        mem::clear_outer_home(win_base as usize);
         mem::clear_home(0, 0);
     }
 }

@@ -17,7 +17,7 @@
 //! when it is set (no driver call per bind).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, RwLock};
+use std::sync::RwLock;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -268,6 +268,13 @@ fn reads(pc: u8, bytes: u64, use_: Use) {
     host::meter::count(name, bytes, false);
 }
 static OPEN_FAILED: host::Counter = host::Counter::new("mem: PC memory refused as a Direct3D 12 heap");
+static POOL_SECTION_OPENED: host::Counter = host::Counter::new("mem: opens of the streaming pool's section as a Direct3D 12 heap (slow form; 0 if its pages are to be let go once sent)");
+
+/// Opens of the streaming pool's section as a heap so far.
+#[cfg(test)]
+pub(crate) fn pool_section_opens() -> u64 {
+    POOL_SECTION_OPENED.get()
+}
 
 // lane H: who hears that homes changed (gfx's title-memory directory names pages from them).
 static CHANGED: RwLock<Vec<fn(usize, usize)>> = RwLock::new(Vec::new());
@@ -298,6 +305,9 @@ pub fn buffer_homes() -> Vec<(usize, usize)> {
 /// Register `[va, va+len)` as living in `resource` from `offset`. Replaces the homes registered
 /// with `set_home` that overlap it; enclosing homes (`set_outer_home`) stay.
 pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
+    if offset == 0 {
+        crate::resources::homed(va, resource);
+    }
     let e = Entry::new(va, len, resource, offset);
     let mut gone = Vec::new();
     {
@@ -549,6 +559,9 @@ pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
         home_for(game, access)
     };
     h.filter(GpuHome::is_buffer).map(|h| {
+        if h.pc != 0 && access == Access::Write {
+            crate::bufdetect::note_gpu_write(game, bytes, 4);
+        }
         card_reads(&h, bytes, Use::Bind);
         (h.gpu, h.contiguous)
     })
@@ -635,6 +648,9 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
         return None;
     };
     slow_bind(region.what, access);
+    if access == Access::Write {
+        crate::bufdetect::note_gpu_write(va as u64, 0, 4);
+    }
     let pc = (crate::class_index(region.what).min(31) as u8) + 1;
     match region.home {
         Home::Plain | Home::WriteOnlyPool => {
@@ -710,6 +726,9 @@ fn covering(game: u64, len: u64, access: Option<Access>) -> Option<GpuHome> {
         h
     });
     let found = outer.or_else(|| access.and_then(|a| region_home(va, a)).filter(|h| h.contiguous >= len));
+    if access == Some(Access::Write) && found.as_ref().is_some_and(|h| h.pc != 0) {
+        crate::bufdetect::note_gpu_write(game, len, 4);
+    }
     if found.is_some() && inner.is_some() && access.is_some() {
         COVERING_OVER_INNER.hit();
     }
@@ -819,6 +838,11 @@ fn opened(
     match made {
         Ok((heap, r, gpu)) => {
             OPENED.hit();
+            // The streaming pool's own section opened whole: its every page is then charged to the
+            // card's shared segment, and a page of it can no longer be let go.
+            if is_section && crate::streaming::is_pool_section(key) && POOL_SECTION_OPENED.hit() <= 4 {
+                host::log!("mem: the streaming pool's section ({} MiB) opened as a Direct3D 12 heap for the card (slow form), from {}", size >> 20, host::callers(4));
+            }
             m.insert(key, OpenedHeap { heap, size, phases: [Some((Res(r.clone()), gpu)), None, None] });
             Some((r, gpu))
         }

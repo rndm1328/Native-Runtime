@@ -74,6 +74,9 @@ struct Range {
 /// until it is, a send of a range described before such a remap is counted by name.
 static PAST_WINDOW: host::Counter = host::Counter::new("stream: spans or tiles past the streaming window (left out: a range past the pool, h5)");
 static STALE_SENDS: host::Counter = host::Counter::new("stream: range sent after a remap without a new description");
+static FILLS_AFTER_SENT: host::Counter = host::Counter::new("stream: window tiles filled from a PC page after that page was sent (the PC page was still read)");
+static SENT_WHOLLY: host::Counter = host::Counter::new("stream: pool pages sent with every byte on the card (under sent textures' ranges, or in the window buffer)");
+static SENT_PARTLY: host::Counter = host::Counter::new("stream: pool pages sent with bytes the card does not hold (outside every sent texture's range, tile not in the window buffer)");
 static SENT_AT_GPU_MAP: host::Counter = host::Counter::new("stream: ranges sent when their tiles came into the GPU view with their bytes already there");
 
 pub struct Pool {
@@ -98,6 +101,11 @@ pub struct Pool {
     /// Graphics pages whose every block has arrived and whose every range has been sent since:
     /// from here the card reads its copies and never these pages (for mem's residue census).
     sent_pages: Vec<u32>,
+    /// By page: counted as sent now (1), and with every byte on the card (2); 0 once bytes arrive
+    /// again, the page shows at another tile, or its tile leaves the GPU view.
+    sent_mark: Vec<u8>,
+    /// Pages marked now: sent, and of them with every byte on the card.
+    marked: [u64; 2],
 }
 
 impl Pool {
@@ -117,7 +125,67 @@ impl Pool {
             sends: 0,
             sent_bytes: 0,
             sent_pages: Vec::new(),
+            sent_mark: vec![0; pages as usize],
+            marked: [0; 2],
         }
+    }
+
+    /// Page `page` is no longer counted as sent.
+    fn unmark(&mut self, page: u32) {
+        if let Some(m) = self.sent_mark.get_mut(page as usize) {
+            match std::mem::take(m) {
+                0 => {}
+                1 => self.marked[0] -= 1,
+                _ => {
+                    self.marked[0] -= 1;
+                    self.marked[1] -= 1;
+                }
+            }
+            mem::pool_page_wholly(page, false);
+        }
+    }
+
+    /// Tile `t`'s page has just been found sent: counted once, by whether the card holds every
+    /// byte of it (sent textures' ranges cover the tile, or the window buffer holds the tile).
+    fn mark_sent(&mut self, t: u32, card: &impl Card) {
+        let tile = self.tiles[t as usize];
+        if self.sent_mark.get(tile.page as usize).is_none_or(|&m| m != 0) {
+            return;
+        }
+        let at = self.gpu_base + t as u64 * TILE;
+        let mut spans: Vec<(u64, u64)> = self
+            .by_tile
+            .get(&t)
+            .into_iter()
+            .flatten()
+            .filter(|&&id| card.is_texture(id))
+            .filter_map(|id| self.ranges.get(id))
+            .filter(|r| r.sent)
+            .map(|r| (r.gpu.max(at) - at, (r.gpu + r.len).min(at + TILE) - at))
+            .collect();
+        spans.sort_unstable();
+        let covered = spans.iter().fold(0, |c, &(a, b)| if a <= c { c.max(b) } else { c });
+        let wholly = covered >= TILE || card.window_holds(t);
+        self.sent_mark[tile.page as usize] = 1 + wholly as u8;
+        self.marked[0] += 1;
+        self.marked[1] += wholly as u64;
+        mem::pool_page_wholly(tile.page, wholly);
+        if wholly { SENT_WHOLLY.hit() } else { SENT_PARTLY.hit() };
+    }
+
+    /// The window buffer gets bytes of tile `t` from pool page `page`; counted when the page had
+    /// already been sent (its PC bytes were read once more).
+    fn to_window(&self, t: u32, page: u32, lo: u64, hi: u64, card: &mut impl Card) {
+        if self.sent_mark.get(page as usize).is_some_and(|&m| m != 0) {
+            FILLS_AFTER_SENT.hit();
+            mem::pool_page_window_filled(page);
+        }
+        card.window_bytes(t, page, lo, hi);
+    }
+
+    /// Pool pages counted as sent now, and of them with every byte on the card (MB of each: 16 a MiB).
+    pub fn sent_now(&self) -> (u64, u64) {
+        (self.marked[0], self.marked[1])
     }
 
     /// The bits of tiles mapped for the processor (shared: `card::set_pool_cpu`).
@@ -168,6 +236,8 @@ impl Pool {
                     self.page_tile[t.page as usize] = NONE;
                 }
                 t = Tile { page, cpu: false, gpu: false, arrived: 0 };
+                self.unmark(old.page);
+                self.unmark(page);
                 self.page_tile[page as usize] = i as u32;
                 self.drop_ranges(i as u32, card);
                 for id in self.by_tile.get(&(i as u32)).into_iter().flatten() {
@@ -241,7 +311,7 @@ impl Pool {
             card.window_why(t, WHY_TEXTURES);
             return;
         }
-        card.window_bytes(t, tile.page, lo, hi);
+        self.to_window(t, tile.page, lo, hi, card);
     }
 
     /// A bind read the window at `gpu` where its tile has no card memory: the tile gets its
@@ -258,7 +328,7 @@ impl Pool {
         match self.tiles.get(t as usize) {
             Some(tile) if tile.gpu && tile.page != NONE => {
                 if !card.window_holds(t) {
-                    card.window_bytes(t, tile.page, 0, TILE);
+                    self.to_window(t, tile.page, 0, TILE, card);
                 }
                 true
             }
@@ -293,6 +363,7 @@ impl Pool {
                 View::Gpu => t.gpu = false,
             }
             if old.gpu && !t.gpu {
+                self.unmark(old.page);
                 self.drop_ranges(i as u32, card);
                 card.window_out(i as u32);
                 card.window_why(i as u32, if t.cpu { WHY_PROCESSOR_ONLY } else { WHY_LEFT_GPU_VIEW });
@@ -366,9 +437,11 @@ impl Pool {
                 continue;
             };
             tile.arrived |= blocks;
-            if let Some(b) = self.page_bits.get_mut(tile.page as usize) {
+            let page = tile.page;
+            if let Some(b) = self.page_bits.get_mut(page as usize) {
                 *b |= blocks;
             }
+            self.unmark(page);
             let at = self.gpu_base + t as u64 * TILE;
             for &id in self.by_tile.get(&t).into_iter().flatten() {
                 // Only a new arrival clears the sent mark, and only on the ranges it lands in.
@@ -398,7 +471,7 @@ impl Pool {
         for t in self.tiles_of(gpu, len) {
             let tile = self.tiles[t as usize];
             if tile.gpu && tile.page != NONE && !card.window_holds(t) {
-                card.window_bytes(t, tile.page, 0, TILE);
+                self.to_window(t, tile.page, 0, TILE, card);
                 filled = true;
             }
         }
@@ -479,12 +552,17 @@ impl Pool {
             let all_sent = self.by_tile.get(&t).into_iter().flatten().all(|r| self.ranges.get(r).is_some_and(|r| r.sent));
             if tile.gpu && tile.arrived == u16::MAX && all_sent {
                 self.sent_pages.push(tile.page);
+                self.mark_sent(t, card);
             }
         }
     }
 
     /// The pages found fully sent since the last call (the game's page indexes in the pool).
     pub fn take_sent_pages(&mut self) -> Vec<u32> {
+        if !self.sent_pages.is_empty() {
+            host::meter::gauge("stream: pool pages sent now MB", (self.marked[0] / 16) as f64);
+            host::meter::gauge("stream: pool pages sent now with every byte on the card MB", (self.marked[1] / 16) as f64);
+        }
         std::mem::take(&mut self.sent_pages)
     }
 }
@@ -757,6 +835,38 @@ mod tests {
         pool.unmap(0, 1, View::Gpu, &mut card);
         pool.map(0, &[5], View::Gpu, &view, &mut card);
         assert_eq!(card.0.len(), 4, "another page: no bytes until they arrive");
+    }
+
+    /// A sent page is counted by whether the card holds every byte of it: a texture's range over
+    /// the whole tile does, a range over part of it with the rest only in PC memory does not. A
+    /// bind that fills the window from a page already sent is counted; new bytes, another tile or
+    /// leaving the GPU view take the page out of the sent count.
+    #[test]
+    fn sent_pages_are_counted_by_what_the_card_holds() {
+        let base = 0x7_0000_0000u64;
+        let mem = vec![0u8; 4 * TILE as usize];
+        let view = |gpu: u64| -> *const u8 { mem[(gpu - base) as usize..].as_ptr() };
+        let mut pool = Pool::new(base, 4 * TILE, 8);
+        let mut card = Win::default();
+        pool.map(0, &[1, 2], View::Gpu, &view, &mut card);
+        // Tile 0: one texture over all of it. Tile 1: a texture over its first half only.
+        pool.describe(100, base, TILE, &view, &mut card);
+        pool.describe(101, base + TILE, TILE / 2, &view, &mut card);
+        pool.arrived(&[1, 2], 0, 2 * TILE, &view, &mut card);
+        assert_eq!(pool.take_sent_pages(), [1, 2]);
+        assert_eq!(pool.sent_now(), (2, 1), "both sent; only page 1 is wholly on the card");
+        // A bind reads tile 1 through the window: filled from the PC page, after it was sent.
+        let fills = FILLS_AFTER_SENT.get();
+        assert!(pool.window_fill(base + TILE + 8, &mut card));
+        assert_eq!(FILLS_AFTER_SENT.get(), fills + 1);
+        // New bytes in page 1: not sent until its range goes again (it does, at once).
+        pool.arrived(&[1], 0, BLOCK, &view, &mut card);
+        assert_eq!(pool.sent_now(), (2, 1), "sent again with the arrival");
+        // Page 2 leaves the GPU view; page 1's tile gets another page.
+        pool.unmap(1, 1, View::Gpu, &mut card);
+        assert_eq!(pool.sent_now(), (1, 1));
+        pool.map(0, &[5], View::Gpu, &view, &mut card);
+        assert_eq!(pool.sent_now(), (0, 0));
     }
 
     /// Two ranges share a tile, a block apart; bytes for one do not make the other complete,

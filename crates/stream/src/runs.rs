@@ -8,17 +8,21 @@ pub struct Runs {
     chunk: u64,
     sizes: Vec<u64>,
     free: Vec<(usize, u64, u64)>,
+    /// Chunks being evacuated (`compact_candidates`): skipped by `take` and `take_pieces` while
+    /// non-draining chunks have room so retired runs can finish emptying the chunk.
+    draining: Vec<bool>,
 }
 
 impl Runs {
     pub fn new(chunk: u64) -> Runs {
-        Runs { chunk, sizes: Vec::new(), free: Vec::new() }
+        Runs { chunk, sizes: Vec::new(), free: Vec::new(), draining: Vec::new() }
     }
 
-    /// A run of `len` units starting at a multiple of `align`: (chunk, start). None when no
-    /// chunk has room: make one of `chunk_for(len)` units and `add` it.
-    pub fn take(&mut self, len: u64, align: u64) -> Option<(usize, u64)> {
-        let k = self.free.iter().position(|&(_, s, l)| s.next_multiple_of(align) + len <= s + l)?;
+    fn is_draining(&self, c: usize) -> bool {
+        self.draining.get(c).copied().unwrap_or(false)
+    }
+
+    fn take_at(&mut self, k: usize, len: u64, align: u64) -> (usize, u64) {
         let (c, s, l) = self.free.remove(k);
         let at = s.next_multiple_of(align);
         let mut i = k;
@@ -29,7 +33,21 @@ impl Runs {
         if at + len < s + l {
             self.free.insert(i, (c, at + len, s + l - at - len));
         }
-        Some((c, at))
+        (c, at)
+    }
+
+    /// A run of `len` units starting at a multiple of `align`: (chunk, start). None when no
+    /// chunk has room: make one of `chunk_for(len)` units and `add` it.
+    pub fn take(&mut self, len: u64, align: u64) -> Option<(usize, u64)> {
+        if let Some(k) = self.free.iter().position(|&(c, s, l)| !self.is_draining(c) && s.next_multiple_of(align) + len <= s + l) {
+            return Some(self.take_at(k, len, align));
+        }
+        let k = self.free.iter().position(|&(_, s, l)| s.next_multiple_of(align) + len <= s + l)?;
+        let c = self.free[k].0;
+        if let Some(d) = self.draining.get_mut(c) {
+            *d = false;
+        }
+        Some(self.take_at(k, len, align))
     }
 
     pub fn chunk_for(&self, len: u64) -> u64 {
@@ -39,21 +57,46 @@ impl Runs {
     /// A new chunk of `size` units, all free: its index.
     pub fn add(&mut self, size: u64) -> usize {
         self.sizes.push(size);
+        self.draining.push(false);
         self.free.push((self.sizes.len() - 1, 0, size));
         self.sizes.len() - 1
     }
 
-    /// `len` units in pieces, from the lowest chunks first (so the highest empty out and can be
-    /// given up, `release_empty`): no run needs to lie in one place (a texture's tiles are
-    /// mapped piece by piece). None when fewer units are free: `add` a chunk of
-    /// `chunk_for(len - free_now())` and take again.
+    pub fn chunk_len(&self) -> usize {
+        self.sizes.len()
+    }
+
+    /// `len` units in pieces, from the lowest non-draining chunks first (so the highest and
+    /// draining ones empty out and can be given up, `release_empty`): no run needs to lie in one
+    /// place (a texture's tiles are mapped piece by piece). None when fewer units are free: `add`
+    /// a chunk of `chunk_for(len - free_now())` and take again.
     pub fn take_pieces(&mut self, len: u64) -> Option<Vec<(usize, u64, u64)>> {
         if self.free_now() < len {
             return None;
         }
         let (mut out, mut left) = (Vec::new(), len);
+        let mut i = 0;
+        while left > 0 && i < self.free.len() {
+            let (c, s, l) = self.free[i];
+            if self.is_draining(c) {
+                i += 1;
+                continue;
+            }
+            let n = l.min(left);
+            if n == l {
+                self.free.remove(i);
+            } else {
+                self.free[i] = (c, s + n, l - n);
+                i += 1;
+            }
+            out.push((c, s, n));
+            left -= n;
+        }
         while left > 0 {
             let (c, s, l) = self.free[0];
+            if let Some(d) = self.draining.get_mut(c) {
+                *d = false;
+            }
             let n = l.min(left);
             if n == l {
                 self.free.remove(0);
@@ -79,12 +122,120 @@ impl Runs {
 
     /// Chunks wholly free, all but the lowest `keep`, given up: (index, units).
     pub fn release_empties(&mut self, keep: usize) -> Vec<(usize, u64)> {
-        let empty: Vec<(usize, u64)> = self.free.iter().filter(|&&(c, s, l)| s == 0 && l > 0 && l == self.sizes[c]).map(|r| (r.0, r.2)).skip(keep).collect();
+        let all_empty: Vec<(usize, u64)> = self.free.iter().filter(|&&(c, s, l)| s == 0 && l > 0 && l == self.sizes[c]).map(|r| (r.0, r.2)).collect();
+        for &(c, _) in all_empty.iter().take(keep) {
+            if let Some(d) = self.draining.get_mut(c) {
+                *d = false;
+            }
+        }
+        let empty: Vec<(usize, u64)> = all_empty.into_iter().skip(keep).collect();
         for &(c, _) in &empty {
             self.free.retain(|r| r.0 != c);
             self.sizes[c] = 0;
+            if let Some(d) = self.draining.get_mut(c) {
+                *d = false;
+            }
         }
         empty
+    }
+
+    /// Pick up to `max_chunks` partly used, non-draining chunks with the fewest `live_by_chunk`
+    /// units (at most `max_used_quarters / 4` of each chunk's capacity) whose live units fit into
+    /// existing free space inside fuller partly used chunks while leaving at least `keep_free`
+    /// units of headroom (excluding wholly free and already-draining chunks, so compaction never
+    /// ping-pongs into an empty spare or starves incoming allocations). Marks chosen chunks (and
+    /// partly used chunks with 0 live units left, waiting only on retire) as `draining` so new
+    /// allocations stay out of them until they empty.
+    pub fn compact_candidates(&mut self, live_by_chunk: &[u64], max_chunks: usize, max_used_quarters: u64, keep_free: u64) -> Vec<usize> {
+        let mut free_by = vec![0u64; self.sizes.len()];
+        for &(c, _, l) in &self.free {
+            free_by[c] += l;
+        }
+        // Partly used chunks with 0 live mapped units are already draining via retire queues.
+        for c in 0..self.sizes.len() {
+            let sz = self.sizes[c];
+            if sz > 0 && free_by[c] < sz && live_by_chunk.get(c).copied().unwrap_or(0) == 0 {
+                self.draining[c] = true;
+            }
+        }
+        if max_chunks == 0 || max_used_quarters == 0 {
+            return Vec::new();
+        }
+        let mut avail_free: u64 = (0..self.sizes.len())
+            .filter(|&c| {
+                let sz = self.sizes[c];
+                sz > 0 && free_by[c] > 0 && free_by[c] < sz && !self.draining[c]
+            })
+            .map(|c| free_by[c])
+            .sum();
+        let mut cands: Vec<(usize, u64)> = (0..self.sizes.len())
+            .filter_map(|c| {
+                let sz = self.sizes[c];
+                let live = live_by_chunk.get(c).copied().unwrap_or(0);
+                (sz > 0 && !self.draining[c] && free_by[c] < sz && live > 0 && live.saturating_mul(4) <= sz.saturating_mul(max_used_quarters)).then_some((c, live))
+            })
+            .collect();
+        cands.sort_unstable_by_key(|&(c, live)| (live, std::cmp::Reverse(c)));
+        let mut chosen = Vec::new();
+        let mut needed = 0u64;
+        for (c, live) in cands {
+            if chosen.len() >= max_chunks {
+                break;
+            }
+            let lose = free_by[c];
+            let next_avail = avail_free.saturating_sub(lose);
+            if needed.saturating_add(live).saturating_add(keep_free) <= next_avail {
+                avail_free = next_avail;
+                needed += live;
+                self.draining[c] = true;
+                chosen.push(c);
+            }
+        }
+        chosen
+    }
+
+    fn is_wholly_free(&self, c: usize) -> bool {
+        let sz = self.sizes.get(c).copied().unwrap_or(0);
+        sz > 0 && self.free.iter().any(|&(ch, s, l)| ch == c && s == 0 && l == sz)
+    }
+
+    /// Take one 1-unit run from a partly used chunk outside `exclude` and non-draining (for window
+    /// tile compaction).
+    pub fn take_one_for_compact(&mut self, exclude: &[usize]) -> Option<(usize, u64)> {
+        let k = self.free.iter().position(|&(c, _, l)| {
+            l >= 1 && !self.is_draining(c) && !exclude.contains(&c) && !self.is_wholly_free(c)
+        })?;
+        Some(self.take_at(k, 1, 1))
+    }
+
+    /// Take `len` units in pieces from partly used chunks outside `exclude` and non-draining (for
+    /// texture subresource compaction). Returns `None` without mutating `self.free` if insufficient.
+    pub fn take_pieces_for_compact(&mut self, len: u64, exclude: &[usize]) -> Option<Vec<(usize, u64, u64)>> {
+        let ok_chunk = |s: &Self, c: usize| !s.is_draining(c) && !exclude.contains(&c) && !s.is_wholly_free(c);
+        let avail: u64 = self.free.iter().filter(|&&(c, _, _)| ok_chunk(self, c)).map(|r| r.2).sum();
+        if avail < len {
+            return None;
+        }
+        // Snapshot wholly-free status before mutating so a chunk stays eligible across pieces of the same take.
+        let eligible: Vec<bool> = (0..self.sizes.len()).map(|c| ok_chunk(self, c)).collect();
+        let (mut out, mut left, mut i) = (Vec::new(), len, 0);
+        while left > 0 && i < self.free.len() {
+            let (c, s, l) = self.free[i];
+            if !eligible[c] {
+                i += 1;
+                continue;
+            }
+            let n = l.min(left);
+            if n == l {
+                self.free.remove(i);
+            } else {
+                self.free[i] = (c, s + n, l - n);
+                i += 1;
+            }
+            out.push((c, s, n));
+            left -= n;
+        }
+        Some(out)
     }
 
     /// A run given back; merged with the free runs beside it.
@@ -111,6 +262,26 @@ impl Runs {
         self.sizes.iter().sum()
     }
 
+    /// How full the chunks not given up are: what could come back if their runs lay together.
+    pub fn fill(&self) -> Fill {
+        let mut free = vec![0u64; self.sizes.len()];
+        for &(c, _, l) in &self.free {
+            free[c] += l;
+        }
+        let mut f = Fill::default();
+        for (&size, &free) in self.sizes.iter().zip(&free).filter(|(&size, _)| size > 0) {
+            if free == size {
+                f.empty += 1;
+                f.empty_units += size;
+            } else {
+                f.partly_free += free;
+                // Used share in quarters: under 1/4, under 1/2, under 3/4, the rest.
+                f.quarters[(((size - free) * 4 / size) as usize).min(3)] += 1;
+            }
+        }
+        f
+    }
+
     /// Units free in all chunks (tests).
     #[cfg(test)]
     pub fn free_units(&self) -> u64 {
@@ -124,9 +295,43 @@ impl Runs {
     }
 }
 
+/// `Runs::fill`: the chunks held, by how full they are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fill {
+    /// Chunks wholly free, and their units (these can be released as they are).
+    pub empty: usize,
+    pub empty_units: u64,
+    /// Units free inside chunks that are not wholly free (held, unused, not releasable).
+    pub partly_free: u64,
+    /// The other chunks by used share: under a quarter, under a half, under three quarters, the rest.
+    pub quarters: [usize; 4],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Free space inside chunks that still hold a run is told apart from wholly free chunks, and
+    /// the chunks are sorted by how much of them is used; a chunk given up is in neither.
+    #[test]
+    fn the_fill_tells_free_space_in_used_chunks_from_empty_chunks() {
+        let mut r = Runs::new(100);
+        assert_eq!(r.fill(), Fill::default());
+        let (a, b, c, d) = (r.add(100), r.add(100), r.add(100), r.add(40));
+        assert_eq!(r.take(10, 1), Some((a, 0)), "a: 10 of 100 used");
+        r.free.retain(|x| x.0 != b);
+        r.free.push((b, 0, 40));
+        r.free.sort_unstable();
+        let f = r.fill();
+        assert_eq!(f, Fill { empty: 2, empty_units: 140, partly_free: 90 + 40, quarters: [1, 0, 1, 0] }, "a under a quarter used; b 60 of 100 used; c and d empty");
+        assert_eq!(r.release_empties(0), vec![(c, 100), (d, 40)]);
+        assert_eq!(r.fill(), Fill { empty: 0, empty_units: 0, partly_free: 130, quarters: [1, 0, 1, 0] });
+        r.give(a, 0, 10);
+        assert_eq!(r.fill(), Fill { empty: 1, empty_units: 100, partly_free: 40, quarters: [0, 0, 1, 0] });
+        // A full chunk is in the last quarter.
+        assert_eq!(r.take(100, 1), Some((a, 0)));
+        assert_eq!(r.fill().quarters, [0, 0, 1, 1]);
+    }
 
     #[test]
     fn runs_are_taken_aligned_and_merged_when_given_back() {
@@ -166,5 +371,50 @@ mod tests {
         assert_eq!(r.release_empty(), vec![b, c], "the lowest empty chunk kept");
         assert_eq!(r.free_now(), 10);
         assert_eq!(r.take_pieces(10).unwrap(), vec![(a, 0, 10)]);
+    }
+
+    /// Compaction chooses the emptiest partly used chunks (highest index on ties) whose live tiles
+    /// fit into fuller partly used chunks, never into a wholly free spare, and keeps new takes out
+    /// of draining chunks while fuller chunks have room.
+    #[test]
+    fn compact_candidates_picks_emptiest_chunks_that_fit_in_fuller_ones() {
+        let mut r = Runs::new(100);
+        let (c0, c1, c2, c3) = (r.add(100), r.add(100), r.add(100), r.add(100));
+        // c0: wholly free spare (0 live). c1: 60 live (40 free). c2: 15 live (85 free). c3: 20 live (80 free).
+        assert_eq!(r.take(60, 1), Some((c0, 0)));
+        // Swap so c0 is the wholly-free spare and c1..c3 are partly used:
+        r.give(c0, 0, 60);
+        r.free.retain(|x| x.0 == c0);
+        r.free.push((c1, 60, 40));
+        r.free.push((c2, 15, 85));
+        r.free.push((c3, 20, 80));
+        r.free.sort_unstable();
+
+        // Live tiles in c2 (15) + c3 (20) = 35 <= c1's 40 free tiles! c0 (wholly free) is ignored.
+        // With keep_free = 20, only c2 (15 + 20 <= 40) fits; with keep_free = 0, c3 also fits.
+        let live = [0, 60, 15, 20];
+        let first = r.compact_candidates(&live, 4, 2, 20);
+        assert_eq!(first, vec![c2], "keep_free=20 leaves 25 free in c1, so c3 (20) waits");
+        r.draining[c2] = false;
+        let chosen = r.compact_candidates(&live, 4, 2, 0);
+        assert_eq!(chosen, vec![c2, c3], "c2 (15 live) then c3 (20 live) fit inside c1's 40 free; c1 (60 > 50%) is excluded by max_used_quarters=2");
+
+        // Destination takes land in c1 (60..95), never in c0 (wholly free) or draining c2/c3.
+        let moved2 = r.take_pieces_for_compact(15, &chosen).unwrap();
+        let moved3 = r.take_pieces_for_compact(20, &chosen).unwrap();
+        assert_eq!(moved2, vec![(c1, 60, 15)]);
+        assert_eq!(moved3, vec![(c1, 75, 20)]);
+
+        // A normal take while c2 and c3 are draining also avoids c2 and c3 (uses c0 / c1).
+        assert_eq!(r.take(5, 1), Some((c0, 0)));
+
+        // Once c2 and c3's retired runs return, both become wholly free and are released.
+        r.give(c2, 0, 15);
+        r.give(c3, 0, 20);
+        assert_eq!(r.release_empties(0), vec![(c2, 100), (c3, 100)]);
+
+        // With only one partly used chunk left (c1: 95 used, 5 free), no further chunk can empty.
+        r.give(c0, 0, 5); // c0 wholly free again
+        assert!(r.compact_candidates(&[0, 95, 0, 0], 4, 3, 0).is_empty(), "never ping-pongs into empty spare c0");
     }
 }
