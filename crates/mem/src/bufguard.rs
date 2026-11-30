@@ -61,7 +61,11 @@ fn parse_filter(val: &str) -> u8 {
     for tok in val.split(|c: char| c == ',' || c == '+' || c.is_ascii_whitespace()) {
         match tok.trim().to_ascii_lowercase().as_str() {
             "" | "0" | "off" | "false" => {}
-            "1" | "all" => mask |= FILTER_POOL | FILTER_AREA | FILTER_COHERENT | FILTER_GRAPHICS,
+            // Default `=1` excludes `graphics heap` (descriptor tables and constants): arming
+            // `PAGE_NOACCESS` on that live 174 MiB heap stalled present 1 on Win11. Use `all` or
+            // `graphics` explicitly to include it.
+            "1" => mask |= FILTER_POOL | FILTER_AREA | FILTER_COHERENT,
+            "all" => mask |= FILTER_POOL | FILTER_AREA | FILTER_COHERENT | FILTER_GRAPHICS,
             "write-only-pool" | "pool" => mask |= FILTER_POOL,
             "area" | "placeholder" | "write-only-placeholder-area" => mask |= FILTER_AREA,
             "coherent" | "card-results" | "cardresults" => mask |= FILTER_COHERENT,
@@ -912,6 +916,21 @@ mod tests {
         *g = None;
         FILTER_CACHE.store(prev, Ordering::SeqCst);
         IN_WORLD.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn parse_filter_excludes_graphics_heap_by_default() {
+        let m1 = parse_filter("1");
+        assert!(matches_region(m1, "write-only pool"));
+        assert!(matches_region(m1, "write-only placeholder area"));
+        assert!(matches_region(m1, "coherent pool"));
+        assert!(!matches_region(m1, "graphics heap part (tables and constants)"));
+
+        let mall = parse_filter("all");
+        assert!(matches_region(mall, "graphics heap part (tables and constants)"));
+        assert!(matches_region(parse_filter("graphics"), "graphics heap part (tables and constants)"));
+        assert_eq!(parse_filter("0"), 0);
+        assert_eq!(parse_filter("off"), 0);
     }
 
     #[test]
