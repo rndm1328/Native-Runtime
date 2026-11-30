@@ -109,10 +109,14 @@ const MAX_TILE_BATCH: usize = 4096;
 /// draining immediately once this many ops arrive or `LINGER_TIMEOUT` elapses.
 const LINGER_THRESHOLD: usize = 256;
 const LINGER_TIMEOUT: std::time::Duration = std::time::Duration::from_micros(500);
-/// Paced idle background sweep chunk size (~5.5 ms CPU / ~77 ms GPU paging on RX 9070 XT) and
-/// minimum pause between chunks so WDDM's paging ring never backs up behind background work.
-const SWEEP_CHUNK: u32 = 4096;
-const SWEEP_PACE: std::time::Duration = std::time::Duration::from_millis(80);
+/// Paced idle background sweep chunk size (~4 ms CPU / ~45 ms GPU paging on RX 9070 XT) and
+/// pause between chunks (~37% WDDM paging duty cycle) so boot and menu frames stay smooth while
+/// the full 24 GiB window still finishes sweeping before world load.
+const SWEEP_CHUNK: u32 = 2048;
+const SWEEP_PACE: std::time::Duration = std::time::Duration::from_millis(120);
+/// Hold the background sweep for large (live-game) window parts until the first present lands
+/// (capped at 5 s) so boot `CreateCommittedResource`/`MakeResident` gets uncontended WDDM paging.
+const SWEEP_BOOT_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether the submitter can drain immediately (without waiting for the linger timeout).
 #[inline]
@@ -498,6 +502,7 @@ struct SweepPart {
     tiles: u32,
     cursor: u32,
     heap: ID3D12Heap,
+    added: std::time::Instant,
 }
 
 enum Work {
@@ -626,8 +631,15 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
                 if g.1 {
                     return;
                 }
-                if !sweep.is_empty() {
-                    let wait = last_sweep.map_or(std::time::Duration::ZERO, |t| SWEEP_PACE.saturating_sub(t.elapsed()));
+                if let Some(front) = sweep.front() {
+                    let boot_hold = front.tiles > SWEEP_CHUNK
+                        && host::meter::presents() == 0
+                        && front.added.elapsed() < SWEEP_BOOT_HOLD;
+                    let wait = if boot_hold {
+                        std::time::Duration::from_millis(100)
+                    } else {
+                        last_sweep.map_or(std::time::Duration::ZERO, |t| SWEEP_PACE.saturating_sub(t.elapsed()))
+                    };
                     if wait.is_zero() {
                         break Work::Sweep;
                     }
@@ -643,7 +655,7 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
                 IN.store(4, Ordering::Relaxed);
                 tracker.ensure_buf_len(&res, tiles);
                 if tiles > 0 {
-                    sweep.push_back(SweepPart { res, tiles, cursor: 0, heap });
+                    sweep.push_back(SweepPart { res, tiles, cursor: 0, heap, added: std::time::Instant::now() });
                 } else {
                     s.sweep_pending.fetch_sub(1, Ordering::Release);
                 }
