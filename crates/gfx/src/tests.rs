@@ -3454,6 +3454,48 @@ fn a_programs_second_form_is_decided_at_its_first_ask() {
     assert!(b.decided(), "the form is decided before the dispatch goes on, not queued");
 }
 
+/// A pipeline's fade form is handed to the workers at the pipeline's first bind, once, and is
+/// decided there (made, or refused and counted) with no faded draw: the first faded draw then
+/// finds it and makes nothing on the drawing thread (a cold form costs the driver's compiler
+/// half a second or more; six at their first faded draws made one 3 s frame).
+#[test]
+fn a_fade_form_is_made_by_a_worker_from_the_first_bind() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    assert!(later::on(), "pipelines made on workers (the run's default)");
+    let device = crate::device().expect("the device");
+    let root: ID3D12RootSignature = unsafe {
+        let desc = D3D12_ROOT_SIGNATURE_DESC::default();
+        let mut blob = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+        let blob = blob.unwrap();
+        device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap()
+    };
+    // A stream with no programs and a well-formed empty container for the fade program: a
+    // description Direct3D 12 refuses cleanly, which decides the form as a made one does.
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0u8; 16]);
+    empty.extend([1u8, 0, 0, 0]);
+    empty.extend(32u32.to_le_bytes());
+    empty.extend(0u32.to_le_bytes());
+    let fade = std::sync::Arc::new(engine::Fade::new(&[0u8; 0x400], &[], (root, std::sync::Arc::new(engine::Layout::default()), empty.into())));
+    let (ahead0, at_draw0) = engine::Fade::counts();
+    fade.make_ahead();
+    fade.make_ahead();
+    assert_eq!(engine::Fade::counts().0, ahead0 + 1, "handed to the workers once");
+    let t = std::time::Instant::now();
+    while !fade.decided() && t.elapsed().as_secs() < 20 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(fade.decided(), "a worker decided the form with no faded draw");
+    let _ = fade.pipeline();
+    assert_eq!(engine::Fade::counts().1, at_draw0, "the first faded draw found it decided: nothing made on the drawing thread");
+}
+
 /// Lane D's bounded (.tc) compute forms from an engine cache, made on WARP with the root
 /// signature gfx builds from their binding (Other(271) user data). Run alone, at a cache:
 ///   $env:VICTORY_ENGINE_CACHE = "<run>\native-cache-x14"; cargo test -p gfx --offline bounded_forms -- --ignored

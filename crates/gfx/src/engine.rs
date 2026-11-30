@@ -495,6 +495,8 @@ pub(crate) struct Fade {
     pub root: ID3D12RootSignature,
     pub layout: Arc<Layout>,
     made: OnceLock<Option<ID3D12PipelineState>>,
+    /// Handed to the workers already (`make_ahead`).
+    ahead: std::sync::atomic::AtomicBool,
 }
 unsafe impl Send for Fade {}
 unsafe impl Sync for Fade {}
@@ -582,8 +584,11 @@ impl Variants {
 /// What `stream` gives for a pipeline whose pixel program has a fade form.
 pub(crate) type FadePlan = (ID3D12RootSignature, Arc<Layout>, Arc<[u8]>);
 
-static FADE_FORMS: host::Counter = host::Counter::new("gfx: fade forms of pipelines made (at their first faded draw)");
+static FADE_FORMS: host::Counter = host::Counter::new("gfx: fade forms of pipelines made (by a worker from the first bind, or at their first faded draw)");
 static FADE_REFUSED: host::Counter = host::Counter::new("gfx: fade forms of pipelines Direct3D 12 refused (those faded draws drawn solid)");
+static FADE_AHEAD: host::Counter = host::Counter::new("gfx: fade forms handed to the workers at their pipeline's first bind (VICTORY_FADE_AHEAD=0: none)");
+static FADE_AT_DRAW: host::Counter = host::Counter::new("gfx: faded draws that found their fade form not made yet (made it, or waited for the worker making it)");
+static FADE_AT_DRAW_MS: host::Counter = host::Counter::new("gfx: milliseconds faded draws spent making or waiting for their fade form (on the drawing thread)");
 
 impl Fade {
     /// From the made pipeline's final stream (X-160 offsets): a copy with the fade program and
@@ -596,14 +601,50 @@ impl Fade {
         stream[0x38..0x40].copy_from_slice(&(dxil.len() as u64).to_le_bytes());
         let mut keep = keep.to_vec();
         keep.push(dxil);
-        Fade { stream, _keep: keep, _names: names, _elements: elements, root, layout, made: OnceLock::new() }
+        Fade { stream, _keep: keep, _names: names, _elements: elements, root, layout, made: OnceLock::new(), ahead: std::sync::atomic::AtomicBool::new(false) }
     }
-    /// The fade pipeline, made at the first faded draw, which waits for it (None: refused,
-    /// counted). A faded draw is never drawn solid while its form is being made (run 16: 139
-    /// such draws, every one with a fade form made later; lane I1's rule for a draw's own
-    /// pipeline).
+    /// The fade pipeline, for a faded draw, which waits for it (None: refused, counted). A faded
+    /// draw is never drawn solid while its form is being made (run 16: 139 such draws, every one
+    /// with a fade form made later; lane I1's rule for a draw's own pipeline). Made by a worker
+    /// from the pipeline's first bind (`make_ahead`); a draw that comes first makes it, or waits
+    /// for the worker that has begun, and that time is counted.
     pub(crate) fn pipeline(self: &Arc<Self>) -> Option<&ID3D12PipelineState> {
-        self.make()
+        if let Some(p) = self.made.get() {
+            return p.as_ref();
+        }
+        let t = std::time::Instant::now();
+        let p = self.make();
+        FADE_AT_DRAW.hit();
+        FADE_AT_DRAW_MS.add(t.elapsed().as_millis() as u64);
+        p
+    }
+    /// The pipeline was bound for the first time: its fade form goes to the workers, behind the
+    /// pipelines draws wait for, so the first faded draw finds it made (a cold form costs the
+    /// driver's compiler half a second or more: six on the drawing thread made one 3 s frame).
+    /// Once per form. `VICTORY_FADE_AHEAD=0`: as before, made at the first faded draw.
+    pub(crate) fn make_ahead(self: &Arc<Self>) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VICTORY_FADE_AHEAD").as_deref() != Ok("0")) || !crate::later::on() {
+            return;
+        }
+        if self.made.get().is_some() || self.ahead.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        FADE_AHEAD.hit();
+        let f = self.clone();
+        crate::later::push(Arc::as_ptr(self) as usize, Box::new(move || {
+            f.make();
+        }));
+    }
+    /// Tests: whether its pipeline is decided (made or refused).
+    #[cfg(test)]
+    pub(crate) fn decided(&self) -> bool {
+        self.made.get().is_some()
+    }
+    /// Tests: (forms handed to the workers, faded draws that found theirs not made).
+    #[cfg(test)]
+    pub(crate) fn counts() -> (u64, u64) {
+        (FADE_AHEAD.get(), FADE_AT_DRAW.get())
     }
     fn make(&self) -> Option<&ID3D12PipelineState> {
         self.made.get_or_init(|| {

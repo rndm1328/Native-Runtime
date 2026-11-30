@@ -3981,6 +3981,11 @@ fn first_bind(p: *mut c_void) {
     if let Some(&k) = pre(p).game_key.get() {
         pipelib::bound_now(k);
     }
+    // Its fade form, if it is made already (a pipeline still being made hands it over when it
+    // is: `pipeline_made`).
+    if let Some(f) = pre(p).fade_form.get() {
+        f.make_ahead();
+    }
     if pre(p).pending.load(Acquire) && later::urge(p as usize) {
         MADE_AT_BIND.hit();
     } else {
@@ -4001,6 +4006,14 @@ fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>
     }
     if let Some(f) = programs::take_fade() {
         let _ = pre(o).fade_form.set(f);
+        // Bound before it was made (the bind urged it): the form follows at once. Set before
+        // the bound flag is read, and `first_bind` sets its flag before it reads the form, so
+        // one of the two always sees the other's.
+        if pre(o).bound.load(Relaxed) {
+            if let Some(f) = pre(o).fade_form.get() {
+                f.make_ahead();
+            }
+        }
     }
     if let Some(v) = programs::take_variants() {
         let _ = pre(o).variants.set(v);
