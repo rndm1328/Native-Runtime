@@ -280,6 +280,25 @@ fn images_at_each_destination_hold_the_layouts_and_the_geometrys_vertices() {
         assert_eq!(count("rt: images written at a destination (whole: a new structure or new counts)"), k);
     }
     assert_eq!(count("rt: top-level image headers made (one per distinct instance count, kept on the card)"), 2, "made once a count");
+    // Two top levels of one new count (1 instance) in one call: both are planned before the
+    // count's header exists. One header is made and both images are written from it. (The second
+    // made it again and the map let the first go at once, the list still naming it: the debug
+    // layer's "deleted prior to closing the command list", then the card stopped.)
+    {
+        let mut t = tlas_in;
+        t.NumDescs = 1;
+        let size = prebuild(&t);
+        let ((a, ap), (b, bp2)) = (g.game_buffer(&[], size), g.game_buffer(&[], size));
+        unsafe { rt::at::build(this_p, &g.list, &[batched(a, t, &[]), batched(b, t, &[])], &home) };
+        g.submit();
+        let mut want = vec![0u8; img::tlas_image_size(1) as usize];
+        img::write_tlas_header(&mut want, 1);
+        let head = img::instance_offset(1, 0) as usize;
+        for (which, p) in [("first", ap), ("second", bp2)] {
+            assert_eq!(unsafe { std::slice::from_raw_parts(p, head) }, &want[..head], "the {which} of two top levels of one count: the header and tree");
+        }
+        assert_eq!(count("rt: top-level image headers made (one per distinct instance count, kept on the card)"), 3, "one header for the two");
+    }
     assert_eq!(count("rt: images not written: the destination has no card buffer with unordered access holding all of it (the structure reads empty)"), 0);
     assert_eq!(count("rt: image vertex passes (a bottom level's triangle nodes, every build and refit)"), 2);
     unsafe {

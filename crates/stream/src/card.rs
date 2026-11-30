@@ -9,7 +9,7 @@
 //! views find it), reserved: a level gets card memory only when its bytes arrive, is converted
 //! from the console layout then, and gives the memory back when its pages leave the GPU view.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -282,7 +282,7 @@ fn desc_key(d: &D3D12_RESOURCE_DESC1) -> DescKey {
 /// until the texture at the address changes: read without the wire lock by wire's texture uses
 /// (run ax1: 307,653 takes of the lock at that site, 18.9 s held, most of them for this answer).
 #[derive(Clone, Default)]
-pub(crate) struct Known(std::sync::Arc<std::sync::RwLock<HashMap<u64, Vec<DescKey>>>>);
+pub(crate) struct Known(std::sync::Arc<std::sync::RwLock<BTreeMap<u64, Vec<DescKey>>>>);
 
 impl Known {
     /// Whether description `d` at `va` was answered "there already" and the texture there has
@@ -302,7 +302,22 @@ impl Known {
     fn forget(&self, va: u64) {
         self.0.write().unwrap_or_else(|e| e.into_inner()).remove(&va);
     }
+    /// Forget cached descriptions whose texture base lies in `lo..hi` (called when `mem`'s homes
+    /// change, e.g. a release or buffer placement clears `TEXTURE_BASES`).
+    pub(crate) fn forget_range(&self, lo: u64, hi: u64) {
+        if lo >= hi {
+            return;
+        }
+        let mut g = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u64> = g.range(lo..hi).map(|(&k, _)| k).collect();
+        for k in keys {
+            g.remove(&k);
+        }
+    }
 }
+
+static REHOMED: host::Counter = host::Counter::new("stream: streamed textures re-registered in mem after another home cleared them");
+static REHOME_SKIPPED_FOREIGN: host::Counter = host::Counter::new("stream: stale streamed textures dropped instead of overwriting a live foreign texture home at the same address");
 
 pub struct D3dCard {
     /// Descriptions answered "there already" (`Known`), dropped when the texture at their
@@ -1442,7 +1457,13 @@ impl D3dCard {
         // 4 GiB, not 8: the card's limit is the view's first BYTE in 32 bits, whatever the element
         // (gate4x: a structured view, stride 16, first element 293,625,856 = byte 4.7 GiB of an
         // 8 GiB part: error 31, 279 times, then the device was removed).
-        let mut part = (size.min(1u64 << (bits - 1)).min(4 << 30) / tile).max(1) * tile;
+        // One tile under 4 GiB, not 4 GiB: a raw view of 127 elements ending 4 bytes below the top of a
+        // part of exactly 2^32 bytes was refused (error 31, present 2163 of run base3-d3ddebug, then
+        // the device removed), though it starts and ends inside 32 bits. On the software renderer
+        // views at the very end of buffers one and two tiles under 4 GiB are accepted (the probe in
+        // gfx's viewcache.rs). Seen on the card on 2026-11-29: two runs with the debug layer on drew 215 and 160 world
+        // frames with no error 31.
+        let mut part = (size.min(1u64 << (bits - 1)).min((4 << 30) - tile) / tile).max(1) * tile;
         let spans = |part: u64| -> Vec<(u64, u64)> {
             if size <= part {
                 return vec![(0, size)];
@@ -1646,10 +1667,53 @@ impl D3dCard {
         }
     }
 
+    /// Whether `desc` is eligible for PC Direct3D 12 4 KiB small-resource placement alignment
+    /// (mip 0 fits in at most 16 standard 4 KiB tiles, non-MSAA, non-RT/DS), checked before
+    /// `GetResourceAllocationInfo` so large textures never spam debug-layer warning 1380.
+    fn small_eligible(desc: &D3D12_RESOURCE_DESC) -> bool {
+        if desc.SampleDesc.Count > 1
+            || desc.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0
+        {
+            return false;
+        }
+        let Some((bpe, bc)) = layout::element(desc.Format.0 as u32) else { return false };
+        let (ew, eh) = if bc {
+            (desc.Width.div_ceil(4), (desc.Height as u64).div_ceil(4))
+        } else {
+            (desc.Width, desc.Height as u64)
+        };
+        let tiles = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            let (tw, th, td) = match bpe {
+                1 => (16u64, 16u64, 16u64),
+                2 => (16, 16, 8),
+                4 => (16, 8, 8),
+                8 => (8, 8, 8),
+                16 => (8, 8, 4),
+                _ => return false,
+            };
+            ew.div_ceil(tw)
+                .saturating_mul(eh.div_ceil(th))
+                .saturating_mul((desc.DepthOrArraySize.max(1) as u64).div_ceil(td))
+        } else {
+            let (tw, th) = match bpe {
+                1 => (64u64, 64u64),
+                2 => (64, 32),
+                4 => (32, 32),
+                8 => (32, 16),
+                16 => (16, 16),
+                _ => return false,
+            };
+            let slices = desc.DepthOrArraySize.max(1) as u64;
+            ew.div_ceil(tw).saturating_mul(eh.div_ceil(th)).saturating_mul(slices)
+        };
+        // A multi-mip texture whose mip 0 already occupies all 16 tiles exceeds 64 KiB total.
+        if desc.MipLevels != 1 { tiles < 16 } else { tiles <= 16 }
+    }
+
     /// The 4 KiB units a small texture takes, when the card allows the small alignment for it
     /// (all of it in 64 KiB).
     fn small_fits(&self, desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
-        if !self.small_ok {
+        if !self.small_ok || !Self::small_eligible(desc) {
             return None;
         }
         let d = D3D12_RESOURCE_DESC { Alignment: 4096, Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..*desc };
@@ -1981,14 +2045,67 @@ impl D3dCard {
         self.known.clone()
     }
 
+    /// Read-only residency summary for a streamed texture at `va`, used by `gfx`'s opt-in
+    /// draw-input texture diagnostic (`VICTORY_DUMP_DRAW_TEX`).
+    pub fn texture_diag(&self, va: u64) -> Option<String> {
+        let t = self.textures.get(&va)?;
+        let (mut held_n, mut ev_n) = (0u32, 0u32);
+        let (mut held_mask, mut ev_mask) = (0u64, 0u64);
+        for &rid in &t.ranges {
+            if let Some(r) = self.tex_ranges.get(&rid) {
+                if r.held {
+                    held_n += 1;
+                    for &s in &r.subs {
+                        if s < 64 {
+                            held_mask |= 1u64 << s;
+                        }
+                    }
+                }
+                if r.evicted {
+                    ev_n += 1;
+                    for &s in &r.subs {
+                        if s < 64 {
+                            ev_mask |= 1u64 << s;
+                        }
+                    }
+                }
+            }
+        }
+        let mut mapped_mask = 0u64;
+        for &s in t.heaps.keys() {
+            if s < 64 {
+                mapped_mask |= 1u64 << s;
+            }
+        }
+        Some(format!(
+            "res={} mips={} ranges={} held={} ev={} hmask={:#x} emask={:#x} map={:#x} pack={} src={} small={}",
+            t.reserved as u8,
+            t.desc.MipLevels,
+            t.ranges.len(),
+            held_n,
+            ev_n,
+            held_mask,
+            ev_mask,
+            mapped_mask,
+            t.packed_heap.is_some() as u8,
+            t.source.is_some() as u8,
+            t.small.is_some() as u8,
+        ))
+    }
+
     pub fn texture_premake(&self, va: u64, d: &D3D12_RESOURCE_DESC1) -> Pre {
         if d.Flags.0 & 7 != 0 {
             return Pre::Here;
         }
         let game = (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1));
-        if self.textures.get(&va).is_some_and(|t| same_texture(&t.desc, t.game, game, d) || sub_chain(t, game, d).is_some()) {
-            self.known.note(va, d);
-            return Pre::Nothing;
+        if let Some(t) = self.textures.get(&va) {
+            if same_texture(&t.desc, t.game, game, d) || sub_chain(t, game, d).is_some() {
+                if mem::has_texture_home(va, &t.res) {
+                    self.known.note(va, d);
+                    return Pre::Nothing;
+                }
+                return Pre::Here;
+            }
         }
         let desc = card_desc(d);
         if self.small_fits(&desc).is_some() {
@@ -2007,12 +2124,28 @@ impl D3dCard {
             return Vec::new();
         }
         let game = (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1));
-        if self.textures.get(&va).is_some_and(|t| same_texture(&t.desc, t.game, game, d)) {
-            return Vec::new();
-        }
-        if self.textures.get(&va).and_then(|t| sub_chain(t, game, d)).is_some() {
-            SUB_CHAINS.hit();
-            return Vec::new();
+        if let Some(t) = self.textures.get(&va) {
+            let same = same_texture(&t.desc, t.game, game, d);
+            let sub = !same && sub_chain(t, game, d).is_some();
+            if same || sub {
+                if sub {
+                    SUB_CHAINS.hit();
+                }
+                if !mem::has_texture_home(va, &t.res) {
+                    if mem::has_any_texture_home(va) {
+                        // Another crate (e.g. gfx's render target / composite texture) now owns
+                        // `va`: never clobber its home with our stale streamed texture.
+                        REHOME_SKIPPED_FOREIGN.hit();
+                        self.drop_texture_inner(va, false);
+                        return Vec::new();
+                    }
+                    let (len, res) = (t.len as usize, t.res.clone());
+                    mem::set_home(va as usize, len, &res, 0);
+                    REHOMED.hit();
+                }
+                self.known.note(va, d);
+                return Vec::new();
+            }
         }
         if self.textures.contains_key(&va) {
             REMADE.hit();
@@ -2159,6 +2292,10 @@ impl D3dCard {
     /// A texture at `va` replaced by another: its ranges are forgotten (`take_forgotten`), its
     /// memory goes at the next fence.
     fn drop_texture(&mut self, va: u64) {
+        self.drop_texture_inner(va, true);
+    }
+
+    fn drop_texture_inner(&mut self, va: u64, clear_mem: bool) {
         self.known.forget(va);
         let Some(t) = self.textures.remove(&va) else { return };
         crate::ledger::released(va);
@@ -2169,7 +2306,9 @@ impl D3dCard {
             self.tickets.remove(&id);
             self.forgotten.push(id);
         }
-        mem::clear_home(va as usize, t.len as usize);
+        if clear_mem {
+            mem::clear_home(va as usize, t.len as usize);
+        }
         if t.reserved {
             // Every tile mapped away first: its heap may be given up before the resource goes
             // (after the copies recorded before it).
@@ -2185,24 +2324,44 @@ impl D3dCard {
         }
     }
 
-    /// Card memory for tiles `start..start+n` of `res`: the pieces `runs`, in order (None: take
-    /// it back).
-    fn map_tiles(&mut self, res: &ID3D12Resource, start: u32, n: u32, runs: Option<&[Run]>) {
+    /// Subresource-local tile coordinate at linear tile offset `off` within `sub`.
+    /// Standard mips use 3D `(X, Y, Z)` within `(w, h, d)` of `sub`; packed mips use
+    /// `(X = off, Y = 0, Z = 0)` on the first packed subresource (D3D12 spec).
+    fn tile_coord(sub: u32, packed: bool, w: u32, h: u32, off: u32) -> D3D12_TILED_RESOURCE_COORDINATE {
+        if packed {
+            D3D12_TILED_RESOURCE_COORDINATE { X: off, Y: 0, Z: 0, Subresource: sub }
+        } else {
+            let w = w.max(1);
+            let h = h.max(1);
+            let wh = w * h;
+            D3D12_TILED_RESOURCE_COORDINATE { X: off % w, Y: (off / w) % h, Z: off / wh, Subresource: sub }
+        }
+    }
+
+    /// Card memory for `n` tiles of `res` subresource `sub` (standard mip of width `w` x height `h`
+    /// tiles, or packed mip region when `packed`): the pieces `runs`, in order (None: take it back).
+    fn map_tiles(&mut self, res: &ID3D12Resource, sub: u32, packed: bool, w: u32, h: u32, n: u32, runs: Option<&[Run]>) {
+        if n == 0 {
+            return;
+        }
         let Some(runs) = runs else {
             // After the copies recorded before it.
             let _ = self.flush();
-            let (at, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: start, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() });
+            let at = D3D12_TILED_RESOURCE_COORDINATE { X: 0, Y: 0, Z: 0, Subresource: sub };
+            let size = D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() };
             self.sub.push(crate::submit::Op::Tiles { res: res.clone(), region: Some((at, size)), heap: None, start: 0 });
             return;
         };
-        let mut x = start;
+        let mut off = 0u32;
         for &(c, s, k) in runs {
-            let (at, size, k) = (D3D12_TILED_RESOURCE_COORDINATE { X: x, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: k as u32, ..Default::default() }, k as u32);
+            let k = k as u32;
+            let at = Self::tile_coord(sub, packed, w, h, off);
+            let size = D3D12_TILE_REGION_SIZE { NumTiles: k, ..Default::default() };
             let heap = self.tile_heaps[c].clone().expect("a run's heap is held while the run is");
             self.sub.push(crate::submit::Op::Tiles { res: res.clone(), region: Some((at, size)), heap: Some(heap), start: s as u32 });
-            x += k;
+            off += k;
         }
-        debug_assert_eq!(x, start + n);
+        debug_assert_eq!(off, n);
     }
 
     /// `n` tiles of card memory in pieces from the lowest tile heaps (one made if too few are
@@ -2325,17 +2484,22 @@ impl D3dCard {
 
     fn give_memory_now(&mut self, va: u64, sub: u32) -> windows::core::Result<()> {
         let t = &self.textures[&va];
-        let packed = sub % t.desc.MipLevels as u32 >= t.packed.NumStandardMips as u32;
-        let (start, n) = if packed {
-            (t.packed.StartTileIndexInOverallResource, t.packed.NumTilesForPackedMips)
+        let mips = t.desc.MipLevels as u32;
+        let packed = sub % mips >= t.packed.NumStandardMips as u32;
+        let (target_sub, w, h, n) = if packed {
+            let slice = sub / mips;
+            (slice * mips + t.packed.NumStandardMips as u32, t.packed.NumTilesForPackedMips, 1, t.packed.NumTilesForPackedMips)
         } else {
             let s = t.tiling[sub as usize];
-            (s.StartTileIndexInOverallResource, s.WidthInTiles * s.HeightInTiles as u32 * s.DepthInTiles as u32)
+            (sub, s.WidthInTiles, s.HeightInTiles as u32, s.WidthInTiles * s.HeightInTiles as u32 * s.DepthInTiles as u32)
         };
+        if n == 0 {
+            return Ok(());
+        }
         if (packed && t.packed_heap.is_none()) || (!packed && !t.heaps.contains_key(&sub)) {
             let res = t.res.clone();
             let run = self.tile_run(n)?;
-            self.map_tiles(&res, start, n, Some(&run));
+            self.map_tiles(&res, target_sub, packed, w, h, n, Some(&run));
             TILES_MAPPED.add(n as u64);
             let t = self.textures.get_mut(&va).unwrap();
             if packed {
@@ -2664,17 +2828,18 @@ impl D3dCard {
                 t.packed_by.remove(&sub);
                 if t.packed_by.is_empty() {
                     if let Some(h) = t.packed_heap.take() {
-                        back.push((t.packed.StartTileIndexInOverallResource, t.packed.NumTilesForPackedMips, h));
+                        let slice = sub / mips;
+                        back.push((slice * mips + t.packed.NumStandardMips as u32, true, t.packed.NumTilesForPackedMips, 1, t.packed.NumTilesForPackedMips, h));
                     }
                 }
             } else if let Some(h) = t.heaps.remove(&sub) {
                 let s = t.tiling[sub as usize];
-                back.push((s.StartTileIndexInOverallResource, s.WidthInTiles * s.HeightInTiles as u32 * s.DepthInTiles as u32, h));
+                back.push((sub, false, s.WidthInTiles, s.HeightInTiles as u32, s.WidthInTiles * s.HeightInTiles as u32 * s.DepthInTiles as u32, h));
             }
         }
         let res = t.res.clone();
-        for (start, n, runs) in back {
-            self.map_tiles(&res, start, n, None);
+        for (target_sub, packed, w, h, n, runs) in back {
+            self.map_tiles(&res, target_sub, packed, w, h, n, None);
             TILES_FREED.add(n as u64);
             for run in runs {
                 self.retire_run(true, run);
@@ -4081,6 +4246,318 @@ mod tests {
         assert!(card.copy_of(7).is_none());
         assert_eq!(card.on_card, 0);
         mem::clear_home(0, 0);
+    }
+
+    /// A streamed texture whose home in `mem` was cleared (e.g. an overlapping resource release
+    /// or buffer placement) is NOT falsely answered as `Pre::Nothing` by `texture_premake` and
+    /// re-registers its home in `mem` on the next `texture_with` call.
+    #[test]
+    fn rehomes_streamed_texture_after_mem_clear_home() {
+        let device = crate::testdev::warp();
+        let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+        let va = 0x7_5678_0000u64;
+        let d = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        let mut next = 1u64;
+        card.texture(va, &d, &mut |_, _| {
+            let id = next;
+            next += 1;
+            id
+        });
+        assert!(matches!(card.texture_premake(va, &d), Pre::Nothing));
+        assert!(card.known().has(va, &d));
+
+        // Simulate another home clearing `TEXTURE_BASES` at `va` and forgetting `Known`.
+        mem::clear_home(va as usize, 0x10000);
+        card.known().forget_range(va, va + 0x10000);
+        assert!(!card.known().has(va, &d));
+        assert!(matches!(card.texture_premake(va, &d), Pre::Here), "cleared home must not short-circuit as Pre::Nothing");
+
+        let before = REHOMED.get();
+        card.texture(va, &d, &mut |_, _| 99);
+        assert_eq!(REHOMED.get(), before + 1);
+        let h = mem::home(va).expect("texture home restored");
+        assert_eq!(unsafe { h.resource.GetDesc() }.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+        assert_eq!(h.offset, 0);
+        assert!(card.known().has(va, &d));
+
+        // Now simulate a foreign crate (`gfx`) placing its own render target at `va`:
+        // `stream` MUST NOT clobber the foreign texture home; instead it drops its stale entry.
+        let rt_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut foreign: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &rt_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut foreign,
+            )
+        }
+        .unwrap();
+        let foreign = foreign.unwrap();
+        mem::set_home(va as usize, 0x10000, &foreign, 0);
+        card.known().forget_range(va, va + 0x10000);
+        let skipped = REHOME_SKIPPED_FOREIGN.get();
+        card.texture(va, &d, &mut |_, _| 100);
+        assert_eq!(REHOME_SKIPPED_FOREIGN.get(), skipped + 1, "must yield to foreign texture home");
+        assert!(mem::has_texture_home(va, &foreign), "foreign texture home must remain intact");
+
+        mem::clear_home(va as usize, 0x10000);
+        card.drop_texture(va);
+    }
+
+    /// Fix 3A: `small_fits` rejects large 2D/3D textures before calling `GetResourceAllocationInfo`
+    /// with 4 KiB alignment (preventing D3D12 warning 1380), while still allowing small <= 64 KiB
+    /// textures to pack at 4 KiB alignment.
+    #[test]
+    fn small_fits_filters_large_textures_without_warning_1380() {
+        let device = crate::testdev::warp();
+        let card = D3dCard::new(device, |_, _| {}).unwrap();
+        let d2 = |w: u64, h: u32, mips: u16, fmt: DXGI_FORMAT| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: mips,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let d3 = |w: u64, h: u32, d: u16, fmt: DXGI_FORMAT| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: d,
+            MipLevels: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        // Large shapes that previously spammed warning 1380 must be filtered before D3D12.
+        assert!(!D3dCard::small_eligible(&d2(512, 512, 10, DXGI_FORMAT_BC1_UNORM)));
+        assert!(!D3dCard::small_eligible(&d2(512, 512, 10, DXGI_FORMAT_BC7_UNORM)));
+        assert!(!D3dCard::small_eligible(&d2(1024, 2048, 12, DXGI_FORMAT_BC6H_UF16)));
+        assert!(!D3dCard::small_eligible(&d3(17, 17, 17, DXGI_FORMAT_R16G16B16A16_FLOAT)));
+        assert!(!D3dCard::small_eligible(&d3(32, 32, 32, DXGI_FORMAT_R8G8B8A8_UNORM)));
+        assert!(card.small_fits(&d2(512, 512, 10, DXGI_FORMAT_BC1_UNORM)).is_none());
+        assert!(card.small_fits(&d3(17, 17, 17, DXGI_FORMAT_R16G16B16A16_FLOAT)).is_none());
+        // Small textures still qualify and pack cleanly at 4 KiB alignment.
+        assert!(D3D12_RESOURCE_DIMENSION_TEXTURE2D == d2(64, 64, 1, DXGI_FORMAT_BC1_UNORM).Dimension);
+        assert!(D3D12_RESOURCE_DIMENSION_TEXTURE2D == d2(128, 128, 1, DXGI_FORMAT_BC7_UNORM).Dimension);
+        assert!(D3dCard::small_eligible(&d2(64, 64, 1, DXGI_FORMAT_BC1_UNORM)));
+        assert!(D3dCard::small_eligible(&d2(128, 128, 1, DXGI_FORMAT_BC7_UNORM)));
+        assert!(card.small_fits(&d2(64, 64, 1, DXGI_FORMAT_BC1_UNORM)).is_some());
+    }
+
+    /// Reserved 2D textures must pass subresource-local `(X, Y, Z, Subresource)` coordinates to
+    /// `UpdateTileMappings` (standard mips: `off % w, off / w, Subresource = sub`; packed mips:
+    /// `X = off, Y = 0, Z = 0, Subresource = first_packed`). Verifies byte-for-byte GPU round-trip
+    /// across fragmented multi-run mip 0 (`1 + 2 + 1` tiles wrapping across rows), standard mip 1,
+    /// and the packed mip tail on both WARP and the hardware GPU when available.
+    #[test]
+    fn reserved_texture_tile_coords_round_trip() {
+        // Pure coordinate checks.
+        let c0 = D3dCard::tile_coord(0, false, 2, 2, 0);
+        assert_eq!((c0.X, c0.Y, c0.Z, c0.Subresource), (0, 0, 0, 0));
+        let c1 = D3dCard::tile_coord(0, false, 2, 2, 1);
+        assert_eq!((c1.X, c1.Y, c1.Z, c1.Subresource), (1, 0, 0, 0));
+        let c2 = D3dCard::tile_coord(0, false, 2, 2, 2);
+        assert_eq!((c2.X, c2.Y, c2.Z, c2.Subresource), (0, 1, 0, 0));
+        let c3 = D3dCard::tile_coord(0, false, 2, 2, 3);
+        assert_eq!((c3.X, c3.Y, c3.Z, c3.Subresource), (1, 1, 0, 0));
+        let cm1 = D3dCard::tile_coord(1, false, 1, 1, 0);
+        assert_eq!((cm1.X, cm1.Y, cm1.Z, cm1.Subresource), (0, 0, 0, 1));
+        let cp = D3dCard::tile_coord(2, true, 1, 1, 0);
+        assert_eq!((cp.X, cp.Y, cp.Z, cp.Subresource), (0, 0, 0, 2));
+
+        fn verify_on(label: &str, device: ID3D12Device) {
+            let mut card = D3dCard::new(device.clone(), |_, _| {}).unwrap();
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 512,
+                Height: 512,
+                DepthOrArraySize: 1,
+                MipLevels: 8,
+                Format: DXGI_FORMAT_BC7_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            unsafe { device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res) }.unwrap();
+            let res = res.unwrap();
+            let mut tiling = vec![D3D12_SUBRESOURCE_TILING::default(); 8];
+            let mut packed = D3D12_PACKED_MIP_INFO::default();
+            let mut n_sub = 8u32;
+            unsafe { device.GetResourceTiling(&res, None, Some(&mut packed), None, Some(&mut n_sub), 0, tiling.as_mut_ptr()) };
+            eprintln!(
+                "[{label}] 512x512 BC7 m=8: std_mips={} packed_mips={} packed_tiles={} m0={}x{} m1={}x{}",
+                packed.NumStandardMips,
+                packed.NumPackedMips,
+                packed.NumTilesForPackedMips,
+                tiling[0].WidthInTiles,
+                tiling[0].HeightInTiles,
+                tiling[1].WidthInTiles,
+                tiling[1].HeightInTiles,
+            );
+            assert!(packed.NumStandardMips >= 2);
+            let m0_w = tiling[0].WidthInTiles;
+            let m0_h = tiling[0].HeightInTiles as u32;
+            let m0_n = m0_w * m0_h;
+            assert_eq!(m0_n, 4, "512x512 BC7 mip 0 is 2x2 = 4 tiles");
+
+            // Allocate two separate tile heaps and split mip 0 across 3 fragmented runs (1 + 2 + 1)
+            // so run 1 starts at (X=1, Y=0) and wraps onto (X=0, Y=1), and run 2 starts at (X=1, Y=1).
+            let h0 = card.heap(4).unwrap();
+            let h1 = card.heap(4).unwrap();
+            card.tile_heaps.push(Some(h0));
+            card.tile_heaps.push(Some(h1));
+            let c0 = card.tile_heaps.len() - 2;
+            let c1 = card.tile_heaps.len() - 1;
+            let frag_m0: Vec<Run> = vec![(c0, 0, 1), (c1, 0, 2), (c0, 2, 1)];
+            card.map_tiles(&res, 0, false, m0_w, m0_h, m0_n, Some(&frag_m0));
+
+            let m1_w = tiling[1].WidthInTiles;
+            let m1_h = tiling[1].HeightInTiles as u32;
+            let m1_n = m1_w * m1_h;
+            card.map_tiles(&res, 1, false, m1_w, m1_h, m1_n, Some(&[(c0, 3, m1_n as u64)]));
+
+            if packed.NumPackedMips > 0 {
+                let first_packed = packed.NumStandardMips as u32;
+                let pn = packed.NumTilesForPackedMips;
+                card.map_tiles(&res, first_packed, true, pn, 1, pn, Some(&[(c1, 2, pn as u64)]));
+            } else {
+                let m7_w = tiling[7].WidthInTiles;
+                let m7_h = tiling[7].HeightInTiles as u32;
+                let m7_n = m7_w * m7_h;
+                card.map_tiles(&res, 7, false, m7_w, m7_h, m7_n, Some(&[(c1, 2, m7_n as u64)]));
+            }
+
+            // Upload distinct non-zero byte patterns into mip 0, mip 1, and tail mip 7.
+            let check_subs = [0u32, 1u32, 7u32];
+            let (fps, rows, total) = card.footprints(&desc, &check_subs);
+            let up = card.upload_buffer(total, fps.clone(), rows.clone()).unwrap();
+            let mut expected: Vec<Vec<u8>> = Vec::new();
+            let all = unsafe { std::slice::from_raw_parts_mut(up.at, up.len) };
+            let up_base = up.run.1 as usize;
+            for (k, &sub) in check_subs.iter().enumerate() {
+                let fp = &up.fps[k];
+                let pitch = fp.Footprint.RowPitch as usize;
+                let n_rows = rows[k] as usize;
+                let row_bytes = ((fp.Footprint.Width.max(4) + 3) / 4 * 16) as usize;
+                let mut exp = vec![0u8; row_bytes * n_rows];
+                let off = fp.Offset as usize - up_base;
+                for r in 0..n_rows {
+                    let v = ((sub as usize * 53 + r * 7 + 0x21) & 0xff) as u8 | 1;
+                    let row_dst = &mut all[off + r * pitch..off + r * pitch + row_bytes];
+                    for x in 0..row_bytes {
+                        let b = v ^ ((x & 0x1f) as u8);
+                        row_dst[x] = b;
+                        exp[r * row_bytes + x] = b;
+                    }
+                }
+                expected.push(exp);
+            }
+            card.copy_levels(&res, &check_subs, up).unwrap();
+            card.flush().unwrap();
+
+            // Read back mip 0, mip 1, and tail mip 7 on the same copy queue and verify every row.
+            let mut rb_buf: Option<ID3D12Resource> = None;
+            let bd = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: total,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &bd,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb_buf,
+                )
+            }
+            .unwrap();
+            let rb_buf = rb_buf.unwrap();
+            let slot = card.slot().unwrap();
+            for (k, &sub) in check_subs.iter().enumerate() {
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(&rb_buf) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fps[k] },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(&res) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                };
+                unsafe { slot.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+            }
+            card.submit(slot, rb_buf.clone(), false).unwrap();
+            card.flush().unwrap();
+            let wait_val = card.value;
+            let ev = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap();
+            unsafe {
+                card.fence.SetEventOnCompletion(wait_val, ev).unwrap();
+                windows::Win32::System::Threading::WaitForSingleObject(ev, 10_000);
+                let _ = windows::Win32::Foundation::CloseHandle(ev);
+            }
+            let mut ptr = std::ptr::null_mut();
+            unsafe { rb_buf.Map(0, None, Some(&mut ptr)) }.unwrap();
+            for (k, &sub) in check_subs.iter().enumerate() {
+                let fp = &fps[k];
+                let pitch = fp.Footprint.RowPitch as usize;
+                let n_rows = rows[k] as usize;
+                let row_bytes = ((fp.Footprint.Width.max(4) + 3) / 4 * 16) as usize;
+                let got = unsafe { std::slice::from_raw_parts((ptr as *const u8).add(fp.Offset as usize), (n_rows - 1) * pitch + row_bytes) };
+                let mut mismatches = 0usize;
+                for r in 0..n_rows {
+                    for x in 0..row_bytes {
+                        if got[r * pitch + x] != expected[k][r * row_bytes + x] {
+                            mismatches += 1;
+                        }
+                    }
+                }
+                eprintln!("[{label}] sub {sub} ({}x{}, {n_rows} rows x {row_bytes} B): mismatches={mismatches}", fp.Footprint.Width, fp.Footprint.Height);
+                assert_eq!(mismatches, 0, "[{label}] subresource {sub} readback mismatch");
+            }
+            unsafe { rb_buf.Unmap(0, None) };
+        }
+
+        verify_on("WARP", crate::testdev::warp());
+        let mut hw: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut hw) }.is_ok() {
+            if let Some(dev) = hw {
+                verify_on("HW-GPU", dev);
+            }
+        }
     }
 }
 

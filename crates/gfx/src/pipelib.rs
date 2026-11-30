@@ -1107,13 +1107,13 @@ impl Drop for Out<'_> {
     }
 }
 
-pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
+pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
     if !crate::engine::on() {
-        return "prebuild: VICTORY_SHADERS=engine is required (the lifter's pipelines need the game's root signatures)".into();
+        return ("prebuild: VICTORY_SHADERS=engine is required (the lifter's pipelines need the game's root signatures)".into(), false);
     }
     if std::env::var_os("VICTORY_RUN").is_some() {
-        return "prebuild: VICTORY_RUN is set: the replay would write over that run's pipelines.tsv".into();
+        return ("prebuild: VICTORY_RUN is set: the replay would write over that run's pipelines.tsv".into(), false);
     }
     PREBUILDING.store(true, Relaxed);
     let t0 = std::time::Instant::now();
@@ -1260,6 +1260,14 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
                     }
                 } else {
                     refused.fetch_add(1, Relaxed);
+                    if workers == 1 {
+                        let reason = unsafe { dev.GetDeviceRemovedReason() };
+                        if reason.is_err() {
+                            host::log!("CRASH prebuild: device removed ({reason:?})");
+                            eprintln!("CRASH prebuild: device removed ({reason:?})");
+                            std::process::exit(3);
+                        }
+                    }
                 }
             })
         };
@@ -1269,6 +1277,7 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
         }
         done.store(true, Relaxed);
     });
+    let removed = unsafe { dev.GetDeviceRemovedReason() };
     let build_s = t1.elapsed().as_secs_f64();
     host::log!("gfx: prebuild: {} descriptions left out by VICTORY_PREBUILD_SKIP ({} programs named)", skipped.load(Relaxed), skip.len());
     if hold {
@@ -1291,8 +1300,14 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
     let marks = std::mem::take(marks.get_mut().unwrap());
     let per_k: Vec<String> = marks.windows(2).map(|w| format!("{:.1}", w[1].1 - w[0].1)).collect();
     PREBUILDING.store(false, Relaxed);
-    format!(
-        "prebuild: {} descriptions from {} lists on {workers} threads, engine cache {}\n  built {} (made {made}, loaded from the library {loaded}), refused {}, container missing {}, unkeyed {unkeyed}, held but refused at load {misses}\n  build {build_s:.1} s ({:.1} s per thousand), library write {flush_s:.1} s, total {:.1} s\n  library: {held_before} keys before, {held} after, {:.1} MB\n  seconds per thousand, in order: {}",
+    let removed_note = if removed.is_err() {
+        host::log!("gfx: prebuild: device removed ({removed:?}) during build");
+        format!("\n  DEVICE REMOVED: {removed:?}")
+    } else {
+        String::new()
+    };
+    (format!(
+        "prebuild: {} descriptions from {} lists on {workers} threads, engine cache {}\n  built {} (made {made}, loaded from the library {loaded}), refused {}, container missing {}, unkeyed {unkeyed}, held but refused at load {misses}\n  build {build_s:.1} s ({:.1} s per thousand), library write {flush_s:.1} s, total {:.1} s\n  library: {held_before} keys before, {held} after, {:.1} MB\n  seconds per thousand, in order: {}{removed_note}",
         rows.len(),
         lists.len(),
         crate::engine::dir().display(),
@@ -1303,7 +1318,7 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
         t0.elapsed().as_secs_f64(),
         size as f64 / 1048576.0,
         per_k.join(" "),
-    )
+    ), removed.is_ok())
 }
 
 #[cfg(test)]

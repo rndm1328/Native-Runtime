@@ -39,9 +39,15 @@ pub(crate) enum What {
     Reset,
 }
 
-/// One list's ring.
+type Call = (What, u64, u64, u64);
+
+/// One list's ring: the calls since its reset, and the calls of the recording before that reset.
+/// The game resets and records a list again while its last run is still on the card (19,674
+/// times in run base8-buffix2), so at a hang the ring since the reset is the next frame's and
+/// the run the card is stuck in is the one before (run base8-buffix2: the rings of the six lists
+/// of the hung submission held barriers only, none of its draws).
 #[derive(Default)]
-pub(crate) struct Ring(Mutex<VecDeque<(What, u64, u64, u64)>>);
+pub(crate) struct Ring(Mutex<(VecDeque<Call>, VecDeque<Call>)>);
 
 fn on() -> bool {
     cfg!(debug_assertions)
@@ -70,7 +76,7 @@ pub(crate) fn global(list: *mut c_void, sync: u64, access: u64) -> bool {
     let same = {
         let q = r.0.lock().unwrap();
         let mut same = false;
-        for e in q.iter().rev() {
+        for e in q.0.iter().rev() {
             match e.0 {
                 What::Global if (e.1, e.2) == (sync, access) => {
                     same = true;
@@ -87,10 +93,11 @@ pub(crate) fn global(list: *mut c_void, sync: u64, access: u64) -> bool {
 }
 
 fn push(r: &Ring, what: What, a: u64, b: u64, c: u64) {
-    let mut q = r.0.lock().unwrap();
+    let mut g = r.0.lock().unwrap();
     if what == What::Reset {
-        q.clear();
+        g.1 = std::mem::take(&mut g.0);
     }
+    let q = &mut g.0;
     if q.len() == KEEP {
         q.pop_front();
     }
@@ -103,7 +110,7 @@ pub(crate) fn words(src: *const u32, n: u32) -> (u64, u64) {
     (w(0) | w(1) << 32, w(2) | w(3) << 32)
 }
 
-fn line(e: &(What, u64, u64, u64)) -> String {
+fn line(e: &Call) -> String {
     let side = |c: bool| if c { "compute" } else { "graphics" };
     let &(what, a, b, c) = e;
     match what {
@@ -122,18 +129,26 @@ fn line(e: &(What, u64, u64, u64)) -> String {
     }
 }
 
-/// The ring's lines, oldest first (try_lock: a stall report may run while a thread holds it).
-fn lines(r: &Ring) -> Option<Vec<String>> {
-    r.0.try_lock().ok().map(|q| q.iter().map(line).collect())
+/// The ring's lines, oldest first: the recording before the reset, then the calls since it
+/// (try_lock: a stall report may run while a thread holds it).
+fn lines(r: &Ring) -> Option<(Vec<String>, Vec<String>)> {
+    r.0.try_lock().ok().map(|q| (q.1.iter().map(line).collect(), q.0.iter().map(line).collect()))
 }
 
-/// Write list `list`'s ring to the log, oldest first, one line per call.
+/// Write list `list`'s ring to the log, oldest first, one line per call: the recording before
+/// its last reset (the run a hung card may still be in), then the calls since.
 pub(crate) fn dump(list: *mut c_void, why: &str) {
     if !on() || list.is_null() {
         return;
     }
     match lines(ring(list)) {
-        Some(ls) => {
+        Some((before, ls)) => {
+            if !before.is_empty() {
+                host::log!("gfx: trace: list {list:p} ({why}): the last {} calls of its recording before its last reset, oldest first", before.len());
+                for (i, l) in before.iter().enumerate() {
+                    host::log!("gfx: trace:   before {i}: {l}");
+                }
+            }
             host::log!("gfx: trace: list {list:p} ({why}): its last {} calls since its reset, oldest first", ls.len());
             for (i, l) in ls.iter().enumerate() {
                 host::log!("gfx: trace:   {i}: {l}");
@@ -159,7 +174,7 @@ pub(crate) fn closed(list: *mut c_void) {
         return;
     }
     let Ok(q) = ring(list).0.try_lock() else { return };
-    let kept: Recording = q.iter().copied().collect();
+    let kept: Recording = q.0.iter().copied().collect();
     drop(q);
     keep(list as usize, kept);
 }
@@ -211,16 +226,21 @@ fn closed_recordings_outlive_resets_and_empty_ones_are_not_kept() {
 
 #[cfg(test)]
 #[test]
-fn a_ring_keeps_the_last_calls_and_a_reset_clears_it() {
+fn a_ring_keeps_the_last_calls_and_a_reset_keeps_the_recording_before_it() {
     let r = Ring::default();
     for i in 0..KEEP as u64 + 10 {
         push(&r, What::Table { compute: true }, 1, i, 0);
     }
-    let ls = lines(&r).unwrap();
+    let (before, ls) = lines(&r).unwrap();
+    assert!(before.is_empty());
     assert_eq!(ls.len(), KEEP);
     assert_eq!(ls[0], "compute table: parameter 1, game handle 0xa", "oldest first, the first ten gone");
     push(&r, What::Reset, 0, 0, 0);
     let (b, c) = words([1u32, 2, 3, 4, 5].as_ptr(), 3);
     push(&r, What::Constants { compute: false }, 2 | 4 << 8 | 3 << 16, b, c);
-    assert_eq!(lines(&r).unwrap(), ["reset", "graphics constants: parameter 2, offset 4, count 3, first words [1, 2, 3, 0]"]);
+    let (before, ls) = lines(&r).unwrap();
+    assert_eq!(ls, ["reset", "graphics constants: parameter 2, offset 4, count 3, first words [1, 2, 3, 0]"]);
+    assert_eq!((before.len(), before[0].as_str()), (KEEP, "compute table: parameter 1, game handle 0xa"), "the run before the reset is kept");
+    push(&r, What::Reset, 0, 0, 0);
+    assert_eq!(lines(&r).unwrap().0.len(), 2, "one recording back, no further");
 }

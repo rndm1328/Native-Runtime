@@ -48,7 +48,7 @@ mod viewed;
 
 pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};
-pub use homes::{outer_filled, buffer_home, buffer_homes, card_reads, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
+pub use homes::{aligned_home, outer_filled, has_any_texture_home, has_texture_home, buffer_home, buffer_homes, card_reads, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{buffer_made, live_resource_at, resource_made, resource_released, resource_spans, ResourceHome, Span};
 pub use residue::graphics_page_sent;
@@ -337,12 +337,33 @@ impl State {
     }
 }
 
-/// Reserve (a placeholder) or commit `size` bytes, below 4 GiB when asked.
-fn reserve(size: usize, below_4g: bool, placeholder: bool) -> usize {
+static GPU_WINDOW_FALLBACK: host::Counter = host::Counter::new("mem: GPU-accessible 64-bit allocations that fell back above 128 GiB (the title-memory directory ceiling)");
+
+/// Reserve (a placeholder) or commit `size` bytes, below 4 GiB when asked, or inside `[4 GiB, 128 GiB)`
+/// for GPU-accessible 64-bit pools so gfx's by-address title-memory page directory (`2^21` 64 KiB
+/// pages = 128 GiB) covers them without clamping to its sentinel slot.
+fn reserve(size: usize, below_4g: bool, gpu_window: bool, placeholder: bool) -> usize {
     let (ty, prot) = if placeholder { (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS) } else { (MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-    let mut req = MEM_ADDRESS_REQUIREMENTS { HighestEndingAddress: 0xFFFF_FFFFusize as _, ..Default::default() };
-    let mut p = [address_requirements(&mut req)];
-    unsafe { VirtualAlloc2(None, None, size, ty, prot.0, below_4g.then_some(&mut p[..])) as usize }
+    if below_4g {
+        let mut req = MEM_ADDRESS_REQUIREMENTS { HighestEndingAddress: 0xFFFF_FFFFusize as _, ..Default::default() };
+        let mut p = [address_requirements(&mut req)];
+        return unsafe { VirtualAlloc2(None, None, size, ty, prot.0, Some(&mut p[..])) as usize };
+    }
+    if gpu_window {
+        let mut req = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: card::WINDOW.0 as _,
+            HighestEndingAddress: (card::WINDOW.1 - 1) as _,
+            ..Default::default()
+        };
+        let mut p = [address_requirements(&mut req)];
+        let at = unsafe { VirtualAlloc2(None, None, size, ty, prot.0, Some(&mut p[..])) as usize };
+        if at != 0 {
+            return at;
+        }
+        GPU_WINDOW_FALLBACK.hit();
+        host::log!("mem: GPU-accessible reservation of {} MiB did not fit in [{:#x}, {:#x}): falling back to unconstrained VA", size >> 20, card::WINDOW.0, card::WINDOW.1);
+    }
+    unsafe { VirtualAlloc2(None, None, size, ty, prot.0, None) as usize }
 }
 
 pub(crate) fn address_requirements(req: &mut MEM_ADDRESS_REQUIREMENTS) -> MEM_EXTENDED_PARAMETER {
@@ -387,11 +408,12 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
     if ty & 0x2000_0000 != 0 && c.home != Placeholder && c.home != Part {
         PAGE_SIZE_ASKED.hit();
     }
+    let gpu_window = c.kind != ProcessorOnly || streaming::one_window();
     let base = match c.home {
-        Placeholder => reserve(size, flags & FLAG_32BIT != 0, true),
+        Placeholder => reserve(size, flags & FLAG_32BIT != 0, gpu_window, true),
         // Processor-written, card-read: card memory from the start (a GPU upload heap).
-        Plain if c.what == "write-only commit, uncached" => card::commit_on_card(size, flags & FLAG_32BIT != 0).unwrap_or_else(|| reserve(size, flags & FLAG_32BIT != 0, false)),
-        Plain => reserve(size, flags & FLAG_32BIT != 0, false),
+        Plain if c.what == "write-only commit, uncached" => card::commit_on_card(size, flags & FLAG_32BIT != 0).unwrap_or_else(|| reserve(size, flags & FLAG_32BIT != 0, gpu_window, false)),
+        Plain => reserve(size, flags & FLAG_32BIT != 0, gpu_window, false),
         WriteOnlyPool => card::write_only_pool(size),
         Part => {
             // The console turns the part into a 64 KiB-page reservation; on Windows it stays the
@@ -937,6 +959,14 @@ pub(crate) fn figures() -> Figures {
         }
     }
     Figures { pc, pages_nowhere, pool, pieces, ring }
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_window_reservation_fits_below_128_gib() {
+    let base = reserve(4 << 20, false, true, true);
+    assert!(base >= card::WINDOW.0 && base + (4 << 20) <= card::WINDOW.1, "expected GPU reservation in [{:#x}, {:#x}), got {base:#x}", card::WINDOW.0, card::WINDOW.1);
+    let _ = unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
 }
 
 /// The memory line (gate 4): reserved and held bytes by kind. Only the four kinds can appear.

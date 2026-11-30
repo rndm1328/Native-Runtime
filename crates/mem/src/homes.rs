@@ -128,12 +128,24 @@ static OUTER: RwLock<Vec<(usize, Entry)>> = RwLock::new(Vec::new());
 /// Removed by a release at that base (`clear_home`), by a buffer home set over it, or by an unmap.
 static TEXTURE_BASES: RwLock<BTreeMap<usize, Entry>> = RwLock::new(BTreeMap::new());
 
+/// One opened PC-memory heap and its placed buffer aliases at 0, +64 KiB, and +128 KiB.
+/// Phases 1 and 2 are created lazily on demand (zero extra memory) so non-power-of-two element
+/// views (such as 12-byte `DXGI_FORMAT_R32G32B32_FLOAT`) whose byte offset is not divisible by
+/// `elem` from heap byte 0 land on an exact element boundary (`65536 % 12 == 4`, `131072 % 12 == 8`).
+struct OpenedHeap {
+    heap: ID3D12Heap,
+    size: u64,
+    phases: [Option<Res>; 3],
+}
+unsafe impl Send for OpenedHeap {}
+unsafe impl Sync for OpenedHeap {}
+
 #[derive(Default)]
 struct Opened {
     /// Commits opened as heaps for the card (slow form), by region base.
-    regions: HashMap<usize, Res>,
+    regions: HashMap<usize, OpenedHeap>,
     /// Sections opened as heaps, by section id.
-    sections: HashMap<usize, Res>,
+    sections: HashMap<usize, OpenedHeap>,
 }
 
 static OPENED_HEAPS: Mutex<Option<Opened>> = Mutex::new(None);
@@ -416,7 +428,7 @@ pub(crate) fn forget_range(va: usize, len: usize) -> usize {
         *g = keep;
         gone
     };
-    let opened: Vec<Res> = {
+    let opened: Vec<OpenedHeap> = {
         let mut g = OPENED_HEAPS.lock().unwrap();
         match g.as_mut() {
             Some(h) => {
@@ -467,6 +479,39 @@ pub fn home_for(game: u64, access: Access) -> Option<GpuHome> {
     found
 }
 
+/// Whether `resource` is currently registered as the exact texture home at `game`
+/// (read-only: never opens PC memory or counts a bind).
+pub fn has_texture_home(game: u64, resource: &ID3D12Resource) -> bool {
+    TEXTURE_BASES.read().unwrap().get(&(game as usize)).is_some_and(|e| e.res.0.as_raw() == resource.as_raw())
+}
+
+/// Whether ANY texture home (ours or another crate's, e.g. `gfx`'s render target / composite) is
+/// currently registered at exact base `game` (read-only: never opens PC memory or counts a bind).
+pub fn has_any_texture_home(game: u64) -> bool {
+    TEXTURE_BASES.read().unwrap().contains_key(&(game as usize))
+}
+
+/// Check every 64 KiB window tile covered by `[va, va + len)` against an enclosing home's
+/// `filled` predicate, calling `unfilled` for each missing tile so `stream` fills all tiles of
+/// a multi-tile buffer bind (not just tile 0). Called outside `OUTER`'s lock.
+fn check_filled(filled: Option<fn(u64) -> bool>, base: usize, entry_len: usize, va: usize, len: u64) {
+    let Some(f) = filled else { return };
+    const TILE: u64 = 64 << 10;
+    let start = va as u64;
+    let end = start.saturating_add(len.max(1)).min((base + entry_len) as u64);
+    let mut at = start;
+    while at < end {
+        if !f(at) {
+            unfilled(at as usize);
+        }
+        let next = (at & !(TILE - 1)).saturating_add(TILE);
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+}
+
 /// The draw path's lookup (vertex and index buffers, root views): the card address of game
 /// address `game` and the bytes contiguous from it, with no resource taken and no call into
 /// Direct3D 12 for a registered home (its address is kept at registration). The slow form (PC
@@ -485,12 +530,16 @@ pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
             texture = true;
         }
     }
-    if let Some((b, e)) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len) {
-        if e.filled.is_some_and(|f| !f(va as u64)) {
-            unfilled(va);
-        }
-        if e.gpu != 0 {
-            return Some(e.gpu_at(*b, va, bytes));
+    let outer = OUTER
+        .read()
+        .unwrap()
+        .iter()
+        .find(|(b, e)| va >= *b && va < b + e.len)
+        .map(|(b, e)| (*b, e.len, e.filled, (e.gpu != 0).then(|| e.gpu_at(*b, va, bytes))));
+    if let Some((b, elen, filled, hit)) = outer {
+        check_filled(filled, b, elen, va, bytes);
+        if let Some(addr) = hit {
+            return Some(addr);
         }
         texture = true;
     }
@@ -517,7 +566,17 @@ pub fn buffer_home(game: u64, access: Access) -> Option<GpuHome> {
     if let Some((h, _)) = inner.as_ref().filter(|(h, _)| h.is_buffer()) {
         return Some(h.clone());
     }
-    if let Some(h) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len).map(|(b, e)| e.at(*b, va)).filter(GpuHome::is_buffer) {
+    let outer = OUTER
+        .read()
+        .unwrap()
+        .iter()
+        .find(|(b, e)| va >= *b && va < b + e.len)
+        .and_then(|(b, e)| {
+            let h = e.at(*b, va);
+            h.is_buffer().then_some((*b, e.len, e.filled, h))
+        });
+    if let Some((b, elen, filled, h)) = outer {
+        check_filled(filled, b, elen, va, 1);
         return Some(h);
     }
     match inner {
@@ -550,11 +609,15 @@ fn find(va: usize, access: Access) -> Option<GpuHome> {
             return Some(e.at(b, va));
         }
     }
-    if let Some((b, e)) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len) {
-        if e.filled.is_some_and(|f| !f(va as u64)) {
-            unfilled(va);
-        }
-        return Some(e.at(*b, va));
+    let outer = OUTER
+        .read()
+        .unwrap()
+        .iter()
+        .find(|(b, e)| va >= *b && va < b + e.len)
+        .map(|(b, e)| (*b, e.len, e.filled, e.at(*b, va)));
+    if let Some((b, elen, filled, h)) = outer {
+        check_filled(filled, b, elen, va, 1);
+        return Some(h);
     }
     region_home(va, access)
 }
@@ -625,7 +688,21 @@ fn covering(game: u64, len: u64, access: Option<Access>) -> Option<GpuHome> {
             return inner;
         }
     }
-    let outer = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va as u64 + len <= (b + e.len) as u64).map(|(b, e)| e.at(*b, va)).filter(GpuHome::is_buffer);
+    let outer = OUTER
+        .read()
+        .unwrap()
+        .iter()
+        .find(|(b, e)| va >= *b && va as u64 + len <= (b + e.len) as u64)
+        .and_then(|(b, e)| {
+            let h = e.at(*b, va);
+            h.is_buffer().then_some((*b, e.len, e.filled, h))
+        });
+    let outer = outer.map(|(b, elen, filled, h)| {
+        if access.is_some() {
+            check_filled(filled, b, elen, va, len);
+        }
+        h
+    });
     let found = outer.or_else(|| access.and_then(|a| region_home(va, a)).filter(|h| h.contiguous >= len));
     if found.is_some() && inner.is_some() && access.is_some() {
         COVERING_OVER_INNER.hit();
@@ -643,16 +720,57 @@ pub(crate) fn homes_over(va: usize, len: usize) -> usize {
     set + secs
 }
 
-/// (lane I2) Bytes of PC memory opened as heaps for the card now (each heap's buffer is its
-/// size): mem's part of the card's shared segment.
+/// (lane I2) Bytes of PC memory opened as heaps for the card now (each heap counted once
+/// regardless of placed phase aliases): mem's part of the card's shared segment.
 pub(crate) fn opened_bytes() -> u64 {
     let g = OPENED_HEAPS.lock().unwrap();
-    g.as_ref().map_or(0, |h| h.regions.values().chain(h.sections.values()).map(|r| unsafe { r.0.GetDesc() }.Width).sum())
+    g.as_ref().map_or(0, |h| h.regions.values().chain(h.sections.values()).map(|r| r.size).sum())
+}
+
+/// Look up an already-opened heap covering `game` using a 64 KiB-shifted placed buffer alias
+/// (`+64 KiB` or `+128 KiB`) so that `home.offset % elem == 0`. Used when a typed/structured view
+/// with a non-power-of-two element size (such as 12-byte `R32G32B32_FLOAT`) starts at a byte
+/// offset not divisible by `elem` from heap byte 0.
+pub fn aligned_home(game: u64, elem: u64) -> Option<GpuHome> {
+    const STEP: u64 = 64 << 10;
+    if elem <= 1 {
+        return None;
+    }
+    let va = game as usize;
+    let region = crate::region_at(va)?;
+    if crate::resources::card_only(region.what) {
+        return None;
+    }
+    let dev = crate::card::device()?;
+    let (is_section, key, base_off, contiguous) = match region.home {
+        Home::Plain | Home::WriteOnlyPool => (false, region.base, (va - region.base) as u64, (region.base + region.size - va) as u64),
+        Home::Placeholder | Home::Part => {
+            let (sec, off, left) = crate::state().pages.view_at(va)?;
+            (true, sec, off, left as u64)
+        }
+    };
+    let phase = (1..=2usize).find(|&k| {
+        let shift = k as u64 * STEP;
+        base_off >= shift && (base_off - shift) % elem == 0
+    })?;
+    let shift = phase as u64 * STEP;
+    let mut g = OPENED_HEAPS.lock().unwrap();
+    let h = g.as_mut()?;
+    let entry = if is_section { h.sections.get_mut(&key) } else { h.regions.get_mut(&key) }?;
+    if entry.size <= shift {
+        return None;
+    }
+    if entry.phases[phase].is_none() {
+        let r = buffer_over_at(&dev, &entry.heap, shift, entry.size - shift).ok()?;
+        entry.phases[phase] = Some(Res(r));
+    }
+    let r = entry.phases[phase].as_ref()?.0.clone();
+    Some(at(&r, base_off - shift, contiguous, pc_class(va)))
 }
 
 /// The buffer over an opened heap, opening it at the first ask.
 fn opened(
-    map: fn(&mut Opened) -> &mut HashMap<usize, Res>,
+    map: fn(&mut Opened) -> &mut HashMap<usize, OpenedHeap>,
     key: usize,
     open: impl FnOnce() -> windows::core::Result<ID3D12Heap>,
     size: u64,
@@ -660,14 +778,17 @@ fn opened(
 ) -> Option<ID3D12Resource> {
     let mut g = OPENED_HEAPS.lock().unwrap();
     let h = g.get_or_insert_with(Default::default);
-    if let Some(r) = map(h).get(&key) {
-        return Some(r.0.clone());
+    if let Some(e) = map(h).get(&key) {
+        return e.phases[0].as_ref().map(|r| r.0.clone());
     }
-    let made = open().and_then(|heap| buffer_over(dev, &heap, size));
+    let made = open().and_then(|heap| {
+        let r = buffer_over_at(dev, &heap, 0, size)?;
+        Ok((heap, r))
+    });
     match made {
-        Ok(r) => {
+        Ok((heap, r)) => {
             OPENED.hit();
-            map(h).insert(key, Res(r.clone()));
+            map(h).insert(key, OpenedHeap { heap, size, phases: [Some(Res(r.clone())), None, None] });
             Some(r)
         }
         Err(e) => {
@@ -679,7 +800,7 @@ fn opened(
     }
 }
 
-fn buffer_over(dev: &ID3D12Device3, heap: &ID3D12Heap, size: u64) -> windows::core::Result<ID3D12Resource> {
+fn buffer_over_at(dev: &ID3D12Device3, heap: &ID3D12Heap, heap_offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
@@ -693,7 +814,7 @@ fn buffer_over(dev: &ID3D12Device3, heap: &ID3D12Heap, size: u64) -> windows::co
         ..Default::default()
     };
     let mut r: Option<ID3D12Resource> = None;
-    unsafe { dev.cast::<ID3D12Device>()?.CreatePlacedResource(heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
+    unsafe { dev.cast::<ID3D12Device>()?.CreatePlacedResource(heap, heap_offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
     Ok(r.unwrap())
 }
 
@@ -795,5 +916,50 @@ mod tests {
         assert_eq!(at(a + 0xc000).map(|x| x.0 == buf), Some(true), "every base inside it");
         forget_range(a, 1 << 20);
         assert!(TEXTURE_BASES.read().unwrap().range(a..a + (1 << 20)).next().is_none(), "an unmap takes every base in it");
+    }
+
+    /// Multi-tile buffer lookups into a streaming window (`home_covering`, `gpu_at`, `buffer_home`)
+    /// check every 64 KiB tile of the span against `filled`, while `registered_covering` does not;
+    /// and `has_texture_home` tracks exact `TEXTURE_BASES` registration.
+    #[test]
+    fn multi_tile_outer_checks_every_tile_and_tracks_texture_home() {
+        let _serial = crate::serial();
+        let dev = crate::card::probe::device(true);
+        let (outer, tex, buf) = (buffer(&dev, 4 << 16), texture(&dev, 16), buffer(&dev, 1 << 16));
+        let a = 0x7ff2_0000_0000usize;
+        fn filled_tile0_only(addr: u64) -> bool {
+            addr < 0x7ff2_0000_0000 + 0x10000
+        }
+        set_outer_home_filled(a, 4 << 16, &outer, 0, filled_tile0_only);
+
+        // `registered_covering` never triggers `filled` / `UNFILLED`.
+        let before = UNFILLED.get();
+        assert!(registered_covering(a as u64, 3 << 16).is_some());
+        assert_eq!(UNFILLED.get(), before);
+
+        // `home_covering` across tiles 0, 1, 2 checks all 3 tiles (2 unfilled).
+        assert!(home_covering(a as u64, 3 << 16, Access::Read).is_some());
+        assert_eq!(UNFILLED.get(), before + 2);
+
+        // `gpu_at` across tiles 0, 1, 2 checks all 3 tiles (2 more unfilled).
+        assert!(gpu_at(a as u64, Access::Read, 3 << 16).is_some());
+        assert_eq!(UNFILLED.get(), before + 4);
+
+        // `buffer_home` on unfilled tile 1 checks `filled` (1 more unfilled).
+        assert!(buffer_home((a + 0x10000) as u64, Access::Read).is_some());
+        assert_eq!(UNFILLED.get(), before + 5);
+
+        // `has_texture_home` reflects `TEXTURE_BASES` across set, clear, and buffer overwrite.
+        set_home(a + 0x10000, 0x10000, &tex, 0);
+        assert!(has_texture_home((a + 0x10000) as u64, &tex));
+        clear_home(a + 0x10000, 0x10000);
+        assert!(!has_texture_home((a + 0x10000) as u64, &tex));
+        set_home(a + 0x10000, 0x10000, &tex, 0);
+        assert!(has_texture_home((a + 0x10000) as u64, &tex));
+        set_home(a + 0x10000, 0x10000, &buf, 0);
+        assert!(!has_texture_home((a + 0x10000) as u64, &tex));
+
+        clear_home(a + 0x10000, 0x10000);
+        clear_outer_home(a);
     }
 }

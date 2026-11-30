@@ -258,13 +258,26 @@ fn texture_view_format(res: *mut c_void, f: DXGI_FORMAT, srv: bool) -> DXGI_FORM
         93 if !srv => DXGI_FORMAT(88),
         _ => f,
     };
-    if f != r.Format && !crate::textures::castable_formats(r.Format, r.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0).contains(&f) && OUT_OF_CLASS.hit() <= 16 {
+    let planar_same = crate::planar(r.Format) && crate::planar(f) && (r.Format.0 <= 22) == (f.0 <= 22);
+    if f != r.Format && !planar_same && !crate::textures::castable_formats(r.Format, r.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0).contains(&f) && OUT_OF_CLASS.hit() <= 16 {
         host::log!("gfx: a {} view in format {} of a texture in format {}", if srv { "shader-resource" } else { "unordered-access" }, f.0, r.Format.0);
     }
     f
 }
 
 static CUBE_AS_2D: host::Counter = host::Counter::new("gfx: DIAGNOSTIC cube-array views made 2D-array views of their faces (VICTORY_CUBE_ARRAY_AS_2D=1: never a default)");
+pub(crate) static FACES: host::Counter = host::Counter::new("gfx: cube-array views of a depth texture made 2D-array views of its faces (the light programs read their shadow cubes' faces as array slices: the contract's row expected 5, found 10)");
+/// Whether a cube-array view of a texture with resource flags `flags`, format `format`, and
+/// `mip_levels` is read by its faces as a 2D array: depth textures / depth-family formats
+/// (shadow cubes), plus single-mip BC7 probe arrays (the light/probe shaders read their faces
+/// as Texture2DArray, expected 5, found 10).
+pub(crate) fn read_by_faces(flags: i32, format: DXGI_FORMAT, mip_levels: u16) -> bool {
+    // R32G8X24, R32, R24G8 and R16: typeless, depth and the one-channel readings;
+    // BC7_TYPELESS (97), BC7_UNORM (98), BC7_UNORM_SRGB (99) single-mip probe arrays.
+    flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
+        || matches!(format.0, 19..=22 | 39..=41 | 44..=47 | 53 | 55 | 56)
+        || (mip_levels == 1 && matches!(format.0, 97..=99))
+}
 fn cube_array_as_2d() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_CUBE_ARRAY_AS_2D").as_deref() == Ok("1"))
@@ -285,19 +298,38 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
     let d = d.map(|d| {
         let f = crate::packed_view(res, crate::pcrange::format(d.Format, "a shader-resource view"));
         let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER { f } else { texture_view_format(res, f, true) }, ..*d };
-        // DIAGNOSTIC `VICTORY_CUBE_ARRAY_AS_2D=1`: a cube-array view is made a 2D-array view of the
-        // same faces. The console's light programs (PSPointLight, PSCapsuleLight) read a cube
-        // array as a 2D array of faces (the contract's "another dimension" row: expected 5, found
-        // 10), which the console's hardware allows and the PC does not define. It is a test of
-        // that reading only: a program that reads the same view as cubes then reads it wrong.
-        if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY && cube_array_as_2d() {
+        // A cube-array view of a depth texture is made a 2D-array view of the same faces. The
+        // console's light programs read their shadow cubes as a
+        // 2D array of faces (the contract's "another dimension" row: expected 5, found 10),
+        // which the console's hardware allows and the PC does not define: the lights' shadow
+        // reads then return what the card pleases. A program that read such a view as cubes
+        // would read it wrong from here on (the contract check names it: expected 10, found 5).
+        // DIAGNOSTIC `VICTORY_CUBE_ARRAY_AS_2D=1`: every cube-array view, a test of that reading.
+        let of = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
+        if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY && (cube_array_as_2d() || of.is_some_and(|r| read_by_faces(r.Flags.0, r.Format, r.MipLevels))) {
             let c = unsafe { d.Anonymous.TextureCubeArray };
-            let slices = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map_or(0, |r| unsafe { r.GetDesc() }.DepthOrArraySize as u32);
+            let slices = of.map_or(0, |r| r.DepthOrArraySize as u32);
             let size = if c.NumCubes == u32::MAX { slices.saturating_sub(c.First2DArrayFace) } else { c.NumCubes.saturating_mul(6).min(slices.saturating_sub(c.First2DArrayFace)) };
             if size != 0 {
-                CUBE_AS_2D.hit();
+                if cube_array_as_2d() {
+                    CUBE_AS_2D.hit();
+                } else if FACES.hit() <= 4 {
+                    host::log!("gfx: a cube-array view made a 2D-array view of its faces: {:?}, view format {}, slices {}..{}", of.map(|r| (r.Width, r.Height, r.DepthOrArraySize, r.Format.0)), d.Format.0, c.First2DArrayFace, c.First2DArrayFace + size);
+                }
                 d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
                 d.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: c.MostDetailedMip, MipLevels: c.MipLevels, FirstArraySlice: c.First2DArrayFace, ArraySize: size, PlaneSlice: 0, ResourceMinLODClamp: c.ResourceMinLODClamp };
+            }
+        }
+        // Diag: the cube-array views left as they are, by texture (which ones the game makes).
+        if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY {
+            static SEEN: std::sync::Mutex<Vec<(u64, u32, u16, i32, i32)>> = std::sync::Mutex::new(Vec::new());
+            if let Some(r) = of {
+                let key = (r.Width, r.Height, r.DepthOrArraySize, r.Format.0, d.Format.0);
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.len() < 12 && !seen.contains(&key) {
+                    seen.push(key);
+                    host::log!("gfx: a cube-array view kept as cubes: texture {}x{}x{} format {} flags {:#x}, view format {}", r.Width, r.Height, r.DepthOrArraySize, r.Format.0, r.Flags.0, d.Format.0);
+                }
             }
         }
         // A second plane asked of a texture with one (the console's stencil views: error 344).
@@ -561,4 +593,63 @@ pub(crate) fn frame_done() {
     });
     FREED.add(gone.len() as u64);
     c.free.extend(gone);
+}
+
+/// A probe, not a test of ours: one raw buffer view on the software renderer under the debug
+/// layer, sized by PROBE_WIDTH / PROBE_FIRST / PROBE_N (hex), and what Direct3D says of it. A
+/// refused view removes the process's one WARP device, so it is run alone, one process a shape:
+/// `cargo test --profile diag -p gfx -- --ignored --nocapture view_end_probe`.
+#[cfg(test)]
+mod view_end_probe {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+
+    #[test]
+    #[ignore = "a probe: its view may remove the device; run alone"]
+    fn view_end_probe() {
+        let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(d);
+        let (width, first, n) = (get("PROBE_WIDTH", 1 << 32), get("PROBE_FIRST", 0x3fff_ff80), get("PROBE_N", 0x7f) as u32);
+        crate::debug_first();
+        unsafe {
+            let x: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            // The software renderer only. On 2026-11-29 a variant of this probe on the real card froze the
+            // whole PC within seconds (hard restart needed). Never point this at the card.
+            let a: IDXGIAdapter = x.EnumWarpAdapter().unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            let d = d.unwrap();
+            let q: ID3D12InfoQueue = d.cast().unwrap();
+            let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+            let mut r: Option<ID3D12Resource> = None;
+            let how = match d.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) {
+                Ok(()) => "reserved".to_string(),
+                Err(e) => {
+                    d.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+                    format!("committed (reserved refused: {e})")
+                }
+            };
+            let r = r.unwrap();
+            let h: ID3D12DescriptorHeap = d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, ..Default::default() }).unwrap();
+            let v = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: 0x1688,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+            };
+            let before = q.GetNumStoredMessages();
+            d.CreateShaderResourceView(&r, Some(&v), h.GetCPUDescriptorHandleForHeapStart());
+            let mut said = Vec::new();
+            for i in before..q.GetNumStoredMessages() {
+                let mut len = 0;
+                let _ = q.GetMessage(i, None, &mut len);
+                let mut b = vec![0u64; len.div_ceil(8)];
+                let m = b.as_mut_ptr() as *mut D3D12_MESSAGE;
+                if q.GetMessage(i, Some(m), &mut len).is_ok() {
+                    said.push(format!("{} {}: {}", (*m).Severity.0, (*m).ID.0, String::from_utf8_lossy(std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength)).chars().take(160).collect::<String>()));
+                }
+            }
+            eprintln!("PROBE width {width:#x} ({how}) first {first:#x} n {n:#x} last byte {:#x}: removed {:?}; messages {}", first * 4 + n as u64 * 4 - 1, d.GetDeviceRemovedReason().err().map(|e| e.code().0 as u32), if said.is_empty() { "none".into() } else { said.join(" | ") });
+        }
+    }
 }

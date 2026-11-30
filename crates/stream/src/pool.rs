@@ -183,13 +183,16 @@ impl Pool {
             }
             self.set_tile(i, t);
             self.count(t, 1);
-            // Into the GPU view with bytes already there (they came while it was the
-            // processor's only): the card's window gets them now.
-            if t.gpu && !(old.gpu && old.page == page) && t.arrived != 0 {
+            // Into the GPU view with bytes already there (either they came while it was the
+            // processor's only, or the page was previously filled before this remap): the card's
+            // window gets them now instead of waiting for a bind to hit `WHY_PAGE_HELD_BYTES`.
+            let held = self.page_bits.get(page as usize).is_some_and(|&b| b != 0);
+            if t.gpu && !(old.gpu && old.page == page) && (t.arrived != 0 || held) {
                 self.window_span(i as u32, 0, TILE, card);
-                entered.push(i as u32);
+                if t.arrived != 0 {
+                    entered.push(i as u32);
+                }
             } else if t.arrived == 0 {
-                let held = self.page_bits.get(page as usize).is_some_and(|&b| b != 0);
                 card.window_why(i as u32, if !t.gpu { WHY_PROCESSOR_ONLY } else if held { WHY_PAGE_HELD_BYTES } else { WHY_NO_ARRIVAL });
             }
         }
@@ -387,20 +390,37 @@ impl Pool {
         }
     }
 
+    /// Ensure every GPU-mapped tile of `[gpu, gpu + len)` has card memory in the window buffer,
+    /// even if its arrived bytes were earlier skipped as described textures' (`WHY_TEXTURES`).
+    /// Returns true if any tile was newly filled.
+    pub fn fill_range(&mut self, gpu: u64, len: u64, card: &mut impl Card) -> bool {
+        let mut filled = false;
+        for t in self.tiles_of(gpu, len) {
+            let tile = self.tiles[t as usize];
+            if tile.gpu && tile.page != NONE && !card.window_holds(t) {
+                card.window_bytes(t, tile.page, 0, TILE);
+                filled = true;
+            }
+        }
+        filled
+    }
+
     /// The game described `len` bytes at GPU address `gpu` (a texture level or a bound
     /// buffer range) as range `id`. Sent now if its bytes are all there.
     pub fn describe(&mut self, id: u64, gpu: u64, len: u64, cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
-        if self.ranges.contains_key(&id) {
-            return;
+        if !self.ranges.contains_key(&id) {
+            for t in self.tiles_of(gpu, len) {
+                self.by_tile.entry(t).or_default().push(id);
+            }
+            // ponytail: a texture's ranges go when it is replaced (`forget`); a buffer range stays
+            // until the window is one card buffer (audit A4), and at a resource's release once gfx
+            // reports releases.
+            self.ranges.insert(id, Range { gpu, len, sent: false, remapped: false });
+            self.try_send(id, cpu_view, card);
         }
-        for t in self.tiles_of(gpu, len) {
-            self.by_tile.entry(t).or_default().push(id);
+        if !card.is_texture(id) {
+            self.fill_range(gpu, len, card);
         }
-        // ponytail: a texture's ranges go when it is replaced (`forget`); a buffer range stays
-        // until the window is one card buffer (audit A4), and at a resource's release once gfx
-        // reports releases.
-        self.ranges.insert(id, Range { gpu, len, sent: false, remapped: false });
-        self.try_send(id, cpu_view, card);
     }
 
     /// The pool pages under each tile of a span, in order; None if a tile has none.
@@ -579,6 +599,49 @@ mod tests {
         // A tile out of the GPU view, or with no page, cannot be filled.
         pool.map(2, &[6], View::Cpu, &view, &mut card);
         assert!(!pool.window_fill(base + 2 * TILE, &mut card) && !pool.window_fill(base + 3 * TILE, &mut card) && !pool.window_fill(base - TILE, &mut card));
+    }
+
+    /// Describing a multi-tile buffer over tiles whose arrived bytes were skipped as textures'
+    /// (`WHY_TEXTURES`) fills every mapped tile of the buffer in the window immediately.
+    #[test]
+    fn describing_a_buffer_over_texture_tiles_fills_the_window() {
+        #[derive(Default)]
+        struct Held(Vec<String>, std::collections::HashSet<u32>);
+        impl Card for Held {
+            fn send(&mut self, _: u64, _: u64, _: &[u8]) {}
+            fn free(&mut self, _: u64) {}
+            fn is_texture(&self, range: u64) -> bool {
+                range >= 100
+            }
+            fn window_bytes(&mut self, tile: u32, page: u32, lo: u64, hi: u64) {
+                self.1.insert(tile);
+                self.0.push(format!("bytes {tile} page {page} {lo:#x}..{hi:#x}"));
+            }
+            fn window_out(&mut self, tile: u32) {
+                self.1.remove(&tile);
+                self.0.push(format!("out {tile}"));
+            }
+            fn window_holds(&self, tile: u32) -> bool {
+                self.1.contains(&tile)
+            }
+        }
+        let base = 0x7_0000_0000u64;
+        let mem = vec![0u8; 4 * TILE as usize];
+        let view = |gpu: u64| -> *const u8 { mem[(gpu - base) as usize..].as_ptr() };
+        let mut pool = Pool::new(base, 4 * TILE, 8);
+        let mut card = Held::default();
+        pool.map(0, &[5, 6], View::Gpu, &view, &mut card);
+        pool.describe(100, base, 2 * TILE, &view, &mut card);
+        pool.arrived(&[5, 6], 0, 2 * TILE, &view, &mut card);
+        assert!(card.0.is_empty(), "texture tiles were skipped for the window");
+        // Now describe a buffer spanning both tiles: both tiles get filled in the window.
+        pool.describe(1, base + 0x100, TILE + 0x200, &view, &mut card);
+        assert_eq!(card.0, [format!("bytes 0 page 5 0x0..{TILE:#x}"), format!("bytes 1 page 6 0x0..{TILE:#x}")]);
+
+        // Fix 5E: remapping a previously-arrived page into a new GPU tile fills the window at map time.
+        card.0.clear();
+        pool.map(2, &[5], View::Gpu, &view, &mut card);
+        assert_eq!(card.0, [format!("bytes 2 page 5 0x0..{TILE:#x}")]);
     }
 
     /// The window gets arrived bytes unless every byte is a described texture's; a page leaving

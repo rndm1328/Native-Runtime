@@ -57,6 +57,8 @@ static REHYD_GEOM_PTR: host::Counter = host::Counter::new("rt: rehydrate bottom 
 static REHYD_VB: host::Counter = host::Counter::new("rt: rehydrate bottom levels whose first vertex address is not 0");
 static REHYD_IB: host::Counter = host::Counter::new("rt: rehydrate bottom levels whose first index address is not 0");
 static EVICTED: host::Counter = host::Counter::new("rt: structures evicted by a new one over their range");
+static TOP_SAMPLED: host::Counter = host::Counter::new("rt: top levels of 64 instances or more built");
+static EVICTED_PLANNED: host::Counter = host::Counter::new("rt: builds not recorded: a later description of the same batch was placed over their destination");
 static GROWTH: host::Counter = host::Counter::new("rt: buffer growth");
 static POOL_CHUNKS: host::Counter = host::Counter::new("rt: structure pool chunks made");
 static TABLE_VERSIONS: host::Counter = host::Counter::new("rt: geometry table or key snapshot versions sent to the card");
@@ -129,8 +131,10 @@ pub struct GeometryEntry {
 pub const INSTANCE_ENTRY: u64 = 80;
 
 struct Structure {
-    /// Where it lives in the structure pool: the chunk's index.
+    /// Where it lives in the structure pools: the chunk's index, and which pool (1: the one for
+    /// builds the game asked a compacted size of).
     chunk: usize,
+    short: bool,
     va: u64,
     /// Our buffer's capacity.
     size: u64,
@@ -245,7 +249,11 @@ pub struct Builder {
     /// the old one released the same way) on change: (buffer, its address, rows).
     keys_last: Option<(ID3D12Resource, u64, u32)>,
     post_free: Vec<u32>,
-    pool: Pool,
+    /// [0] structures that stay; [1] builds the game asked a compacted size of: it copies each to
+    /// a compacted one and gives the memory to the next build, so they go together and their
+    /// chunks empty. In one pool, a chunk holding one structure that stays was never released
+    /// (4.5 GB of chunks for far less in use, the card past its budget: run n-rtb1).
+    pool: [Pool; 2],
     /// What the card writes for us: [0] instance misses, then u64 slots of compacted sizes.
     /// Written in a default-heap buffer, copied to read-back memory at the end of each call that
     /// wrote it, read by the processor after the game's own fence (memory kind 3).
@@ -253,6 +261,10 @@ pub struct Builder {
     post_rb: Mapped,
     /// 256 bytes of NaN: the inactive primitive a geometry left out becomes ([`valid::emptied`]).
     nan: Mapped,
+    unpacked: Unpacked,
+    /// Diag: why a destination holds no structure of ours (the last reason), for the sampled
+    /// top levels' instances that name none.
+    lost: std::collections::HashMap<u64, &'static str>,
     post_cap: u32,
     post_used: u32,
     misses_seen: u32,
@@ -318,6 +330,15 @@ unsafe fn buffer(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav
     }
     let r = r?;
     mem::ledger::resource("rt: acceleration structures and scratch", &r);
+    // Diag: a name the debug layer's messages carry (which buffer of ours a message is about).
+    if cfg!(debug_assertions) {
+        let kind = match hp.Type {
+            D3D12_HEAP_TYPE_UPLOAD => "upload",
+            D3D12_HEAP_TYPE_READBACK => "read-back",
+            _ => "card",
+        };
+        let _ = r.SetName(&windows::core::HSTRING::from(format!("rt: {kind} buffer of {size} bytes{}", if uav { ", written by the card" } else { "" })));
+    }
     Some(r)
 }
 
@@ -467,11 +488,12 @@ unsafe fn game_geometry(inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_I
 }
 
 static INDEX_CHECKED: host::Counter = host::Counter::new("rt: geometries whose indices were read from the game's memory and all name a vertex within the count");
-static INDEX_PAST: host::Counter = host::Counter::new("rt: geometries with an index at or past their vertex count (the card would read a vertex outside the range the build names: the first 32 logged)");
+static INDEX_PAST: host::Counter = host::Counter::new("rt: geometries with an index at or past the vertex count the game names (the first 32 logged)");
+static COUNT_RAISED: host::Counter = host::Counter::new("rt: geometries whose vertex count was raised to cover their largest index (the game's builder reads a vertex by its index, whatever the count)");
 static INDEX_UNREAD: host::Counter = host::Counter::new("rt: geometries whose indices could not be read from the game's memory (not checked)");
 
-/// `VICTORY_RT_INDEX_GUARD=1`: a geometry with an index past its vertex count is left empty (not
-/// the default until a card run has shown what the count finds).
+/// DIAGNOSTIC `VICTORY_RT_INDEX_GUARD=1`: a geometry with an index past the vertex count the game
+/// names is left empty, in place of the count raised to cover it.
 fn index_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_RT_INDEX_GUARD").as_deref() == Ok("1"))
@@ -482,53 +504,33 @@ fn largest_index(data: &[u8], bytes: usize, count: usize) -> u32 {
     data.chunks_exact(bytes).take(count).map(|c| if bytes == 2 { u16::from_le_bytes([c[0], c[1]]) as u32 } else { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) }).max().unwrap_or(0)
 }
 
-/// Whether the index buffer at game address `at` holds an index at or past `vertices`, read from
-/// the game's own memory (a streaming-pool address through the pool's processor window). False
-/// when there is nothing to check or the bytes cannot be read (counted). Each (address, counts,
-/// format) is read once: a refit names the same indices again.
-unsafe fn indices_past(at: u64, format: DXGI_FORMAT, count: u32, vertices: u32) -> bool {
-    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows::Win32::System::Threading::GetCurrentProcess;
+/// The largest index the index buffer at game address `at` holds, read from the game's own
+/// memory. None when there is nothing to read or the bytes cannot be read (counted). Each
+/// (address, count, format) is read once: a refit names the same indices again. One at or past
+/// `vertices` is counted and the first are logged.
+unsafe fn index_top(at: u64, format: DXGI_FORMAT, count: u32, vertices: u32) -> Option<u32> {
     let bytes = match format {
         DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R16_TYPELESS => 2usize,
         DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS => 4,
-        _ => return false,
+        _ => return None,
     };
-    if at == 0 || count == 0 || vertices == 0 {
-        return false;
+    if at == 0 || count == 0 {
+        return None;
     }
-    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<(u64, u32, u32, usize), bool>>> = std::sync::Mutex::new(None);
-    let key = (at, count, vertices, bytes);
-    if let Some(&r) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
-        return r;
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<(u64, u32, usize), u32>>> = std::sync::Mutex::new(None);
+    let key = (at, count, bytes);
+    if let Some(&top) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
+        return Some(top);
     }
-    // Where the processor reads the address: the pool's processor window for a pool address.
-    let cpu = match mem::pool_windows() {
-        Some(w) if at >= w.gpu as u64 && at - (w.gpu as u64) < w.window as u64 => w.cpu as u64 + (at - w.gpu as u64),
-        _ => at,
-    };
-    let len = count as usize * bytes;
-    let mut data = vec![0u8; len];
-    let mut got = 0usize;
-    // SAFETY: a copy by the kernel into our own buffer; an unreadable source fails the call.
-    if ReadProcessMemory(GetCurrentProcess(), cpu as *const _, data.as_mut_ptr() as *mut _, len, Some(&mut got)).is_err() || got != len {
+    let Some(data) = read_game(at, count as usize * bytes) else {
         INDEX_UNREAD.hit();
-        return false;
-    }
+        return None;
+    };
     let top = largest_index(&data, bytes, count as usize);
-    let past = top >= vertices;
-    if past {
+    if top >= vertices {
         if INDEX_PAST.hit() <= 32 {
-            // Diag: how many are past, the smallest, and the first values as the game's memory holds them.
-            let all: Vec<u32> = data.chunks_exact(bytes).map(|c| if bytes == 2 { u16::from_le_bytes([c[0], c[1]]) as u32 } else { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) }).collect();
-            let over = all.iter().filter(|&&i| i >= vertices).count();
-            let low = all.iter().copied().min().unwrap_or(0);
-            let first_over = all.iter().position(|&i| i >= vertices).unwrap_or(0);
-            host::log!(
-                "rt: a geometry of {count} indices ({bytes} bytes each) at {at:#x} holds index {top}, with {vertices} vertices named: {over} at or past it (the first is index number {first_over}), smallest {low}; the first values {:x?}; the last {:x?}",
-                &all[..all.len().min(36)],
-                &all[all.len().saturating_sub(12)..]
-            );
+            let low = data.chunks_exact(bytes).map(|c| if bytes == 2 { u16::from_le_bytes([c[0], c[1]]) as u32 } else { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) }).min().unwrap_or(0);
+            host::log!("rt: a geometry of {count} indices ({bytes} bytes each) at {at:#x} holds indices {low} to {top}, with {vertices} vertices named");
         }
     } else {
         INDEX_CHECKED.hit();
@@ -536,21 +538,173 @@ unsafe fn indices_past(at: u64, format: DXGI_FORMAT, count: u32, vertices: u32) 
     let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(Default::default);
     if m.len() < 1 << 16 {
-        m.insert(key, past);
+        m.insert(key, top);
     }
-    past
+    Some(top)
 }
 
-static STRIDE_HIGH: host::Counter = host::Counter::new("rt: geometry strides with bits above the low 32 set (the console uses the low 32 only: taken so)");
+static STRIDE_HIGH: host::Counter = host::Counter::new("rt: geometry strides with bits above the ones the game's builder steps by (taken as it takes them)");
+static TURNED: host::Counter = host::Counter::new("rt: triangle geometries with bit 15 of the stride set (a cluster stream's triangles turned round)");
 
-/// The console uses only the low 32 bits of a geometry's stride (its documentation of the
-/// triangle description says so); the PC takes all 64. The stride is cut to its low 32 bits
-/// before anything sizes a range by it or the card gets it.
-unsafe fn stride32(d: &mut D3D12_RAYTRACING_GEOMETRY_DESC) {
-    let s = if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES { &mut d.Anonymous.Triangles.VertexBuffer.StrideInBytes } else { &mut d.Anonymous.AABBs.AABBs.StrideInBytes };
+/// The stride as the game's builder takes it, before anything sizes a range by it or the card
+/// gets it (the PC takes all 64 bits). Boxes: the low 32 bits (the console's documentation of
+/// the description). Triangles: the low 15 bits, and bit 15 says a cluster stream's triangles are
+/// turned round ([`crate::packed::stride`]): returned.
+unsafe fn stride32(d: &mut D3D12_RAYTRACING_GEOMETRY_DESC) -> bool {
+    if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+        let s = &mut d.Anonymous.Triangles.VertexBuffer.StrideInBytes;
+        let (stride, turned) = crate::packed::stride(*s);
+        if *s != stride {
+            if turned { TURNED.hit() } else { STRIDE_HIGH.hit() };
+            *s = stride;
+        }
+        return turned;
+    }
+    let s = &mut d.Anonymous.AABBs.AABBs.StrideInBytes;
     if *s > u32::MAX as u64 {
         STRIDE_HIGH.hit();
         *s &= u32::MAX as u64;
+    }
+    false
+}
+
+/// `len` bytes of the game's memory at game address `at`, as the processor reads them (a
+/// streaming-pool address through the pool's processor window). None when they cannot be read.
+unsafe fn read_game(at: u64, len: usize) -> Option<Vec<u8>> {
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let cpu = match mem::pool_windows() {
+        Some(w) if at >= w.gpu as u64 && at - (w.gpu as u64) < w.window as u64 => w.cpu as u64 + (at - w.gpu as u64),
+        _ => at,
+    };
+    let mut data = vec![0u8; len];
+    if len == 0 {
+        return Some(data);
+    }
+    let mut got = 0usize;
+    // SAFETY: a copy by the kernel into our own buffer; an unreadable source fails the call.
+    (ReadProcessMemory(GetCurrentProcess(), cpu as *const _, data.as_mut_ptr() as *mut _, len, Some(&mut got)).is_ok() && got == len).then_some(data)
+}
+
+static UNPACKED_INDEX: host::Counter = host::Counter::new("rt: geometries whose cluster stream (index format R16_TYPELESS) was unpacked into 16-bit indices for the card");
+static UNPACKED_VERTEX: host::Counter = host::Counter::new("rt: geometries whose quantized vertices (vertex format R32G32_FLOAT) were unpacked into floats for the card");
+static UNPACKED_AGAIN: host::Counter = host::Counter::new("rt: packed geometry found unpacked on the card already (the same bytes at the same place: a refit)");
+static UNPACK_REFUSED: host::Counter = host::Counter::new("rt: geometries left out: packed indices or vertices that could not be read or do not hold what the description counts");
+static UNPACK_WRONG: host::Counter = host::Counter::new("rt: triangles of cluster streams made empty (a cluster or pool entry the stream does not hold)");
+static PLAIN_SENT: host::Counter = host::Counter::new("rt: ranges a build reads with no card buffer at their address, sent to the card from the processor's memory");
+static UNPACKED_BYTES: host::Counter = host::Counter::new("rt: bytes of unpacked geometry sent to the card");
+
+/// Geometry the processor unpacked ([`crate::packed`]), where the card reads it: upload-heap
+/// chunks carved in order and never written again once carved. A full chunk is retired (released
+/// after the card is past the lists recorded so far) with what was known to be in it.
+#[derive(Default)]
+struct Unpacked {
+    /// (the chunk, its size, bytes carved).
+    chunk: Option<(Mapped, u64, u64)>,
+    /// What the live chunk holds: (kind, game address, counts, a hash of the packed bytes) to
+    /// its card address. A refit names the same bytes again every frame.
+    seen: std::collections::HashMap<(u8, u64, u64, u64), u64>,
+}
+
+const UNPACKED_CHUNK: u64 = 4 << 20;
+
+/// What [`translate`] unpacks with: the store and what making a chunk needs.
+struct Unpack<'a> {
+    dev: &'a ID3D12Device5,
+    store: &'a mut Unpacked,
+    retired: &'a mut Vec<ID3D12Resource>,
+}
+
+fn hash_of(parts: &[&[u8]]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    parts.iter().for_each(|p| p.hash(&mut h));
+    h.finish()
+}
+
+impl Unpack<'_> {
+    fn seen(&self, key: &(u8, u64, u64, u64)) -> Option<u64> {
+        let va = self.store.seen.get(key).copied();
+        if va.is_some() {
+            UNPACKED_AGAIN.hit();
+        }
+        va
+    }
+
+    /// `bytes` on the card (16-byte aligned), remembered under `key`.
+    unsafe fn put(&mut self, key: (u8, u64, u64, u64), bytes: &[u8]) -> Option<u64> {
+        let need = (bytes.len() as u64).max(16).next_multiple_of(16);
+        if self.store.chunk.as_ref().map_or(true, |c| c.1 - c.2 < need) {
+            let size = need.max(UNPACKED_CHUNK);
+            let m = mapped(self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), size, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            if let Some((old, _, _)) = self.store.chunk.replace((m, size, 0)) {
+                self.retired.push(old.buf);
+            }
+            self.store.seen.clear();
+        }
+        let c = self.store.chunk.as_mut().unwrap();
+        let at = c.2;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), c.0.ptr.add(at as usize), bytes.len());
+        c.2 += need;
+        UNPACKED_BYTES.add(bytes.len() as u64);
+        let va = c.0.buf.GetGPUVirtualAddress() + at;
+        self.store.seen.insert(key, va);
+        Some(va)
+    }
+
+    /// The card address of plain 16-bit indices for the cluster stream at game address `at`
+    /// (`triangles` of them), and the largest vertex they name. None: not readable, or not a
+    /// stream holding that many triangles.
+    unsafe fn indices(&mut self, at: u64, triangles: u32, turned: bool) -> Option<(u64, u32)> {
+        let (_, _, pool_at) = crate::packed::stream_head(&read_game(at, 12)?)?;
+        let mut stream = read_game(at, pool_at)?;
+        let entries = crate::packed::pool_entries(&stream, triangles as usize)?;
+        stream.extend(read_game(at + pool_at as u64, 2 * entries)?);
+        let (ix, wrong) = crate::packed::indices(&stream, triangles as usize, turned)?;
+        let top = ix.iter().copied().max().map_or(0, u32::from);
+        let key = (turned as u8, at, u64::from(triangles), hash_of(&[&stream]));
+        if let Some(va) = self.seen(&key) {
+            return Some((va, top));
+        }
+        let n = u64::from(wrong.cluster + wrong.pool);
+        if n != 0 {
+            UNPACK_WRONG.add(n);
+            if UNPACK_WRONG.get() - n < 16 {
+                host::log!("rt: the cluster stream at {at:#x} ({triangles} triangles): {wrong:?} made empty");
+            }
+        }
+        UNPACKED_INDEX.hit();
+        Some((self.put(key, bytes(&ix))?, top))
+    }
+
+    /// The card address of a copy of the `len` bytes at game address `at`, as the processor holds
+    /// them: for a range a build reads that no card buffer homes (the game's memory there is
+    /// homed by nothing, or by a texture). None: not readable.
+    unsafe fn plain(&mut self, at: u64, len: u64) -> Option<u64> {
+        if len > 64 << 20 {
+            return None;
+        }
+        let data = read_game(at, len as usize)?;
+        let key = (3, at, len, hash_of(&[&data]));
+        if let Some(va) = self.seen(&key) {
+            return Some(va);
+        }
+        PLAIN_SENT.hit();
+        self.put(key, &data)
+    }
+
+    /// The card address of three floats a vertex for the `count` quantized vertices `stride`
+    /// bytes apart at game address `at` (their header lies just before them). None: not readable.
+    unsafe fn positions(&mut self, at: u64, stride: u64, count: u32) -> Option<u64> {
+        let header = read_game(at.checked_sub(crate::packed::HEADER as u64)?, crate::packed::HEADER)?;
+        let data = read_game(at, if count == 0 { 0 } else { (count as usize - 1) * stride as usize + 8 })?;
+        let key = (2, at, u64::from(count) << 32 | stride, hash_of(&[&header, &data]));
+        if let Some(va) = self.seen(&key) {
+            return Some(va);
+        }
+        let p = crate::packed::positions(&header, &data, stride as usize, count as usize)?;
+        UNPACKED_VERTEX.hit();
+        self.put(key, bytes(&p))
     }
 }
 
@@ -558,7 +712,7 @@ static GAME_GEOMETRY: host::Counter = host::Counter::new("rt: triangle geometrie
 
 /// The game's geometry with every address moved to its home. A geometry whose addresses have
 /// no home is left empty (its index keeps its place). Returns the table entries and the misses.
-unsafe fn translate(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home, nan: u64) -> (Vec<GeometryEntry>, u32) {
+unsafe fn translate(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home, nan: u64, unpack: &mut Unpack) -> (Vec<GeometryEntry>, u32) {
     let mut entries = Vec::with_capacity(g.len());
     let mut missing = 0;
     for d in g.iter_mut() {
@@ -579,7 +733,12 @@ unsafe fn translate(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home, nan: u
             );
         }
         d.Flags = D3D12_RAYTRACING_GEOMETRY_FLAGS(d.Flags.0 & 3);
-        stride32(d);
+        let turned = stride32(d);
+        // The two forms only the game's builder reads (`packed`), by the formats that name them
+        // there, before those become the PC's.
+        let triangles = d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+        let clustered = triangles && d.Anonymous.Triangles.IndexFormat == DXGI_FORMAT_R16_TYPELESS && d.Anonymous.Triangles.IndexBuffer != 0;
+        let quantized = triangles && d.Anonymous.Triangles.VertexFormat == DXGI_FORMAT_R32G32_FLOAT && d.Anonymous.Triangles.VertexBuffer.StartAddress != 0;
         // The PC's formats first (they size the index range); none: left out, named.
         let formed = valid::form(d);
         if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
@@ -597,13 +756,65 @@ unsafe fn translate(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home, nan: u
             });
             // Diag, and a guard on a switch: the largest index the game's own bytes hold against
             // the vertex count the description gives. The card reads vertex[index] with no bound.
-            let past = indices_past(t.IndexBuffer, t.IndexFormat, t.IndexCount, t.VertexCount);
-            let vb = home(t.VertexBuffer.StartAddress, t.VertexCount as u64 * t.VertexBuffer.StrideInBytes);
-            let ib = if t.IndexFormat == DXGI_FORMAT_UNKNOWN { Some(0) } else { home(t.IndexBuffer, t.IndexCount as u64 * index_bytes(t.IndexFormat)) };
+            // Packed forms: unpacked by the processor from the game's memory into bytes of ours
+            // on the card (already a card address: no home is looked up for them).
+            let mut refused = false;
+            // The largest vertex the indices name. The game's builder reads a vertex by its index
+            // and is told no vertex count at all (its kernels' constants hold none), so the game
+            // names counts below its indices (a part of a larger buffer); the card is told a count
+            // that covers them, and the range looked up below is that long.
+            let named = t.VertexCount;
+            let mut top = None;
+            let ib_ours = if clustered && formed {
+                t.IndexCount -= t.IndexCount % 3;
+                let found = unpack.indices(t.IndexBuffer, t.IndexCount / 3, turned);
+                refused |= found.is_none();
+                top = found.map(|f| f.1).filter(|_| t.IndexCount != 0);
+                if top.is_some_and(|i| i >= named) {
+                    INDEX_PAST.hit();
+                }
+                found.map(|f| f.0)
+            } else {
+                if formed && !clustered {
+                    top = index_top(t.IndexBuffer, t.IndexFormat, t.IndexCount, named);
+                }
+                None
+            };
+            let past = top.is_some_and(|i| i >= named);
+            if past && !index_guard() {
+                COUNT_RAISED.hit();
+                t.VertexCount = top.unwrap() + 1;
+            }
+            let vb_ours = if quantized && formed && !refused {
+                let va = unpack.positions(t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes, t.VertexCount);
+                refused |= va.is_none();
+                if va.is_some() {
+                    t.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+                    t.VertexBuffer.StrideInBytes = 12;
+                }
+                va
+            } else {
+                None
+            };
+            // A range with no card buffer at its address (no home, a texture's, a shorter one) is
+            // sent from the processor's memory: what the card writes has a buffer's home.
+            let mut at = |a: u64, len: u64| home(a, len).or_else(|| unpack.plain(a, len));
+            let vb = if refused { None } else { vb_ours.or_else(|| at(t.VertexBuffer.StartAddress, t.VertexCount as u64 * t.VertexBuffer.StrideInBytes)) };
+            let ib = if refused {
+                None
+            } else if t.IndexFormat == DXGI_FORMAT_UNKNOWN {
+                Some(0)
+            } else {
+                ib_ours.or_else(|| at(t.IndexBuffer, t.IndexCount as u64 * index_bytes(t.IndexFormat)))
+            };
             let (vb, ib) = if past && index_guard() { (None, None) } else { (vb, ib) };
-            let tr = if t.Transform3x4 == 0 { Some(0) } else { home(t.Transform3x4, 48) };
+            let tr = if t.Transform3x4 == 0 { Some(0) } else { at(t.Transform3x4, 48) };
             match (vb, ib, tr) {
                 _ if !formed => valid::emptied(d, nan),
+                _ if refused => {
+                    UNPACK_REFUSED.hit();
+                    valid::emptied(d, nan);
+                }
                 (Some(vb), Some(ib), Some(tr)) => {
                     t.VertexBuffer.StartAddress = vb;
                     t.IndexBuffer = ib;
@@ -722,6 +933,8 @@ impl Builder {
                     std::slice::from_raw_parts_mut(m.ptr as *mut f32, 64).fill(f32::NAN);
                     m
                 },
+                unpacked: Unpacked::default(),
+                lost: Default::default(),
                 post_cap: POST_SLOTS,
                 dev,
                 map: BTreeMap::new(),
@@ -732,7 +945,7 @@ impl Builder {
                 rows_changed: false,
                 keys_last: None,
                 post_free: Vec::new(),
-                pool: Pool::default(),
+                pool: Default::default(),
                 post_used: 1,
                 misses_seen: 0,
                 root,
@@ -813,6 +1026,13 @@ impl Builder {
         if blas {
             for d in &mut g {
                 unsafe {
+                    // Sizes ask only counts of the card, but the query is checked like a build:
+                    // the stride and the quantized form as the build will hand them over.
+                    stride32(d);
+                    if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES && d.Anonymous.Triangles.VertexFormat == DXGI_FORMAT_R32G32_FLOAT {
+                        d.Anonymous.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+                        d.Anonymous.Triangles.VertexBuffer.StrideInBytes = 12;
+                    }
                     if !valid::form(d) {
                         valid::emptied(d, self.nan.buf.GetGPUVirtualAddress());
                     }
@@ -850,20 +1070,27 @@ impl Builder {
 
     /// The structure keyed at `key`, with room for `size` bytes: the one already there if it fits,
     /// else a new one, after evicting every structure whose game range meets [key, key + span).
-    unsafe fn place(&mut self, key: u64, size: u64, span: u64, tlas: bool) -> Option<&mut Structure> {
+    unsafe fn place(&mut self, key: u64, size: u64, span: u64, tlas: bool, short: bool) -> Option<&mut Structure> {
         let fits = matches!(self.map.get(&key), Some(s) if s.size >= size && s.tlas == tlas);
         if !fits {
             let end = key + span.max(1);
             let dead: Vec<u64> = self.map.range(..end).filter(|(k, s)| **k == key || **k + s.span > key).map(|(k, _)| *k).collect();
             for k in dead {
                 if k != key {
-                    EVICTED.hit();
+                    if EVICTED.hit() <= 16 {
+                        let s = &self.map[&k];
+                        host::log!("rt: the structure at {k:#x} (span {:#x}, {}) is evicted by one placed at {key:#x} (span {span:#x}, {})", s.span, if s.tlas { "top level" } else { "bottom level" }, if tlas { "top level" } else { "bottom level" });
+                    }
+                }
+                if k != key && self.lost.len() < 1 << 16 {
+                    self.lost.insert(k, "evicted by a structure placed over its range");
                 }
                 self.drop_key(k);
             }
+            self.lost.remove(&key);
             let size = align(size);
-            let (chunk, va) = self.pool.alloc(&self.dev, size, &mut self.retired)?;
-            self.map.insert(key, Structure { chunk, va, size, span, tlas, updatable: false, geom: (0, 0), instances: None, post_slot: None, image: None, view: None });
+            let (chunk, va) = self.pool[short as usize].alloc(&self.dev, size, &mut self.retired)?;
+            self.map.insert(key, Structure { chunk, short, va, size, span, tlas, updatable: false, geom: (0, 0), instances: None, post_slot: None, image: None, view: None });
             self.keys_changed();
         }
         let s = self.map.get_mut(&key).unwrap();
@@ -878,11 +1105,33 @@ impl Builder {
         self.geo_free(s.geom);
         self.post_free.extend(s.post_slot);
         self.unregister(k);
-        self.pool.free(s.chunk, s.size, &mut self.retired);
+        self.pool[s.short as usize].free(s.chunk, s.size, &mut self.retired);
         if let Some((a, b, _)) = s.instances {
             self.retired.extend([a, b]);
         }
         self.keys_changed();
+    }
+
+    /// Diag: a few top levels' instance descriptions read from the game's memory: how many name a
+    /// structure of ours, and why the others name none.
+    unsafe fn sample_instances(&mut self, at: u64, n: u32) {
+        if n < 64 || ![40, 200, 600, 1200, 2400].contains(&TOP_SAMPLED.hit()) {
+            return;
+        }
+        let Some(d) = read_game(at, n as usize * 64) else { return };
+        let mut why: BTreeMap<&'static str, (u32, u64)> = BTreeMap::new();
+        let mut ours = 0;
+        for i in d.chunks_exact(64) {
+            let k = u64::from_le_bytes(i[56..64].try_into().unwrap());
+            if self.map.contains_key(&k) {
+                ours += 1;
+            } else {
+                let w = if k == 0 { "address 0" } else { self.lost.get(&k).copied().unwrap_or("never named as a destination of a build, copy or stored structure") };
+                let e = why.entry(w).or_insert((0, k));
+                e.0 += 1;
+            }
+        }
+        host::log!("rt: a top level of {n} instances: {ours} name a structure of ours; the others: {}", why.iter().map(|(w, (c, k))| format!("{c} {w} (one at {k:#x})")).collect::<Vec<_>>().join("; "));
     }
 
     unsafe fn harvest_misses(&mut self) {
@@ -944,6 +1193,7 @@ impl Builder {
                 INST_LAYOUT.hit();
                 inputs.NumDescs = 0;
             } else if inputs.NumDescs != 0 {
+                self.sample_instances(inputs.Anonymous.InstanceDescs, inputs.NumDescs);
                 match home(inputs.Anonymous.InstanceDescs, inputs.NumDescs as u64 * 64) {
                     Some(va) => patch_src = Some(va),
                     None => {
@@ -956,19 +1206,25 @@ impl Builder {
             inputs.Anonymous.InstanceDescs = 0;
         } else {
             geoms = game_geometry(&inputs);
-            entries = translate(&mut geoms, home, self.nan.buf.GetGPUVirtualAddress()).0;
+            let nan = self.nan.buf.GetGPUVirtualAddress();
+            entries = translate(&mut geoms, home, nan, &mut Unpack { dev: &self.dev, store: &mut self.unpacked, retired: &mut self.retired }).0;
             inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             inputs.Anonymous.pGeometryDescs = geoms.as_ptr();
         }
 
         let src_key = d.desc.SourceAccelerationStructureData;
         let mut src_va = 0;
+        let mut span = span;
         if flags & PERFORM_UPDATE != 0 {
             match self.map.get(&src_key) {
                 Some(s) if s.updatable && s.tlas == tlas => src_va = s.va,
                 _ => {
                     REFIT_REBUILT.hit();
                     flags &= !PERFORM_UPDATE;
+                    // The game asked for a refit: what it holds at the destination is what it
+                    // held before, not what a full build's sizes would have told it (a compacted
+                    // copy is about half of that, and a span past it evicts the neighbours).
+                    span = span.or(self.map.get(&key).map(|s| s.span));
                 }
             }
         }
@@ -994,7 +1250,7 @@ impl Builder {
 
         let n = inputs.NumDescs;
         let dev = self.dev.clone();
-        let s = if update && src_key == key { self.map.get_mut(&key).unwrap() } else { self.place(key, size, span, tlas)? };
+        let s = if update && src_key == key { self.map.get_mut(&key).unwrap() } else { self.place(key, size, span, tlas, want_compact)? };
         s.updatable = flags & ALLOW_UPDATE != 0;
         let va = s.va;
         let mut patch = None;
@@ -1358,6 +1614,13 @@ impl Builder {
         let mut images = Vec::new();
         let mut compacted = Vec::new();
         for mut p in plans {
+            // A later description of this batch was placed over this one's range (`place` evicts
+            // what a new structure overlaps): its structure is gone, so nothing of it is recorded.
+            if !self.map.contains_key(&p.key) {
+                EVICTED_PLANNED.hit();
+                self.lost.insert(p.key, "evicted by a later description of its own batch");
+                continue;
+            }
             post_written |= p.patch.is_some() || p.ours;
             let tlas = p.desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
             if tlas && bottom_before {
@@ -1391,6 +1654,7 @@ impl Builder {
             // Nothing that breaks Direct3D 12's rules reaches the card: the structure is dropped
             // (instances naming it are left out), its image and size report with it.
             if !valid::build(&p.desc) {
+                self.lost.insert(p.key, "its build broke a Direct3D 12 rule");
                 self.drop_key(p.key);
                 continue;
             }
@@ -1446,10 +1710,22 @@ impl Builder {
                     Some((va, f.len() as u64))
                 }
                 Some(Fixed::Bytes(f, Some(n))) => {
-                    let Some(b) = self.upload(list, f) else { continue };
-                    let va = b.GetGPUVirtualAddress();
-                    self.headers.insert(*n, b);
-                    HEADERS.hit();
+                    // One header per instance count, kept: two top levels of one count planned in
+                    // one call both come here with the header's bytes (neither was made when they
+                    // were planned). The second uses the first's; making it again replaced the
+                    // first in the map and released it at once, with the list still naming it
+                    // (the debug layer's error 921, then the card stopped at the first world
+                    // frames with images on).
+                    let va = match self.headers.get(n) {
+                        Some(h) => h.GetGPUVirtualAddress(),
+                        None => {
+                            let Some(b) = self.upload(list, f) else { continue };
+                            let va = b.GetGPUVirtualAddress();
+                            self.headers.insert(*n, b);
+                            HEADERS.hit();
+                            va
+                        }
+                    };
                     Some((va, f.len() as u64))
                 }
             };
@@ -1492,9 +1768,12 @@ impl Builder {
         }
         let Some(s) = self.map.get(&src) else {
             COPY_SRC_MISSING.hit();
+            if self.lost.len() < 1 << 16 {
+                self.lost.insert(dest, "a copy of a structure we do not have");
+            }
             return false;
         };
-        let (va, mut size, span, tlas, geom, slot, image) = (s.va, s.size, s.span, s.tlas, s.geom, s.post_slot, s.image);
+        let (va, mut size, span, tlas, geom, slot, image, updatable) = (s.va, s.size, s.span, s.tlas, s.geom, s.post_slot, s.image, s.updatable);
         let compacted = if compact { slot.map_or(0, |i| std::ptr::read_volatile((self.post_rb.ptr as *const u64).add(i as usize))) } else { 0 };
         if compact && compacted == 0 {
             COMPACT_NOT_READY.hit();
@@ -1502,7 +1781,10 @@ impl Builder {
             size = compacted;
         }
         // The game sized the copy's destination from the compacted size we told it.
-        let Some(d) = self.place(dest, size, if compacted == 0 { span } else { compacted }, tlas) else { return false };
+        let Some(d) = self.place(dest, size, if compacted == 0 { span } else { compacted }, tlas, false) else { return false };
+        // A copy of a structure that allows updates allows them (Direct3D 12 keeps the build's
+        // flags in the copy): the game refits its compacted copies in place.
+        d.updatable = updatable;
         let (dva, mine) = (d.va, d.geom);
         // The copy gets table entries of its own: the source's range is the source key's, and a
         // later build at that key rewrites it.
@@ -1582,7 +1864,14 @@ impl Builder {
                     g.iter().all(|g| g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES || g.Anonymous.Triangles.VertexCount != 0)
                         && translate_probe(&mut g, home)
                 };
-            if found { REHYD_FOUND.hit() } else { REHYD_MISSING.hit() };
+            if found {
+                REHYD_FOUND.hit();
+            } else {
+                REHYD_MISSING.hit();
+                if self.lost.len() < 1 << 16 {
+                    self.lost.insert(d.DestAccelerationStructureData, if inputs.NumDescs == 0 || inputs.Anonymous.pGeometryDescs.is_null() { "a stored structure whose description names no geometry" } else { "a stored structure none of whose geometry was found" });
+                }
+            }
             if found {
                 let mut b = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { SourceAccelerationStructureData: 0, ScratchAccelerationStructureData: 0, ..*d };
                 b.Inputs.Flags.0 &= !PERFORM_UPDATE;
@@ -1598,15 +1887,18 @@ impl Builder {
     }
 }
 
-/// Whether every address of the geometry has a home (no counting: the build that follows counts).
+/// Whether the build that follows would find any geometry of the description (no counting: the
+/// build counts): a range the card can be given, by a home or from the processor's memory. One
+/// geometry found is enough: the build leaves out the others one by one.
 unsafe fn translate_probe(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home) -> bool {
-    g.iter_mut().for_each(|d| stride32(d));
-    g.iter().all(|d| {
+    g.iter_mut().for_each(|d| {
+        stride32(d);
+    });
+    let there = |a: u64, len: u64| home(a, len).is_some() || read_game(a, len.min(64) as usize).is_some();
+    g.iter().any(|d| {
         if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
             let t = &d.Anonymous.Triangles;
-            home(t.VertexBuffer.StartAddress, t.VertexCount as u64 * t.VertexBuffer.StrideInBytes).is_some()
-                && (t.IndexFormat == DXGI_FORMAT_UNKNOWN || home(t.IndexBuffer, t.IndexCount as u64 * index_bytes(t.IndexFormat)).is_some())
-                && (t.Transform3x4 == 0 || home(t.Transform3x4, 48).is_some())
+            there(t.VertexBuffer.StartAddress, t.VertexCount as u64 * t.VertexBuffer.StrideInBytes) && (t.IndexFormat == DXGI_FORMAT_UNKNOWN || there(t.IndexBuffer, t.IndexCount as u64 * index_bytes(t.IndexFormat)))
         } else {
             let a = &d.Anonymous.AABBs;
             home(a.AABBs.StartAddress, a.AABBCount * a.AABBs.StrideInBytes).is_some()
@@ -1627,10 +1919,10 @@ mod index_tests {
         assert_eq!(super::largest_index(&[], 2, 0), 0);
     }
 
-    /// A stride's high 32 bits are not the console's: 0x1_0000_000c is a stride of 12, for
-    /// triangles and for boxes; a stride within 32 bits is kept.
+    /// A stride's high bits are not the game's builder's: 0x1_0000_000c is a stride of 12 for
+    /// triangles (whose bit 15 is a flag: 0x8008 is 8, turned) and boxes keep their low 32 bits.
     #[test]
-    fn a_stride_is_its_low_32_bits() {
+    fn a_stride_is_what_the_games_builder_steps_by() {
         use windows::Win32::Graphics::Direct3D12::*;
         let mut t = D3D12_RAYTRACING_GEOMETRY_DESC { Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, ..Default::default() };
         t.Anonymous.Triangles.VertexBuffer.StrideInBytes = 0x1_0000_000c;
@@ -1639,9 +1931,13 @@ mod index_tests {
         let mut k = D3D12_RAYTRACING_GEOMETRY_DESC { Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, ..Default::default() };
         k.Anonymous.Triangles.VertexBuffer.StrideInBytes = 16;
         unsafe {
-            super::stride32(&mut t);
-            super::stride32(&mut b);
-            super::stride32(&mut k);
+            assert!(!super::stride32(&mut t));
+            assert!(!super::stride32(&mut b));
+            assert!(!super::stride32(&mut k));
+            let mut f = D3D12_RAYTRACING_GEOMETRY_DESC { Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, ..Default::default() };
+            f.Anonymous.Triangles.VertexBuffer.StrideInBytes = 0x8008;
+            assert!(super::stride32(&mut f));
+            assert_eq!(f.Anonymous.Triangles.VertexBuffer.StrideInBytes, 8);
             assert_eq!(t.Anonymous.Triangles.VertexBuffer.StrideInBytes, 12);
             assert_eq!(b.Anonymous.AABBs.AABBs.StrideInBytes, 0x18);
             assert_eq!(k.Anonymous.Triangles.VertexBuffer.StrideInBytes, 16);
