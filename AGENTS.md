@@ -4,7 +4,7 @@ This is the single source of truth for agents working in this checkout (`CLAUDE.
 
 ## Project context
 
-This repository (`BosequiousBohai/Native-Runtime-AMD`, working branch `ext/local/agility-win10`) is an **active
+This repository (`BosequiousBohai/Native-Runtime-AMD`, working branch `orch`) is an **active
 fork** of `D33T0X/Native-Runtime` (whose `origin/orch` branch was frozen on 2026-11-29). It hosts a console title's
 own x86-64 Windows executable by mapping the exe, binding its imports to Rust implementations, applying runtime
 hash-checked patches, and answering the console's platform APIs and Direct3D 12 with PC code.
@@ -86,6 +86,6 @@ instructions; treat them as historical leads to verify against the actual execut
   bindings with layout tests, never hand-typed structs.
 - **Running the title**: Do not launch the game binary directly unless the owner asks. Prefer unit/WARP tests, and
   state clearly which log lines or diagnostic counters to check when a live run is needed.
-- **Git & local tooling**: Work on this fork's branches (e.g. `ext/local/agility-win10` / `fork` remote); never push
+- **Git & local tooling**: Work on this fork's `orch` branch (the `fork` remote's default); never push
   to upstream `origin/orch` or `notes`. Local agent files (`.claude/`, `.gemini/`, `.agents/`, `GEMINI.md`,
   `.mcp.json`) are excluded through `.git/info/exclude`; never stage or commit them.
