@@ -248,6 +248,121 @@ impl Module {
         }
     }
 
+    /// Works around an RDNA 4 (`gfx1201`) `amdxc64.dll` compiler crash (`SCCVNBase` null
+    /// dereference during adjacent scalar descriptor-load coalescing): when a uniform
+    /// resource-heap buffer handle (`TypedBuffer`, `RawBuffer`, or `StructuredBuffer`) whose
+    /// index comes from a buffer load (such as the slot-remap table) is passed to
+    /// `dx.op.getDimensions` and also read or written in the same program, wrapping the
+    /// uniform index in `dx.op.waveReadLaneFirst.i32` breaks the faulty operand chain while
+    /// compiling to identical scalar descriptor loads on the GPU.
+    ///
+    /// Returns `true` if at least one `waveReadLaneFirst.i32` call was inserted (the caller
+    /// must set `flags::WAVE_OPS`).
+    pub(crate) fn guard_buffer_dimensions(&mut self) -> bool {
+        let reached = self.reached();
+        let mut targets: Vec<u32> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                if self.funcs[*f as usize].name != "dx.op.getDimensions" || args.len() < 2 {
+                    continue;
+                }
+                let V::Inst(ann_i) = args[1] else {
+                    continue;
+                };
+                let Op::Call(af, aargs) = &self.insts[ann_i as usize].op else {
+                    continue;
+                };
+                if self.funcs[*af as usize].name != "dx.op.annotateHandle" || aargs.len() < 3 {
+                    continue;
+                }
+                // ResourceProperties.kind low byte: 10 = TypedBuffer, 11 = RawBuffer,
+                // 12 = StructuredBuffer (high bits hold UAV / coherent flags).
+                let is_buffer = match aargs[2] {
+                    V::Const(ci) => match &self.consts[ci as usize].1 {
+                        Const::Aggregate(fields) => fields
+                            .first()
+                            .and_then(|&fc| match self.consts[fc as usize].1 {
+                                Const::Int(k) => Some(matches!(k & 0xff, 10 | 11 | 12)),
+                                _ => None,
+                            })
+                            .unwrap_or(false),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !is_buffer {
+                    continue;
+                }
+                let V::Inst(ch_i) = aargs[1] else {
+                    continue;
+                };
+                let Op::Call(cf, cargs) = &self.insts[ch_i as usize].op else {
+                    continue;
+                };
+                if self.funcs[*cf as usize].name != "dx.op.createHandleFromHeap" || cargs.len() < 4
+                {
+                    continue;
+                }
+                let sampler = self.int_value(cargs[2]) != Some(0);
+                let non_uniform = self.int_value(cargs[3]) != Some(0);
+                if sampler || non_uniform {
+                    continue;
+                }
+                let V::Inst(idx_i) = cargs[1] else {
+                    continue;
+                };
+                if let Op::Call(idxf, _) = &self.insts[idx_i as usize].op
+                    && self.funcs[*idxf as usize].name == "dx.op.waveReadLaneFirst.i32"
+                {
+                    continue;
+                }
+                if !targets.contains(&ch_i) {
+                    targets.push(ch_i);
+                }
+            }
+        }
+        if targets.is_empty() {
+            return false;
+        }
+        let i32t = self.int(32);
+        let fty = self.func_ty(i32t, vec![i32t, i32t]);
+        let V::Func(wf) =
+            self.function("dx.op.waveReadLaneFirst.i32", fty, Some(Attr::NoUnwind), false)
+        else {
+            unreachable!()
+        };
+        let op118 = self.i32(118);
+        let mut inserted = false;
+        for ch_i in targets {
+            let Op::Call(_, cargs) = &self.insts[ch_i as usize].op else {
+                continue;
+            };
+            let idx = cargs[1];
+            let new_id = self.insts.len() as u32;
+            self.insts.push(super::Inst {
+                ty: i32t,
+                op: Op::Call(wf, vec![op118, idx]),
+            });
+            if let Op::Call(_, cargs) = &mut self.insts[ch_i as usize].op {
+                cargs[1] = V::Inst(new_id);
+            }
+            for blk in &mut self.blocks {
+                if let Some(pos) = blk.body.iter().position(|&x| x == ch_i) {
+                    blk.body.insert(pos, new_id);
+                    inserted = true;
+                    break;
+                }
+            }
+        }
+        inserted
+    }
+
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
@@ -2332,5 +2447,95 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn guard_buffer_dimensions_wraps_uniform_buffer_heap_index_once_and_skips_others() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let p_i8 = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![p_i8]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let dims_ty = m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let main_ty = m.func_ty(void, vec![]);
+        let _main = m.function("main", main_ty, None, true);
+        let b = m.new_block();
+
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_f = m.function("dx.op.groupId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let op94 = m.i32(94);
+        let zero = m.i32(0);
+        let dyn_idx = m.call(b, tid_f, vec![op94, zero]);
+
+        let cfh_ty = m.func_ty(handle, vec![i32t, i32t, i1t, i1t]);
+        let cfh_f = m.function("dx.op.createHandleFromHeap", cfh_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.func_ty(handle, vec![i32t, handle, props_ty]);
+        let ann_f = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let dim_ty = m.func_ty(dims_ty, vec![i32t, handle, i32t]);
+        let dim_f = m.function("dx.op.getDimensions", dim_ty, Some(Attr::ReadOnly), false);
+
+        let op218 = m.i32(218);
+        let op216 = m.i32(216);
+        let op72 = m.i32(72);
+        let f_false = m.bool(false);
+        let f_true = m.bool(true);
+        let iu = m.undef(i32t);
+
+        // 1. Uniform texture2D (kind 2) -> must NOT be wrapped.
+        let ch_tex = m.call(b, cfh_f, vec![op218, dyn_idx, f_false, f_false]);
+        let p_tex = {
+            let k = m.i32(2);
+            let e = m.i32(0x409);
+            m.aggregate(props_ty, &[k, e])
+        };
+        let h_tex = m.call(b, ann_f, vec![op216, ch_tex, p_tex]);
+        let _d_tex = m.call(b, dim_f, vec![op72, h_tex, zero]);
+
+        // 2. Non-uniform RawBuffer (kind 11) -> must NOT be wrapped.
+        let ch_nonunif = m.call(b, cfh_f, vec![op218, dyn_idx, f_false, f_true]);
+        let p_raw = {
+            let k = m.i32(11);
+            m.aggregate(props_ty, &[k, zero])
+        };
+        let h_nonunif = m.call(b, ann_f, vec![op216, ch_nonunif, p_raw]);
+        let _d_nonunif = m.call(b, dim_f, vec![op72, h_nonunif, iu]);
+
+        // 3. Uniform RawBuffer (kind 11) with constant index -> must NOT be wrapped.
+        let ch_const = m.call(b, cfh_f, vec![op218, zero, f_false, f_false]);
+        let h_const = m.call(b, ann_f, vec![op216, ch_const, p_raw]);
+        let _d_const = m.call(b, dim_f, vec![op72, h_const, iu]);
+
+        // 4. Uniform RWByteAddressBuffer (kind 0x100b) with dynamic index -> MUST be wrapped.
+        let ch_buf = m.call(b, cfh_f, vec![op218, dyn_idx, f_false, f_false]);
+        let p_rwraw = {
+            let k = m.i32(0x100b);
+            m.aggregate(props_ty, &[k, zero])
+        };
+        let h_buf = m.call(b, ann_f, vec![op216, ch_buf, p_rwraw]);
+        let _d_buf = m.call(b, dim_f, vec![op72, h_buf, iu]);
+        m.terminate(b, Term::Ret);
+
+        assert!(m.guard_buffer_dimensions());
+        // Idempotent on second call.
+        assert!(!m.guard_buffer_dimensions());
+
+        let count_wf = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
+            })
+            .count();
+        assert_eq!(count_wf, 1, "only the dynamic uniform buffer handle is wrapped");
+        assert!(m.usage().wave_ops);
+        // Only ch_buf's index operand changed, and the new op sits right before ch_buf.
+        let V::Inst(ch_buf_id) = ch_buf else { unreachable!() };
+        let pos = m.blocks[b].body.iter().position(|&id| id == ch_buf_id).unwrap();
+        let prev = m.blocks[b].body[pos - 1];
+        let Op::Call(_, args) = &m.insts[ch_buf_id as usize].op else { unreachable!() };
+        assert_eq!(args[1], V::Inst(prev));
     }
 }

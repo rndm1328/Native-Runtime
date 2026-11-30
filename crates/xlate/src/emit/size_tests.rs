@@ -372,3 +372,112 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
         assert_eq!(got[..2], [0, 6], "{label}");
     }
 }
+
+/// Regression for an RDNA 4 (`gfx1201`) `amdxc64.dll` compiler crash (`SCCVNBase` null
+/// dereference during adjacent descriptor-load coalescing): a uniform buffer handle whose
+/// slot comes from the remap table (`t255`) and is used for both `GetDimensions` and a load
+/// in the same block must guard its heap index with `WaveReadLaneFirst` (setting `SFI0`'s
+/// `WAVE_OPS` bit), validate, and compile + run on both WARP and the hardware GPU.
+#[test]
+fn remapped_buffer_size_and_load_on_same_handle_compiles_and_runs() {
+    use super::host::{Dispatch, Host, Root};
+    use super::{SLOT_REMAINDERS, SLOT_REMAP, SLOT_REMAP_BYTES, SLOT_STRIDES, SLOT_STRIDES_COUNT};
+    use crate::dxbc::{Container, FourCC};
+
+    // Store record count (s4) and loaded dword (v5) directly without console wave ops, so
+    // the only wave op in the emitted shader is the buffer-dimension guard itself.
+    let body = [
+        0x7E06_0280u32, // v_mov_b32 v3, 0
+        0xE030_2000,    // buffer_load_dword v5, v3, s[8:11], 0 idxen
+        0x8002_0503,
+        0x7E08_0204,    // v_mov_b32 v4, s4
+        0xE070_0000,    // buffer_store_dword v4, off, s[20:23], 0
+        0x8005_0400,
+        0xE070_0004,    // buffer_store_dword v5, off, s[20:23], 0 offset:4
+        0x8005_0500,
+        0xBF81_0000,    // s_endpgm
+    ];
+    let words = [TABLE, COUNT, &body].concat();
+    let was = super::shader::TEST_SLOT_REMAP.replace(true);
+    let shader = build(&words, (4, 16)).expect("translates with slot remap");
+    let tex_shader = build(&[TABLE, FROM_HEAP, SIZES, STORE].concat(), (8, 0))
+        .expect("texture size translates with slot remap");
+    super::shader::TEST_SLOT_REMAP.set(was);
+
+    assert!(shader.root_srvs.contains(&SLOT_STRIDES), "{:?}", shader.root_srvs);
+    let sfi0 = |dxil: &[u8]| -> u64 {
+        let c = Container::parse(dxil).expect("DXBC container");
+        let p = c.part(FourCC::SFI0).expect("SFI0 part");
+        u64::from_le_bytes(p.data[..8].try_into().unwrap())
+    };
+    const SFI0_WAVE_OPS: u64 = 0x4000;
+    assert_ne!(
+        sfi0(&shader.dxil) & SFI0_WAVE_OPS,
+        0,
+        "uniform buffer GetDimensions guard must mark SFI0 WAVE_OPS"
+    );
+    assert_eq!(
+        sfi0(&tex_shader.dxil) & SFI0_WAVE_OPS,
+        0,
+        "texture GetDimensions must not incur WAVE_OPS"
+    );
+
+    let mut table = vec![0u32; SLOT_REMAP_BYTES as usize / 4];
+    table[0] = 16; // entry 0 stride
+    table[(SLOT_REMAP / 4) as usize] = 0; // entry 0 -> host slot 0 (buffer)
+    table[(SLOT_REMAP / 4 + 2) as usize] = 2; // entry 2 -> host slot 2 (UAV)
+    let (mut data, texel) = ([0u32; 12], [[0.0; 4]; 1]);
+    data[0] = 77;
+    let views = [
+        View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        },
+        View::Texture(1, 1, &texel),
+        View::RawUav(2),
+    ];
+
+    let make_roots = || {
+        let mut roots = vec![(
+            0,
+            Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]),
+        )];
+        let mut srvs = shader.root_srvs.clone();
+        srvs.sort_unstable();
+        for (idx, reg) in srvs.into_iter().enumerate() {
+            let buf = if reg == SLOT_REMAINDERS {
+                vec![0u32; SLOT_STRIDES_COUNT as usize]
+            } else {
+                table.clone()
+            };
+            roots.push((1 + idx as u32, Root::View { srv: true, data: buf }));
+        }
+        roots
+    };
+
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, host) in [("WARP", Host::new(true)), ("card", Host::card())] {
+        let Ok(host) = host else { continue };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: make_roots(),
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(out[0][..2], [3, 77], "{label}");
+        ran += 1;
+    }
+    assert!(ran > 0, "neither WARP nor card ran the test");
+}

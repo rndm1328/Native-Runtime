@@ -9,8 +9,9 @@ used at runtime so AMD's exe-keyed driver shader cache stays warm for live runs)
 Phase 1 runs parallel prebuild across CPU cores (skipping any program hashes already recorded in
 -DriverFaultsFile). If the driver compiler crashes or times out in Phase 1 (unless -NoFallback),
 Phase 2 runs a single-threaded fault-isolation loop (`VICTORY_PREBUILD_THREADS=1`) with a per-pipeline
-hang watchdog, appends faulting/hanging stage hashes to -DriverFaultsFile, and continues until all
-remaining pipelines finish.
+hang watchdog, appends faulting/hanging stage hashes to -DriverFaultsFile (retrying `device removed`
+exits once in isolation via `VICTORY_PREBUILD_ONLY` first so transient TDRs are not blacklisted), and
+continues until all remaining pipelines finish.
 
 .EXAMPLE
 .\scripts\prebuild.ps1 -ListsDir D:\victory-logs -Profile release
@@ -29,7 +30,7 @@ param(
     [string]$EngineCacheDir = $env:VICTORY_ENGINE_CACHE,
     [string]$DriverFaultsFile = "",
 
-    [int]$TimeoutSeconds = 600,
+    [int]$TimeoutSeconds = 900,
     [int]$StallSeconds = 120,
     [int]$MaxRounds = 60,
     [int]$Threads = 0,
@@ -73,10 +74,10 @@ if (-not (Test-Path $DriverFaultsFile)) {
 }
 
 function Write-SkipFile {
-    $hashes = Get-Content -Path $DriverFaultsFile -ErrorAction SilentlyContinue |
+    $hashes = @(Get-Content -Path $DriverFaultsFile -ErrorAction SilentlyContinue |
         ForEach-Object { ($_ -split "`t")[0].Trim() } |
         Where-Object { $_ -match '^[0-9a-fA-F]{32}$' } |
-        Select-Object -Unique
+        Select-Object -Unique)
     [System.IO.File]::WriteAllLines($skipFile, [string[]]$hashes)
 }
 
@@ -111,9 +112,11 @@ try {
     $prevShaders = $env:VICTORY_SHADERS
     $prevMissing = $env:VICTORY_MISSING_PROGRAMS
     $prevSkip = $env:VICTORY_PREBUILD_SKIP
+    $prevOnly = $env:VICTORY_PREBUILD_ONLY
     $prevThreads = $env:VICTORY_PREBUILD_THREADS
     try {
         Remove-Item Env:\VICTORY_RUN -ErrorAction SilentlyContinue
+        Remove-Item Env:\VICTORY_PREBUILD_ONLY -ErrorAction SilentlyContinue
         $env:VICTORY_CACHE = $CacheDir
         $env:VICTORY_ENGINE_CACHE = $EngineCacheDir
         $env:VICTORY_SHADERS = "engine"
@@ -130,6 +133,7 @@ try {
         Write-Host "Phase 1: Parallel prebuild ($exe --prebuild $ListsDir, timeout ${TimeoutSeconds}s)..."
         $proc = Start-Process -FilePath $exe -ArgumentList @("--prebuild", $ListsDir) `
             -NoNewWindow -PassThru -RedirectStandardOutput $parallelLog -RedirectStandardError "$parallelLog.err"
+        $null = $proc.Handle
 
         $exited = $proc.WaitForExit($TimeoutSeconds * 1000)
         if (-not $exited) {
@@ -138,6 +142,7 @@ try {
             $proc.WaitForExit(5000) | Out-Null
             $rc = 124
         } else {
+            $proc.WaitForExit()
             $rc = $proc.ExitCode
         }
 
@@ -159,11 +164,17 @@ try {
         Write-Warning "Parallel prebuild ended with code $rc. Entering Phase 2 single-threaded fault-isolation loop..."
         $env:VICTORY_PREBUILD_THREADS = "1"
         $singleLog = Join-Path $logDir "prebuild-$Profile-isolate.out"
+        $retryLog = Join-Path $logDir "prebuild-$Profile-retry.out"
+        $onlyFile = [System.IO.Path]::ChangeExtension($DriverFaultsFile, ".retry-only")
+        $transientRetries = @{}
+        $maxTransientRetries = 2
 
         for ($round = 1; $round -le $MaxRounds; $round++) {
             Write-SkipFile
+            Remove-Item Env:\VICTORY_PREBUILD_ONLY -ErrorAction SilentlyContinue
             $p = Start-Process -FilePath $exe -ArgumentList @("--prebuild", $ListsDir) `
                 -NoNewWindow -PassThru -RedirectStandardOutput $singleLog -RedirectStandardError "$singleLog.err"
+            $null = $p.Handle
 
             $seen = ""
             $same = 0
@@ -186,12 +197,13 @@ try {
                     break
                 }
             }
+            if ($p.HasExited) { $p.WaitForExit() }
 
             $outLines = @()
             if (Test-Path $singleLog) { $outLines += Get-Content $singleLog -ErrorAction SilentlyContinue }
             if (Test-Path "$singleLog.err") { $outLines += Get-Content "$singleLog.err" -ErrorAction SilentlyContinue }
 
-            if ($outLines | Where-Object { $_ -match '^prebuild: .* descriptions from' }) {
+            if ($p.ExitCode -eq 0 -and ($outLines | Where-Object { $_ -match '^prebuild: .* descriptions from' }) -and -not ($outLines | Where-Object { $_ -match 'DEVICE REMOVED:' })) {
                 $outLines | Where-Object { $_ -match '^prebuild:|^\s+(built|build|cache|library|seconds)' } | Select-Object -Last 6 | ForEach-Object { Write-Host "  $_" }
                 $faultCount = @(Get-Content $DriverFaultsFile -ErrorAction SilentlyContinue | Where-Object { $_.Trim() -ne "" }).Count
                 Write-Host "Prebuild finished after $round isolation round(s); recorded driver faults: $faultCount ($DriverFaultsFile)."
@@ -209,6 +221,66 @@ try {
                 throw "Prebuild isolation round $round failed ($kind) with no building description named. Inspect $singleLog and $singleLog.err."
             }
             $pairText = ($matches | ForEach-Object { $_.Value }) -join " "
+
+            # A device-removed exit (e.g. DXGI_ERROR_DRIVER_INTERNAL_ERROR / 0x887A0020) can be transient
+            # (TDR / driver state from earlier pipelines). Retry the suspect stage hash(es) once in a fresh
+            # process via VICTORY_PREBUILD_ONLY before permanently blacklisting them in driver-faults.txt.
+            $isDeviceRemoved = ($kind -match 'device removed') -or ($p.ExitCode -eq 3 -and ($outLines | Where-Object { $_ -match 'device removed' }))
+            if ($isDeviceRemoved) {
+                $retryHashes = @($matches | ForEach-Object { $_.Groups[2].Value.ToLowerInvariant() } | Select-Object -Unique)
+                [System.IO.File]::WriteAllLines($onlyFile, [string[]]$retryHashes)
+                $retryPassed = $false
+                try {
+                    $env:VICTORY_PREBUILD_ONLY = $onlyFile
+                    $rp = Start-Process -FilePath $exe -ArgumentList @("--prebuild", $ListsDir) `
+                        -NoNewWindow -PassThru -RedirectStandardOutput $retryLog -RedirectStandardError "$retryLog.err"
+                    $null = $rp.Handle
+                    $rSeen = ""
+                    $rSame = 0
+                    $rTimedOut = $false
+                    while (-not $rp.HasExited) {
+                        Start-Sleep -Seconds 5
+                        $rErr = if (Test-Path "$retryLog.err") { Get-Content "$retryLog.err" -Tail 40 -ErrorAction SilentlyContinue } else { @() }
+                        $rLast = $rErr | Where-Object { $_ -match 'prebuild: building ' } | Select-Object -Last 1
+                        if ($rLast -eq $rSeen -and -not [string]::IsNullOrEmpty($rLast)) {
+                            $rSame += 5
+                        } else {
+                            $rSame = 0
+                            $rSeen = $rLast
+                        }
+                        $rDone = $rErr | Where-Object { $_ -match 'built in .*; ' } | Select-Object -Last 1
+                        if ($rSame -ge $StallSeconds -and [string]::IsNullOrEmpty($rDone)) {
+                            $rTimedOut = $true
+                            try { $rp.Kill() } catch {}
+                            $rp.WaitForExit(5000) | Out-Null
+                            break
+                        }
+                    }
+                    if ($rp.HasExited) { $rp.WaitForExit() }
+                    $retryLines = @()
+                    if (Test-Path $retryLog) { $retryLines += Get-Content $retryLog -ErrorAction SilentlyContinue }
+                    if (Test-Path "$retryLog.err") { $retryLines += Get-Content "$retryLog.err" -ErrorAction SilentlyContinue }
+                    $retryPassed = (-not $rTimedOut) -and ($rp.ExitCode -eq 0) `
+                        -and [bool]($retryLines | Where-Object { $_ -match '^prebuild: .* descriptions from' }) `
+                        -and [bool]($retryLines | Where-Object { $_ -match 'built [1-9][0-9]* \(.*\), refused 0,' }) `
+                        -and -not ($retryLines | Where-Object { $_ -match '^CRASH|DEVICE REMOVED' })
+                } finally {
+                    Remove-Item Env:\VICTORY_PREBUILD_ONLY -ErrorAction SilentlyContinue
+                    Remove-Item -Path $onlyFile -ErrorAction SilentlyContinue
+                }
+
+                if ($retryPassed) {
+                    $count = if ($transientRetries.ContainsKey($pairText)) { $transientRetries[$pairText] + 1 } else { 1 }
+                    $transientRetries[$pairText] = $count
+                    Write-Warning "Round ${round}: transient device removed at $pairText; isolated retry passed (0 refused) -- NOT blacklisting (attempt $count/$maxTransientRetries)."
+                    if ($count -ge $maxTransientRetries) {
+                        throw "Prebuild hit repeated transient device removed on $pairText ($count times) despite passing in isolation; aborting instead of falsely blacklisting."
+                    }
+                    continue
+                }
+                $kind = "$kind (confirmed in isolation)"
+            }
+
             foreach ($m in $matches) {
                 $stage = $m.Groups[1].Value
                 $hash = $m.Groups[2].Value.ToLowerInvariant()
@@ -223,6 +295,7 @@ try {
         if ($null -ne $prevShaders) { $env:VICTORY_SHADERS = $prevShaders } else { Remove-Item Env:\VICTORY_SHADERS -ErrorAction SilentlyContinue }
         if ($null -ne $prevMissing) { $env:VICTORY_MISSING_PROGRAMS = $prevMissing } else { Remove-Item Env:\VICTORY_MISSING_PROGRAMS -ErrorAction SilentlyContinue }
         if ($null -ne $prevSkip) { $env:VICTORY_PREBUILD_SKIP = $prevSkip } else { Remove-Item Env:\VICTORY_PREBUILD_SKIP -ErrorAction SilentlyContinue }
+        if ($null -ne $prevOnly) { $env:VICTORY_PREBUILD_ONLY = $prevOnly } else { Remove-Item Env:\VICTORY_PREBUILD_ONLY -ErrorAction SilentlyContinue }
         if ($null -ne $prevThreads) { $env:VICTORY_PREBUILD_THREADS = $prevThreads } else { Remove-Item Env:\VICTORY_PREBUILD_THREADS -ErrorAction SilentlyContinue }
     }
 } finally {

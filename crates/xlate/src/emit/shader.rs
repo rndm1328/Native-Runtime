@@ -1493,6 +1493,9 @@ impl Shader {
                 }
             }
         }
+        if self.m.guard_buffer_dimensions() {
+            self.flags |= flags::WAVE_OPS;
+        }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
