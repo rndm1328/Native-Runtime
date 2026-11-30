@@ -45,6 +45,11 @@ pub(crate) fn pages_mapped_for_card(first: u32, n: u32) {
     }
 }
 
+/// Whether pool page `index` is still wholly on the card by stream's word (not mapped anew since).
+pub(crate) fn still_sent(index: u32) -> bool {
+    is_sent(&SENT.lock().unwrap_or_else(|e| e.into_inner()), index as u64)
+}
+
 fn is_sent(bits: &[u64], index: u64) -> bool {
     bits.get(index as usize / 64).is_some_and(|w| w >> (index % 64) & 1 != 0)
 }
@@ -232,7 +237,7 @@ impl Resident {
 }
 
 /// Windows' answer for each address: whether the page there is in this process's working set.
-pub(crate) fn in_working_set(addrs: &[usize]) -> Vec<bool> {
+pub fn in_working_set(addrs: &[usize]) -> Vec<bool> {
     // A few thousand a call: each call holds the working set's lock for its length only.
     const CHUNK: usize = 4096;
     let mut out = Vec::with_capacity(addrs.len());
@@ -317,7 +322,13 @@ pub(crate) fn start() {
         .spawn(move || {
             for round in 0u64.. {
                 std::thread::sleep(std::time::Duration::from_secs(secs));
+                crate::release::due();
                 census(round);
+                // The address-space census: first with the sixth resident census, then every few.
+                let every = crate::space::every();
+                if every != 0 && round >= 5 && (round - 5) % every == 0 {
+                    crate::space::census(round);
+                }
             }
         })
         .expect("the mem resident thread");

@@ -1331,13 +1331,42 @@ fn readable_now(va: u64, len: u64) -> bool {
             let n = (end - at).min(STEP) as usize;
             let mut got = 0usize;
             // SAFETY: a copy by the kernel into our own buffer; an unreadable source fails the call.
-            if unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, s.as_mut_ptr() as *mut _, n, Some(&mut got)) }.is_err() || got != n {
+            if (unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, s.as_mut_ptr() as *mut _, n, Some(&mut got)) }.is_err() || got != n) && !census_held(at, n as u64, &mut s) {
                 return false;
             }
             at += n as u64;
         }
         true
     })
+}
+
+static CENSUS_HELD: host::Counter = host::Counter::new("stream: readable checks over pages only mem's read census held closed (answered readable: a read there is served)");
+
+/// A copy by Windows failed in `[at, at + n)`: whether every 64 KiB page of it either copies or
+/// is closed only by mem's read census (`VICTORY_MEM_RESIDUE=read`), which opens it at the first
+/// read by an instruction. Without the census this is one failed copy more and false.
+fn census_held(at: u64, n: u64, scratch: &mut [u8]) -> bool {
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut held = false;
+    let mut page = at & !(crate::pool::TILE - 1);
+    while page < at + n {
+        let (lo, hi) = (page.max(at), (page + crate::pool::TILE).min(at + n));
+        if mem::read_census_holds(lo as usize) {
+            held = true;
+        } else {
+            let mut got = 0usize;
+            // SAFETY: as in `readable_now`.
+            if unsafe { ReadProcessMemory(GetCurrentProcess(), lo as *const _, scratch.as_mut_ptr() as *mut _, (hi - lo) as usize, Some(&mut got)) }.is_err() || got != (hi - lo) as usize {
+                return false;
+            }
+        }
+        page += crate::pool::TILE;
+    }
+    if held {
+        CENSUS_HELD.hit();
+    }
+    held
 }
 
 fn readable_by_query(va: u64, len: u64) -> bool {
