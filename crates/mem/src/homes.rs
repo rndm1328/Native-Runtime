@@ -135,9 +135,76 @@ struct OpenedHeap {
     heap: ID3D12Heap,
     size: u64,
     phases: [Option<(Res, u64)>; 3],
+    /// Our own view of the section the heap was opened at (`open_section`), 0 for a heap opened at
+    /// the game's own address.
+    view: usize,
 }
 unsafe impl Send for OpenedHeap {}
 unsafe impl Sync for OpenedHeap {}
+
+impl Drop for OpenedHeap {
+    /// Windows refuses to unmap a view while a heap opened at it lives, and the heap lives until
+    /// its buffers' deferred release: the view waits in `VIEWS_TO_UNMAP`.
+    fn drop(&mut self) {
+        if self.view != 0 {
+            VIEWS_TO_UNMAP.lock().unwrap_or_else(|e| e.into_inner()).push(self.view);
+        }
+    }
+}
+
+/// Views of sections whose opened heap was dropped, unmapped once Windows allows it (`unmap_retired`).
+static VIEWS_TO_UNMAP: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static SECTION_VIEWS: host::Counter = host::Counter::new("mem: sections opened for the card at a view of our own (their commit goes back when the process ends)");
+static SECTION_BY_MAPPING: host::Counter = host::Counter::new("mem: sections opened for the card by their handle (Windows keeps their commit after the process ends, until a restart)");
+
+/// How a section is opened as a heap: at a view of our own unless `VICTORY_SECTION_HEAP=mapping`
+/// (by its handle, the earlier form).
+fn section_by_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SECTION_HEAP").as_deref() != Ok("mapping"))
+}
+
+/// The views in `VIEWS_TO_UNMAP` whose heap is gone by now are unmapped; the rest wait.
+fn unmap_retired() {
+    use windows::Win32::System::Memory::{UnmapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS};
+    let mut g = VIEWS_TO_UNMAP.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|&v| unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: v as _ }) }.is_err());
+}
+
+/// The section `handle` as a Direct3D 12 heap, and our view it was opened at (0: by its handle).
+///
+/// A section opened by its handle (`OpenExistingHeapFromFileMapping`) keeps its whole commit
+/// charged to the machine after the process has ended, however the process ends and even when the
+/// heap, every view and the handle were let go first, on the card and on WARP alike: each run left
+/// what it had opened this way behind, until Windows was restarted. The same section opened at
+/// the address of a view (`OpenExistingHeapFromAddress`) leaves nothing. The view is one of our
+/// own, apart from the game's: Windows locks the view a heap is opened at (no protection change,
+/// no unmap while the heap lives), and the game's views stay free to be protected (`bufguard`),
+/// unmapped and remapped.
+fn open_section(dev: &ID3D12Device3, handle: windows::Win32::Foundation::HANDLE) -> windows::core::Result<(ID3D12Heap, usize)> {
+    use windows::Win32::System::Memory::{MapViewOfFile3, UnmapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE};
+    if section_by_view() {
+        let v = unsafe { MapViewOfFile3(handle, Some(windows::Win32::System::Threading::GetCurrentProcess()), None, 0, 0, VIRTUAL_ALLOCATION_TYPE(0), PAGE_READWRITE.0, None) };
+        if !v.Value.is_null() {
+            match unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(v.Value) } {
+                Ok(heap) => {
+                    SECTION_VIEWS.hit();
+                    return Ok((heap, v.Value as usize));
+                }
+                Err(e) => {
+                    let _ = unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: v.Value }) };
+                    if SECTION_BY_MAPPING.get() < 8 {
+                        host::log!("mem: a section's view refused as a Direct3D 12 heap ({e}): opened by its handle (its commit stays charged after the run)");
+                    }
+                }
+            }
+        } else if SECTION_BY_MAPPING.get() < 8 {
+            host::log!("mem: a view of our own of a section refused ({:?}): the section is opened by its handle (its commit stays charged after the run)", unsafe { windows::Win32::Foundation::GetLastError() });
+        }
+    }
+    SECTION_BY_MAPPING.hit();
+    Ok((unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }?, 0))
+}
 
 #[derive(Default)]
 struct Opened {
@@ -656,9 +723,9 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
         Home::Plain | Home::WriteOnlyPool => {
             let (r, gpu) = opened_fast(false, region.base).or_else(|| {
                 if let Some(sec_h) = crate::bufguard::section_for(region.base) {
-                    opened(false, region.base, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(windows::Win32::Foundation::HANDLE(sec_h as _)) }, region.size as u64, &dev)
+                    opened(false, region.base, || open_section(&dev, windows::Win32::Foundation::HANDLE(sec_h as _)), region.size as u64, &dev)
                 } else {
-                    opened(false, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev)
+                    opened(false, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }.map(|h| (h, 0)), region.size as u64, &dev)
                 }
             })?;
             let off = (va - region.base) as u64;
@@ -671,7 +738,7 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
                     let s = crate::state();
                     (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
                 };
-                opened(true, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev)
+                opened(true, sec, || open_section(&dev, handle), pages * crate::PAGE as u64, &dev)
             })?;
             Some(GpuHome { resource: r, offset: off, gpu: if gpu != 0 { gpu + off } else { 0 }, contiguous: left as u64, pc })
         }
@@ -835,30 +902,40 @@ fn opened_fast(is_section: bool, key: usize) -> Option<(ID3D12Resource, u64)> {
 fn opened(
     is_section: bool,
     key: usize,
-    open: impl FnOnce() -> windows::core::Result<ID3D12Heap>,
+    open: impl FnOnce() -> windows::core::Result<(ID3D12Heap, usize)>,
     size: u64,
     dev: &ID3D12Device3,
 ) -> Option<(ID3D12Resource, u64)> {
+    unmap_retired();
     let mut g = OPENED_HEAPS.write().unwrap();
     let h = g.get_or_insert_with(Default::default);
     let m = if is_section { &mut h.sections } else { &mut h.regions };
     if let Some(e) = m.get(&key) {
         return e.phases[0].as_ref().map(|(r, gpu)| (r.0.clone(), *gpu));
     }
-    let made = open().and_then(|heap| {
-        let r = buffer_over_at(dev, &heap, 0, size)?;
-        let gpu = unsafe { r.GetGPUVirtualAddress() };
-        Ok((heap, r, gpu))
+    let made = open().and_then(|(heap, view)| match buffer_over_at(dev, &heap, 0, size) {
+        Ok(r) => {
+            let gpu = unsafe { r.GetGPUVirtualAddress() };
+            Ok((heap, view, r, gpu))
+        }
+        Err(e) => {
+            // The heap goes first (here), then its view.
+            drop(heap);
+            if view != 0 {
+                VIEWS_TO_UNMAP.lock().unwrap_or_else(|e| e.into_inner()).push(view);
+            }
+            Err(e)
+        }
     });
     match made {
-        Ok((heap, r, gpu)) => {
+        Ok((heap, view, r, gpu)) => {
             OPENED.hit();
             // The streaming pool's own section opened whole: its every page is then charged to the
             // card's shared segment, and a page of it can no longer be let go.
             if is_section && crate::streaming::is_pool_section(key) && POOL_SECTION_OPENED.hit() <= 4 {
                 host::log!("mem: the streaming pool's section ({} MiB) opened as a Direct3D 12 heap for the card (slow form), from {}", size >> 20, host::callers(4));
             }
-            m.insert(key, OpenedHeap { heap, size, phases: [Some((Res(r.clone()), gpu)), None, None] });
+            m.insert(key, OpenedHeap { heap, size, phases: [Some((Res(r.clone()), gpu)), None, None], view });
             Some((r, gpu))
         }
         Err(e) => {
@@ -1031,5 +1108,49 @@ mod tests {
 
         clear_home(a + 0x10000, 0x10000);
         clear_outer_home(a);
+    }
+
+    /// A section opened for the card is opened at a view of our own, not by its handle (which
+    /// leaves the section's commit charged after the process): the view shows the section's bytes,
+    /// the game's view of it can still be protected, and our view goes once the heap has.
+    #[test]
+    fn a_section_is_opened_for_the_card_at_a_view_of_our_own() {
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::System::Memory::*;
+        for warp in [true, false] {
+            if !warp && std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
+                continue;
+            }
+            let dev: ID3D12Device3 = unsafe {
+                let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+                let a: IDXGIAdapter = if warp { f.EnumWarpAdapter().unwrap() } else { f.EnumAdapters(0).unwrap() };
+                let mut d: Option<ID3D12Device3> = None;
+                D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+                d.unwrap()
+            };
+            let len = 4usize << 16;
+            let h = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, 0, len as u32, None) }.unwrap();
+            let game = unsafe { MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, len) }.Value as usize;
+            assert_ne!(game, 0);
+            unsafe { *(game as *mut u64) = 0x5151 };
+            let before = SECTION_VIEWS.get();
+            let (heap, view) = open_section(&dev, h).expect("the section as a heap");
+            assert!(view != 0 && view != game, "warp {warp}: opened at a view of our own");
+            assert_eq!(SECTION_VIEWS.get(), before + 1);
+            assert_eq!(unsafe { *(view as *const u64) }, 0x5151, "warp {warp}: our view shows the section");
+            let r = buffer_over_at(&dev, &heap, 0, len as u64).expect("a buffer over the heap");
+            let mut old = PAGE_PROTECTION_FLAGS(0);
+            unsafe { VirtualProtect(game as _, len, PAGE_NOACCESS, &mut old) }.expect("the game's view protected under the heap");
+            unsafe { VirtualProtect(game as _, len, PAGE_READWRITE, &mut old) }.unwrap();
+            drop(r);
+            drop(heap);
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as _ }) }.expect("our view unmapped once the heap is gone");
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: game as _ }).unwrap();
+                CloseHandle(h).unwrap();
+            }
+        }
     }
 }
