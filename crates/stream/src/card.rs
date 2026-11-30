@@ -341,6 +341,8 @@ fn reserved_key(d: &D3D12_RESOURCE_DESC) -> ReservedKey {
 const MAX_RESERVED_POOL: usize = 4096;
 const PERIODIC_MAX_TEX_ITEMS: usize = 64;
 const PERIODIC_MAX_WIN_TILES: usize = 512;
+const OVER_BUDGET_MAX_TEX_ITEMS: usize = 128;
+const OVER_BUDGET_MAX_WIN_TILES: usize = 1024;
 static RESERVED_REUSED: host::Counter = host::Counter::new("stream: reserved textures reused from pool (no CreateReservedResource2)");
 static RESERVED_CREATED: host::Counter = host::Counter::new("stream: reserved textures created via CreateReservedResource2 (pool miss)");
 static COMMITTED_PREMADE: host::Counter = host::Counter::new("stream: non-reserved textures created via CreateCommittedResource3 (arrays/3D/non-reserved premade)");
@@ -2927,11 +2929,37 @@ impl D3dCard {
     /// game's lists are past its last use (`reclaim`): no mapped tile, no placed texture, no
     /// copy in flight. Returns `(bytes_released, dropped_heaps)` so callers can drop the
     /// `ID3D12Heap` COM objects outside the wire lock.
-    pub fn give_spares_with_drops(&mut self) -> (u64, Vec<ID3D12Heap>) {
-        self.give_spares_inner(compact_on())
+    /// Over the card's budget (mem's giver, on the flusher): releases every wholly free heap
+    /// immediately (returned so the caller drops `ID3D12Heap`s off `wire_lock`) and optionally
+    /// plans a bounded over-budget compaction pass so missing scratch shells are created off-lock
+    /// before `run_over_budget_compact`.
+    pub(crate) fn give_spares_and_plan_compact(&mut self) -> (u64, Vec<ID3D12Heap>, Option<CompactPlan>) {
+        let (bytes, dropped) = self.release_all_free_heaps();
+        let plan = if compact_on() && !self.compacting && self.last_empty_compact.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500)) {
+            self.last_compact = Some(std::time::Instant::now());
+            let shells = self.plan_compact_shells(2, 3, 0, OVER_BUDGET_MAX_TEX_ITEMS);
+            let need_win_buf = self.window.is_some() && self.compact_buf.is_none();
+            Some(CompactPlan { device: self.device.clone(), shells, need_win_buf })
+        } else {
+            None
+        };
+        (bytes, dropped, plan)
     }
 
-    fn give_spares_inner(&mut self, do_compact: bool) -> (u64, Vec<ID3D12Heap>) {
+    /// Runs a bounded over-budget compaction pass after the flusher pre-created any missing
+    /// scratch shells off `wire_lock`, setting a 500 ms backoff if 0 tiles moved.
+    pub(crate) fn run_over_budget_compact(&mut self, premade_shells: Vec<(D3D12_RESOURCE_DESC, ID3D12Resource)>, premade_buf: Option<ID3D12Resource>) -> u64 {
+        self.install_premade_compact(premade_shells, premade_buf);
+        let moved = self.compact_heaps_bounded(2, 3, 0, OVER_BUDGET_MAX_TEX_ITEMS, OVER_BUDGET_MAX_WIN_TILES);
+        if moved == 0 {
+            self.last_empty_compact = Some(std::time::Instant::now());
+        } else {
+            self.last_empty_compact = None;
+        }
+        moved
+    }
+
+    fn release_all_free_heaps(&mut self) -> (u64, Vec<ID3D12Heap>) {
         self.reclaim();
         // What the heaps hold unused at this ask, before anything goes (a line every five seconds).
         static LINE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -2961,6 +2989,17 @@ impl D3dCard {
             }
             bytes += n * 4096;
         }
+        SPARES_GIVEN.add(bytes);
+        (bytes, dropped)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn give_spares_with_drops(&mut self) -> (u64, Vec<ID3D12Heap>) {
+        self.give_spares_inner(compact_on())
+    }
+
+    fn give_spares_inner(&mut self, do_compact: bool) -> (u64, Vec<ID3D12Heap>) {
+        let (bytes, dropped) = self.release_all_free_heaps();
         if do_compact && !self.compacting && self.last_empty_compact.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500)) {
             self.last_compact = Some(std::time::Instant::now());
             let moved = self.compact_heaps(4, 3, 0);
@@ -2970,7 +3009,6 @@ impl D3dCard {
                 self.last_empty_compact = None;
             }
         }
-        SPARES_GIVEN.add(bytes);
         (bytes, dropped)
     }
 
@@ -3068,78 +3106,62 @@ impl D3dCard {
         self.plan_periodic_compact_inner()
     }
 
-    fn plan_periodic_compact_inner(&mut self) -> Option<CompactPlan> {
-        if self.compacting || self.last_compact.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4)) {
-            return None;
+    fn plan_compact_shells(&self, max_heaps: usize, max_used_quarters: u64, keep_free: u64, max_tex_items: usize) -> Vec<D3D12_RESOURCE_DESC> {
+        let mut live = vec![0u64; self.tiles.chunk_len()];
+        for t in self.textures.values().filter(|t| t.reserved) {
+            for &(c, _, k) in t.heaps.values().flatten().chain(t.packed_heap.iter().flatten()) {
+                if let Some(slot) = live.get_mut(c) {
+                    *slot += k;
+                }
+            }
         }
-        let tf = self.tiles.fill();
-        let wf = self.page_tiles.fill();
-        let tex_sparse = (tf.quarters[0] + tf.quarters[1] > 0) && tf.partly_free >= 6 * TILE_CHUNK;
-        let win_sparse = (wf.quarters[0] + wf.quarters[1] > 0) && wf.partly_free >= 3 * TILE_CHUNK;
-        if !tex_sparse && !win_sparse {
-            return None;
+        let evac = self.tiles.peek_compact_candidates(&live, max_heaps, max_used_quarters, keep_free);
+        if evac.is_empty() {
+            return Vec::new();
         }
-        self.last_compact = Some(std::time::Instant::now());
+        let mut items: Vec<(u64, Option<u32>)> = Vec::new();
+        for (&va, t) in &self.textures {
+            if !t.reserved {
+                continue;
+            }
+            for (&sub, runs) in &t.heaps {
+                if runs.iter().any(|r| evac.contains(&r.0)) {
+                    items.push((va, Some(sub)));
+                }
+            }
+            if t.packed_heap.as_ref().is_some_and(|runs| runs.iter().any(|r| evac.contains(&r.0))) {
+                items.push((va, None));
+            }
+        }
+        items.sort_unstable();
+        items.truncate(max_tex_items);
+        let mut needed: HashMap<ReservedKey, (usize, D3D12_RESOURCE_DESC)> = HashMap::new();
+        for (va, sub_opt) in items {
+            let t = &self.textures[&va];
+            let n = match sub_opt {
+                Some(sub) => {
+                    let s = t.tiling[sub as usize];
+                    s.WidthInTiles * s.HeightInTiles as u32 * s.DepthInTiles as u32
+                }
+                None => t.packed.NumTilesForPackedMips,
+            };
+            if n == 0 {
+                continue;
+            }
+            let k = reserved_key(&t.desc);
+            needed.entry(k).or_insert((0, t.desc)).0 += 2;
+        }
         let mut shells = Vec::new();
-        if tex_sparse {
-            let mut live = vec![0u64; self.tiles.chunk_len()];
-            for t in self.textures.values().filter(|t| t.reserved) {
-                for &(c, _, k) in t.heaps.values().flatten().chain(t.packed_heap.iter().flatten()) {
-                    if let Some(slot) = live.get_mut(c) {
-                        *slot += k;
-                    }
-                }
-            }
-            let evac = self.tiles.peek_compact_candidates(&live, 1, 2, TILE_CHUNK);
-            if !evac.is_empty() {
-                let mut items: Vec<(u64, Option<u32>)> = Vec::new();
-                for (&va, t) in &self.textures {
-                    if !t.reserved {
-                        continue;
-                    }
-                    for (&sub, runs) in &t.heaps {
-                        if runs.iter().any(|r| evac.contains(&r.0)) {
-                            items.push((va, Some(sub)));
-                        }
-                    }
-                    if t.packed_heap.as_ref().is_some_and(|runs| runs.iter().any(|r| evac.contains(&r.0))) {
-                        items.push((va, None));
-                    }
-                }
-                items.sort_unstable();
-                items.truncate(PERIODIC_MAX_TEX_ITEMS);
-                let mut needed: HashMap<ReservedKey, (usize, D3D12_RESOURCE_DESC)> = HashMap::new();
-                for (va, sub_opt) in items {
-                    let t = &self.textures[&va];
-                    let n = match sub_opt {
-                        Some(sub) => {
-                            let s = t.tiling[sub as usize];
-                            s.WidthInTiles * s.HeightInTiles as u32 * s.DepthInTiles as u32
-                        }
-                        None => t.packed.NumTilesForPackedMips,
-                    };
-                    if n == 0 {
-                        continue;
-                    }
-                    let k = reserved_key(&t.desc);
-                    needed.entry(k).or_insert((0, t.desc)).0 += 2;
-                }
-                for (k, (want, desc)) in needed {
-                    let have = self.free_reserved.get(&k).map_or(0, Vec::len);
-                    for _ in have..want {
-                        shells.push(desc);
-                    }
-                }
+        for (k, (want, desc)) in needed {
+            let have = self.free_reserved.get(&k).map_or(0, Vec::len);
+            for _ in have..want {
+                shells.push(desc);
             }
         }
-        let need_win_buf = win_sparse && self.compact_buf.is_none();
-        Some(CompactPlan { device: self.device.clone(), shells, need_win_buf })
+        shells
     }
 
-    /// Installs scratch shells/buffer pre-created off-lock by the flusher and runs a bounded
-    /// steady-state compaction pass (`max_heaps = 1`, `PERIODIC_MAX_TEX_ITEMS` subresources,
-    /// `PERIODIC_MAX_WIN_TILES` window tiles).
-    pub(crate) fn run_periodic_compact(&mut self, premade_shells: Vec<(D3D12_RESOURCE_DESC, ID3D12Resource)>, premade_buf: Option<ID3D12Resource>) -> u64 {
+    fn install_premade_compact(&mut self, premade_shells: Vec<(D3D12_RESOURCE_DESC, ID3D12Resource)>, premade_buf: Option<ID3D12Resource>) {
         for (desc, res) in premade_shells {
             let k = reserved_key(&desc);
             self.free_reserved.entry(k).or_default().push(res);
@@ -3154,6 +3176,30 @@ impl D3dCard {
                 self.dropper.send_one(buf.into());
             }
         }
+    }
+
+    fn plan_periodic_compact_inner(&mut self) -> Option<CompactPlan> {
+        if self.compacting || self.last_compact.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4)) {
+            return None;
+        }
+        let tf = self.tiles.fill();
+        let wf = self.page_tiles.fill();
+        let tex_sparse = (tf.quarters[0] + tf.quarters[1] > 0) && tf.partly_free >= 6 * TILE_CHUNK;
+        let win_sparse = (wf.quarters[0] + wf.quarters[1] > 0) && wf.partly_free >= 3 * TILE_CHUNK;
+        if !tex_sparse && !win_sparse {
+            return None;
+        }
+        self.last_compact = Some(std::time::Instant::now());
+        let shells = if tex_sparse { self.plan_compact_shells(1, 2, TILE_CHUNK, PERIODIC_MAX_TEX_ITEMS) } else { Vec::new() };
+        let need_win_buf = win_sparse && self.compact_buf.is_none();
+        Some(CompactPlan { device: self.device.clone(), shells, need_win_buf })
+    }
+
+    /// Installs scratch shells/buffer pre-created off-lock by the flusher and runs a bounded
+    /// steady-state compaction pass (`max_heaps = 1`, `PERIODIC_MAX_TEX_ITEMS` subresources,
+    /// `PERIODIC_MAX_WIN_TILES` window tiles).
+    pub(crate) fn run_periodic_compact(&mut self, premade_shells: Vec<(D3D12_RESOURCE_DESC, ID3D12Resource)>, premade_buf: Option<ID3D12Resource>) -> u64 {
+        self.install_premade_compact(premade_shells, premade_buf);
         self.compact_heaps_bounded(1, 2, TILE_CHUNK, PERIODIC_MAX_TEX_ITEMS, PERIODIC_MAX_WIN_TILES)
     }
 

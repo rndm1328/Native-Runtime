@@ -5,6 +5,7 @@
 //! the same size, made one after the other, exe: X-74); the pool is the one physical-page
 //! allocation with flags 0x380 (exe: X-76).
 
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use crate::pages::PAGE;
@@ -52,8 +53,18 @@ struct Known {
 
 static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
 static LISTENERS: RwLock<Vec<fn(&PoolEvent)>> = RwLock::new(Vec::new());
+static POOL_CACHE_SEC: AtomicUsize = AtomicUsize::new(0);
+static POOL_CACHE_FIRST: AtomicU64 = AtomicU64::new(0);
+static POOL_CACHE_PAGES: AtomicU32 = AtomicU32::new(0);
+static POOL_CACHE_OWN: AtomicUsize = AtomicUsize::new(0);
 static FOREIGN: host::Counter = host::Counter::new("mem: pages of another allocation mapped in the streaming windows");
 static POOL_EVENTS: host::Counter = host::Counter::new("mem: streaming pool events");
+
+pub(crate) fn invalidate_pool_cache(section: usize) {
+    if POOL_CACHE_OWN.load(Ordering::Acquire) != 0 && POOL_CACHE_SEC.load(Ordering::Relaxed) == section {
+        POOL_CACHE_OWN.store(0, Ordering::Release);
+    }
+}
 
 /// Called for every region mem makes.
 pub(crate) fn region_made(what: &str, base: usize, size: usize) {
@@ -78,6 +89,7 @@ pub(crate) fn region_made(what: &str, base: usize, size: usize) {
 /// Called for every physical-page allocation.
 pub(crate) fn pages_made(flags: u64, section: usize, count: u64) {
     if flags == POOL_PAGE_FLAGS {
+        POOL_CACHE_OWN.store(0, Ordering::Release);
         KNOWN.lock().unwrap().get_or_insert_with(Default::default).pool = Some((section, count as u32));
     }
 }
@@ -112,6 +124,42 @@ pub fn pool_page(page: u64) -> Option<u32> {
 pub fn pool_page_number(index: u32) -> Option<u64> {
     let w = pool_windows()?;
     crate::state().pages.page_number(w.section, index as u64)
+}
+
+/// A processor pointer to the streaming pool's 64 KiB page `index`, through mem's own view of
+/// the pool section (or its card copy if moved to a card heap via `CARD_PAGES`). Lock-free on
+/// the common path once the pool section's own view is mapped.
+pub fn pool_page_bytes(index: u32) -> Option<*mut u8> {
+    let own = POOL_CACHE_OWN.load(Ordering::Acquire);
+    if own != 0 {
+        let pages = POOL_CACHE_PAGES.load(Ordering::Relaxed);
+        if index >= pages {
+            return None;
+        }
+        let first = POOL_CACHE_FIRST.load(Ordering::Relaxed);
+        let pn = (first + index as u64) << 4;
+        if let Some(card_ptr) = crate::card_page_bytes(pn) {
+            return Some(card_ptr);
+        }
+        return Some((own + (index as usize) * PAGE) as *mut u8);
+    }
+    let w = pool_windows()?;
+    let (pn, ptr) = {
+        let mut s = crate::state();
+        let pn = s.pages.page_number(w.section, index as u64)?;
+        let ptr = s.pages.page_bytes(pn)?;
+        if let Some((first, pages, own)) = s.pages.pool_cache_info(w.section) {
+            POOL_CACHE_SEC.store(w.section, Ordering::Relaxed);
+            POOL_CACHE_FIRST.store(first, Ordering::Relaxed);
+            POOL_CACHE_PAGES.store(pages, Ordering::Relaxed);
+            POOL_CACHE_OWN.store(own, Ordering::Release);
+        }
+        (pn, ptr)
+    };
+    if let Some(card_ptr) = crate::card_page_bytes(pn) {
+        return Some(card_ptr);
+    }
+    Some(ptr)
 }
 
 /// mem's map events to pool events.

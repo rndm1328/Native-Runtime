@@ -667,7 +667,7 @@ pub(crate) fn task_workers() -> usize {
     (workers().n / 2).max(1)
 }
 
-/// Dedicated 2-thread worker pool for latency-critical window copies (`convert_pages`) that
+/// Dedicated 4-thread worker pool for latency-critical window copies (`convert_pages`) that
 /// render submissions may wait on in `settle_window_copies`, kept completely isolated from slow
 /// DirectStorage disk/zlib/BCPack reads and texture detiling tasks.
 struct UrgentWorkers {
@@ -680,7 +680,7 @@ static URGENT_WORKERS: OnceLock<&'static UrgentWorkers> = OnceLock::new();
 fn urgent_workers() -> &'static UrgentWorkers {
     URGENT_WORKERS.get_or_init(|| {
         let u: &'static UrgentWorkers = Box::leak(Box::new(UrgentWorkers { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
-        for k in 0..2 {
+        for k in 0..4 {
             std::thread::Builder::new()
                 .name(format!("stream urgent {k}"))
                 .spawn(move || loop {

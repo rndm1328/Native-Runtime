@@ -1205,3 +1205,50 @@ fn aligned_home_provides_64kib_phase_aliases_for_12_byte_elements() {
         assert_eq!(std::ptr::read_unaligned((out as *const u8).add(16) as *const [f32; 3]), [4.5, 5.25, 6.0]);
     }
 }
+
+/// Lock-free `pool_page_bytes` agrees with `pool_page_number` + `page_bytes` on both the cached
+/// section-view fast path and when a pool page has moved onto a card heap (`CARD_PAGES`).
+#[test]
+fn pool_page_bytes_matches_page_bytes_and_honors_card_pages() {
+    let _serial = crate::serial();
+    let cpu = va(4 * PAGE, 0x2040_2000, 0x21, 0x04);
+    let gpu = va(4 * PAGE, 0x2040_2000, 0x03, 0x801);
+    assert!(cpu != 0 && gpu != 0);
+    let mut n = 4u64;
+    let mut pages = [0u64; 4];
+    assert_ne!(unsafe { allocate_physical_pages(streaming::POOL_PAGE_FLAGS, &mut n, pages.as_mut_ptr()) }, 0);
+    assert_eq!(n, 4);
+
+    // First call populates the lock-free cache; subsequent calls hit the fast path.
+    for idx in 0..4u32 {
+        let expected = pool_page_number(idx).and_then(page_bytes).expect("page_bytes");
+        let got = pool_page_bytes(idx).expect("pool_page_bytes");
+        assert_eq!(got, expected, "index {idx} agrees on cold/warm path");
+    }
+    assert!(pool_page_bytes(4).is_none(), "out-of-range pool index returns None");
+
+    // Simulate page 2 living in CARD_PAGES: `pool_page_bytes(2)` must return the card pointer,
+    // not the underlying PC section view.
+    let pn2 = pool_page_number(2).unwrap();
+    let fake_card_va = 0x1234_0000usize;
+    {
+        let mut c = CARD_PAGES.lock().unwrap();
+        c.0.insert(fake_card_va, pn2);
+        c.1.insert(pn2, fake_card_va);
+        CARD_PAGES_COUNT.store(c.1.len(), Ordering::Release);
+    }
+    assert_eq!(pool_page_bytes(2), Some(fake_card_va as *mut u8), "CARD_PAGES overrides section view");
+    assert_eq!(pool_page_bytes(1), pool_page_number(1).and_then(page_bytes), "other pages still read section view");
+
+    // Clean up CARD_PAGES and allocated pages/windows.
+    card_pages_gone(fake_card_va, PAGE);
+    assert_eq!(CARD_PAGES_COUNT.load(Ordering::Acquire), 0);
+    assert_eq!(pool_page_bytes(2), pool_page_number(2).and_then(page_bytes));
+    unsafe {
+        free_physical_pages(4, pages.as_ptr());
+        let _ = VirtualFree(cpu as _, 0, MEM_RELEASE);
+        if gpu != cpu {
+            let _ = VirtualFree(gpu as _, 0, MEM_RELEASE);
+        }
+    }
+}

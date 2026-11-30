@@ -68,7 +68,7 @@ pub use resident::in_working_set;
 pub use residue::{graphics_page_sent, read_census_holds};
 pub use viewed::viewed;
 pub use ring::{chunk_handed, ring_address, ring_flush, ring_home};
-pub use streaming::{on_pool, pool_page, pool_page_number, pool_windows, PoolEvent, PoolView, PoolWindows};
+pub use streaming::{on_pool, pool_page, pool_page_bytes, pool_page_number, pool_windows, PoolEvent, PoolView, PoolWindows};
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -262,6 +262,15 @@ static SHOWN_TWICE: host::Counter = host::Counter::new("mem: pages shown both on
 
 /// Pages shown in card ranges by copy: address -> page, and page -> address.
 static CARD_PAGES: Mutex<(std::collections::BTreeMap<usize, u64>, std::collections::BTreeMap<u64, usize>)> = Mutex::new((std::collections::BTreeMap::new(), std::collections::BTreeMap::new()));
+static CARD_PAGES_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn card_page_bytes(page: u64) -> Option<*mut u8> {
+    if CARD_PAGES_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    CARD_PAGES.lock().unwrap().1.get(&page).map(|&at| at as *mut u8)
+}
 
 /// A map into a range on the card (a GPU upload heap mapped at the game's address): each page's
 /// bytes are copied in once, as their arrival, and the page's own pointer (`page_bytes`) is the
@@ -276,6 +285,7 @@ fn show_on_card(va: usize, pages: &[u64]) -> bool {
             c.1.remove(&old);
         }
         c.1.insert(pg, at);
+        CARD_PAGES_COUNT.store(c.1.len(), Ordering::Release);
     }
     SHOWN_ON_CARD.add(pages.len() as u64);
     true
@@ -289,10 +299,14 @@ fn card_pages_gone(va: usize, len: usize) {
         c.0.remove(&a);
         c.1.remove(&p);
     }
+    CARD_PAGES_COUNT.store(c.1.len(), Ordering::Release);
 }
 
 /// Count pages mapped in PC memory that are also shown on the card.
 fn shown_twice(_s: &State, va: usize, pages: &[u64]) {
+    if CARD_PAGES_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let c = CARD_PAGES.lock().unwrap();
     for &pg in pages {
         if let Some(&at) = c.1.get(&pg) {
@@ -308,8 +322,80 @@ static TRANSFERS: host::Counter = host::Counter::new("mem: XMemTransferMemory (n
 static ALLOC_BEFORE_HOOKS: host::Counter = host::Counter::new("mem: XMemAlloc before the hook table was handed down");
 static DEFAULT_ALLOCS: host::Counter = host::Counter::new("mem: XMemAllocDefault");
 
-fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+/// Per-site timing for `mem::STATE`: (file, line, takes, held_ns, waited_ns, waits_over_1ms, waits_over_1ms_ns).
+#[allow(clippy::type_complexity)]
+static STATE_HOLDS: Mutex<Vec<(&'static str, u32, u64, u64, u64, u64, u64)>> = Mutex::new(Vec::new());
+static STATE_HOLDS_REG: std::sync::Once = std::sync::Once::new();
+
+struct StateGuard {
+    guard: std::mem::ManuallyDrop<std::sync::MutexGuard<'static, State>>,
+    file: &'static str,
+    line: u32,
+    taken: std::time::Instant,
+    waited_ns: u64,
+}
+
+impl std::ops::Deref for StateGuard {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for StateGuard {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.guard
+    }
+}
+
+impl Drop for StateGuard {
+    fn drop(&mut self) {
+        let held_ns = self.taken.elapsed().as_nanos() as u64;
+        // Release `STATE` first so meter/table locks never nest inside `STATE`.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.guard) };
+        let waited_ns = self.waited_ns;
+        host::meter::count("mem: state lock waited, microseconds", waited_ns / 1000, false);
+        host::meter::count("mem: state lock held, microseconds", held_ns / 1000, false);
+        let long = u64::from(waited_ns >= 1_000_000);
+        let long_ns = if long != 0 { waited_ns } else { 0 };
+        let mut h = STATE_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        match h.iter_mut().find(|e| e.0 == self.file && e.1 == self.line) {
+            Some(e) => {
+                e.2 += 1;
+                e.3 += held_ns;
+                e.4 += waited_ns;
+                e.5 += long;
+                e.6 += long_ns;
+            }
+            None => h.push((self.file, self.line, 1, held_ns, waited_ns, long, long_ns)),
+        }
+    }
+}
+
+fn write_state_holds() {
+    let Ok(mut h) = STATE_HOLDS.try_lock().map(|g| g.clone()) else { return };
+    h.sort_by_key(|e| std::cmp::Reverse(e.3));
+    for (file, line, takes, held, waited, long, long_ns) in h.into_iter().take(24) {
+        if held >= 1_000_000 || waited >= 1_000_000 {
+            host::log!(
+                "mem: state lock at {file}:{line}: {takes} takes, held {} ms, others waited {} ms to take it there; {long} waits past 1 ms, {} ms in them",
+                held / 1_000_000,
+                waited / 1_000_000,
+                long_ns / 1_000_000
+            );
+        }
+    }
+}
+
+#[track_caller]
+fn state() -> StateGuard {
+    STATE_HOLDS_REG.call_once(|| host::on_write(write_state_holds));
+    let loc = std::panic::Location::caller();
+    let start = std::time::Instant::now();
+    let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let waited_ns = (now - start).as_nanos() as u64;
+    StateGuard { guard: std::mem::ManuallyDrop::new(guard), file: loc.file(), line: loc.line(), taken: now, waited_ns }
 }
 
 /// The game's return address, for the log.
@@ -980,8 +1066,8 @@ pub fn page_at(va: usize) -> Option<(usize, u64)> {
 /// A processor pointer to the 64 KiB page `page`, wherever (or whether) the game maps it:
 /// through mem's own view of its section. For DirectStorage destinations given as page lists.
 pub fn page_bytes(page: u64) -> Option<*mut u8> {
-    if let Some(&at) = CARD_PAGES.lock().unwrap().1.get(&page) {
-        return Some(at as *mut u8);
+    if let Some(at) = card_page_bytes(page) {
+        return Some(at);
     }
     state().pages.page_bytes(page)
 }

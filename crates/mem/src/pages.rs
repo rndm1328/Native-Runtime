@@ -232,6 +232,7 @@ impl Pages {
     }
 
     fn close(&mut self, id: usize) {
+        crate::streaming::invalidate_pool_cache(id);
         if let Some(s) = self.sections[id].take() {
             unsafe {
                 if s.own != 0 {
@@ -240,6 +241,16 @@ impl Pages {
                 let _ = CloseHandle(HANDLE(s.handle as _));
             }
         }
+    }
+
+    /// `(first_page_index, page_count, own_view_base)` for a linear (non-rearranged) section whose
+    /// own view is mapped, used to cache lock-free `mem::pool_page_bytes`.
+    pub(crate) fn pool_cache_info(&self, id: usize) -> Option<(u64, u32, usize)> {
+        let s = self.sections.get(id)?.as_ref()?;
+        if s.own == 0 || s.slot.is_some() {
+            return None;
+        }
+        Some((s.first, s.pages as u32, s.own))
     }
 
     pub(crate) fn section_handle(&self, id: usize) -> Option<HANDLE> {
