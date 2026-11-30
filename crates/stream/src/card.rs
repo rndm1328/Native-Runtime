@@ -3978,7 +3978,7 @@ impl D3dCard {
 impl Card for D3dCard {
     /// Queued for a stream worker (wire): only the range and its place are kept here; the bytes
     /// are read by the worker, through mem's own view of the pool's pages.
-    fn send(&mut self, range: u64, gpu: u64, bytes: &[u8]) {
+    fn send_range(&mut self, range: u64, gpu: u64, len: u64) {
         if self.window.is_some() && !self.tex_ranges.contains_key(&range) {
             BUFFER_BY_WINDOW.hit();
             return;
@@ -3991,7 +3991,7 @@ impl Card for D3dCard {
         self.ticket += 1;
         self.tickets.insert(range, self.ticket);
         QUEUED.hit();
-        self.queued.push((range, gpu, bytes.len() as u64, self.ticket));
+        self.queued.push((range, gpu, len, self.ticket));
     }
 
     fn is_texture(&self, range: u64) -> bool {

@@ -12,8 +12,20 @@ const NONE: u32 = u32::MAX;
 
 /// The card side: `gfx` answers it once its device is there.
 pub trait Card {
-    /// The range's bytes are complete: make or refresh its card copy from them.
-    fn send(&mut self, range: u64, gpu: u64, bytes: &[u8]);
+    /// Whether this implementation reads the CPU byte slice passed to `send`.
+    /// Production (`D3dCard`, `NoCard`) reads bytes through `mem::pool_page_bytes` instead of
+    /// dereferencing the virtual-only streaming GPU window, so it returns `false` and receives
+    /// `send_range(range, gpu, len)`.
+    fn needs_bytes(&self) -> bool {
+        false
+    }
+    /// The range's bytes are complete: make or refresh its card copy from them (`needs_bytes() == true`).
+    /// Implementations that do not need the CPU byte slice inherit this default and implement `send_range`.
+    fn send(&mut self, range: u64, gpu: u64, bytes: &[u8]) {
+        self.send_range(range, gpu, bytes.len() as u64);
+    }
+    /// The range's bytes are complete: queue a card copy of `len` bytes at `gpu` (`needs_bytes() == false`).
+    fn send_range(&mut self, _range: u64, _gpu: u64, _len: u64) {}
     /// The range lost a tile from the GPU view: drop its card copy.
     fn free(&mut self, range: u64);
     /// Whether range `range` is a texture's (its bytes have a card copy of their own).
@@ -537,12 +549,16 @@ impl Pool {
             return;
         }
         let (gpu, len) = (r.gpu, r.len);
-        // SAFETY: every tile of the range is mapped, so the processor window holds its bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(cpu_view(gpu), len as usize) };
         if r.remapped {
             STALE_SENDS.hit();
         }
-        card.send(id, gpu, bytes);
+        if card.needs_bytes() {
+            // SAFETY: only test `Card` impls backed by a real CPU slice request raw bytes here.
+            let bytes = unsafe { std::slice::from_raw_parts(cpu_view(gpu), len as usize) };
+            card.send(id, gpu, bytes);
+        } else {
+            card.send_range(id, gpu, len);
+        }
         self.ranges.get_mut(&id).unwrap().sent = true;
         self.sends += 1;
         self.sent_bytes += len;
@@ -744,6 +760,9 @@ mod tests {
     }
 
     impl Card for Log {
+        fn needs_bytes(&self) -> bool {
+            true
+        }
         fn send(&mut self, range: u64, gpu: u64, bytes: &[u8]) {
             self.0.push(format!("send {range} at {gpu:#x}, {} bytes, first {}", bytes.len(), bytes[0]));
         }

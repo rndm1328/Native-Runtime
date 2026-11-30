@@ -954,6 +954,17 @@ fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
     if r.options & OPT_PAGES != 0 {
         return to_pages(r, src, n);
     }
+    if n != 0 && mem::gpu_window_virtual_only_active() {
+        if let Some(w) = mem::pool_windows() {
+            let dst = r.dest as usize;
+            if dst >= w.gpu && dst < w.gpu + w.window {
+                let hit = DSTORAGE_TO_GPU_WINDOW.hit();
+                if hit <= 8 {
+                    host::log!("stream: non-page-list DirectStorage request targeting virtual-only GPU window at {dst:#x} ({n} bytes, options {:#x})", r.options);
+                }
+            }
+        }
+    }
     // A decoder reads its own output (zlib's back-references and checksum). Where the destination
     // is write-combined memory (the write-only pool or an uncached commit on a GPU upload heap)
     // such reads run at tens of MB/s, so the decode goes to the worker's buffer and is written
@@ -984,6 +995,7 @@ fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
 
 static VIA_BUFFER: host::Counter = host::Counter::new("stream: requests decoded into a worker's buffer, then copied (the destination is write-combined memory)");
 static VIA_BUFFER_BYTES: host::Counter = host::Counter::new("stream: bytes of requests decoded into a worker's buffer for a write-combined destination");
+static DSTORAGE_TO_GPU_WINDOW: host::Counter = host::Counter::new("stream: non-page-list DirectStorage requests targeting virtual-only streaming GPU window");
 
 /// Whether `va` is write-combined card memory: mem's own record of what it placed on GPU upload
 /// heaps. Not asked of Windows: a query of the pool in PC memory costs milliseconds a call.

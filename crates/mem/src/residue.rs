@@ -77,6 +77,10 @@ fn mode() -> Mode {
     })
 }
 
+pub(crate) fn is_active() -> bool {
+    mode() != Mode::Off
+}
+
 /// `stream`: the streaming pool's page `index` (`mem::pool_page`) has arrived and its bytes are
 /// on the card; from now a processor touch of it is residue.
 pub fn graphics_page_sent(index: u32) {

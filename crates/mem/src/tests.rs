@@ -1287,3 +1287,186 @@ fn cached_readers_do_not_block_on_mem_state_lock() {
         let _ = VirtualFree(a as _, 0, MEM_RELEASE);
     }
 }
+
+/// Virtual-only streaming GPU window: `map_pages` / `unmap_pages` skip `MapViewOfFile3` and
+/// `UnmapViewOfFile2` while preserving `page_at`, and an unexpected processor read/write faults
+/// into the VEH safety net which materializes that tile on demand and increments
+/// `GPU_WIN_FAULT_MATERIALIZED`.
+#[test]
+fn virtual_gpu_window_skips_vm_calls_and_veh_materializes_on_touch() {
+    let _serial = crate::serial();
+    let cpu = va(4 * PAGE, 0x2040_2000, 0x21, 0x04);
+    let gpu = va(4 * PAGE, 0x2040_2000, 0x03, 0x801);
+    assert!(cpu != 0 && gpu != 0 && gpu != cpu);
+    assert!(gpu_window_virtual_only_active(), "virtual-only GPU window should be active by default");
+    let mut n = 4u64;
+    let mut pg = [0u64; 4];
+    assert_ne!(unsafe { allocate_physical_pages(streaming::POOL_PAGE_FLAGS, &mut n, pg.as_mut_ptr()) }, 0);
+    unsafe { *(page_bytes(pg[1]).unwrap().add(32) as *mut u64) = 0xCAFE_BABE_1234_5678 };
+
+    let maps0 = pages::MAP_VIEW_CALLS.get();
+    let unmaps0 = pages::UNMAP_VIEW_CALLS.get();
+    let skip_m0 = pages::GPU_WIN_MAPS_SKIPPED.get();
+    let skip_u0 = pages::GPU_WIN_UNMAPS_SKIPPED.get();
+    let fault0 = streaming::GPU_WIN_FAULT_MATERIALIZED.get();
+
+    assert!(map_pages(gpu + PAGE, &pg[1..3]));
+    assert_eq!(pages::MAP_VIEW_CALLS.get(), maps0, "virtual GPU window map must not call MapViewOfFile3");
+    assert_eq!(pages::GPU_WIN_MAPS_SKIPPED.get(), skip_m0 + 2);
+    assert_eq!(page_at(gpu + PAGE), page_of(pg[1]));
+    assert_eq!(page_at(gpu + 2 * PAGE), page_of(pg[2]));
+
+    // Trigger VEH safety net via a stray processor read and write on tile 1 (tile 2 stays virtual).
+    let seen = unsafe { std::ptr::read_volatile((gpu + PAGE + 32) as *const u64) };
+    assert_eq!(seen, 0xCAFE_BABE_1234_5678, "VEH safety net must materialize real view with exact section bytes");
+    assert_eq!(streaming::GPU_WIN_FAULT_MATERIALIZED.get(), fault0 + 1);
+    unsafe { std::ptr::write_volatile((gpu + PAGE + 40) as *mut u64, 0xDEAD_BEEF) };
+    assert_eq!(unsafe { *(page_bytes(pg[1]).unwrap().add(40) as *const u64) }, 0xDEAD_BEEF);
+
+    // Unmapping both tiles: tile 1 was materialized (1 real UnmapViewOfFile2), tile 2 stayed virtual (skipped).
+    unmap_pages(gpu + PAGE, 2);
+    assert_eq!(pages::UNMAP_VIEW_CALLS.get(), unmaps0 + 1);
+    assert_eq!(pages::GPU_WIN_UNMAPS_SKIPPED.get(), skip_u0 + 1);
+    assert!(page_at(gpu + PAGE).is_none() && page_at(gpu + 2 * PAGE).is_none());
+
+    freed(gpu, 4 * PAGE, MEM_RELEASE.0);
+    freed(cpu, 4 * PAGE, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(4, pg.as_ptr());
+        let _ = VirtualFree(gpu as _, 0, MEM_RELEASE);
+        let _ = VirtualFree(cpu as _, 0, MEM_RELEASE);
+    }
+}
+
+/// Placeholder tracking splits and coalesces before `MapViewOfFile3`: fragmenting a reservation
+/// into single-page placeholders and then mapping a multi-page run coalesces the fragments with
+/// zero `TRACKED_MAP_FALLBACK`, and two distinct reservations are never coalesced together.
+#[test]
+fn placeholder_tracking_coalesces_fragments_without_fallback() {
+    let _serial = crate::serial();
+    let a = va(8 * PAGE, 0x2040_2000, 0x23, 0x2404);
+    let anchor = pages(1);
+    let p = pages(4);
+    let fb0 = pages::TRACKED_MAP_FALLBACK.get();
+    let coal0 = pages::PLACEHOLDERS_COALESCED.get();
+
+    // Keep tile 0 mapped as an anchor so unmapping tiles 1..5 leaves the region fragmented
+    // (mirroring real gameplay where whole-region coalesce cannot run while other views live).
+    assert_eq!(map(a, &anchor), a);
+
+    // Fragment `[a + PAGE, a + 5*PAGE)` into four separate 64 KiB placeholders by mapping & unmapping individually.
+    for k in 0..4 {
+        assert_eq!(map(a + (k + 1) * PAGE, &p[k..k + 1]), a + (k + 1) * PAGE);
+    }
+    for k in 0..4 {
+        assert_eq!(unsafe { map_physical_pages(a + (k + 1) * PAGE, 1, std::ptr::null()) }, a + (k + 1) * PAGE);
+    }
+    // Map all 4 consecutive pages as one multi-page run across the 4 fragments: must coalesce in one shot.
+    let maps0 = pages::MAP_VIEW_CALLS.get();
+    assert_eq!(map(a + PAGE, &p), a + PAGE);
+    assert_eq!(pages::MAP_VIEW_CALLS.get(), maps0 + 1, "coalesced 4-page run must succeed in a single MapViewOfFile3");
+    assert_eq!(pages::PLACEHOLDERS_COALESCED.get(), coal0 + 1);
+    assert_eq!(pages::TRACKED_MAP_FALLBACK.get(), fb0, "tracked placeholder state must never fall back");
+
+    // Verify mapped bytes across the whole 4-page view.
+    for k in 0..4 {
+        unsafe { *((a + (k + 1) * PAGE) as *mut u64) = 0x100 + k as u64 };
+        assert_eq!(unsafe { *(page_bytes(p[k]).unwrap() as *const u64) }, 0x100 + k as u64);
+    }
+
+    assert_eq!(unsafe { map_physical_pages(a, 5, std::ptr::null()) }, a);
+    freed(a, 8 * PAGE, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(4, p.as_ptr());
+        free_physical_pages(1, anchor.as_ptr());
+        let _ = VirtualFree(a as _, 0, MEM_RELEASE);
+    }
+}
+
+/// Order-preserving `XMemMapPhysicalPagesScatter` run-batching coalesces strictly ascending
+/// contiguous map/unmap runs while preserving exact per-address order across duplicate VAs and
+/// interleaved maps/unmaps.
+#[test]
+fn scatter_batches_contiguous_runs_and_preserves_duplicate_order() {
+    let _serial = crate::serial();
+    let a = va(8 * PAGE, 0x2040_2000, 0x23, 0x2404);
+    let p = pages(4);
+    for (k, &pg) in p.iter().enumerate() {
+        unsafe { *(page_bytes(pg).unwrap() as *mut u64) = 0xA000 + k as u64 };
+    }
+
+    // 1. Contiguous 4-page map run -> 1 dispatched run, 1 MapViewOfFile3.
+    let entries0 = SCATTER_ENTRIES.get();
+    let runs0 = SCATTER_RUNS.get();
+    let maps0 = pages::MAP_VIEW_CALLS.get();
+    let vas4 = [a as u64, (a + PAGE) as u64, (a + 2 * PAGE) as u64, (a + 3 * PAGE) as u64];
+    assert_eq!(unsafe { map_physical_pages_scatter(vas4.as_ptr(), 4, p.as_ptr()) }, 1);
+    assert_eq!(SCATTER_ENTRIES.get(), entries0 + 4);
+    assert_eq!(SCATTER_RUNS.get(), runs0 + 1);
+    assert_eq!(pages::MAP_VIEW_CALLS.get(), maps0 + 1);
+
+    // 2. Duplicate VA and interleaved map/unmap:
+    //    [a -> p[2], a+PAGE -> p[3], a -> 0, a+PAGE -> p[0]]
+    //    Final state must be: `a` unmapped, `a+PAGE` -> p[0].
+    let vas_dup = [a as u64, (a + PAGE) as u64, a as u64, (a + PAGE) as u64];
+    let pgs_dup = [p[2], p[3], 0, p[0]];
+    assert_eq!(unsafe { map_physical_pages_scatter(vas_dup.as_ptr(), 4, pgs_dup.as_ptr()) }, 1);
+    assert!(page_at(a).is_none(), "a was unmapped by the 3rd entry");
+    assert_eq!(page_at(a + PAGE), page_of(p[0]), "a+PAGE must show p[0] from the 4th entry");
+    assert_eq!(unsafe { *((a + PAGE) as *const u64) }, 0xA000);
+
+    // 3. Contiguous 4-page unmap run (pages == null) -> 1 dispatched run.
+    let runs1 = SCATTER_RUNS.get();
+    assert_eq!(unsafe { map_physical_pages_scatter(vas4.as_ptr(), 4, std::ptr::null()) }, 1);
+    assert_eq!(SCATTER_RUNS.get(), runs1 + 1);
+    for k in 0..4 {
+        assert!(page_at(a + k * PAGE).is_none());
+    }
+
+    freed(a, 8 * PAGE, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(4, p.as_ptr());
+        let _ = VirtualFree(a as _, 0, MEM_RELEASE);
+    }
+}
+
+/// No-op remaps (same `(section, offset)` already mapped, including inside a multi-page view)
+/// skip `UnmapViewOfFile2` and `MapViewOfFile3`, increment `NOOP_REMAPS`, and still emit
+/// `MapEvent::Mapped` without a spurious `MapEvent::Unmapped`.
+#[test]
+fn noop_remap_skips_vm_calls_and_still_emits_mapped_event() {
+    let _serial = crate::serial();
+    static SEEN: Mutex<Vec<MapEvent>> = Mutex::new(Vec::new());
+    static LISTENING: std::sync::Once = std::sync::Once::new();
+    LISTENING.call_once(|| on_map(|e| SEEN.lock().unwrap().push(*e)));
+
+    let a = va(4 * PAGE, 0x2040_2000, 0x23, 0x2404);
+    let p = pages(3);
+    assert_eq!(map(a, &p), a);
+
+    SEEN.lock().unwrap().clear();
+    let maps0 = pages::MAP_VIEW_CALLS.get();
+    let unmaps0 = pages::UNMAP_VIEW_CALLS.get();
+    let noop0 = pages::NOOP_REMAPS.get();
+
+    // Remap the middle page of the 3-page view with the exact same page.
+    assert_eq!(map(a + PAGE, &p[1..2]), a + PAGE);
+    // Remap all 3 pages identically.
+    assert_eq!(map(a, &p), a);
+
+    assert_eq!(pages::MAP_VIEW_CALLS.get(), maps0, "no-op remaps must not call MapViewOfFile3");
+    assert_eq!(pages::UNMAP_VIEW_CALLS.get(), unmaps0, "no-op remaps must not call UnmapViewOfFile2");
+    assert_eq!(pages::NOOP_REMAPS.get(), noop0 + 4);
+    let ev: Vec<MapEvent> = SEEN.lock().unwrap().drain(..).collect();
+    assert_eq!(ev.len(), 4);
+    assert!(ev.iter().all(|e| matches!(e, MapEvent::Mapped { .. })), "must emit Mapped without Unmapped: {ev:?}");
+    let (sec, off1) = page_of(p[1]).unwrap();
+    assert_eq!(ev[0], MapEvent::Mapped { va: a + PAGE, len: PAGE, section: sec, offset: off1 });
+
+    assert_eq!(unsafe { map_physical_pages(a, 3, std::ptr::null()) }, a);
+    freed(a, 4 * PAGE, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(3, p.as_ptr());
+        let _ = VirtualFree(a as _, 0, MEM_RELEASE);
+    }
+}

@@ -68,7 +68,7 @@ pub use resident::in_working_set;
 pub use residue::{graphics_page_sent, read_census_holds};
 pub use viewed::viewed;
 pub use ring::{chunk_handed, ring_address, ring_flush, ring_home};
-pub use streaming::{on_pool, pool_page, pool_page_bytes, pool_page_number, pool_windows, PoolEvent, PoolView, PoolWindows};
+pub use streaming::{gpu_window_virtual_only_active, on_pool, pool_page, pool_page_bytes, pool_page_number, pool_windows, PoolEvent, PoolView, PoolWindows};
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -195,13 +195,21 @@ static FREED_HOMES: host::Counter = host::Counter::new("mem: homes and opened he
 /// can come back at once): what mem holds there goes now, not when a new region lands on it.
 /// A release (0x8000) forgets the regions in the range (size 0: the region at `addr`) and every
 /// home over it; a decommit (0x4000) forgets the homes over the range (the bytes are gone), the
-/// region stays. Placeholder splits and joins (0x1, 0x2) change nothing of ours.
+/// region stays. Placeholder splits and joins (0x1, 0x2) are mirrored in `Pages`'s placeholder map.
 pub fn freed(addr: usize, size: usize, kind: u32) {
     const COALESCE: u32 = 0x1;
     const PRESERVE: u32 = 0x2;
     const DECOMMIT: u32 = 0x4000;
     const RELEASE: u32 = 0x8000;
-    if kind & (COALESCE | PRESERVE) != 0 || addr == 0 {
+    if addr == 0 {
+        return;
+    }
+    if kind & PRESERVE != 0 {
+        state().pages.note_external_split(addr, size);
+        return;
+    }
+    if kind & COALESCE != 0 {
+        state().pages.note_external_coalesce(addr, size);
         return;
     }
     if kind & (RELEASE | DECOMMIT) == 0 {
@@ -247,6 +255,8 @@ fn freed_range(addr: usize, size: usize, release: bool) -> (usize, usize) {
         };
         let before = s.regions.len();
         if release && len != 0 {
+            s.pages.unregister_placeholder(addr, len);
+            streaming::clear_virtual_gpu_window_if_in(addr, len);
             s.regions.retain(|o| o.base + o.size <= addr || o.base >= addr + len);
             if s.regions.len() != before {
                 sync_regions_cache(&s.regions);
@@ -317,6 +327,8 @@ fn shown_twice(_s: &State, va: usize, pages: &[u64]) {
     }
 }
 static SCATTER_CALLS: host::Counter = host::Counter::new("mem: XMemMapPhysicalPagesScatter calls");
+static SCATTER_ENTRIES: host::Counter = host::Counter::new("mem: XMemMapPhysicalPagesScatter entries");
+static SCATTER_RUNS: host::Counter = host::Counter::new("mem: XMemMapPhysicalPagesScatter contiguous runs dispatched");
 static QUESTIONS: host::Counter = host::Counter::new("mem: memory questions answered");
 static TRANSFERS: host::Counter = host::Counter::new("mem: XMemTransferMemory (nothing to move: PC memory is one pool)");
 static ALLOC_BEFORE_HOOKS: host::Counter = host::Counter::new("mem: XMemAlloc before the hook table was handed down");
@@ -562,7 +574,13 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
         contract::check("1.9 a region on 64 KiB", from, "base and size multiples of 64 KiB (X-555)", base % PAGE == 0 && size % PAGE == 0, || format!("{} at {base:#x}, {size:#x} bytes", c.what));
         contract::check("5.3 below 4 GiB", from, "flag bit 2: the region below 4 GiB (B-01.16)", flags & FLAG_32BIT == 0 || base + size <= 1 << 32, || format!("{} at {base:#x}", c.what));
     }
-    state().record(Region { base, size, ty, flags, protect, kind: c.kind, home: c.home, what: c.what });
+    {
+        let mut s = state();
+        s.record(Region { base, size, ty, flags, protect, kind: c.kind, home: c.home, what: c.what });
+        if c.home == Placeholder {
+            s.pages.register_placeholder(base, size);
+        }
+    }
     if c.kind == Kind::CardResults {
         bufdetect::card_results_region(base, size, c.what);
     }
@@ -707,8 +725,12 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
 }
 
 /// One page per entry; a page of 0 (or no page array) unmaps that entry (exe: X-73).
+/// Strictly ascending contiguous VA runs of the same kind (unmap or map) are batched into one
+/// `Pages::unmap` / `Pages::map` call while preserving exact per-address order across duplicates
+/// and interleaved maps/unmaps.
 unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: usize, pages: *const u64) -> i32 {
     SCATTER_CALLS.hit();
+    SCATTER_ENTRIES.add(count as u64);
     let vas = unsafe { std::slice::from_raw_parts(vas, count) };
     if contract::on() {
         let p = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, count) });
@@ -718,27 +740,81 @@ unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: usi
     let mut ok = true;
     let mut told = Vec::new();
     let w = streaming::pool_windows().filter(|w| w.cpu == w.gpu);
+    let is_shared = |va: usize| w.is_some_and(|w| va >= w.cpu && va < w.cpu + w.window);
+    let page_at_idx = |i: usize| if pages.is_null() { 0 } else { unsafe { *pages.add(i) } };
     {
         let mut s = state();
-        for (i, &va) in vas.iter().enumerate() {
-            let page = if pages.is_null() { 0 } else { unsafe { *pages.add(i) } };
-            let shared = w.is_some_and(|w| va as usize >= w.cpu && (va as usize) < w.cpu + w.window);
-            if shared && !streaming::shared_step(va as usize, (page != 0).then_some(page), PoolView::Cpu, &mut told) {
+        let mut i = 0;
+        while i < count {
+            let start_va = vas[i] as usize;
+            let page = page_at_idx(i);
+            if is_shared(start_va) {
+                SCATTER_RUNS.hit();
+                if streaming::shared_step(start_va, (page != 0).then_some(page), PoolView::Cpu, &mut told) {
+                    if resources::on_card(start_va, PAGE) {
+                        drop(s);
+                        if page == 0 {
+                            card_pages_gone(start_va, PAGE);
+                        } else {
+                            ok &= show_on_card(start_va, &[page]);
+                        }
+                        s = state();
+                    } else if page == 0 {
+                        s.pages.unmap(start_va, PAGE, &mut ev);
+                    } else {
+                        shown_twice(&s, start_va, &[page]);
+                        ok &= s.pages.map(start_va, &[page], &mut ev);
+                    }
+                }
+                i += 1;
                 continue;
             }
-            if resources::on_card(va as usize, PAGE) {
+            if resources::on_card(start_va, PAGE) {
+                SCATTER_RUNS.hit();
                 drop(s);
                 if page == 0 {
-                    card_pages_gone(va as usize, PAGE);
+                    card_pages_gone(start_va, PAGE);
                 } else {
-                    ok &= show_on_card(va as usize, &[page]);
+                    ok &= show_on_card(start_va, &[page]);
                 }
                 s = state();
-            } else if page == 0 {
-                s.pages.unmap(va as usize, PAGE, &mut ev);
+                i += 1;
+                continue;
+            }
+            if page == 0 {
+                let mut j = i + 1;
+                while j < count {
+                    let next_va = vas[j] as usize;
+                    if page_at_idx(j) != 0
+                        || start_va.checked_add((j - i) * PAGE) != Some(next_va)
+                        || is_shared(next_va)
+                        || resources::on_card(next_va, PAGE)
+                    {
+                        break;
+                    }
+                    j += 1;
+                }
+                SCATTER_RUNS.hit();
+                s.pages.unmap(start_va, (j - i) * PAGE, &mut ev);
+                i = j;
             } else {
-                shown_twice(&s, va as usize, &[page]);
-                ok &= s.pages.map(va as usize, &[page], &mut ev);
+                let mut j = i + 1;
+                while j < count {
+                    let next_va = vas[j] as usize;
+                    if page_at_idx(j) == 0
+                        || start_va.checked_add((j - i) * PAGE) != Some(next_va)
+                        || is_shared(next_va)
+                        || resources::on_card(next_va, PAGE)
+                    {
+                        break;
+                    }
+                    j += 1;
+                }
+                SCATTER_RUNS.hit();
+                let run_pages = unsafe { std::slice::from_raw_parts(pages.add(i), j - i) };
+                shown_twice(&s, start_va, run_pages);
+                ok &= s.pages.map(start_va, run_pages, &mut ev);
+                i = j;
             }
         }
     }

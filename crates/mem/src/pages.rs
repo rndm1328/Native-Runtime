@@ -23,14 +23,19 @@ static PAGES_MAPPED: host::Counter = host::Counter::new("mem: pages mapped");
 static PAGES_UNMAPPED: host::Counter = host::Counter::new("mem: pages unmapped");
 static VIEWS_SPLIT: host::Counter = host::Counter::new("mem: views split by a partial unmap");
 static INDICES_REUSED: host::Counter = host::Counter::new("mem: page-number ranges reused after a free");
-static MAP_VIEW_CALLS: host::Counter = host::Counter::new("mem: MapViewOfFile3 calls (under state lock)");
+pub(crate) static MAP_VIEW_CALLS: host::Counter = host::Counter::new("mem: MapViewOfFile3 calls (under state lock)");
 static MAP_VIEW_FAILS: host::Counter = host::Counter::new("mem: MapViewOfFile3 calls that failed (placeholder needed split or page-by-page fallback)");
 static MAP_VIEW_PAGE_FALLBACK: host::Counter = host::Counter::new("mem: multi-page map_run calls that fell back to page-by-page mapping");
 static MAP_VIEW_OVER_1MS: host::Counter = host::Counter::new("mem: MapViewOfFile3 calls over 1 ms");
-static UNMAP_VIEW_CALLS: host::Counter = host::Counter::new("mem: UnmapViewOfFile2 calls (under state lock)");
+pub(crate) static UNMAP_VIEW_CALLS: host::Counter = host::Counter::new("mem: UnmapViewOfFile2 calls (under state lock)");
 static UNMAP_VIEW_OVER_1MS: host::Counter = host::Counter::new("mem: UnmapViewOfFile2 calls over 1 ms");
 static SPLIT_CALLS: host::Counter = host::Counter::new("mem: VirtualFree(split) calls (under state lock)");
 static COALESCE_CALLS: host::Counter = host::Counter::new("mem: VirtualFree(coalesce) calls (under state lock)");
+pub(crate) static GPU_WIN_MAPS_SKIPPED: host::Counter = host::Counter::new("mem: virtual-only GPU-window pages mapped without MapViewOfFile3");
+pub(crate) static GPU_WIN_UNMAPS_SKIPPED: host::Counter = host::Counter::new("mem: virtual-only GPU-window pages unmapped without UnmapViewOfFile2");
+pub(crate) static NOOP_REMAPS: host::Counter = host::Counter::new("mem: no-op page remaps skipped (same section and offset already mapped)");
+pub(crate) static PLACEHOLDERS_COALESCED: host::Counter = host::Counter::new("mem: fragmented placeholders coalesced before MapViewOfFile3");
+pub(crate) static TRACKED_MAP_FALLBACK: host::Counter = host::Counter::new("mem: tracked placeholder maps that fell back to try/split/retry (expected 0)");
 
 /// A map or unmap, as lane E (`stream`) and anyone else listening sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +73,7 @@ struct View {
     len: usize,
     section: usize,
     offset: u64,
+    virtual_only: bool,
 }
 
 /// Read-mostly mirror of `Pages::views`, synced on every map/unmap so `homes::region_home`
@@ -154,6 +160,17 @@ pub(crate) fn page_number_cached(id: usize, i: u64) -> Option<u64> {
     (i < s.pages).then(|| (s.first + i) << 4)
 }
 
+/// Direct pointer into section `id`'s own view (`s.own + off`) if already mapped, reading
+/// `SECTIONS_CACHE` under a shared read lock (no `STATE` mutex).
+pub(crate) fn section_own_ptr_cached(id: usize, off: u64) -> Option<*const u8> {
+    let c = SECTIONS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let s = c.sections.get(id)?.as_ref()?;
+    if s.own == 0 || off >= s.pages * PAGE as u64 {
+        return None;
+    }
+    Some((s.own + off as usize) as *const u8)
+}
+
 /// Like `Pages::bytes_by_kind`, reading `SECTIONS_CACHE` then `VIEWS_CACHE` without taking
 /// `mem::STATE` (locks acquired sequentially, never nested).
 pub(crate) fn bytes_by_kind_cached(kind_at: impl Fn(usize) -> Option<usize>) -> ([usize; 4], usize) {
@@ -188,6 +205,14 @@ pub(crate) struct Pages {
     free: BTreeMap<u64, u64>,
     next: u64,
     views: BTreeMap<usize, View>,
+    /// Free Windows placeholders: `base -> (len, alloc_id)`. Kept in lockstep with
+    /// Windows splits, maps, unmaps, and coalesces so `map_run` splits/coalesces before calling
+    /// `MapViewOfFile3` (avoiding failed kernel map calls and page-by-page fallbacks).
+    placeholders: BTreeMap<usize, (usize, u64)>,
+    /// Live slices of original placeholder reservations: `base -> (size, alloc_id)`. Coalescing
+    /// never crosses two distinct `alloc_id`s (two distinct `VirtualAlloc2` reservations).
+    reservations: BTreeMap<usize, (usize, u64)>,
+    next_alloc_id: u64,
 }
 
 fn process() -> HANDLE {
@@ -204,9 +229,221 @@ pub(crate) fn split(va: usize, len: usize) -> bool {
     ok
 }
 
+fn coalesce_range(va: usize, len: usize) -> bool {
+    COALESCE_CALLS.hit();
+    let t = std::time::Instant::now();
+    let ok = unsafe { VirtualFree(va as _, len, COALESCE).is_ok() };
+    host::meter::count("mem: microseconds in VirtualFree(coalesce) (under state lock)", t.elapsed().as_micros() as u64, false);
+    ok
+}
+
+enum PrepResult {
+    /// Placeholders were verified/split/coalesced to exact `[va, va+len)` within reservation `alloc_id`.
+    Tracked(u64),
+    /// Region not tracked (or partial mismatch): run legacy try/split/retry fallback.
+    Untracked,
+}
+
 impl Pages {
     pub(crate) const fn new() -> Self {
-        Self { sections: Vec::new(), by_first: BTreeMap::new(), free: BTreeMap::new(), next: 1, views: BTreeMap::new() }
+        Self {
+            sections: Vec::new(),
+            by_first: BTreeMap::new(),
+            free: BTreeMap::new(),
+            next: 1,
+            views: BTreeMap::new(),
+            placeholders: BTreeMap::new(),
+            reservations: BTreeMap::new(),
+            next_alloc_id: 1,
+        }
+    }
+
+    /// Record a freshly reserved Windows placeholder region `[base, base + size)`.
+    pub(crate) fn register_placeholder(&mut self, base: usize, size: usize) {
+        if base == 0 || size == 0 {
+            return;
+        }
+        self.unregister_placeholder(base, size);
+        let id = self.next_alloc_id;
+        self.next_alloc_id += 1;
+        self.reservations.insert(base, (size, id));
+        self.placeholders.insert(base, (size, id));
+    }
+
+    /// Forget tracked placeholders and reservations in `[addr, addr + len)`, preserving any
+    /// left/right remnants outside `[addr, addr + len)` (matching `resources::free_range`, which
+    /// splits and releases only the carved subrange).
+    pub(crate) fn unregister_placeholder(&mut self, addr: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = addr.saturating_add(len);
+        let ph_hits: Vec<(usize, usize, u64)> = self
+            .placeholders
+            .range(..end)
+            .rev()
+            .take_while(|(&b, &(sz, _))| b + sz > addr)
+            .map(|(&b, &(sz, id))| (b, sz, id))
+            .collect();
+        for (b, sz, id) in ph_hits {
+            self.placeholders.remove(&b);
+            if b < addr {
+                self.placeholders.insert(b, (addr - b, id));
+            }
+            if b + sz > end {
+                self.placeholders.insert(end, (b + sz - end, id));
+            }
+        }
+        let res_hits: Vec<(usize, usize, u64)> = self
+            .reservations
+            .range(..end)
+            .rev()
+            .take_while(|(&b, &(sz, _))| b + sz > addr)
+            .map(|(&b, &(sz, id))| (b, sz, id))
+            .collect();
+        for (b, sz, id) in res_hits {
+            self.reservations.remove(&b);
+            if b < addr {
+                self.reservations.insert(b, (addr - b, id));
+            }
+            if b + sz > end {
+                self.reservations.insert(end, (b + sz - end, id));
+            }
+        }
+    }
+
+    /// Mirror an external `VirtualFree(addr, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)` split.
+    pub(crate) fn note_external_split(&mut self, addr: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = addr.saturating_add(len);
+        let Some((&b, &(sz, id))) = self.placeholders.range(..=addr).next_back() else { return };
+        if addr < b || end > b + sz || (b == addr && sz == len) {
+            return;
+        }
+        self.placeholders.remove(&b);
+        if b < addr {
+            self.placeholders.insert(b, (addr - b, id));
+        }
+        self.placeholders.insert(addr, (len, id));
+        if end < b + sz {
+            self.placeholders.insert(end, (b + sz - end, id));
+        }
+    }
+
+    /// Mirror an external `VirtualFree(addr, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)` join.
+    pub(crate) fn note_external_coalesce(&mut self, addr: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = addr.saturating_add(len);
+        let hits: Vec<(usize, usize, u64)> = self
+            .placeholders
+            .range(addr..end)
+            .map(|(&b, &(sz, id))| (b, sz, id))
+            .collect();
+        if hits.is_empty() {
+            return;
+        }
+        let id = hits[0].2;
+        let mut cursor = addr;
+        for &(b, sz, r) in &hits {
+            if b != cursor || r != id {
+                return;
+            }
+            cursor += sz;
+        }
+        if cursor != end {
+            return;
+        }
+        for (b, _, _) in hits {
+            self.placeholders.remove(&b);
+        }
+        self.placeholders.insert(addr, (len, id));
+    }
+
+    fn reservation_of(&self, va: usize, len: usize) -> Option<u64> {
+        let (&rb, &(rsz, id)) = self.reservations.range(..=va).next_back()?;
+        (va >= rb && va.checked_add(len).is_some_and(|end| end <= rb + rsz)).then_some(id)
+    }
+
+    /// Prepare exact Windows placeholder `[va, va + len)` from `self.placeholders` before calling
+    /// `MapViewOfFile3`, splitting a larger placeholder or coalescing adjacent fragments within
+    /// the same reservation. Removes `[va, va + len)` from `self.placeholders` on `Tracked(id)`.
+    fn prepare_placeholder(&mut self, va: usize, len: usize) -> PrepResult {
+        let Some(end) = va.checked_add(len) else { return PrepResult::Untracked };
+        let hits: Vec<(usize, usize, u64)> = self
+            .placeholders
+            .range(..end)
+            .rev()
+            .take_while(|(&b, &(sz, _))| b + sz > va)
+            .map(|(&b, &(sz, id))| (b, sz, id))
+            .collect();
+        if hits.is_empty() {
+            return PrepResult::Untracked;
+        }
+        let mut hits = hits;
+        hits.reverse();
+        let id = hits[0].2;
+        // Verify exact contiguous coverage of `[va, end)` within one single reservation `id`.
+        if hits[0].0 > va || hits.last().unwrap().0 + hits.last().unwrap().1 < end {
+            return PrepResult::Untracked;
+        }
+        for w in hits.windows(2) {
+            if w[0].0 + w[0].1 != w[1].0 || w[1].2 != id {
+                return PrepResult::Untracked;
+            }
+        }
+        if hits.len() == 1 {
+            let (b, sz, _) = hits[0];
+            if b == va && sz == len {
+                self.placeholders.remove(&b);
+                return PrepResult::Tracked(id);
+            }
+            if !split(va, len) {
+                return PrepResult::Untracked;
+            }
+            self.placeholders.remove(&b);
+            if b < va {
+                self.placeholders.insert(b, (va - b, id));
+            }
+            if end < b + sz {
+                self.placeholders.insert(end, (b + sz - end, id));
+            }
+            return PrepResult::Tracked(id);
+        }
+        // Multiple adjacent placeholders cover `[va, end)` in reservation `id`.
+        // Trim partial left/right ends first so `[va, end)` is an exact sequence of placeholders.
+        let (b0, sz0, _) = hits[0];
+        if b0 < va {
+            if !split(b0, va - b0) {
+                return PrepResult::Untracked;
+            }
+            self.placeholders.remove(&b0);
+            self.placeholders.insert(b0, (va - b0, id));
+            self.placeholders.insert(va, (b0 + sz0 - va, id));
+            hits[0] = (va, b0 + sz0 - va, id);
+        }
+        let last_idx = hits.len() - 1;
+        let (bk, szk, _) = hits[last_idx];
+        if bk + szk > end {
+            if !split(end, bk + szk - end) {
+                return PrepResult::Untracked;
+            }
+            self.placeholders.remove(&bk);
+            self.placeholders.insert(bk, (end - bk, id));
+            self.placeholders.insert(end, (bk + szk - end, id));
+            hits[last_idx] = (bk, end - bk, id);
+        }
+        if !coalesce_range(va, len) {
+            return PrepResult::Untracked;
+        }
+        for &(b, _, _) in &hits {
+            self.placeholders.remove(&b);
+        }
+        PLACEHOLDERS_COALESCED.hit();
+        PrepResult::Tracked(id)
     }
 
     /// Make `count` pages: one section. Returns their numbers.
@@ -504,9 +741,16 @@ impl Pages {
         self.views.range(base..base + size).map(|(_, v)| v.len).sum()
     }
 
+    fn already_mapped(&self, at: usize, sec: usize, off: u64) -> bool {
+        self.views.range(..=at).next_back().is_some_and(|(&b, v)| {
+            at < b + v.len && v.section == sec && v.offset + (at - b) as u64 == off
+        })
+    }
+
     /// Map `pages` at `va`, one 64 KiB page each, replacing whatever was there.
     pub(crate) fn map(&mut self, va: usize, pages: &[u64], ev: &mut Vec<MapEvent>) -> bool {
-        self.unmap(va, pages.len() * PAGE, ev);
+        let virtual_only = crate::streaming::is_virtual_gpu_window(va, pages.len() * PAGE);
+        let skip_noop = !crate::bufguard::on() && !crate::residue::is_active();
         let mut i = 0;
         while i < pages.len() {
             let Some((sec, off)) = self.lookup(pages[i]) else {
@@ -516,12 +760,30 @@ impl Pages {
             if let Some(s) = self.sections[sec].as_mut() {
                 s.mapped = true;
             }
-            // One view for a run of consecutive pages of one section.
+            if skip_noop && self.already_mapped(va + i * PAGE, sec, off) {
+                NOOP_REMAPS.hit();
+                // Still emit `MapEvent::Mapped` so stream's pool state sees the remap.
+                ev.push(MapEvent::Mapped { va: va + i * PAGE, len: PAGE, section: sec, offset: off });
+                i += 1;
+                continue;
+            }
+            // One view for a run of consecutive pages of one section (stopping before any no-op page).
             let mut n = 1;
-            while i + n < pages.len() && self.lookup(pages[i + n]) == Some((sec, off + (n * PAGE) as u64)) {
+            while i + n < pages.len()
+                && self.lookup(pages[i + n]) == Some((sec, off + (n * PAGE) as u64))
+                && !(skip_noop && self.already_mapped(va + (i + n) * PAGE, sec, off + (n * PAGE) as u64))
+            {
                 n += 1;
             }
-            if !self.map_run(va + i * PAGE, n * PAGE, sec, off, ev) {
+            let run_va = va + i * PAGE;
+            let run_len = n * PAGE;
+            self.unmap(run_va, run_len, ev);
+            let ok = if virtual_only {
+                self.map_run_virtual(run_va, run_len, sec, off, ev)
+            } else {
+                self.map_run(run_va, run_len, sec, off, ev)
+            };
+            if !ok {
                 return false;
             }
             i += n;
@@ -530,6 +792,38 @@ impl Pages {
             PAGES_MAPPED.add(pages.len() as u64);
         }
         true
+    }
+
+    fn map_run_virtual(&mut self, va: usize, len: usize, sec: usize, off: u64, ev: &mut Vec<MapEvent>) -> bool {
+        GPU_WIN_MAPS_SKIPPED.add((len / PAGE) as u64);
+        let view = View { len, section: sec, offset: off, virtual_only: true };
+        self.views.insert(va, view);
+        VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner()).insert(va, view);
+        self.sections[sec].as_mut().unwrap().views += 1;
+        ev.push(MapEvent::Mapped { va, len, section: sec, offset: off });
+        true
+    }
+
+    /// VEH fault-time safety net: if an unexpected processor access touches a `virtual_only`
+    /// streaming GPU-window tile at `tile_va`, materialize its real Windows view on demand.
+    pub(crate) fn materialize_virtual_tile(&mut self, tile_va: usize) -> bool {
+        let Some((&b, &v)) = self.views.range(..=tile_va).next_back() else { return false };
+        if tile_va >= b + v.len || !v.virtual_only {
+            return false;
+        }
+        let off = v.offset + (tile_va - b) as u64;
+        let end = tile_va + PAGE;
+        self.views.remove(&b);
+        VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner()).remove(&b);
+        self.sections[v.section].as_mut().unwrap().views -= 1;
+        let mut dummy = Vec::new();
+        if b < tile_va {
+            let _ = self.map_run_virtual(b, tile_va - b, v.section, v.offset, &mut dummy);
+        }
+        if end < b + v.len {
+            let _ = self.map_run_virtual(end, b + v.len - end, v.section, v.offset + (end - b) as u64, &mut dummy);
+        }
+        self.map_run(tile_va, PAGE, v.section, off, &mut dummy)
     }
 
     pub(crate) fn map_run(&mut self, va: usize, len: usize, sec: usize, off: u64, ev: &mut Vec<MapEvent>) -> bool {
@@ -550,7 +844,19 @@ impl Pages {
             }
             ok
         };
-        let ok = try_map() || (split(va, len) && try_map());
+        let prep = self.prepare_placeholder(va, len);
+        let ok = match prep {
+            PrepResult::Tracked(_rb) => {
+                if try_map() {
+                    true
+                } else {
+                    TRACKED_MAP_FALLBACK.hit();
+                    // Tracked state diverged from kernel: fall back to legacy split+retry.
+                    split(va, len) && try_map()
+                }
+            }
+            PrepResult::Untracked => try_map() || (split(va, len) && try_map()),
+        };
         if !ok {
             if len > PAGE {
                 MAP_VIEW_PAGE_FALLBACK.hit();
@@ -560,7 +866,7 @@ impl Pages {
             host::log!("mem: MapViewOfFile3 at {va:#x} refused: {:?}", unsafe { GetLastError() });
             return false;
         }
-        let view = View { len, section: sec, offset: off };
+        let view = View { len, section: sec, offset: off, virtual_only: false };
         self.views.insert(va, view);
         VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner()).insert(va, view);
         self.sections[sec].as_mut().unwrap().views += 1;
@@ -581,19 +887,32 @@ impl Pages {
         for (b, v) in hit {
             self.views.remove(&b);
             VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner()).remove(&b);
-            UNMAP_VIEW_CALLS.hit();
-            let t = std::time::Instant::now();
-            unsafe {
-                if let Err(e) = UnmapViewOfFile2(process(), MEMORY_MAPPED_VIEW_ADDRESS { Value: b as _ }, MEM_PRESERVE_PLACEHOLDER) {
-                    host::log!("mem: UnmapViewOfFile2 at {b:#x}: {e}");
+            let (lo, hi) = (b.max(va), (b + v.len).min(end));
+            if v.virtual_only {
+                GPU_WIN_UNMAPS_SKIPPED.add(((hi - lo) / PAGE) as u64);
+            } else {
+                UNMAP_VIEW_CALLS.hit();
+                let t = std::time::Instant::now();
+                let unmap_ok = unsafe {
+                    match UnmapViewOfFile2(process(), MEMORY_MAPPED_VIEW_ADDRESS { Value: b as _ }, MEM_PRESERVE_PLACEHOLDER) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            host::log!("mem: UnmapViewOfFile2 at {b:#x}: {e}");
+                            false
+                        }
+                    }
+                };
+                let us = t.elapsed().as_micros() as u64;
+                host::meter::count("mem: microseconds in UnmapViewOfFile2 (under state lock)", us, false);
+                if us >= 1000 {
+                    UNMAP_VIEW_OVER_1MS.hit();
+                }
+                if unmap_ok {
+                    if let Some(rb) = self.reservation_of(b, v.len) {
+                        self.placeholders.insert(b, (v.len, rb));
+                    }
                 }
             }
-            let us = t.elapsed().as_micros() as u64;
-            host::meter::count("mem: microseconds in UnmapViewOfFile2 (under state lock)", us, false);
-            if us >= 1000 {
-                UNMAP_VIEW_OVER_1MS.hit();
-            }
-            let (lo, hi) = (b.max(va), (b + v.len).min(end));
             PAGES_UNMAPPED.add(((hi - lo) / PAGE) as u64);
             ev.push(MapEvent::Unmapped { va: lo, len: hi - lo });
             let s = self.sections[v.section].as_mut().unwrap();
@@ -602,10 +921,18 @@ impl Pages {
             if b < va || b + v.len > end {
                 VIEWS_SPLIT.hit();
                 if b < va {
-                    self.map_run(b, va - b, v.section, v.offset, ev);
+                    if v.virtual_only {
+                        self.map_run_virtual(b, va - b, v.section, v.offset, ev);
+                    } else {
+                        self.map_run(b, va - b, v.section, v.offset, ev);
+                    }
                 }
                 if b + v.len > end {
-                    self.map_run(end, b + v.len - end, v.section, v.offset + (end - b) as u64, ev);
+                    if v.virtual_only {
+                        self.map_run_virtual(end, b + v.len - end, v.section, v.offset + (end - b) as u64, ev);
+                    } else {
+                        self.map_run(end, b + v.len - end, v.section, v.offset + (end - b) as u64, ev);
+                    }
                 }
             }
             let s = self.sections[v.section].as_ref().unwrap();
@@ -617,14 +944,24 @@ impl Pages {
 
     /// Put the placeholder pieces of `[base, base+size)` back together once nothing is mapped in it,
     /// so the game's own `VirtualFree(base, 0, MEM_RELEASE)` frees the whole region.
-    pub(crate) fn coalesce(&self, base: usize, size: usize) {
+    pub(crate) fn coalesce(&mut self, base: usize, size: usize) {
+        if crate::streaming::is_virtual_gpu_window(base, size) {
+            return;
+        }
         if self.views.range(base..base + size).next().is_none() {
-            COALESCE_CALLS.hit();
-            let t = std::time::Instant::now();
-            unsafe {
-                let _ = VirtualFree(base as _, size, COALESCE);
+            if self.placeholders.get(&base).is_some_and(|&(sz, _)| sz == size) {
+                return;
             }
-            host::meter::count("mem: microseconds in VirtualFree(coalesce) (under state lock)", t.elapsed().as_micros() as u64, false);
+            if coalesce_range(base, size) {
+                if let Some(id) = self.reservation_of(base, size) {
+                    let end = base + size;
+                    let ph_keys: Vec<usize> = self.placeholders.range(base..end).map(|(&b, _)| b).collect();
+                    for k in ph_keys {
+                        self.placeholders.remove(&k);
+                    }
+                    self.placeholders.insert(base, (size, id));
+                }
+            }
         }
     }
 }

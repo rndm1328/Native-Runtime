@@ -1143,6 +1143,7 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
     #[cfg(test)]
     while_fenced();
     free_range(va, len);
+    crate::state().pages.unregister_placeholder(va, len);
     let made = crate::card::make_heap(&dev, ty, len, D3D12_HEAP_FLAG_NONE);
     let release = |fenced: Vec<usize>| {
         for f in fenced {
@@ -1182,6 +1183,7 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
             let mut ev = Vec::new();
             {
                 let mut s = crate::state();
+                s.pages.register_placeholder(va, len);
                 for &(at, sec, off, _) in &carried {
                     s.pages.map_run(at, PAGE, sec, off, &mut ev);
                 }

@@ -223,7 +223,30 @@ static UNFILLED_ZERO: host::Counter = host::Counter::new("mem: of those, binds w
 /// own memory holds there (the pool is PC memory: bytes there that are not zero never reached
 /// the card, and the card reads zeros in their place).
 fn unfilled(va: usize) {
+    let t = std::time::Instant::now();
     UNFILLED.hit();
+    // On the virtual-only streaming GPU window, avoid `VirtualQuery` over the 24 GiB placeholder
+    // and read through `VIEWS_CACHE` + the section's own view (`s.own`) directly.
+    if crate::streaming::is_virtual_gpu_window(va, 64) {
+        let ptr = crate::pages::view_at_cached(va)
+            .filter(|&(_, _, left)| left >= 64)
+            .and_then(|(sec, off, _)| crate::pages::section_own_ptr_cached(sec, off));
+        match ptr {
+            Some(p) => {
+                let w: [u32; 16] = unsafe { std::ptr::read_unaligned(p as *const [u32; 16]) };
+                if w.iter().all(|&x| x == 0) {
+                    UNFILLED_ZERO.hit();
+                } else if UNFILLED_BYTES.hit() <= 48 {
+                    host::log!("mem: a bind at {va:#x} into a window tile with no card memory, where the game's memory holds {:08x?}", &w[..8]);
+                }
+            }
+            None => {
+                UNFILLED_ZERO.hit();
+            }
+        }
+        host::meter::count("mem: microseconds in homes::unfilled()", t.elapsed().as_micros() as u64, false);
+        return;
+    }
     use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
     let mut m = MEMORY_BASIC_INFORMATION::default();
     let n = unsafe { VirtualQuery(Some(va as _), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
@@ -231,6 +254,7 @@ fn unfilled(va: usize) {
     let readable = n != 0 && m.State == MEM_COMMIT && m.Protect.0 & (PAGE_NOACCESS.0 | PAGE_GUARD.0) == 0 && end >= va + 64;
     if !readable {
         UNFILLED_ZERO.hit();
+        host::meter::count("mem: microseconds in homes::unfilled()", t.elapsed().as_micros() as u64, false);
         return;
     }
     let w: [u32; 16] = unsafe { std::ptr::read_unaligned(va as *const [u32; 16]) };
@@ -239,6 +263,7 @@ fn unfilled(va: usize) {
     } else if UNFILLED_BYTES.hit() <= 48 {
         host::log!("mem: a bind at {va:#x} into a window tile with no card memory, where the game's memory holds {:08x?}", &w[..8]);
     }
+    host::meter::count("mem: microseconds in homes::unfilled()", t.elapsed().as_micros() as u64, false);
 }
 
 static NO_HOME: host::Counter = host::Counter::new("mem: GPU addresses with no home");

@@ -419,7 +419,7 @@ fn report(l: &mut Live) -> PendingWork {
 struct NoCard;
 
 impl Card for NoCard {
-    fn send(&mut self, _: u64, _: u64, _: &[u8]) {
+    fn send_range(&mut self, _: u64, _: u64, _: u64) {
         NO_CARD.hit();
     }
     fn free(&mut self, _: u64) {}
@@ -1664,8 +1664,10 @@ mod tests {
         assert_eq!(crate::dstorage::run_now(&r), 0);
         let seen = unsafe { std::slice::from_raw_parts((cpu + 3 * mem::PAGE + 0x100) as *const u8, data.len()) };
         assert!(seen == &data[..], "the bytes are in the game's pages, at the processor window");
-        let at_gpu = unsafe { std::slice::from_raw_parts((gpu + 3 * mem::PAGE + 0x100) as *const u8, data.len()) };
-        assert!(at_gpu == &data[..], "and at the GPU window");
+        if !mem::gpu_window_virtual_only_active() {
+            let at_gpu = unsafe { std::slice::from_raw_parts((gpu + 3 * mem::PAGE + 0x100) as *const u8, data.len()) };
+            assert!(at_gpu == &data[..], "and at the GPU window");
+        }
 
         // A bind of that range: arrived and described, so it goes to the card step once.
         let before = NO_CARD.get();

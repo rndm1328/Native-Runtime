@@ -259,7 +259,9 @@ pub(crate) fn due() {
             }
             let before = at.len();
             at.extend(tiles[0].map(|t| w.cpu + t as usize * PAGE));
-            at.extend(tiles[1].map(|t| w.gpu + t as usize * PAGE));
+            if !crate::streaming::gpu_window_virtual_only_active() {
+                at.extend(tiles[1].map(|t| w.gpu + t as usize * PAGE));
+            }
             at.extend(own.map(|o| o + index as usize * PAGE));
             if at.len() == before {
                 NOWHERE.hit();

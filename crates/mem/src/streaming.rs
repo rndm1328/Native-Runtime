@@ -57,8 +57,86 @@ static POOL_CACHE_SEC: AtomicUsize = AtomicUsize::new(0);
 static POOL_CACHE_FIRST: AtomicU64 = AtomicU64::new(0);
 static POOL_CACHE_PAGES: AtomicU32 = AtomicU32::new(0);
 static POOL_CACHE_OWN: AtomicUsize = AtomicUsize::new(0);
+static GPU_WIN_BASE: AtomicUsize = AtomicUsize::new(0);
+static GPU_WIN_SIZE: AtomicUsize = AtomicUsize::new(0);
+static GPU_WIN_VEH: std::sync::Once = std::sync::Once::new();
+pub(crate) static GPU_WIN_FAULT_MATERIALIZED: host::Counter = host::Counter::new("mem: virtual-only GPU-window pages faulted in on unexpected processor access (safety net)");
 static FOREIGN: host::Counter = host::Counter::new("mem: pages of another allocation mapped in the streaming windows");
 static POOL_EVENTS: host::Counter = host::Counter::new("mem: streaming pool events");
+
+/// Virtual-only GPU window (no Windows `MapViewOfFile3` / `UnmapViewOfFile2` for the CPU-no-access
+/// `streaming GPU window` when separate from the processor window). On by default; set
+/// `VICTORY_MEM_GPU_WINDOW_REAL_MAP=1` to restore real Windows mappings on the GPU window.
+pub(crate) fn gpu_window_virtual_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_GPU_WINDOW_REAL_MAP").as_deref() != Ok("1"))
+}
+
+/// Whether the streaming GPU window is currently active in virtual-only mode.
+pub fn gpu_window_virtual_only_active() -> bool {
+    GPU_WIN_BASE.load(Ordering::Acquire) != 0
+}
+
+/// Whether `[va, va + len)` lies inside the virtual-only streaming GPU window (lock-free).
+#[inline]
+pub(crate) fn is_virtual_gpu_window(va: usize, len: usize) -> bool {
+    let base = GPU_WIN_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    let size = GPU_WIN_SIZE.load(Ordering::Relaxed);
+    va >= base && va.checked_add(len).is_some_and(|end| end <= base + size)
+}
+
+unsafe extern "system" fn gpu_window_fault(info: *mut windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    use windows::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+    let rec = unsafe { &*(*info).ExceptionRecord };
+    if rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec.NumberParameters < 2 {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let fault_va = rec.ExceptionInformation[1];
+    let base = GPU_WIN_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let size = GPU_WIN_SIZE.load(Ordering::Relaxed);
+    if fault_va < base || fault_va >= base + size {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let tile_va = fault_va & !(PAGE - 1);
+    if crate::state().pages.materialize_virtual_tile(tile_va) {
+        if GPU_WIN_FAULT_MATERIALIZED.hit() <= 16 {
+            let rip = unsafe { (*(*info).ContextRecord).Rip };
+            let write = rec.ExceptionInformation[0] != 0;
+            host::log!("mem: virtual-only GPU-window fault at {fault_va:#x} (RIP {rip:#x}, write={write}): materialized real view");
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+fn install_gpu_window_veh(base: usize, size: usize) {
+    if !gpu_window_virtual_only() {
+        return;
+    }
+    GPU_WIN_VEH.call_once(|| unsafe {
+        windows::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(gpu_window_fault));
+    });
+    GPU_WIN_SIZE.store(size, Ordering::Relaxed);
+    GPU_WIN_BASE.store(base, Ordering::Release);
+}
+
+pub(crate) fn clear_virtual_gpu_window_if_in(addr: usize, len: usize) {
+    let base = GPU_WIN_BASE.load(Ordering::Acquire);
+    if base != 0 {
+        let size = GPU_WIN_SIZE.load(Ordering::Relaxed);
+        if addr < base + size && addr + len > base {
+            GPU_WIN_BASE.store(0, Ordering::Release);
+        }
+    }
+}
 
 pub(crate) fn invalidate_pool_cache(section: usize) {
     if POOL_CACHE_OWN.load(Ordering::Acquire) != 0 && POOL_CACHE_SEC.load(Ordering::Relaxed) == section {
@@ -76,7 +154,14 @@ pub(crate) fn region_made(what: &str, base: usize, size: usize) {
             k.cpu.insert(me, (base, size));
         }
         "streaming GPU window" => match k.cpu.remove(&me).filter(|c| c.1 == size) {
-            Some((c, _)) => k.pair = Some((c, base, size)),
+            Some((c, _)) => {
+                k.pair = Some((c, base, size));
+                if c != base {
+                    install_gpu_window_veh(base, size);
+                } else {
+                    GPU_WIN_BASE.store(0, Ordering::Release);
+                }
+            }
             None => host::log!("mem: a streaming GPU window with no processor-only twin of its size made just before on its thread"),
         },
         // The twins are made back to back (exe: X-74): anything between ends the wait.

@@ -164,9 +164,15 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     {
         use mem::{PoolEvent::*, PoolView::*};
         let ev = POOL_EVENTS.lock().unwrap();
-        let mapped: Vec<_> = ev.iter().filter_map(|e| if let Mapped { view: Cpu, tile, pages } = e { Some((*tile, pages[0])) } else { None }).collect();
-        assert_eq!(mapped, (0..16).map(|i| (i, i + 1)).collect::<Vec<_>>());
-        assert!(ev.contains(&Unmapped { view: Cpu, tile: 8, n: 1 }));
+        let mapped: Vec<_> = ev
+            .iter()
+            .filter_map(|e| if let Mapped { view: Cpu, tile, pages } = e { Some((tile, pages)) } else { None })
+            .flat_map(|(&tile, pages)| pages.iter().enumerate().map(move |(k, &p)| (tile + k as u32, p)))
+            .collect();
+        for i in 0..16u32 {
+            assert!(mapped.contains(&(i, i + 1)), "missing tile {i} -> page {} in {mapped:?}", i + 1);
+        }
+        assert!(ev.iter().any(|e| matches!(e, Unmapped { view: Cpu, tile, n } if *tile <= 8 && 8 < *tile + *n)));
         assert!(!ev.iter().any(|e| matches!(e, Mapped { view: Gpu, .. })));
     }
     let sp = &n.pages["sp"];
@@ -204,7 +210,11 @@ fn the_boot_sequence_is_answered_without_a_stop() {
     assert_eq!(mem::pool_page(n.pages["ghp"][0]), None);
     // A page-list destination: written through mem's own view, seen in the game's views.
     unsafe { *(mem::page_bytes(sp[5]).unwrap().add(16) as *mut u64) = 0x5eed };
-    assert_eq!(unsafe { *((v("gpu") + 3 * PAGE + 16) as *const u64) }, 0x5eed);
+    if !mem::gpu_window_virtual_only_active() {
+        assert_eq!(unsafe { *((v("gpu") + 3 * PAGE + 16) as *const u64) }, 0x5eed);
+    } else {
+        assert_eq!(mem::page_at(v("gpu") + 3 * PAGE), Some((w.section, 5 * PAGE as u64)));
+    }
     assert_eq!(unsafe { *((lin + 5 * PAGE + 16) as *const u64) }, 0x5eed);
     // The device resource the game lays over the graphics heap's last three parts (exe: X-416):
     // one home, the heap's pages laid out in one section by address, so no split.
