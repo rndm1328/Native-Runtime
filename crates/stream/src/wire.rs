@@ -599,13 +599,23 @@ fn before_submits() {
             let mut g = wire_lock!();
             if let Some(l) = live(&mut g) {
                 if let Some(c) = l.card.as_mut() {
+                    let fill_on = crate::card::fill_at_bind();
+                    let mut any_zeroed = false;
                     for va in wanted {
-                        if l.pool.window_fill(va, c) {
+                        if fill_on && l.pool.window_fill(va, c) {
                             crate::card::settle_ask();
                             FILLED_AT_BIND.hit();
                         } else {
-                            NOT_FILLED_AT_BIND.hit();
+                            if fill_on {
+                                NOT_FILLED_AT_BIND.hit();
+                            }
+                            if c.ensure_window_zeroed(va) {
+                                any_zeroed = true;
+                            }
                         }
+                    }
+                    if any_zeroed {
+                        c.fence_tiles();
                     }
                 }
                 report(l)
