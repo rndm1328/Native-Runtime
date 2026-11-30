@@ -1622,6 +1622,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                     if let Some(s) = GFX_HOMES.write().unwrap().as_mut() {
                         s.remove(&((*o).real as usize));
                     }
+                    shared_area_remove((*o).real as usize);
                 }
                 objs.push(windows::core::IUnknown::from_raw((*o).real));
             }
@@ -5145,6 +5146,52 @@ static GFX_HOMES: std::sync::RwLock<Option<std::collections::HashSet<usize>>> = 
 fn gfx_home(real: *mut c_void) -> bool {
     GFX_HOMES.read().unwrap().as_ref().is_some_and(|s| s.contains(&(real as usize)))
 }
+
+/// M3 (`VICTORY_AREA_SHARED=1`): placed targets on the shared placeholder-area heap:
+/// `real -> (heap_raw, first_64k_page, end_64k_page)`, plus `(heap_raw, page) -> active_real`
+/// so legacy aliasing barriers pass through and overlapping enhanced-barrier activations re-discard.
+static SHARED_AREA_SPANS: std::sync::RwLock<Option<std::collections::HashMap<usize, (usize, u32, u32)>>> = std::sync::RwLock::new(None);
+static SHARED_AREA_OWNERS: Mutex<Option<std::collections::HashMap<(usize, u32), usize>>> = Mutex::new(None);
+static SHARED_AREA_ALIASING: host::Counter = host::Counter::new("gfx: legacy aliasing barriers passed through on shared-heap placeholder-area targets (VICTORY_AREA_SHARED=1)");
+static SHARED_AREA_REACQUIRED: host::Counter = host::Counter::new("gfx: shared-heap placeholder-area targets invalidated by an overlapping target's barrier (next UNDEFINED activation gets DISCARD)");
+
+fn shared_area_add(real: usize, heap_raw: usize, offset: u64, bytes: u64) {
+    let lo = (offset >> 16) as u32;
+    let hi = offset.saturating_add(bytes).div_ceil(1 << 16) as u32;
+    SHARED_AREA_SPANS.write().unwrap().get_or_insert_with(Default::default).insert(real, (heap_raw, lo, hi));
+}
+
+fn shared_area_remove(real: usize) {
+    if let Some(m) = SHARED_AREA_SPANS.write().unwrap().as_mut() {
+        m.remove(&real);
+    }
+}
+
+fn shared_area_home(real: usize) -> bool {
+    SHARED_AREA_SPANS.read().unwrap().as_ref().is_some_and(|m| m.contains_key(&real))
+}
+
+fn note_shared_area_barrier(real: usize) {
+    let Some((heap_raw, lo, hi)) = SHARED_AREA_SPANS.read().unwrap().as_ref().and_then(|m| m.get(&real).copied()) else {
+        return;
+    };
+    let mut evicted: Vec<usize> = Vec::new();
+    {
+        let mut g = SHARED_AREA_OWNERS.lock().unwrap();
+        let owners = g.get_or_insert_with(Default::default);
+        for p in lo..hi {
+            if let Some(old) = owners.insert((heap_raw, p), real) {
+                if old != real && !evicted.contains(&old) {
+                    evicted.push(old);
+                }
+            }
+        }
+    }
+    for old in evicted {
+        SHARED_AREA_REACQUIRED.hit();
+        layouts::uninitialise(old);
+    }
+}
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
 /// Whether stream's texture `t` at an address is the game's resource `d` made there: the same
@@ -5244,6 +5291,53 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             S_OK
         }
         None => match if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { mem::buffer_made(va, len, d.Flags) } else { mem::resource_made(va, len, d.Flags) } {
+        mem::ResourceHome::Card if let Some((heap, offset, run_bytes)) = mem::area_shared_home(va) => {
+            if d.SampleDesc.Count > 1 {
+                mem::area_shared_fallback(va, mem::AreaFallback::Multisampled);
+                own(&mut real)
+            } else {
+                let dev_base: ID3D12Device = dev.clone().cast().unwrap();
+                let alloc = allocation_of(&dev_base, &[d]);
+                let heap_bytes = unsafe { heap.GetDesc() }.SizeInBytes;
+                let fits = alloc.SizeInBytes != u64::MAX
+                    && alloc.SizeInBytes <= run_bytes
+                    && offset.saturating_add(alloc.SizeInBytes) <= heap_bytes
+                    && alloc.Alignment != 0
+                    && offset % alloc.Alignment == 0;
+                if !fits {
+                    mem::area_shared_fallback(va, mem::AreaFallback::LargerOrUnaligned);
+                    own(&mut real)
+                } else {
+                    let hr = unsafe {
+                        (Interface::vtable(&dev).CreatePlacedResource2)(
+                            dev.as_raw(),
+                            heap.as_raw(),
+                            offset,
+                            &d,
+                            layout,
+                            clear,
+                            cast.len() as u32,
+                            cast_ptr(&cast),
+                            &ID3D12Resource::IID,
+                            &mut real,
+                        )
+                    };
+                    if hr.is_ok() {
+                        if twin.is_some() {
+                            mem::area_shared_twinned();
+                        }
+                        mem::area_shared_placed();
+                        mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                        GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
+                        shared_area_add(real as usize, heap.as_raw() as usize, offset, alloc.SizeInBytes);
+                        hr
+                    } else {
+                        mem::area_shared_fallback(va, mem::AreaFallback::LargerOrUnaligned);
+                        own(&mut real)
+                    }
+                }
+            }
+        }
         mem::ResourceHome::Card => {
             let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
@@ -7889,10 +7983,16 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
             w[2] = w[2] & 0xffff_ffff | (b as u32 as usize) << 32;
         }
         if aliasing {
-            // Most of ours are committed resources, which the PC refuses in an aliasing barrier
-            // (Close fails): the barrier for every resource instead.
-            LEGACY_ALIASING.hit();
-            (w[1], w[2]) = (0, 0);
+            w[2] = real_of(w[2] as *mut c_void) as usize;
+            let on_shared = |r: usize| r == 0 || shared_area_home(r);
+            if on_shared(w[1]) && on_shared(w[2]) && (w[1] != 0 || w[2] != 0) {
+                SHARED_AREA_ALIASING.hit();
+            } else {
+                // Most of ours are committed resources, which the PC refuses in an aliasing barrier
+                // (Close fails): the barrier for every resource instead.
+                LEGACY_ALIASING.hit();
+                (w[1], w[2]) = (0, 0);
+            }
         }
         let desc = (w[1] != 0 && !aliasing).then(|| unsafe { ID3D12Resource::from_raw_borrowed(&(w[1] as *mut c_void)) }.map(|r| unsafe { r.GetDesc() })).flatten();
         if let Some(d) = desc.filter(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
@@ -8392,6 +8492,7 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             // read. Later ones go as the game sent them.
             let mut discard_added = false;
             if ty == 1 && undefined_discard() {
+                note_shared_area_barrier(e[3] as usize);
                 let (lb, la) = (e[2] as u32, (e[2] >> 32) as u32);
                 let target = la == D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32 || la == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
                 if lb == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32 && target && e[1] as u32 == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 && e[7] as u32 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32 == 0 {

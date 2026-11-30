@@ -84,6 +84,7 @@ pub(crate) fn start(dev: &ID3D12Device) {
         std::thread::Builder::new().name("mem budget".into()).spawn(move || run(sites, luid)).expect("the mem budget thread");
         crate::resident::start();
         crate::bufdetect::start();
+        crate::bufguard::start();
     });
 }
 

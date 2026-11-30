@@ -29,8 +29,14 @@
 //! - **The warm-up**, at device creation: workers (cores − 2, idle priority) rebuild every row of
 //!   the last run's `warm-bound.tsv`. Each is loaded from the library, or made and stored there, then put
 //!   in the map. A row whose root or program file is gone is dropped as stale.
-//! - **The switch**: `VICTORY_PIPELINE_CACHE=off`: pipelib does nothing (no files, no warm-up,
-//!   no keys or counts); every pipeline is made directly.
+//! - **The switches**:
+//!   - `VICTORY_PIPELINE_CACHE=off`: pipelib does nothing (no files, no warm-up, no keys or
+//!     counts); every pipeline is made directly.
+//!   - `VICTORY_PIPELINE_LIBRARY=on|off|auto` (default `auto`): controls whether
+//!     `ID3D12PipelineLibrary1` is used. `auto` bypasses the library (and its `ONE_AT_A_TIME`
+//!     mutex) on AMD (`0x1002`) adapters reporting `D3D12_SHADER_CACHE_SUPPORT_DRIVER_MANAGED_CACHE`,
+//!     creating pipelines directly in parallel against the driver's disk cache.
+//!   - `VICTORY_PIPELINE_WARMUP=0`: disables the background warm-up thread at device creation.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -388,6 +394,44 @@ struct Lib {
 unsafe impl Send for Lib {}
 /// The library; its lock is the one store and serialize share.
 static LIB: Mutex<Option<Lib>> = Mutex::new(None);
+/// True when the adapter's own driver-managed disk shader cache handles DXIL caching directly,
+/// so `ID3D12PipelineLibrary1` (and its global `ONE_AT_A_TIME` mutex) is bypassed and pipelines
+/// are created in parallel directly on the device.
+static LIB_BYPASSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pure predicate for [`bypass_library`], testable without depending on shell environment.
+fn bypass_library_for(override_val: Option<&str>, vendor: u32, driver_managed: bool) -> bool {
+    if let Some(v) = override_val {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" => return false,
+            "off" | "0" | "false" => return true,
+            _ => {}
+        }
+    }
+    vendor == 0x1002 && driver_managed
+}
+
+/// Whether to bypass `ID3D12PipelineLibrary1` for `dev`:
+/// - `VICTORY_PIPELINE_LIBRARY=on|1|true`: always use the pipeline library.
+/// - `VICTORY_PIPELINE_LIBRARY=off|0|false`: always bypass the pipeline library.
+/// - Default (`auto` / unset): bypass on AMD (`0x1002`) adapters reporting
+///   `D3D12_SHADER_CACHE_SUPPORT_DRIVER_MANAGED_CACHE`, where `ID3D12PipelineLibrary1` stores
+///   only small metadata stubs for DXIL shaders while `ONE_AT_A_TIME` serializes all workers.
+fn bypass_library(dev: &ID3D12Device, h: &[u8; 64]) -> bool {
+    let override_val = std::env::var("VICTORY_PIPELINE_LIBRARY").ok();
+    let vendor = u32::from_le_bytes(h[8..12].try_into().unwrap());
+    let mut feat = D3D12_FEATURE_DATA_SHADER_CACHE::default();
+    let ok = unsafe {
+        dev.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_CACHE,
+            &mut feat as *mut _ as *mut _,
+            std::mem::size_of_val(&feat) as u32,
+        )
+    }
+    .is_ok();
+    let driver_managed = ok && (feat.SupportFlags.0 & D3D12_SHADER_CACHE_SUPPORT_DRIVER_MANAGED_CACHE.0) != 0;
+    bypass_library_for(override_val.as_deref(), vendor, driver_managed)
+}
 
 // 3: streams stored with their padding zeroed (a library of 2 holds leftovers that refuse loads).
 const MAGIC: &[u8; 8] = b"VICTPLB3";
@@ -421,10 +465,19 @@ fn lib_file(h: &[u8; 64]) -> PathBuf {
 }
 
 /// Open this adapter's library, or start a fresh one (another driver, or a file Direct3D 12
-/// refuses: renamed `.old`).
+/// refuses: renamed `.old`). Returns `None` and sets `LIB_BYPASSED` when the adapter's driver
+/// shader cache is used directly in parallel.
 fn open(dev: &ID3D12Device) -> Option<Lib> {
-    let dev1: ID3D12Device1 = dev.cast().ok()?;
     let h = header(dev);
+    if bypass_library(dev, &h) {
+        LIB_BYPASSED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let vid = u32::from_le_bytes(h[8..12].try_into().unwrap());
+        let did = u32::from_le_bytes(h[12..16].try_into().unwrap());
+        host::log!("gfx: pipeline library bypassed on {vid:04x}:{did:04x} (driver-managed shader cache, parallel pipeline creates; VICTORY_PIPELINE_LIBRARY=on to force library)");
+        return None;
+    }
+    LIB_BYPASSED.store(false, std::sync::atomic::Ordering::Relaxed);
+    let dev1: ID3D12Device1 = dev.cast().ok()?;
     let path = lib_file(&h);
     let file = std::fs::read(&path).ok();
     if let Some(f) = file.filter(|f| f.len() >= 72) {
@@ -456,6 +509,9 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// `key`'s pipeline from the library, only if the library holds it.
 fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<T>) -> Option<T> {
+    if LIB_BYPASSED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     // A library busy storing or serializing is a miss (the pipeline is made), never a wait: the
     // game's threads do not stand behind the driver's work under the library's lock (gate4a's
     // 30-second stall stood in this lock while the driver compiled).
@@ -563,6 +619,9 @@ static PENDING: Mutex<Vec<(u128, ID3D12PipelineState)>> = Mutex::new(Vec::new())
 static BUSY: host::Counter = host::Counter::new("gfx: pipeline library busy at a load or store (a load made anew, a store left to the flusher)");
 
 fn store(key: u128, p: &ID3D12PipelineState) {
+    if LIB_BYPASSED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     if prebuilding() {
         if let Some(l) = LIB.lock().unwrap().as_mut() {
             store_in(l, key, p);
@@ -736,29 +795,31 @@ pub(crate) fn flush() {
             }
         }
     }
-    if let Ok(mut g) = LIB.try_lock() {
-        let _normal = Normal::now();
-        if let Some(l) = g.as_mut() {
-            for (k, p) in std::mem::take(&mut *PENDING.lock().unwrap()) {
-                store_in(l, k, &p);
-            }
-        }
-        if let Some(l) = g.as_mut().filter(|l| l.dirty) {
-            let one = ONE_AT_A_TIME.lock().unwrap();
-            let mut b = vec![0u8; unsafe { l.lib.GetSerializedSize() }];
-            let written = unsafe { l.lib.Serialize(&mut b) }.is_ok();
-            drop(one);
-            if written {
-                let mut f = l.header.to_vec();
-                f.extend_from_slice(&(l.held.len() as u64).to_le_bytes());
-                for k in &l.held {
-                    f.extend_from_slice(&k.to_le_bytes());
+    if !LIB_BYPASSED.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Ok(mut g) = LIB.try_lock() {
+            let _normal = Normal::now();
+            if let Some(l) = g.as_mut() {
+                for (k, p) in std::mem::take(&mut *PENDING.lock().unwrap()) {
+                    store_in(l, k, &p);
                 }
-                f.extend_from_slice(&b);
-                let path = lib_file(&l.header);
-                let tmp = path.with_extension("bin.tmp");
-                if std::fs::write(&tmp, f).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-                    l.dirty = false;
+            }
+            if let Some(l) = g.as_mut().filter(|l| l.dirty) {
+                let one = ONE_AT_A_TIME.lock().unwrap();
+                let mut b = vec![0u8; unsafe { l.lib.GetSerializedSize() }];
+                let written = unsafe { l.lib.Serialize(&mut b) }.is_ok();
+                drop(one);
+                if written {
+                    let mut f = l.header.to_vec();
+                    f.extend_from_slice(&(l.held.len() as u64).to_le_bytes());
+                    for k in &l.held {
+                        f.extend_from_slice(&k.to_le_bytes());
+                    }
+                    f.extend_from_slice(&b);
+                    let path = lib_file(&l.header);
+                    let tmp = path.with_extension("bin.tmp");
+                    if std::fs::write(&tmp, f).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                        l.dirty = false;
+                    }
                 }
             }
         }
@@ -1118,9 +1179,14 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
     PREBUILDING.store(true, Relaxed);
     let t0 = std::time::Instant::now();
     *LIB.lock().unwrap() = open(dev);
+    let bypassed = LIB_BYPASSED.load(Relaxed);
     let held_before = LIB.lock().unwrap().as_ref().map_or(0, |l| l.held.len());
     let mut rows = read_descriptions(lists, &mut HashSet::new());
-    host::log!("gfx: prebuild: {} descriptions read in {:.1} s; the library holds {held_before}", rows.len(), t0.elapsed().as_secs_f64());
+    if bypassed {
+        host::log!("gfx: prebuild: {} descriptions read in {:.1} s; warming driver-managed shader cache in parallel (pipeline library bypassed)", rows.len(), t0.elapsed().as_secs_f64());
+    } else {
+        host::log!("gfx: prebuild: {} descriptions read in {:.1} s; the library holds {held_before}", rows.len(), t0.elapsed().as_secs_f64());
+    }
     let containers = host::paths::cache_dir().join("shader").join("containers");
     // The game's own list: every compute record's container, as slot 67 makes it (the engine
     // program and its root signature; no run needed), beside the descriptions' compute ones.
@@ -1252,7 +1318,7 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
                     let n = built.fetch_add(1, Relaxed) + 1;
                     // The library written as the work goes: a driver fault later loses at most
                     // these (the next prebuild loads what was written).
-                    if n % 200 == 0 {
+                    if !bypassed && n % 200 == 0 {
                         flush();
                     }
                     if n % 1000 == 0 {
@@ -1287,13 +1353,21 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
         held_now.lock().unwrap().clear();
         host::log!("gfx: prebuild: card memory in use {} MB with them let go", card_in_use(dev) >> 20);
     }
-    host::log!("gfx: prebuild: built in {build_s:.1} s; writing the library");
+    if bypassed {
+        host::log!("gfx: prebuild: built in {build_s:.1} s; flushing metadata (pipeline library bypassed)");
+    } else {
+        host::log!("gfx: prebuild: built in {build_s:.1} s; writing the library");
+    }
     let made_keys: String = PREBUILD_MADE.lock().unwrap().iter().map(|k| hex(*k) + "\n").collect();
     let _ = std::fs::write(dir().join("prebuild-made.txt"), made_keys);
     let t2 = std::time::Instant::now();
     flush();
     let flush_s = t2.elapsed().as_secs_f64();
-    host::log!("gfx: prebuild: library written in {flush_s:.1} s");
+    if bypassed {
+        host::log!("gfx: prebuild: metadata flushed in {flush_s:.1} s (pipeline library bypassed)");
+    } else {
+        host::log!("gfx: prebuild: library written in {flush_s:.1} s");
+    }
     let held = LIB.lock().unwrap().as_ref().map_or(0, |l| l.held.len());
     let size = LIB.lock().unwrap().as_ref().and_then(|l| std::fs::metadata(lib_file(&l.header)).ok()).map_or(0, |m| m.len());
     let (made, loaded, unkeyed, misses) = (MADE.get() - made0, LOADED.get() - loaded0, UNKEYED.get() - unkeyed0, LOAD_MISSES.get() - miss0);
@@ -1306,8 +1380,18 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
     } else {
         String::new()
     };
+    let flush_part = if bypassed {
+        format!("flush {flush_s:.1} s (library bypassed)")
+    } else {
+        format!("library write {flush_s:.1} s")
+    };
+    let cache_line = if bypassed {
+        "cache: driver-managed shader cache (pipeline library bypassed; parallel creates)".to_string()
+    } else {
+        format!("library: {held_before} keys before, {held} after, {:.1} MB", size as f64 / 1048576.0)
+    };
     (format!(
-        "prebuild: {} descriptions from {} lists on {workers} threads, engine cache {}\n  built {} (made {made}, loaded from the library {loaded}), refused {}, container missing {}, unkeyed {unkeyed}, held but refused at load {misses}\n  build {build_s:.1} s ({:.1} s per thousand), library write {flush_s:.1} s, total {:.1} s\n  library: {held_before} keys before, {held} after, {:.1} MB\n  seconds per thousand, in order: {}{removed_note}",
+        "prebuild: {} descriptions from {} lists on {workers} threads, engine cache {}\n  built {} (made {made}, loaded from the library {loaded}), refused {}, container missing {}, unkeyed {unkeyed}, held but refused at load {misses}\n  build {build_s:.1} s ({:.1} s per thousand), {flush_part}, total {:.1} s\n  {cache_line}\n  seconds per thousand, in order: {}{removed_note}",
         rows.len(),
         lists.len(),
         crate::engine::dir().display(),
@@ -1316,7 +1400,6 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
         no_container.load(Relaxed),
         build_s * 1000.0 / built.load(Relaxed).max(1) as f64,
         t0.elapsed().as_secs_f64(),
-        size as f64 / 1048576.0,
         per_k.join(" "),
     ), removed.is_ok())
 }

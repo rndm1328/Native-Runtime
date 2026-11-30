@@ -12,7 +12,9 @@
 //! meanwhile outlives the op that names it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use windows::core::Interface;
@@ -33,6 +35,12 @@ static SKIPPED_SUB_NULL: host::Counter = host::Counter::new("stream: redundant s
 static SKIPPED_REDUNDANT_1D: host::Counter = host::Counter::new("stream: redundant 1D buffer tiles skipped in UpdateTileMappings (VICTORY_TILE_OPT)");
 static SUPERSEDED_WHOLE: host::Counter = host::Counter::new("stream: tile mapping ops superseded by a whole-resource mapping in the same batch (VICTORY_TILE_OPT)");
 static SUPERSEDED_1D_TILES: host::Counter = host::Counter::new("stream: 1D buffer tiles superseded by a later mapping in the same batch (VICTORY_TILE_OPT)");
+static SINGLE_OP_BATCH: host::Counter = host::Counter::new("stream: UpdateTileMappings calls from single-op batches");
+static SPLIT_HEAP: host::Counter = host::Counter::new("stream: UpdateTileMappings batch splits on heap change (same resource)");
+static SPLIT_OVERLAP_1D: host::Counter = host::Counter::new("stream: UpdateTileMappings batch splits on 1D tile overlap");
+static SPLIT_OVERLAP_ND: host::Counter = host::Counter::new("stream: UpdateTileMappings batch splits on 2D/3D tile overlap");
+static SWEEP_CALLS: host::Counter = host::Counter::new("stream: UpdateTileMappings calls from idle zero-tile sweep");
+static SWEEP_TILES: host::Counter = host::Counter::new("stream: window tiles zero-mapped by idle background sweep");
 
 /// One call on the copy queue.
 pub(crate) enum Op {
@@ -46,6 +54,10 @@ pub(crate) enum Op {
     /// multi-range `UpdateTileMappings` batch (`D3D12_TILE_RANGE_FLAG_SKIP`).
     #[allow(dead_code)]
     Skip { res: ID3D12Resource, at: u32, tiles: u32 },
+    /// Register a newly created 1D window buffer part for paced idle background zero-tile
+    /// sweeping. Processed in strict queue order before any tile ops on `res` so `TileTracker`
+    /// tracks every tile of `res` from the start and the sweep never clobbers mapped card tiles.
+    ZeroSweepInit { res: ID3D12Resource, tiles: u32, heap: ID3D12Heap },
     /// ExecuteCommandLists of `list`, then Signal(`fence`, `value`): the copy fence's value.
     Run { list: ID3D12CommandList, fence: ID3D12Fence, value: u64 },
     /// Signal(`fence`, `value`) after everything queued before (the converter's gate). A
@@ -59,11 +71,12 @@ impl Op {
             Op::Tiles { .. } | Op::OneTile { .. } | Op::Skip { .. } => 1,
             Op::Run { .. } => 2,
             Op::Signal { .. } => 3,
+            Op::ZeroSweepInit { .. } => 4,
         }
     }
 }
 
-const KINDS: [&str; 4] = ["idle", "UpdateTileMappings", "ExecuteCommandLists and Signal", "a gate Signal"];
+const KINDS: [&str; 5] = ["idle", "UpdateTileMappings", "ExecuteCommandLists and Signal", "a gate Signal", "zero-tile sweep init"];
 
 /// Every submitter's (a run has one; a test process several): calls queued, not yet made.
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
@@ -76,6 +89,8 @@ struct Shared {
     /// `(queued ops, closed, active page-batch hold count)`.
     ops: Mutex<(VecDeque<Op>, bool, usize)>,
     more: Condvar,
+    /// Window parts still being swept to the shared zero tile in the background.
+    sweep_pending: AtomicUsize,
     #[cfg(test)]
     force_opt: AtomicBool,
     /// A test's driver: while set, every UpdateTileMappings blocks inside the call (the second:
@@ -90,10 +105,43 @@ static LIVE_SUBMITTERS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
 /// Maximum tile ops drained per barrier-free batch in `run()`.
 const MAX_TILE_BATCH: usize = 4096;
+/// Pure tile ops accumulate briefly when no barrier is queued so concurrent arrivals coalesce,
+/// draining immediately once this many ops arrive or `LINGER_TIMEOUT` elapses.
+const LINGER_THRESHOLD: usize = 256;
+const LINGER_TIMEOUT: std::time::Duration = std::time::Duration::from_micros(500);
+/// Paced idle background sweep chunk size (~4 ms CPU / ~45 ms GPU paging on RX 9070 XT) and
+/// pause between chunks (~37% WDDM paging duty cycle) so boot and menu frames stay smooth while
+/// the full 24 GiB window still finishes sweeping before world load.
+const SWEEP_CHUNK: u32 = 2048;
+const SWEEP_PACE: std::time::Duration = std::time::Duration::from_millis(120);
+/// Hold the background sweep for large (live-game) window parts until the first present lands
+/// (capped at 5 s) so boot `CreateCommittedResource`/`MakeResident` gets uncontended WDDM paging.
+const SWEEP_BOOT_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Whether the submitter can drain immediately (without waiting for the linger timeout).
 #[inline]
-fn ready(g: &(VecDeque<Op>, bool, usize)) -> bool {
-    g.1 || (!g.0.is_empty() && (g.2 == 0 || g.0.len() >= MAX_TILE_BATCH || g.0.iter().any(|o| o.kind() != 1)))
+fn drain_now(g: &(VecDeque<Op>, bool, usize)) -> bool {
+    if g.1 {
+        return true;
+    }
+    if g.0.is_empty() {
+        return false;
+    }
+    if g.0.iter().any(|o| o.kind() != 1) {
+        return true;
+    }
+    if g.2 == 0 {
+        g.0.len() >= LINGER_THRESHOLD
+    } else {
+        g.0.len() >= MAX_TILE_BATCH
+    }
+}
+
+/// Whether `push`/`push_many` needs to wake the submitter thread (either immediate drain, or the
+/// queue just became non-empty while not held so the thread can start the short linger timer).
+#[inline]
+fn should_wake(g: &(VecDeque<Op>, bool, usize), was_empty: bool) -> bool {
+    drain_now(g) || (was_empty && !g.0.is_empty() && g.2 == 0)
 }
 
 #[inline]
@@ -114,12 +162,13 @@ pub(crate) fn set_page_batch(begin: bool) {
     subs.retain(|w| {
         let Some(s) = w.upgrade() else { return false };
         let mut g = s.ops.lock().unwrap_or_else(|p| p.into_inner());
+        let was_held = g.2 > 0;
         if begin {
             g.2 += 1;
         } else {
             g.2 = g.2.saturating_sub(1);
         }
-        if ready(&g) {
+        if drain_now(&g) || (was_held && g.2 == 0 && !g.0.is_empty()) {
             s.more.notify_one();
         }
         true
@@ -137,6 +186,7 @@ impl Submitter {
         let shared = Arc::new(Shared {
             ops: Mutex::new((VecDeque::new(), false, 0)),
             more: Condvar::new(),
+            sweep_pending: AtomicUsize::new(0),
             #[cfg(test)]
             force_opt: AtomicBool::new(false),
             #[cfg(test)]
@@ -157,9 +207,13 @@ impl Submitter {
     /// `op` made after every call queued before it. Takes only the submitter's own short lock.
     pub(crate) fn push(&self, op: Op) {
         let mut g = self.shared.ops.lock().unwrap_or_else(|p| p.into_inner());
+        let was_empty = g.0.is_empty();
+        if matches!(op, Op::ZeroSweepInit { .. }) {
+            self.shared.sweep_pending.fetch_add(1, Ordering::Release);
+        }
         g.0.push_back(op);
         QUEUED.fetch_add(1, Ordering::Relaxed);
-        if ready(&g) {
+        if should_wake(&g, was_empty) {
             self.shared.more.notify_one();
         }
     }
@@ -168,12 +222,18 @@ impl Submitter {
     /// together and can coalesce `UpdateTileMappings` calls.
     pub(crate) fn push_many(&self, ops: impl IntoIterator<Item = Op>) {
         let mut g = self.shared.ops.lock().unwrap_or_else(|p| p.into_inner());
+        let was_empty = g.0.is_empty();
         let before = g.0.len();
-        g.0.extend(ops);
+        for op in ops {
+            if matches!(op, Op::ZeroSweepInit { .. }) {
+                self.shared.sweep_pending.fetch_add(1, Ordering::Release);
+            }
+            g.0.push_back(op);
+        }
         let added = g.0.len() - before;
         if added > 0 {
             QUEUED.fetch_add(added, Ordering::Relaxed);
-            if ready(&g) {
+            if should_wake(&g, was_empty) {
                 self.shared.more.notify_one();
             }
         }
@@ -187,14 +247,21 @@ impl Submitter {
     #[cfg(test)]
     pub(crate) fn set_hold(&self, begin: bool) {
         let mut g = self.shared.ops.lock().unwrap_or_else(|p| p.into_inner());
+        let was_held = g.2 > 0;
         if begin {
             g.2 += 1;
         } else {
             g.2 = g.2.saturating_sub(1);
         }
-        if ready(&g) {
+        if drain_now(&g) || (was_held && g.2 == 0 && !g.0.is_empty()) {
             self.shared.more.notify_one();
         }
+    }
+
+    /// Number of window parts still pending in the background zero-tile sweep.
+    #[cfg(test)]
+    pub(crate) fn sweep_pending(&self) -> usize {
+        self.shared.sweep_pending.load(Ordering::Acquire)
     }
 
     /// Calls queued here and not yet made.
@@ -276,6 +343,15 @@ impl TileTracker {
             let tiles = (unsafe { res.GetDesc() }.Width / 65_536) as usize;
             vec![0u64; tiles]
         })
+    }
+
+    fn ensure_buf_len(&mut self, res: &ID3D12Resource, tiles: u32) -> &mut Vec<u64> {
+        let rptr = res.as_raw() as usize;
+        let v = self.buf_tiles.entry(rptr).or_insert_with(|| vec![0u64; tiles as usize]);
+        if v.len() < tiles as usize {
+            v.resize(tiles as usize, 0);
+        }
+        v
     }
 
     /// Returns `true` if the op is redundant (already in the exact target state). Updates tracker
@@ -421,51 +497,196 @@ fn prune_superseded(ops: &mut Vec<Op>) {
     }
 }
 
+struct SweepPart {
+    res: ID3D12Resource,
+    tiles: u32,
+    cursor: u32,
+    heap: ID3D12Heap,
+    added: std::time::Instant,
+}
+
+enum Work {
+    Op(Op),
+    TileBatch,
+    Sweep,
+}
+
+/// Zero-map up to `SWEEP_CHUNK` untouched (`state == 0`) tiles of the front window part while the
+/// submitter is idle, skipping any tile already mapped to card memory or zeros.
+fn sweep_chunk(q: &ID3D12CommandQueue, sweep: &mut VecDeque<SweepPart>, tracker: &mut TileTracker, s: &Shared) {
+    let Some(part) = sweep.front_mut() else { return };
+    if foreign(&part.heap) {
+        sweep.pop_front();
+        s.sweep_pending.fetch_sub(1, Ordering::Release);
+        return;
+    }
+    let start_idx = part.cursor;
+    let end_idx = start_idx.saturating_add(SWEEP_CHUNK).min(part.tiles);
+    let hptr = part.heap.as_raw() as usize;
+    let hid = tracker.heap_id(hptr);
+    let zeros_val = TileTracker::encode(hid, 0, true);
+    let state = tracker.ensure_buf_len(&part.res, part.tiles);
+
+    let mut coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = Vec::new();
+    let mut sizes: Vec<D3D12_TILE_REGION_SIZE> = Vec::new();
+    let mut flags: Vec<D3D12_TILE_RANGE_FLAGS> = Vec::new();
+    let mut starts: Vec<u32> = Vec::new();
+    let mut counts: Vec<u32> = Vec::new();
+    let mut total_tiles = 0u64;
+
+    let mut i = start_idx as usize;
+    let end = end_idx as usize;
+    while i < end {
+        if state[i] != 0 {
+            i += 1;
+            continue;
+        }
+        let lo = i;
+        while i < end && state[i] == 0 {
+            state[i] = zeros_val;
+            i += 1;
+        }
+        let n = (i - lo) as u32;
+        total_tiles += n as u64;
+        coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: lo as u32, ..Default::default() });
+        sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() });
+        flags.push(D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE);
+        starts.push(0);
+        counts.push(n);
+    }
+
+    part.cursor = end_idx;
+    if !coords.is_empty() {
+        let n = coords.len() as u32;
+        let t = std::time::Instant::now();
+        unsafe {
+            q.UpdateTileMappings(
+                &part.res,
+                n,
+                Some(coords.as_ptr()),
+                Some(sizes.as_ptr()),
+                &part.heap,
+                n,
+                Some(flags.as_ptr()),
+                Some(starts.as_ptr()),
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        let us = t.elapsed().as_micros() as u64;
+        SWEEP_CALLS.hit();
+        SWEEP_TILES.add(total_tiles);
+        crate::card::WINDOW_ZEROED.add(total_tiles);
+        count_mapping(1, us, total_tiles);
+        host::meter::count("stream: microseconds in UpdateTileMappings (the card submitter; no lock held)", us, false);
+        host::meter::count("stream: UpdateTileMappings calls made", 1, false);
+        host::meter::count("stream: tiles passed to UpdateTileMappings", total_tiles, false);
+    }
+
+    if part.cursor >= part.tiles {
+        sweep.pop_front();
+        s.sweep_pending.fetch_sub(1, Ordering::Release);
+    }
+}
+
 fn run(q: &ID3D12CommandQueue, s: &Shared) {
     let mut batch: Vec<Op> = Vec::with_capacity(64);
     let mut tracker = TileTracker::default();
+    let mut sweep: VecDeque<SweepPart> = VecDeque::new();
+    let mut last_sweep: Option<std::time::Instant> = None;
+    let mut linger_since: Option<std::time::Instant> = None;
     loop {
         batch.clear();
-        let non_tile = {
+        let work = {
             let mut g = s.ops.lock().unwrap_or_else(|p| p.into_inner());
             loop {
-                if !ready(&g) {
-                    g = s.more.wait(g).unwrap_or_else(|p| p.into_inner());
-                    continue;
-                }
-                if let Some(op) = g.0.pop_front() {
+                let linger_expired = g.2 == 0 && linger_since.is_some_and(|t| t.elapsed() >= LINGER_TIMEOUT);
+                if !g.0.is_empty() && (drain_now(&g) || linger_expired) {
+                    linger_since = None;
+                    let op = g.0.pop_front().unwrap();
                     if op.kind() == 1 {
                         batch.push(op);
                         while batch.len() < MAX_TILE_BATCH && g.0.front().is_some_and(|o| o.kind() == 1) {
                             batch.push(g.0.pop_front().unwrap());
                         }
-                        break None;
+                        break Work::TileBatch;
                     }
-                    break Some(op);
+                    break Work::Op(op);
                 }
+                if !g.0.is_empty() {
+                    if g.2 > 0 {
+                        linger_since = None;
+                        g = s.more.wait(g).unwrap_or_else(|p| p.into_inner());
+                    } else {
+                        let since = *linger_since.get_or_insert_with(std::time::Instant::now);
+                        let rem = LINGER_TIMEOUT.saturating_sub(since.elapsed());
+                        if !rem.is_zero() {
+                            let (ng, _) = s.more.wait_timeout(g, rem).unwrap_or_else(|p| p.into_inner());
+                            g = ng;
+                        }
+                    }
+                    continue;
+                }
+                linger_since = None;
                 if g.1 {
                     return;
+                }
+                if let Some(front) = sweep.front() {
+                    let boot_hold = front.tiles > SWEEP_CHUNK
+                        && host::meter::presents() == 0
+                        && front.added.elapsed() < SWEEP_BOOT_HOLD;
+                    let wait = if boot_hold {
+                        std::time::Duration::from_millis(100)
+                    } else {
+                        last_sweep.map_or(std::time::Duration::ZERO, |t| SWEEP_PACE.saturating_sub(t.elapsed()))
+                    };
+                    if wait.is_zero() {
+                        break Work::Sweep;
+                    }
+                    let (ng, _) = s.more.wait_timeout(g, wait).unwrap_or_else(|p| p.into_inner());
+                    g = ng;
+                    continue;
                 }
                 g = s.more.wait(g).unwrap_or_else(|p| p.into_inner());
             }
         };
-        if let Some(op) = non_tile {
-            IN.store(op.kind(), Ordering::Relaxed);
-            let t = std::time::Instant::now();
-            let kind = op.kind();
-            make(q, op, s);
-            let us = t.elapsed().as_micros() as u64;
-            if kind == 2 {
-                host::meter::count("stream: microseconds in ExecuteCommandLists and Signal (the card submitter; no lock held)", us, false);
+        match work {
+            Work::Op(Op::ZeroSweepInit { res, tiles, heap }) => {
+                IN.store(4, Ordering::Relaxed);
+                tracker.ensure_buf_len(&res, tiles);
+                if tiles > 0 {
+                    sweep.push_back(SweepPart { res, tiles, cursor: 0, heap, added: std::time::Instant::now() });
+                } else {
+                    s.sweep_pending.fetch_sub(1, Ordering::Release);
+                }
+                IN.store(0, Ordering::Relaxed);
+                QUEUED.fetch_sub(1, Ordering::Relaxed);
             }
-            IN.store(0, Ordering::Relaxed);
-            QUEUED.fetch_sub(1, Ordering::Relaxed);
-        } else {
-            let n = batch.len();
-            IN.store(1, Ordering::Relaxed);
-            make_tile_batch(q, &mut batch, s, &mut tracker);
-            IN.store(0, Ordering::Relaxed);
-            QUEUED.fetch_sub(n, Ordering::Relaxed);
+            Work::Op(op) => {
+                IN.store(op.kind(), Ordering::Relaxed);
+                let t = std::time::Instant::now();
+                let kind = op.kind();
+                make(q, op, s);
+                let us = t.elapsed().as_micros() as u64;
+                if kind == 2 {
+                    host::meter::count("stream: microseconds in ExecuteCommandLists and Signal (the card submitter; no lock held)", us, false);
+                }
+                IN.store(0, Ordering::Relaxed);
+                QUEUED.fetch_sub(1, Ordering::Relaxed);
+            }
+            Work::TileBatch => {
+                let n = batch.len();
+                IN.store(1, Ordering::Relaxed);
+                make_tile_batch(q, &mut batch, s, &mut tracker);
+                IN.store(0, Ordering::Relaxed);
+                QUEUED.fetch_sub(n, Ordering::Relaxed);
+            }
+            Work::Sweep => {
+                IN.store(1, Ordering::Relaxed);
+                sweep_chunk(q, &mut sweep, &mut tracker, s);
+                last_sweep = Some(std::time::Instant::now());
+                IN.store(0, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -607,6 +828,7 @@ fn make_tile_batch(q: &ID3D12CommandQueue, batch: &mut Vec<Op>, s: &Shared, trac
         let t = std::time::Instant::now();
         make(q, op, s);
         let us = t.elapsed().as_micros() as u64;
+        SINGLE_OP_BATCH.hit();
         count_mapping(kind, us, tiles);
         host::meter::count("stream: microseconds in UpdateTileMappings (the card submitter; no lock held)", us, false);
         host::meter::count("stream: UpdateTileMappings calls made", 1, false);
@@ -750,6 +972,9 @@ fn make_tile_batch(q: &ID3D12CommandQueue, batch: &mut Vec<Op>, s: &Shared, trac
                     let hptr = heap.as_ref().map_or(0, |h| h.as_raw() as usize);
                     if cur_heap_ptr != hptr {
                         if let Some(r) = cur_res.as_ref() {
+                            if !entries.is_empty() {
+                                SPLIT_HEAP.hit();
+                            }
                             flush_run(r, &cur_heap, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, merged_ops);
                             merged_ops = 0;
                         }
@@ -762,6 +987,9 @@ fn make_tile_batch(q: &ID3D12CommandQueue, batch: &mut Vec<Op>, s: &Shared, trac
                     let count = size.NumTiles;
                     if entries_overlap(&entries, &at, &size, linear_1d) {
                         if let Some(r) = cur_res.as_ref() {
+                            if !entries.is_empty() {
+                                if linear_1d { SPLIT_OVERLAP_1D.hit(); } else { SPLIT_OVERLAP_ND.hit(); }
+                            }
                             flush_run(r, &cur_heap, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, merged_ops);
                             merged_ops = 0;
                         }
@@ -789,6 +1017,9 @@ fn make_tile_batch(q: &ID3D12CommandQueue, batch: &mut Vec<Op>, s: &Shared, trac
                     }
                     if cur_heap_ptr != hptr {
                         if let Some(r) = cur_res.as_ref() {
+                            if !entries.is_empty() {
+                                SPLIT_HEAP.hit();
+                            }
                             flush_run(r, &cur_heap, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, merged_ops);
                             merged_ops = 0;
                         }
@@ -800,6 +1031,9 @@ fn make_tile_batch(q: &ID3D12CommandQueue, batch: &mut Vec<Op>, s: &Shared, trac
                     let size = D3D12_TILE_REGION_SIZE { NumTiles: tiles, ..Default::default() };
                     if entries_overlap(&entries, &coord, &size, true) {
                         if let Some(r) = cur_res.as_ref() {
+                            if !entries.is_empty() {
+                                SPLIT_OVERLAP_1D.hit();
+                            }
                             flush_run(r, &cur_heap, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, merged_ops);
                             merged_ops = 0;
                         }
@@ -921,6 +1155,7 @@ fn make(q: &ID3D12CommandQueue, op: Op, _s: &Shared) {
             let flag = D3D12_TILE_RANGE_FLAG_SKIP;
             unsafe { q.UpdateTileMappings(&res, 1, Some(&coord), Some(&size), None::<&ID3D12Heap>, 1, Some(&flag), None, Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE) }
         }
+        Op::ZeroSweepInit { .. } => {}
         Op::Run { list, fence, value } => unsafe {
             q.ExecuteCommandLists(&[Some(list)]);
             match q.Signal(&fence, value) {
@@ -1211,6 +1446,224 @@ mod heap_tests {
         sub.push(Op::Signal { fence: fence.clone(), value: 3 });
         while unsafe { fence.GetCompletedValue() } < 3 {
             assert!(t.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(sub);
+        let errs = crate::testdev::errors(&dev);
+        assert!(errs.is_empty(), "debug layer errors: {errs:?}");
+    }
+
+    /// Idle background zero-tile sweep (`Op::ZeroSweepInit`) maps every untouched tile of a
+    /// reserved buffer to the shared single tile without overwriting tiles already mapped to card
+    /// memory (verified by readback on both WARP and local HW GPU with zero debug-layer errors).
+    #[test]
+    fn idle_zero_sweep_preserves_mapped_tiles_and_zeros_rest() {
+        fn run_on(label: &str, dev: ID3D12Device) {
+            let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() }) }.unwrap();
+            let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+            let sub = Submitter::new(q);
+
+            let tile = 64 * 1024u64;
+            let buf_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 8 * tile,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            unsafe { dev.CreateReservedResource(&buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res) }.unwrap();
+            let res = res.unwrap();
+
+            let mk_heap = |n: u64| -> ID3D12Heap {
+                let mut h: Option<ID3D12Heap> = None;
+                unsafe {
+                    dev.CreateHeap(
+                        &D3D12_HEAP_DESC {
+                            SizeInBytes: n * tile,
+                            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                            ..Default::default()
+                        },
+                        &mut h,
+                    )
+                }
+                .unwrap();
+                h.unwrap()
+            };
+            // Sentinel "zero" heap filled with 0x33 so readback proves the idle sweep actually
+            // mapped untouched tiles (not merely reading zeros from NULL), while card_heap holds
+            // 0xAB (tile 2) and 0xCD (tile 5).
+            let sentinel = mk_heap(1);
+            let card_heap = mk_heap(2);
+
+            let mut up: Option<ID3D12Resource> = None;
+            let up_desc = D3D12_RESOURCE_DESC { Width: 3 * tile, ..buf_desc };
+            unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &up_desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut up) }.unwrap();
+            let up = up.unwrap();
+            let mut p = std::ptr::null_mut();
+            unsafe { up.Map(0, None, Some(&mut p)) }.unwrap();
+            unsafe {
+                std::ptr::write_bytes(p as *mut u8, 0x33, tile as usize);
+                std::ptr::write_bytes((p as *mut u8).add(tile as usize), 0xAB, tile as usize);
+                std::ptr::write_bytes((p as *mut u8).add(2 * tile as usize), 0xCD, tile as usize);
+            }
+            unsafe { up.Unmap(0, None) };
+
+            // Initialize sentinel heap tile 0 with 0x33 via a placed buffer.
+            let mut sentinel_buf: Option<ID3D12Resource> = None;
+            let one_desc = D3D12_RESOURCE_DESC { Width: tile, ..buf_desc };
+            unsafe { dev.CreatePlacedResource(&sentinel, 0, &one_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut sentinel_buf) }.unwrap();
+            let sentinel_buf = sentinel_buf.unwrap();
+
+            // Queue ZeroSweepInit followed immediately (in the same atomic push_many!) by real
+            // card mappings for tile 2 and tile 5, plus upload copies into sentinel + tiles 2 & 5.
+            // Because real ops preempt the idle sweep, tiles 2 & 5 are already tracked in
+            // TileTracker before the idle sweep runs and must never be overwritten.
+            let alloc1: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }.unwrap();
+            let list1: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc1, None) }.unwrap();
+            unsafe {
+                list1.CopyBufferRegion(&sentinel_buf, 0, &up, 0, tile);
+                list1.CopyBufferRegion(&res, 2 * tile, &up, tile, tile);
+                list1.CopyBufferRegion(&res, 5 * tile, &up, 2 * tile, tile);
+                list1.Close().unwrap();
+            }
+            sub.push_many([
+                Op::ZeroSweepInit { res: res.clone(), tiles: 8, heap: sentinel.clone() },
+                Op::Tiles {
+                    res: res.clone(),
+                    region: Some((D3D12_TILED_RESOURCE_COORDINATE { X: 2, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() })),
+                    heap: Some(card_heap.clone()),
+                    start: 0,
+                },
+                Op::Tiles {
+                    res: res.clone(),
+                    region: Some((D3D12_TILED_RESOURCE_COORDINATE { X: 5, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() })),
+                    heap: Some(card_heap.clone()),
+                    start: 1,
+                },
+                Op::Run { list: list1.cast().unwrap(), fence: fence.clone(), value: 1 },
+            ]);
+            let t = std::time::Instant::now();
+            while unsafe { fence.GetCompletedValue() } < 1 || sub.sweep_pending() > 0 {
+                assert!(t.elapsed().as_secs() < 10, "[{label}] timed out waiting for idle sweep");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
+            // Read back all 8 tiles of `res`.
+            let mut rb: Option<ID3D12Resource> = None;
+            unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buf_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb) }.unwrap();
+            let rb = rb.unwrap();
+            let alloc2: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }.unwrap();
+            let list2: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc2, None) }.unwrap();
+            unsafe {
+                list2.CopyBufferRegion(&rb, 0, &res, 0, 8 * tile);
+                list2.Close().unwrap();
+            }
+            sub.push(Op::Run { list: list2.cast().unwrap(), fence: fence.clone(), value: 2 });
+            while unsafe { fence.GetCompletedValue() } < 2 {
+                assert!(t.elapsed().as_secs() < 10, "[{label}] readback timed out");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
+            let mut rbp = std::ptr::null_mut();
+            unsafe { rb.Map(0, None, Some(&mut rbp)) }.unwrap();
+            for idx in 0..8usize {
+                let want = match idx {
+                    2 => 0xAB,
+                    5 => 0xCD,
+                    _ => 0x33,
+                };
+                let got = unsafe { std::slice::from_raw_parts((rbp as *const u8).add(idx * tile as usize), 64) };
+                assert!(got.iter().all(|&b| b == want), "[{label}] tile {idx}: expected {want:#x}, got {:#x}", got[0]);
+            }
+            unsafe { rb.Unmap(0, None) };
+
+            sub.push(Op::Tiles { res: res.clone(), region: None, heap: None, start: 0 });
+            sub.push(Op::Signal { fence: fence.clone(), value: 3 });
+            while unsafe { fence.GetCompletedValue() } < 3 {
+                assert!(t.elapsed().as_secs() < 10);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            drop(sub);
+            let errs = crate::testdev::errors(&dev);
+            assert!(errs.is_empty(), "[{label}] debug layer errors: {errs:?}");
+        }
+
+        run_on("WARP", crate::testdev::warp());
+        let mut hw: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut hw) }.is_ok() {
+            if let Some(dev) = hw {
+                run_on("HW-GPU", dev);
+            }
+        }
+    }
+
+    /// Pure tile ops linger briefly (`LINGER_TIMEOUT`) and still drain without any barrier, while
+    /// a `Signal` barrier drains them immediately.
+    #[test]
+    fn linger_drains_pure_tiles_without_barrier_and_wakes_immediately_on_signal() {
+        let dev = crate::testdev::warp();
+        let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() }) }.unwrap();
+        let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let sub = Submitter::new(q);
+
+        let tile = 64 * 1024u64;
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 4 * tile,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateReservedResource(&buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res) }.unwrap();
+        let res = res.unwrap();
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 4 * tile, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, ..Default::default() }, &mut heap) }.unwrap();
+        let heap = heap.unwrap();
+
+        // Pure tile ops with NO barrier drain via linger timeout well within 100 ms.
+        for x in 0..2u32 {
+            sub.push(Op::Tiles {
+                res: res.clone(),
+                region: Some((D3D12_TILED_RESOURCE_COORDINATE { X: x, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() })),
+                heap: Some(heap.clone()),
+                start: x,
+            });
+        }
+        let t = std::time::Instant::now();
+        while sub.queued() > 0 {
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "pure tile ops did not drain after linger");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // Pure tile ops followed by a Signal barrier wake and complete promptly.
+        for x in 2..4u32 {
+            sub.push(Op::Tiles {
+                res: res.clone(),
+                region: Some((D3D12_TILED_RESOURCE_COORDINATE { X: x, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() })),
+                heap: Some(heap.clone()),
+                start: x,
+            });
+        }
+        sub.push(Op::Signal { fence: fence.clone(), value: 1 });
+        let t2 = std::time::Instant::now();
+        while unsafe { fence.GetCompletedValue() } < 1 {
+            assert!(t2.elapsed() < std::time::Duration::from_secs(2), "barrier did not wake linger");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        sub.push(Op::Tiles { res: res.clone(), region: None, heap: None, start: 0 });
+        sub.push(Op::Signal { fence: fence.clone(), value: 2 });
+        while unsafe { fence.GetCompletedValue() } < 2 {
+            assert!(t2.elapsed() < std::time::Duration::from_secs(5));
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         drop(sub);

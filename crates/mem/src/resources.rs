@@ -309,9 +309,10 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
 pub fn buffer_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> ResourceHome {
     let out = made(va, len, flags, true);
     if matches!(out, ResourceHome::PcMemory) {
-        let (what, cr) = crate::region_at(va as usize).map_or(("outside mem regions", false), |r| (r.what, r.kind == crate::Kind::CardResults));
+        let what = crate::region_at(va as usize).map_or("outside mem regions", |r| r.what);
         let uav = flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
-        crate::bufdetect::buffer_made(va as usize, len as usize, uav, what, cr);
+        crate::bufdetect::buffer_made(va as usize, len as usize, uav, what);
+        crate::bufguard::buffer_made(va as usize, len as usize, uav, what);
     }
     out
 }
@@ -425,6 +426,7 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
 pub fn resource_released(va: u64) {
     let va = va as usize;
     crate::bufdetect::buffer_released(va);
+    crate::bufguard::buffer_released(va);
     let gone = LIVE.lock().unwrap().remove(&va);
     if let Some(before) = CARD_WRITTEN.lock().unwrap().remove(&va) {
         if samples(va, before.len() * PAGE) != before && CARD_WRITTEN_PC_CHANGED.hit() <= 16 {

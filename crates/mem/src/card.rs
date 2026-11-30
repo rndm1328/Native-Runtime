@@ -51,6 +51,62 @@ static DEVICE: Mutex<Option<Dev>> = Mutex::new(None);
 static POOL_HEAP_FLAGS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
+/// The ranges mem placed on GPU upload heaps (the write-only pool, the write-only uncached
+/// commits): card memory the processor sees write-combined, where a read runs at tens of MB/s.
+/// Asked for every DirectStorage request, so the answer costs no system call: a `VirtualQuery`
+/// of the pool in PC memory walks its 2.2 GiB of like pages (2 to 20 ms a call; 3,676 requests
+/// at boot took 8.7 s, run win11_rel_opt2_pc). A range is never taken out: a stale one costs
+/// its asker one copy more, never a wrong byte.
+static WRITE_COMBINED: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// `[base, base + size)` is write-combined card memory from now on. mem's own placements call
+/// this; another crate's test may, to stand for one.
+pub fn write_combined_range(base: usize, size: usize) {
+    let mut g = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    if size != 0 && !g.contains(&(base, size)) {
+        g.push((base, size));
+    }
+}
+
+/// Whether `va` lies in memory mem placed on a GPU upload heap (see `WRITE_COMBINED`). Not
+/// covered: the placeholder area's pieces and the ring's blocks (no request is known to land
+/// there; one that did would decode in place, slowly and correctly).
+pub fn write_combined(va: usize) -> bool {
+    WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(base, size)| va >= base && va - base < size)
+}
+/// Lock-free mirror of the primary write-only pool's `[base, base + size)` while committed/mapped
+/// end-to-end; cleared immediately if `mem::freed` ever overlaps it.
+static POOL_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static POOL_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `[va, va + len)` lies wholly inside the live, end-to-end mapped write-only pool
+/// (without `bufguard` active). Avoids PCIe `ReadProcessMemory` stalls on `GPU_UPLOAD` WC VRAM.
+pub fn in_write_only_pool(va: usize, len: usize) -> bool {
+    if len == 0 || crate::bufguard::on() {
+        return false;
+    }
+    let size = POOL_SIZE.load(std::sync::atomic::Ordering::Acquire);
+    if size == 0 {
+        return false;
+    }
+    let base = POOL_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    va >= base && va - base <= size && len <= size - (va - base)
+}
+
+/// Called from `mem::freed`: invalidate the fast-path pool range if any free/decommit overlaps it.
+pub(crate) fn range_freed(addr: usize, len: usize) {
+    let size = POOL_SIZE.load(std::sync::atomic::Ordering::Acquire);
+    if size == 0 || len == 0 {
+        return;
+    }
+    let base = POOL_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    if addr < base.saturating_add(size) && addr.saturating_add(len) > base
+        && POOL_SIZE.swap(0, std::sync::atomic::Ordering::AcqRel) != 0
+    {
+        host::log!("mem: write-only pool fast readability path cleared by free at {addr:#x} ({len} bytes)");
+    }
+}
+
 /// The write-only pool's bytes on its heaps, and whether those are card memory (GPU upload).
 pub(crate) fn pool_bytes() -> (usize, bool) {
     match POOL.lock().unwrap().as_ref() {
@@ -91,15 +147,26 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
     let mut p = [crate::address_requirements(&mut req)];
     let dev = DEVICE.lock().unwrap().as_ref().map(|d| d.0.clone());
+    // In PC memory (`in_pc`): the game's own memory, opened for the card at its first bind.
+    let dev = dev.filter(|_| !in_pc());
+    let use_section = dev.is_none() && crate::bufguard::wants_section_backing("write-only pool");
+    let reserve_flags = if use_section {
+        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | VIRTUAL_ALLOCATION_TYPE(0x100000)
+    } else {
+        MEM_RESERVE | VIRTUAL_ALLOCATION_TYPE(0x100000)
+    };
     // The pool's range and a slack line after it (see `place`), reserved together.
-    let base = unsafe { VirtualAlloc2(None, None, size + SLACK, MEM_RESERVE | VIRTUAL_ALLOCATION_TYPE(0x100000), PAGE_NOACCESS.0, Some(&mut p)) as usize };
+    let base = unsafe { VirtualAlloc2(None, None, size + SLACK, reserve_flags, PAGE_NOACCESS.0, Some(&mut p)) as usize };
     if base == 0 {
         return 0;
     }
-    // In PC memory (`in_pc`): the game's own memory, opened for the card at its first bind.
-    let dev = dev.filter(|_| !in_pc());
     // Only the address is needed when the card takes the pool at once: no fallback, nothing to carry.
-    if dev.is_none() && unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    if use_section {
+        if !crate::bufguard::map_section_into_placeholder(base, size) {
+            release(base);
+            return 0;
+        }
+    } else if dev.is_none() && unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         release(base);
         return 0;
     }
@@ -107,8 +174,13 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     if in_pc() {
         host::log!("mem: write-only pool {} MiB at {base:#x} in PC memory, opened for the card at its first bind (VICTORY_MEM_POOL_IN_PC=1: no fence, no driver wait, none of the card's memory)", size >> 20);
     }
-    if let Some(d) = dev {
-        place(&d, pool.as_mut().unwrap(), true);
+    let mapped = match dev {
+        Some(d) => place(&d, pool.as_mut().unwrap(), true),
+        None => true,
+    };
+    if mapped {
+        POOL_BASE.store(base, std::sync::atomic::Ordering::Relaxed);
+        POOL_SIZE.store(size, std::sync::atomic::Ordering::Release);
     }
     base
 }
@@ -128,7 +200,11 @@ pub fn attach_device(dev: &ID3D12Device) {
     crate::budget::start(dev);
     if let Some(p) = POOL.lock().unwrap().as_mut() {
         if p.heaps.0.is_empty() && !in_pc() {
-            place(dev, p, false);
+            POOL_SIZE.store(0, std::sync::atomic::Ordering::Release);
+            if place(dev, p, false) {
+                POOL_BASE.store(p.base, std::sync::atomic::Ordering::Relaxed);
+                POOL_SIZE.store(p.size, std::sync::atomic::Ordering::Release);
+            }
         }
     }
     crate::resources::graphics_heap_mapped(None);
@@ -312,6 +388,7 @@ pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
             (heap, res, at)
         };
         crate::set_home(at, len, &res, 0);
+        write_combined_range(at, len);
         COMMITS.lock().unwrap().push(Heaps(vec![(at, heap, res)]));
         Some(at)
     })();
@@ -320,7 +397,9 @@ pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
 }
 
 /// `fresh`: the range is only reserved (nothing written yet, nothing to carry over).
-fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
+/// Returns `true` if the pool range is mapped (either on card heaps or recovered in PC memory),
+/// or `false` if the address was lost and nothing is mapped there.
+fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) -> bool {
     let (base, size) = (pool.base, pool.size);
     crate::census::opening(base, size);
     let ty = upload_heap_type(dev);
@@ -403,7 +482,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
         if back != base {
             host::log!("mem: write-only pool: {why}; and its PC memory at {base:#x} could not be taken back");
             gap!("mem: write-only pool lost its address");
-            return;
+            return false;
         }
         for (off, b) in &blocks {
             unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (base + off) as *mut u8, b.len()) };
@@ -411,7 +490,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
         crate::census::remade(base, size);
         STAYS_PC.hit();
         host::log!("mem: write-only pool: {why}; stays in PC memory at {base:#x}");
-        return;
+        return true;
     }
     for (off, b) in &blocks {
         unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (base + off) as *mut u8, b.len()) };
@@ -442,6 +521,10 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) {
     }
     pool.heaps = Heaps(heaps);
     pool.card = ty == D3D12_HEAP_TYPE_GPU_UPLOAD;
+    if pool.card {
+        write_combined_range(base, size);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -801,6 +884,35 @@ pub(crate) mod probe {
     #[ignore]
     fn warp_device_late() {
         run(true, false)
+    }
+
+    #[test]
+    fn in_write_only_pool_tracks_bounds_and_invalidates_on_free() {
+        let _serial = crate::serial();
+        let prev_base = super::POOL_BASE.load(std::sync::atomic::Ordering::Relaxed);
+        let prev_size = super::POOL_SIZE.load(std::sync::atomic::Ordering::Acquire);
+
+        let base = 0x1000_0000usize;
+        let size = 4 << 20;
+        super::POOL_BASE.store(base, std::sync::atomic::Ordering::Relaxed);
+        super::POOL_SIZE.store(size, std::sync::atomic::Ordering::Release);
+
+        assert!(super::in_write_only_pool(base, 4096));
+        assert!(super::in_write_only_pool(base + 123, size - 123));
+        assert!(!super::in_write_only_pool(base, 0));
+        assert!(!super::in_write_only_pool(base - 1, 16));
+        assert!(!super::in_write_only_pool(base + size - 16, 32));
+
+        // Non-overlapping free keeps the pool range valid.
+        super::range_freed(base + size, 4096);
+        assert!(super::in_write_only_pool(base, 4096));
+
+        // Overlapping free invalidates immediately.
+        super::range_freed(base + 4096, 4096);
+        assert!(!super::in_write_only_pool(base, 4096));
+
+        super::POOL_BASE.store(prev_base, std::sync::atomic::Ordering::Relaxed);
+        super::POOL_SIZE.store(prev_size, std::sync::atomic::Ordering::Release);
     }
 
     #[test]
