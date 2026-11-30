@@ -42,6 +42,7 @@ fn on() -> bool {
 /// `stream`: the streaming pool's page `index` (`mem::pool_page`) has arrived and its bytes are
 /// on the card; from now a processor write to it is residue.
 pub fn graphics_page_sent(index: u32) {
+    crate::resident::page_sent(index);
     if !on() {
         return;
     }

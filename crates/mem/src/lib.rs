@@ -38,6 +38,7 @@ pub mod ledger;
 pub mod residency;
 mod honest;
 mod pages;
+mod resident;
 mod residue;
 mod resources;
 mod ring;
@@ -735,6 +736,32 @@ pub(crate) struct WorkingSet {
 /// The kernel pool's limit we answer: fixed, so the game's headroom test (16 MiB, X-422) passes.
 const KERNEL_POOL_LIMIT: u32 = 256 << 20;
 
+static WS_CALLS: host::Counter = host::Counter::new("mem: XMemGetWorkingSetStatistics calls (every one; by selector and calling module in the named counts)");
+
+/// The named count of a statistics call: one per selector and calling module (`place` is
+/// `module+offset`; the offset is left out), made once and kept.
+fn ws_count_name(selector: u32, place: &str) -> &'static str {
+    static NAMES: Mutex<Vec<(u32, String, &'static str)>> = Mutex::new(Vec::new());
+    let module = place.split('+').next().unwrap_or(place);
+    let mut n = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(x) = n.iter().find(|x| x.0 == selector && x.1 == module) {
+        return x.2;
+    }
+    let name: &'static str = Box::leak(format!("mem: XMemGetWorkingSetStatistics calls, selector {selector:#x}, from {module}").into_boxed_str());
+    n.push((selector, module.to_string(), name));
+    name
+}
+
+#[cfg(test)]
+#[test]
+fn statistics_calls_are_named_by_selector_and_module() {
+    let a = ws_count_name(0x11, "some.dll+0x1234");
+    assert_eq!(a, "mem: XMemGetWorkingSetStatistics calls, selector 0x11, from some.dll");
+    assert!(std::ptr::eq(a, ws_count_name(0x11, "some.dll+0x99")), "one name per selector and module");
+    assert_ne!(a, ws_count_name(0x12, "some.dll+0x1234"));
+    assert_ne!(a, ws_count_name(0x11, "other.exe+0x1234"));
+}
+
 /// Each field by the kit's meaning, from this PC: the game's limit and use are physical memory
 /// (B-01.7: the device-removed handler wants 100 MiB free); there is no tools partition (0 of 0:
 /// the tools-to-system transfer FUN_142215fd0 asks is 0 bytes, X-422); the kernel pool a fixed
@@ -752,6 +779,8 @@ unsafe extern "system" fn working_set_statistics(selector: u32, out: *mut u64) -
         ..Default::default()
     };
     unsafe { std::ptr::write_unaligned(out as *mut WorkingSet, ws) };
+    WS_CALLS.hit();
+    host::meter::count(ws_count_name(selector, &host::place(caller())), 1, false);
     if QUESTIONS.hit() <= 16 {
         host::log!("mem: XMemGetWorkingSetStatistics({selector:#x}) from {:#x}: physical {} of {} MiB in use, no tools partition", caller(), used >> 20, m.ullTotalPhys >> 20);
     }

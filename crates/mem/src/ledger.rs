@@ -15,6 +15,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 static OWNERS: Mutex<BTreeMap<&'static str, (i64, i64)>> = Mutex::new(BTreeMap::new());
 /// Each live committed resource's tag: its owner, bytes and description (the largest are listed).
 static LIVE: Mutex<BTreeMap<usize, (&'static str, i64, String)>> = Mutex::new(BTreeMap::new());
+/// Live committed textures by owner and size (width, height): (bytes, how many).
+static SIZES: Mutex<BTreeMap<(&'static str, u64, u32), (i64, i64)>> = Mutex::new(BTreeMap::new());
 
 const TAG: GUID = GUID::from_u128(0x5e1c0a7d_4b1e_4f0b_9a51_3c2d6e8f7a10);
 
@@ -24,6 +26,8 @@ struct Tag {
     refs: AtomicU32,
     owner: &'static str,
     bytes: i64,
+    /// A committed texture's (width, height), counted in `SIZES`; (0, 0): not counted there.
+    size: (u64, u32),
 }
 
 unsafe extern "system" fn query(this: *mut core::ffi::c_void, iid: *const GUID, out: *mut *mut core::ffi::c_void) -> HRESULT {
@@ -47,6 +51,7 @@ unsafe extern "system" fn release(this: *mut core::ffi::c_void) -> u32 {
         LIVE.lock().unwrap().remove(&(t as usize));
         let t = unsafe { Box::from_raw(t) };
         held(t.owner, -t.bytes);
+        sized(t.owner, t.size, -t.bytes);
     }
     n
 }
@@ -59,6 +64,37 @@ fn held(owner: &'static str, bytes: i64) {
     e.1 += bytes.signum();
 }
 
+/// `bytes` more (or fewer) of `owner`'s committed textures of `size`.
+fn sized(owner: &'static str, size: (u64, u32), bytes: i64) {
+    if size == (0, 0) {
+        return;
+    }
+    let mut g = SIZES.lock().unwrap();
+    let e = g.entry((owner, size.0, size.1)).or_default();
+    e.0 += bytes;
+    e.1 += bytes.signum();
+    if *e == (0, 0) {
+        g.remove(&(owner, size.0, size.1));
+    }
+}
+
+/// `owner`'s live committed textures by size, most bytes first: (width, height, bytes, how many).
+pub fn by_size(owner: &str) -> Vec<(u64, u32, i64, i64)> {
+    let mut v: Vec<_> = SIZES.lock().unwrap().iter().filter(|(k, _)| k.0 == owner).map(|(k, &(b, n))| (k.1, k.2, b, n)).collect();
+    v.sort_by_key(|x| -x.2);
+    v
+}
+
+/// `by_size` in words: the `n` sizes holding the most, then the rest as one figure.
+pub(crate) fn size_line(sizes: &[(u64, u32, i64, i64)], n: usize) -> String {
+    let mut out: Vec<String> = sizes.iter().take(n).map(|&(w, h, b, k)| format!("{w}x{h} {} MB in {k}", b >> 20)).collect();
+    let rest = sizes.iter().skip(n).fold((0i64, 0i64), |a, x| (a.0 + x.2, a.1 + x.3));
+    if rest.1 > 0 {
+        out.push(format!("other sizes {} MB in {}", rest.0 >> 20, rest.1));
+    }
+    out.join(", ")
+}
+
 /// Whether heap properties place memory on the card itself.
 pub(crate) fn local(p: &D3D12_HEAP_PROPERTIES) -> bool {
     match p.Type {
@@ -69,12 +105,13 @@ pub(crate) fn local(p: &D3D12_HEAP_PROPERTIES) -> bool {
 }
 
 /// Count `bytes` against `owner` until `obj` is destroyed.
-fn tag(obj: &ID3D12Object, owner: &'static str, bytes: u64, what: Option<String>) {
+fn tag(obj: &ID3D12Object, owner: &'static str, bytes: u64, what: Option<String>, size: (u64, u32)) {
     if bytes == 0 {
         return;
     }
-    let t = Box::into_raw(Box::new(Tag { vtbl: &VTBL, refs: AtomicU32::new(1), owner, bytes: bytes as i64 }));
+    let t = Box::into_raw(Box::new(Tag { vtbl: &VTBL, refs: AtomicU32::new(1), owner, bytes: bytes as i64, size }));
     held(owner, bytes as i64);
+    sized(owner, size, bytes as i64);
     if let Some(w) = what {
         LIVE.lock().unwrap().insert(t as usize, (owner, bytes as i64, w));
     }
@@ -83,12 +120,13 @@ fn tag(obj: &ID3D12Object, owner: &'static str, bytes: u64, what: Option<String>
     if unsafe { obj.SetPrivateDataInterface(&TAG, &u) }.is_err() {
         LIVE.lock().unwrap().remove(&(t as usize));
         held(owner, -(bytes as i64));
+        sized(owner, size, -(bytes as i64));
         std::mem::forget(u);
         drop(unsafe { Box::from_raw(t) });
     }
 }
 
-fn device_of(o: &impl Interface) -> Option<ID3D12Device> {
+pub(crate) fn device_of(o: &impl Interface) -> Option<ID3D12Device> {
     let c: ID3D12DeviceChild = o.cast().ok()?;
     let mut d: Option<ID3D12Device> = None;
     unsafe { c.GetDevice(&mut d) }.ok()?;
@@ -115,7 +153,8 @@ pub fn resource(owner: &'static str, r: &ID3D12Resource) {
             "dimension {} {}x{}x{} mips {} format {} samples {} flags {:#x}",
             d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.SampleDesc.Count, d.Flags.0
         );
-        tag(&r.cast().unwrap(), owner, size, Some(what));
+        let texture = d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+        tag(&r.cast().unwrap(), owner, size, Some(what), if texture { (d.Width, d.Height) } else { (0, 0) });
         if crate::residency::streamed_texture(owner, d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
             crate::residency::lower(&r.cast().unwrap(), &dev);
         }
@@ -126,7 +165,7 @@ pub fn resource(owner: &'static str, r: &ID3D12Resource) {
 pub fn heap(owner: &'static str, h: &ID3D12Heap) {
     let d = unsafe { h.GetDesc() };
     if local(&d.Properties) {
-        tag(&h.cast().unwrap(), owner, d.SizeInBytes, None);
+        tag(&h.cast().unwrap(), owner, d.SizeInBytes, None, (0, 0));
         if crate::residency::streamed_texture(owner, d.Flags.0 & D3D12_HEAP_FLAG_DENY_BUFFERS.0 != 0) {
             if let Some(dev) = device_of(h) {
                 crate::residency::lower(&h.cast().unwrap(), &dev);
@@ -143,7 +182,7 @@ pub fn descriptors(owner: &'static str, h: &ID3D12DescriptorHeap) {
     }
     let Some(dev) = device_of(h) else { return };
     let size = unsafe { dev.GetDescriptorHandleIncrementSize(d.Type) } as u64 * d.NumDescriptors as u64;
-    tag(&h.cast().unwrap(), owner, size, None);
+    tag(&h.cast().unwrap(), owner, size, None, (0, 0));
 }
 
 /// Each owner's bytes and objects now, largest first.

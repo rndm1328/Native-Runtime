@@ -82,6 +82,11 @@ pub(crate) fn view_at_cached(va: usize) -> Option<(usize, u64, usize)> {
     Some((sec, off, end - va))
 }
 
+/// Every view now: (address, length, section, offset), from the mirror (no `STATE` mutex).
+pub(crate) fn views_snapshot() -> Vec<(usize, usize, usize, u64)> {
+    VIEWS_CACHE.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&va, v)| (va, v.len, v.section, v.offset)).collect()
+}
+
 pub(crate) struct Pages {
     sections: Vec<Option<Section>>,
     by_first: BTreeMap<u64, usize>,
@@ -280,6 +285,11 @@ impl Pages {
             s.own = v.Value as usize;
         }
         Some((s.own + off as usize) as *mut u8)
+    }
+
+    /// mem's own view of each section that has one: (section, address, pages).
+    pub(crate) fn own_views(&self) -> Vec<(usize, usize, u64)> {
+        self.sections.iter().enumerate().filter_map(|(id, s)| s.as_ref().filter(|s| s.own != 0).map(|s| (id, s.own, s.pages))).collect()
     }
 
     pub(crate) fn section_pages(&self, id: usize) -> Option<u64> {

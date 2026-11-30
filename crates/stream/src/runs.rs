@@ -111,6 +111,26 @@ impl Runs {
         self.sizes.iter().sum()
     }
 
+    /// How full the chunks not given up are: what could come back if their runs lay together.
+    pub fn fill(&self) -> Fill {
+        let mut free = vec![0u64; self.sizes.len()];
+        for &(c, _, l) in &self.free {
+            free[c] += l;
+        }
+        let mut f = Fill::default();
+        for (&size, &free) in self.sizes.iter().zip(&free).filter(|(&size, _)| size > 0) {
+            if free == size {
+                f.empty += 1;
+                f.empty_units += size;
+            } else {
+                f.partly_free += free;
+                // Used share in quarters: under 1/4, under 1/2, under 3/4, the rest.
+                f.quarters[(((size - free) * 4 / size) as usize).min(3)] += 1;
+            }
+        }
+        f
+    }
+
     /// Units free in all chunks (tests).
     #[cfg(test)]
     pub fn free_units(&self) -> u64 {
@@ -124,9 +144,43 @@ impl Runs {
     }
 }
 
+/// `Runs::fill`: the chunks held, by how full they are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fill {
+    /// Chunks wholly free, and their units (these can be released as they are).
+    pub empty: usize,
+    pub empty_units: u64,
+    /// Units free inside chunks that are not wholly free (held, unused, not releasable).
+    pub partly_free: u64,
+    /// The other chunks by used share: under a quarter, under a half, under three quarters, the rest.
+    pub quarters: [usize; 4],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Free space inside chunks that still hold a run is told apart from wholly free chunks, and
+    /// the chunks are sorted by how much of them is used; a chunk given up is in neither.
+    #[test]
+    fn the_fill_tells_free_space_in_used_chunks_from_empty_chunks() {
+        let mut r = Runs::new(100);
+        assert_eq!(r.fill(), Fill::default());
+        let (a, b, c, d) = (r.add(100), r.add(100), r.add(100), r.add(40));
+        assert_eq!(r.take(10, 1), Some((a, 0)), "a: 10 of 100 used");
+        r.free.retain(|x| x.0 != b);
+        r.free.push((b, 0, 40));
+        r.free.sort_unstable();
+        let f = r.fill();
+        assert_eq!(f, Fill { empty: 2, empty_units: 140, partly_free: 90 + 40, quarters: [1, 0, 1, 0] }, "a under a quarter used; b 60 of 100 used; c and d empty");
+        assert_eq!(r.release_empties(0), vec![(c, 100), (d, 40)]);
+        assert_eq!(r.fill(), Fill { empty: 0, empty_units: 0, partly_free: 130, quarters: [1, 0, 1, 0] });
+        r.give(a, 0, 10);
+        assert_eq!(r.fill(), Fill { empty: 1, empty_units: 100, partly_free: 40, quarters: [0, 0, 1, 0] });
+        // A full chunk is in the last quarter.
+        assert_eq!(r.take(100, 1), Some((a, 0)));
+        assert_eq!(r.fill().quarters, [0, 0, 1, 1]);
+    }
 
     #[test]
     fn runs_are_taken_aligned_and_merged_when_given_back() {

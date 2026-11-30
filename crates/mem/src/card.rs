@@ -123,6 +123,8 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
 /// worker threads.
 pub fn attach_device(dev: &ID3D12Device) {
     *DEVICE.lock().unwrap() = Some(Dev(dev.clone()));
+    static TIER: std::sync::Once = std::sync::Once::new();
+    TIER.call_once(|| host::log!("{}", heap_tier_line(dev)));
     crate::budget::start(dev);
     if let Some(p) = POOL.lock().unwrap().as_mut() {
         if p.heaps.0.is_empty() && !in_pc() {
@@ -130,6 +132,17 @@ pub fn attach_device(dev: &ID3D12Device) {
         }
     }
     crate::resources::graphics_heap_mapped(None);
+}
+
+/// The card's resource heap tier, in words. Tier 2: one heap may hold buffers, targets and other
+/// textures together (what targets placed over one shared heap need); tier 1: a heap holds one
+/// of those kinds only.
+pub(crate) fn heap_tier_line(dev: &ID3D12Device) -> String {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    match unsafe { dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut o as *mut _ as *mut _, size_of_val(&o) as u32) } {
+        Ok(()) => format!("mem: the card's resource heap tier is {} (2: buffers, targets and other textures may share one heap)", o.ResourceHeapTier.0),
+        Err(e) => format!("mem: the card's resource heap tier could not be asked: {e}"),
+    }
 }
 
 /// The device `gfx` handed down, for opening PC memory as heaps.

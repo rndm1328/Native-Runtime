@@ -271,7 +271,182 @@ pub fn resource_released(va: u64) {
         }
     }
     if let Some((_, true)) = gone {
+        TARGETS.lock().unwrap().remove(&va);
         crate::homes::clear_home_at(va);
+    }
+}
+
+/// A target made in the placeholder area whose home is a card resource of gfx's: the bytes of its
+/// address run (the area's pages under it), what the card holds for it, its size and samples.
+#[derive(Clone, Copy)]
+struct Target {
+    run: usize,
+    card: u64,
+    width: u64,
+    height: u32,
+    samples: u32,
+}
+
+/// The live placeholder-area targets with a card resource, by address.
+static TARGETS: Mutex<BTreeMap<usize, Target>> = Mutex::new(BTreeMap::new());
+
+/// `set_home`'s word of every registered home: a card resource set at the address of a live
+/// placeholder-area target is that target's memory on the card.
+pub(crate) fn homed(va: usize, r: &ID3D12Resource) {
+    let Some((run, true)) = LIVE.lock().unwrap().get(&va).copied() else { return };
+    if !crate::region_at(va).is_some_and(|x| x.what == "write-only placeholder area") {
+        return;
+    }
+    let d = unsafe { r.GetDesc() };
+    // A reserved resource has no memory of its own to ask for (its heaps' owner counts it).
+    let own = d.Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE && d.Layout != D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
+    let card = match crate::ledger::device_of(r).filter(|_| own) {
+        Some(dev) => Some(unsafe { dev.GetResourceAllocationInfo(0, &[d]) }.SizeInBytes).filter(|&n| n != u64::MAX).unwrap_or(0),
+        None => 0,
+    };
+    TARGETS.lock().unwrap().insert(va, Target { run, card, width: d.Width, height: d.Height, samples: d.SampleDesc.Count });
+}
+
+/// What the placeholder-area targets hold on the card beside what the console holds for them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TargetFigures {
+    /// Targets live now, and the card bytes of their resources.
+    pub count: usize,
+    pub card: u64,
+    /// The bytes of their address runs, each counted (separate memory at the console's sizes).
+    pub runs: u64,
+    /// The bytes of the distinct area pages under them (the console's figure: pages are shared
+    /// across lifetime groups), and the bytes of runs with no page mapped under them now.
+    pub distinct: u64,
+    pub unmapped: u64,
+    /// Targets whose card resource is larger than their run, and by how many bytes in all.
+    pub larger: usize,
+    pub larger_by: u64,
+    /// Targets whose run is not one run of the section's pages; multisampled targets.
+    pub scattered: usize,
+    pub multisampled: usize,
+    /// Card bytes by size, most first: (width, height, bytes, how many).
+    pub sizes: Vec<(u64, u32, i64, i64)>,
+}
+
+/// The figures of `targets` given what backs an address (`view_at`: section, offset, bytes
+/// contiguous from there in both the address space and the section).
+fn figures_of(targets: &[(usize, Target)], view_at: impl Fn(usize) -> Option<(usize, u64, usize)>) -> TargetFigures {
+    let mut f = TargetFigures { count: targets.len(), ..Default::default() };
+    let mut spans: Vec<(usize, u64, u64)> = Vec::new();
+    let mut sizes: BTreeMap<(u64, u32), (i64, i64)> = BTreeMap::new();
+    for &(va, t) in targets {
+        f.card += t.card;
+        f.runs += t.run as u64;
+        if t.card > t.run as u64 {
+            f.larger += 1;
+            f.larger_by += t.card - t.run as u64;
+        }
+        f.multisampled += (t.samples > 1) as usize;
+        let e = sizes.entry((t.width, t.height)).or_default();
+        *e = (e.0 + t.card as i64, e.1 + 1);
+        // The section runs under its address run.
+        let (mut at, end, mut pieces) = (va, va + t.run, 0);
+        while at < end {
+            match view_at(at) {
+                Some((sec, off, left)) => {
+                    let n = left.min(end - at).max(1);
+                    spans.push((sec, off, off + n as u64));
+                    pieces += 1;
+                    at += n;
+                }
+                None => {
+                    let n = (PAGE - at % PAGE).min(end - at);
+                    f.unmapped += n as u64;
+                    at += n;
+                }
+            }
+        }
+        f.scattered += (pieces > 1) as usize;
+    }
+    // The union of the spans, section by section.
+    spans.sort_unstable();
+    let mut last: Option<(usize, u64)> = None;
+    for (sec, lo, hi) in spans {
+        let from = match last {
+            Some((s, end)) if s == sec => lo.max(end),
+            _ => lo,
+        };
+        if hi > from {
+            f.distinct += hi - from;
+            last = Some((sec, hi));
+        }
+    }
+    f.sizes = sizes.into_iter().map(|((w, h), (b, n))| (w, h, b, n)).collect();
+    f.sizes.sort_by_key(|x| -x.2);
+    f
+}
+
+/// The placeholder-area targets' figures now (the pages under them read from the views' mirror,
+/// one short read lock a lookup: no map call waits behind the count).
+pub(crate) fn target_figures() -> TargetFigures {
+    let targets: Vec<(usize, Target)> = TARGETS.lock().unwrap().iter().map(|(&va, &t)| (va, t)).collect();
+    figures_of(&targets, crate::pages::view_at_cached)
+}
+
+/// The figures as gauges (MB and counts).
+pub(crate) fn target_gauges(f: &TargetFigures) -> [(&'static str, f64); 9] {
+    let mb = |b: u64| (b >> 20) as f64;
+    [
+        ("mem: area targets on the card", f.count as f64),
+        ("mem: area targets card MB", mb(f.card)),
+        ("mem: area targets address runs MB", mb(f.runs)),
+        ("mem: area targets distinct area pages MB", mb(f.distinct)),
+        ("mem: area targets runs with no page under them MB", mb(f.unmapped)),
+        ("mem: area targets larger on the card than their run", f.larger as f64),
+        ("mem: area targets larger on the card than their run, MB over", mb(f.larger_by)),
+        ("mem: area targets over scattered pages", f.scattered as f64),
+        ("mem: area targets multisampled", f.multisampled as f64),
+    ]
+}
+
+/// The figures in words, for the log.
+pub(crate) fn target_line(f: &TargetFigures) -> String {
+    let mb = |b: u64| b >> 20;
+    format!(
+        "mem: area targets: {} on the card in {} MB, over address runs of {} MB on {} MB of distinct area pages ({} MB of runs with no page mapped); {} larger on the card than their run by {} MB in all; {} over scattered pages; {} multisampled; by size: {}",
+        f.count, mb(f.card), mb(f.runs), mb(f.distinct), mb(f.unmapped), f.larger, mb(f.larger_by), f.scattered, f.multisampled, crate::ledger::size_line(&f.sizes, 12)
+    )
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    /// Targets that share pages are counted once in the distinct figure; a run over two section
+    /// runs is scattered; a run with no page is named; a card resource larger than its run is counted.
+    #[test]
+    fn targets_sharing_area_pages_are_counted_once() {
+        let t = |run: usize, card: u64, w: u64, samples: u32| Target { run, card, width: w, height: 8, samples };
+        // Addresses from 0x10_0000 show section 3 from offset 0, one run of 4 pages; from 0x20_0000
+        // the same section's pages 1 and 2 (shared with the first); from 0x30_0000 page 5 then
+        // page 0 (scattered); from 0x40_0000 nothing.
+        let view_at = |va: usize| -> Option<(usize, u64, usize)> {
+            let p = PAGE;
+            match va {
+                a if (0x10_0000..0x10_0000 + 4 * p).contains(&a) => Some((3, (a - 0x10_0000) as u64, 0x10_0000 + 4 * p - a)),
+                a if (0x20_0000..0x20_0000 + 2 * p).contains(&a) => Some((3, (p + a - 0x20_0000) as u64, 0x20_0000 + 2 * p - a)),
+                a if (0x30_0000..0x30_0000 + p).contains(&a) => Some((3, (5 * p + a - 0x30_0000) as u64, 0x30_0000 + p - a)),
+                a if (0x30_0000 + p..0x30_0000 + 2 * p).contains(&a) => Some((3, (a - 0x30_0000 - p) as u64, 0x30_0000 + 2 * p - a)),
+                _ => None,
+            }
+        };
+        let p = PAGE as u64;
+        let targets = [(0x10_0000, t(4 * PAGE, 4 * p, 64, 1)), (0x20_0000, t(2 * PAGE, 3 * p, 32, 4)), (0x30_0000, t(2 * PAGE, 2 * p, 64, 1)), (0x40_0000, t(PAGE, p, 16, 1))];
+        let f = figures_of(&targets, view_at);
+        assert_eq!((f.count, f.card, f.runs), (4, 10 * p, 9 * p));
+        assert_eq!(f.distinct, 5 * p, "pages 0 to 3 once, and page 5");
+        assert_eq!(f.unmapped, p);
+        assert_eq!((f.larger, f.larger_by), (1, p), "the second: 3 pages on the card over a run of 2");
+        assert_eq!((f.scattered, f.multisampled), (1, 1));
+        assert_eq!(f.sizes, vec![(64, 8, 6 * p as i64, 2), (32, 8, 3 * p as i64, 1), (16, 8, p as i64, 1)]);
+        assert!(target_line(&f).contains("4 on the card"));
+        assert_eq!(figures_of(&[], view_at), TargetFigures::default());
     }
 }
 

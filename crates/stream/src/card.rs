@@ -158,6 +158,18 @@ fn heap_gauge(kind: &'static str, what: &'static str) -> &'static str {
     g
 }
 
+/// The gauge name for the number of heaps of kind `kind` that are `what` (made once each).
+fn heap_count_gauge(kind: &'static str, what: &'static str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<(&'static str, &'static str, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut n = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, _, g)) = n.iter().find(|x| x.0 == kind && x.1 == what) {
+        return g;
+    }
+    let g: &'static str = Box::leak(format!("stream: card heaps for {kind}: heaps {what}").into_boxed_str());
+    n.push((kind, what, g));
+    g
+}
+
 /// A card heap of `tiles` 64 KiB tiles, in mem's ledger as stream's.
 pub fn make_heap(device: &ID3D12Device, tiles: u64, flags: D3D12_HEAP_FLAGS) -> windows::core::Result<ID3D12Heap> {
     let d = D3D12_HEAP_DESC {
@@ -2571,6 +2583,14 @@ impl D3dCard {
     /// copy in flight. Bytes released.
     pub fn give_spares(&mut self) -> u64 {
         self.reclaim();
+        // What the heaps hold unused at this ask, before anything goes (a line every five seconds).
+        static LINE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+        if line.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+            *line = Some(std::time::Instant::now());
+            host::log!("stream: over the card's budget, tile heaps: {}", self.fill_line());
+        }
+        drop(line);
         let mut bytes = 0;
         for (c, n) in self.tiles.release_empties(0) {
             self.tile_heaps[c] = None;
@@ -2614,7 +2634,38 @@ impl D3dCard {
             host::meter::gauge(heap_gauge(kind, "free"), mb(free, unit));
             host::meter::gauge(heap_gauge(kind, "coming back"), mb(waiting, unit));
             host::meter::gauge(heap_gauge(kind, "coming back, past the copy fence, waiting for a card mark"), mb(on_mark, unit));
+            // What a heap that is not wholly free holds unused (it cannot be released as it is),
+            // and the heaps by how much of them is used.
+            let f = runs.fill();
+            host::meter::gauge(heap_gauge(kind, "free inside heaps not wholly free"), mb(f.partly_free, unit));
+            host::meter::gauge(heap_gauge(kind, "in wholly free heaps"), mb(f.empty_units, unit));
+            for (q, what) in ["under a quarter used", "a quarter to a half used", "a half to three quarters used", "over three quarters used"].into_iter().enumerate() {
+                host::meter::gauge(heap_count_gauge(kind, what), f.quarters[q] as f64);
+            }
         }
+    }
+
+    /// The tile heaps in words, for the log when the card is over its budget: by kind, MB held,
+    /// free, free inside heaps not wholly free, and the heaps by used quarter.
+    pub fn fill_line(&self) -> String {
+        let tile = crate::pool::TILE;
+        [("textures", &self.tiles, tile), ("window", &self.page_tiles, tile), ("small textures", &self.small_tiles, 4096)]
+            .into_iter()
+            .map(|(kind, runs, unit)| {
+                let (f, mb) = (runs.fill(), |units: u64| units * unit >> 20);
+                format!(
+                    "{kind} held {} MB, free {} MB, of it {} MB inside {} heaps not wholly free (by used quarter {:?}) and {} MB in {} wholly free",
+                    mb(runs.held()),
+                    mb(runs.free_now()),
+                    mb(f.partly_free),
+                    f.quarters.iter().sum::<usize>(),
+                    f.quarters,
+                    mb(f.empty_units),
+                    f.empty
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     /// Before a take that may give up to `n` window tiles card memory (a DirectStorage arrival, a
@@ -3838,6 +3889,11 @@ mod tests {
         let _full = card.tile_run(TILE_CHUNK as u32).unwrap();
         let one = card.tile_run(1).unwrap();
         assert_eq!(card.tile_heaps.iter().filter(|h| h.is_some()).count(), 2);
+        // The second heap's free tiles are inside a heap that is not wholly free: held, unused,
+        // and not releasable as they are (what moving its one tile away would give back).
+        let f = card.tiles.fill();
+        assert_eq!((f.empty, f.partly_free, f.quarters), (0, TILE_CHUNK - 1, [1, 0, 0, 1]));
+        assert!(card.fill_line().starts_with("textures held 128 MB, free 63 MB, of it 63 MB inside 2 heaps not wholly free (by used quarter [1, 0, 0, 1]) and 0 MB in 0 wholly free; window held 0 MB"), "{}", card.fill_line());
         assert_eq!(card.give_spares(), 0, "a heap with one live tile stays");
         assert!(card.tile_heaps.iter().all(|h| h.is_some()));
         // Its tile let go behind a copy not yet passed (the fence's next value).

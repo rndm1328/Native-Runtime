@@ -90,6 +90,11 @@ pub fn pool_windows() -> Option<PoolWindows> {
     Some(PoolWindows { cpu, gpu, window, section, pages })
 }
 
+/// Whether section `id` is the streaming pool's (known from its allocation on, windows or not).
+pub(crate) fn is_pool_section(id: usize) -> bool {
+    KNOWN.lock().unwrap().as_ref().and_then(|k| k.pool).is_some_and(|(sec, _)| sec == id)
+}
+
 /// Call `f` for every map and unmap in the streaming pool's windows, outside mem's lock.
 pub fn on_pool(f: fn(&PoolEvent)) {
     LISTENERS.write().unwrap().push(f);
@@ -137,6 +142,9 @@ pub(crate) fn translate(ev: &[MapEvent]) {
                     continue;
                 }
                 let first = (offset / PAGE as u64) as u32;
+                if view == PoolView::Gpu {
+                    crate::resident::pages_mapped_for_card(first, (len / PAGE) as u32);
+                }
                 PoolEvent::Mapped { view, tile, pages: (first..first + (len / PAGE) as u32).collect() }
             }
             MapEvent::Unmapped { va, len } => {
