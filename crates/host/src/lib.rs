@@ -21,6 +21,12 @@ pub mod contract;
 mod crash;
 pub use crash::{callers, on_trap, STALL_HOOK};
 pub use bind::{emit_thunk, exe_base, FREE_HOOK};
+
+/// Registered by `mem` (`VICTORY_BUF_READ_DETECT=1`) to observe game buffer address spans
+/// `(va, bytes, kind)` that `gfx` binds or targets for card writes (`0`: unordered-access buffer
+/// view, `1`: root unordered-access bind, `2`: card buffer copy destination, `3`: query or
+/// timestamp resolve destination).
+pub static GPU_WRITE_HOOK: std::sync::OnceLock<fn(u64, u64, u8)> = std::sync::OnceLock::new();
 mod listen;
 mod loadwatch;
 pub use crash::{place, thread_stack};
@@ -306,5 +312,15 @@ mod tests {
         assert_eq!(C.hit(), 1);
         assert_eq!(C.add(2), 3);
         assert!(counters().contains(&("test: fires", 3)));
+    }
+
+    #[test]
+    fn gpu_write_hook_delivers_address_span_and_kind() {
+        static SEEN: Mutex<Vec<(u64, u64, u8)>> = Mutex::new(Vec::new());
+        let _ = GPU_WRITE_HOOK.set(|va, len, kind| SEEN.lock().unwrap().push((va, len, kind)));
+        if let Some(f) = GPU_WRITE_HOOK.get() {
+            f(0x2_0000_1000, 4096, 2);
+        }
+        assert!(SEEN.lock().unwrap().contains(&(0x2_0000_1000, 4096, 2)));
     }
 }

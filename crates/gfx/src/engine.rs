@@ -1393,6 +1393,9 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         let entry = match get(&st.views, gp as u32).filter(|&a| a != 0) {
             Some(a) => {
                 let (gpu, limit) = crate::root_view(a, access);
+                if kind == 2 && limit != 0 {
+                    crate::bufwrites::record(a, limit as u64, crate::bufwrites::KIND_ROOT_UAV);
+                }
                 (gp, i, kind, a, gpu, limit)
             }
             None => {

@@ -340,13 +340,38 @@ impl PendingWork {
     }
 }
 
+static IN_PAGE_BATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn on_page_batch(begin: bool) {
+    if !crate::submit::tile_opt_on() {
+        return;
+    }
+    if begin {
+        IN_PAGE_BATCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        crate::submit::set_page_batch(true);
+    } else {
+        let prev = IN_PAGE_BATCH.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 1 {
+            {
+                let mut g = wire_lock!();
+                if let Some(c) = g.as_mut().and_then(|l| l.card.as_mut()) {
+                    c.flush_tiles();
+                }
+            }
+        }
+        crate::submit::set_page_batch(false);
+    }
+}
+
 fn report(l: &mut Live) -> PendingWork {
     forget(l);
     let mut queued = Vec::new();
     let mut page_ctx = None;
     let mut page_queue = Vec::new();
     if let Some(c) = l.card.as_mut() {
-        c.flush_tiles();
+        if IN_PAGE_BATCH.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            c.flush_tiles();
+        }
         queued = c.take_queued();
         page_queue = c.take_page_queue();
         if !page_queue.is_empty() {
@@ -488,6 +513,7 @@ pub fn start() {
         std::thread::Builder::new().name("stream flusher".into()).spawn(flusher).expect("the flusher thread");
         mem::residency::on_over_budget("stream: wholly free card heaps", give);
         mem::on_pool(on_pool);
+        gfx::on_page_batch(on_page_batch);
         mem::on_homes_changed(on_homes_changed);
         gfx::on_console_size(console_size);
         gfx::on_processor_textures(texture_mapped, mapped_frame);

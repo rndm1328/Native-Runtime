@@ -644,34 +644,53 @@ static TWIN_EMPTY: host::Counter = host::Counter::new("gfx: twin map shard locks
 fn twin_shard(game: usize) -> std::sync::MutexGuard<'static, HandleMap<TwinSrc>> {
     TWIN_SRC[shard_of(game)].lock(&TWIN_LOCKS, &TWIN_WAITS)
 }
-/// Counted atomic filter for `TWIN_SRC`: `set_twin(_, None)`, `carry_twin`, and `Views::twin`
-/// skip the shard's lock whenever neither handle hashes to an occupied bucket (the vast majority
-/// of views and descriptor copies).
+/// Partitioned two-hash counted atomic filter for `TWIN_SRC`: `set_twin(_, None)`, `carry_twin`,
+/// and `Views::twin` skip the shard's lock unless a handle hits occupied buckets in both halves
+/// (`b0` from low mixed bits, `b1` from high mixed bits of `handle_hash`), cutting false-positive
+/// shard locks from ring/stride alignment collisions.
 static TWIN_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const TWIN_MARKS: usize = 1 << 18;
+const TWIN_HALF: usize = 1 << 21;
+const TWIN_MARKS: usize = TWIN_HALF * 2;
 static TWIN_MARK: [AtomicU32; TWIN_MARKS] = [const { AtomicU32::new(0) }; TWIN_MARKS];
 
+pub(crate) fn gauge_twins() {
+    host::meter::gauge("gfx: raw twin sources live in twin map", TWIN_LIVE.load(Relaxed) as f64);
+}
+
 #[inline]
-fn twin_bucket(game: usize) -> usize {
-    (game / RECORD) & (TWIN_MARKS - 1)
+fn twin_buckets(game: usize) -> (usize, usize) {
+    let h = handle_hash(game);
+    let b0 = (h as usize) & (TWIN_HALF - 1);
+    let b1 = TWIN_HALF + (((h >> 32) as usize) & (TWIN_HALF - 1));
+    (b0, b1)
 }
 #[inline]
 fn twin_maybe(game: usize) -> bool {
-    TWIN_LIVE.load(Relaxed) != 0 && TWIN_MARK[twin_bucket(game)].load(Acquire) != 0
+    if TWIN_LIVE.load(Relaxed) == 0 {
+        return false;
+    }
+    let (b0, b1) = twin_buckets(game);
+    TWIN_MARK[b0].load(Acquire) != 0 && TWIN_MARK[b1].load(Acquire) != 0
 }
 #[inline]
 fn twin_insert(m: &mut HandleMap<TwinSrc>, game: usize, t: TwinSrc) {
     if m.insert(game, t).is_none() {
-        TWIN_MARK[twin_bucket(game)].fetch_add(1, Release);
+        let (b0, b1) = twin_buckets(game);
+        TWIN_MARK[b0].fetch_add(1, Release);
+        TWIN_MARK[b1].fetch_add(1, Release);
         TWIN_LIVE.fetch_add(1, Relaxed);
     }
 }
 #[inline]
-fn twin_remove(m: &mut HandleMap<TwinSrc>, game: usize) {
-    if m.remove(&game).is_some() {
-        TWIN_MARK[twin_bucket(game)].fetch_sub(1, Release);
+fn twin_remove(m: &mut HandleMap<TwinSrc>, game: usize) -> bool {
+    let removed = m.remove(&game).is_some();
+    if removed {
+        let (b0, b1) = twin_buckets(game);
+        TWIN_MARK[b0].fetch_sub(1, Release);
+        TWIN_MARK[b1].fetch_sub(1, Release);
         TWIN_LIVE.fetch_sub(1, Relaxed);
     }
+    removed
 }
 
 static TWINS_MADE: host::Counter = host::Counter::new("gfx: raw twins made for buffer views that are not raw (programs read them as raw bytes)");
@@ -693,7 +712,9 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
     let mut m = twin_shard(game);
     match t {
         Some(t) => twin_insert(&mut m, game, t),
-        None => twin_remove(&mut m, game),
+        None => {
+            twin_remove(&mut m, game);
+        }
     }
 }
 
@@ -725,15 +746,14 @@ fn twin_carry(dst: usize, src: usize) {
     } else {
         None
     };
-    let mut m = twin_shard(dst);
     match t {
-        Some(t) => twin_insert(&mut m, dst, t),
-        None => {
-            if !m.contains_key(&dst) {
+        Some(t) => twin_insert(&mut twin_shard(dst), dst, t),
+        None if twin_maybe(dst) => {
+            if !twin_remove(&mut twin_shard(dst), dst) {
                 TWIN_EMPTY.hit();
             }
-            twin_remove(&mut m, dst)
         }
+        None => {}
     }
 }
 
@@ -1529,42 +1549,94 @@ pub(crate) fn slot_table_entry(s: usize) -> u32 {
 mod opt_tests {
     use super::*;
 
-    /// The counted atomic filter for `TWIN_SRC` tracks inserts, updates, bucket collisions, and
-    /// removals accurately so empty buckets skip locking the global map. Uses a synthetic high
-    /// address so it never races with other parallel `gfx` tests.
+    /// The partitioned two-hash counted filter for `TWIN_SRC` tracks inserts, updates, single-half
+    /// non-collisions, full two-bucket collisions, and removals accurately, and `twin_carry` skips
+    /// locking an unmarked destination when `src` was a filter collision with no twin entry.
     #[test]
     fn twin_filter_tracks_collisions_and_removals() {
+        let c = 0x9e37_79b9_7f4a_7c15u64;
+        let mut inv = 1u64;
+        for _ in 0..6 {
+            inv = inv.wrapping_mul(2u64.wrapping_sub(c.wrapping_mul(inv)));
+        }
+        assert_eq!(c.wrapping_mul(inv), 1);
+        let from_hash = |h: u64| h.rotate_right(32).wrapping_mul(inv) as usize;
+
         let a = 0x7fff_1234_0000usize + 137 * RECORD;
-        let b = a + TWIN_MARKS * RECORD; // distinct handle colliding in the same bucket
-        assert_eq!(twin_bucket(a), twin_bucket(b));
-        let mut map: HandleMap<TwinSrc> = HandleMap::default();
-        // Use a real WARP buffer resource to construct valid TwinSrc values.
+        let ha = handle_hash(a);
+        // Shares both (b0, b1) buckets with `a`, differing only in bits above TWIN_HALF in each half.
+        let b = from_hash(ha ^ (1u64 << 25) ^ (1u64 << 57));
+        // Shares only b0 or only b1 with `a`: must NOT pass `twin_maybe`.
+        let only_b0 = from_hash(ha ^ (19u64 << 37));
+        let only_b1 = from_hash(ha ^ (23u64 << 5));
+        let unmarked_dst = from_hash(ha ^ (31u64 << 5) ^ (37u64 << 37));
+
+        assert_ne!(a, b);
+        assert_eq!(twin_buckets(a), twin_buckets(b));
+        assert_eq!(twin_buckets(a).0, twin_buckets(only_b0).0);
+        assert_ne!(twin_buckets(a).1, twin_buckets(only_b0).1);
+        assert_ne!(twin_buckets(a).0, twin_buckets(only_b1).0);
+        assert_eq!(twin_buckets(a).1, twin_buckets(only_b1).1);
+
         let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::make_device().unwrap()).unwrap().join().unwrap();
         let res = crate::passes::tests::uav_buffer(&dev, 256);
         let mk = |first| TwinSrc { res: res.clone(), first, n: 16, rem: 0, uav: false };
 
-        let bkt = twin_bucket(a);
-        assert_eq!(TWIN_MARK[bkt].load(Acquire), 0);
+        let (b0, b1) = twin_buckets(a);
+        let base_0 = TWIN_MARK[b0].load(Acquire);
+        let base_1 = TWIN_MARK[b1].load(Acquire);
+
+        let mut map: HandleMap<TwinSrc> = HandleMap::default();
         twin_insert(&mut map, a, mk(1));
         assert!(twin_maybe(a));
-        assert!(twin_maybe(b), "same bucket reports maybe");
-        assert_eq!(TWIN_MARK[bkt].load(Acquire), 1);
-        // Overwriting an existing key does not double-increment the bucket counter.
+        assert!(twin_maybe(b), "full two-bucket collision reports maybe");
+        if TWIN_MARK[twin_buckets(only_b0).1].load(Acquire) == 0 {
+            assert!(!twin_maybe(only_b0), "single-half b0 collision rejected by b1");
+        }
+        if TWIN_MARK[twin_buckets(only_b1).0].load(Acquire) == 0 {
+            assert!(!twin_maybe(only_b1), "single-half b1 collision rejected by b0");
+        }
+        assert_eq!(TWIN_MARK[b0].load(Acquire) - base_0, 1);
+        assert_eq!(TWIN_MARK[b1].load(Acquire) - base_1, 1);
+
+        // Overwriting an existing key does not double-increment either bucket counter.
         twin_insert(&mut map, a, mk(2));
-        assert_eq!(TWIN_MARK[bkt].load(Acquire), 1);
-        // Inserting colliding key increments to 2.
+        assert_eq!(TWIN_MARK[b0].load(Acquire) - base_0, 1);
+        assert_eq!(TWIN_MARK[b1].load(Acquire) - base_1, 1);
+
+        // Inserting colliding key increments both halves to +2.
         twin_insert(&mut map, b, mk(3));
-        assert_eq!(TWIN_MARK[bkt].load(Acquire), 2);
-        // Removing one leaves bucket at 1 so `b` is still visible.
-        twin_remove(&mut map, a);
-        assert_eq!(TWIN_MARK[bkt].load(Acquire), 1);
+        assert_eq!(TWIN_MARK[b0].load(Acquire) - base_0, 2);
+        assert_eq!(TWIN_MARK[b1].load(Acquire) - base_1, 2);
+
+        // Removing `a` leaves both halves at +1 so `b` stays visible.
+        assert!(twin_remove(&mut map, a));
+        assert_eq!(TWIN_MARK[b0].load(Acquire) - base_0, 1);
+        assert_eq!(TWIN_MARK[b1].load(Acquire) - base_1, 1);
         assert!(twin_maybe(b));
-        // Removing missing key does not underflow.
-        twin_remove(&mut map, a);
-        assert_eq!(TWIN_MARK[bkt].load(Acquire), 1);
-        // Removing second key restores bucket to 0.
-        twin_remove(&mut map, b);
-        assert_eq!(TWIN_MARK[bkt].load(Acquire), 0);
+
+        // Removing missing key returns false and does not underflow.
+        assert!(!twin_remove(&mut map, a));
+        assert_eq!(TWIN_MARK[b0].load(Acquire) - base_0, 1);
+
+        // Removing `b` restores both halves to their baseline.
+        assert!(twin_remove(&mut map, b));
+        assert_eq!(TWIN_MARK[b0].load(Acquire), base_0);
+        assert_eq!(TWIN_MARK[b1].load(Acquire), base_1);
+
+        // Verify `twin_carry(unmarked_dst, b)` when `a` is live in TWIN_SRC and `b` is empty:
+        // `b` collides with `a` in the filter, so `src` shard is checked once, while unmarked `dst`
+        // is NOT locked at all.
+        twin_insert(&mut twin_shard(a), a, mk(7));
+        if !twin_maybe(unmarked_dst) {
+            let locks_before = TWIN_LOCKS.get();
+            let empty_before = TWIN_EMPTY.get();
+            twin_carry(unmarked_dst, b);
+            assert_eq!(TWIN_LOCKS.get() - locks_before, 1, "only src shard locked, unmarked dst skipped");
+            assert_eq!(TWIN_EMPTY.get() - empty_before, 1, "only src counted empty");
+        }
+        assert!(twin_remove(&mut twin_shard(a), a));
+        gauge_twins();
     }
 
     /// Handles a record apart (a ring chunk's worth) land on every shard about evenly, and

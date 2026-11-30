@@ -289,6 +289,7 @@ static DEFERRED_PRESENTS: host::Counter = host::Counter::new("gfx: presents kept
 
 fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64) -> HRESULT {
     crate::census_presented(surface);
+    crate::views::gauge_twins();
     let res = unsafe { typed::<ID3D12Resource>(surface) };
     let desc = unsafe { res.GetDesc() };
     let mut guard = PRESENTER.lock().unwrap();

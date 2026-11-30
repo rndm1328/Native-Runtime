@@ -24,6 +24,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
 mod cbwatch;
+mod bufwrites;
 mod adapter;
 mod draw;
 mod frames;
@@ -1278,6 +1279,16 @@ pub fn before_submits(f: fn()) {
 }
 static BEFORE_SUBMITS: OnceLock<fn()> = OnceLock::new();
 
+/// `stream`'s bracket around one `queue_page_mappings` (`map_regions`) call (`true` on entry,
+/// `false` on exit) so all pool events of one page-mapping call can flush their tile mappings
+/// together instead of waking the copy-queue submitter on each pool event.
+pub fn on_page_batch(f: fn(bool)) {
+    if ON_PAGE_BATCH.set(f).is_err() {
+        host::stop!("gfx: on_page_batch registered twice", return);
+    }
+}
+static ON_PAGE_BATCH: OnceLock<fn(bool)> = OnceLock::new();
+
 /// Every queue waits for `fence` to reach `value` at its next execute, before the game's lists
 /// (stream's texture uploads on its own queue). Nothing on the processor waits. A fence's
 /// values only grow, so each queue keeps one wait per fence, at the largest value asked.
@@ -2442,8 +2453,10 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let b = (*desc).Anonymous.Buffer;
             let elem = uav_elem(&*desc);
             let va = pre(res).at.load(Relaxed) + b.FirstElement * elem;
+            let span = b.NumElements as u64 * elem;
             views::set_address(game, va);
-            pool_uav(va, b.NumElements as u64 * elem);
+            pool_uav(va, span);
+            bufwrites::record(va, span, bufwrites::KIND_UAV_VIEW);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             if engine::on() && !structured_on_host_raw(buffer_format((*desc).Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
@@ -3816,8 +3829,10 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             let elem = uav_elem(&v);
             let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
             let va = addr + b.FirstElement * elem;
+            let span = b.NumElements as u64 * elem;
             views::set_address(game, va);
-            mem::viewed(va, b.NumElements as u64 * elem);
+            mem::viewed(va, span);
+            bufwrites::record(va, span, bufwrites::KIND_UAV_VIEW);
             if engine::on() && !structured_on_host_raw(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
                 if let Some((_held, use_real, use_off, first, clamped_n)) = resolve_title_buffer(va, home.resource.as_raw(), off, left, elem, b.NumElements, raw) {
@@ -4737,6 +4752,7 @@ unsafe extern "system" fn list_timestamp_to(this: *mut c_void, at: usize, value:
     match (at % 8 == 0).then(|| mem::home(at as u64)).flatten().filter(|h| h.pc != 0 && h.gpu != 0 && h.contiguous >= 8 && card_writes(&h.resource)) {
         Some(h) => {
             GPU_STAMPS.hit();
+            bufwrites::record(at as u64, 8, bufwrites::KIND_QUERY_RESOLVE);
             s.outs.push(0);
             s.gpu.push((i, h.resource, h.offset));
         }
@@ -5844,7 +5860,17 @@ mod page_mapping_tests {
     }
 }
 
+struct PageBatchGuard(Option<fn(bool)>);
+impl Drop for PageBatchGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.0 {
+            f(false);
+        }
+    }
+}
+
 fn map_regions(regions: Vec<(u64, Vec<[u32; 3]>)>) {
+    let _batch = PageBatchGuard(ON_PAGE_BATCH.get().copied().inspect(|f| f(true)));
     for (rva, entries) in regions {
         if page_census_on() {
             let (same, none_again) = PAGE_CENSUS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).region(rva, &entries);
@@ -7155,6 +7181,7 @@ unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64
         if COPIES_OUT.get() <= 4 {
             host::log!("gfx: list slot 62: {bytes} bytes out of the texture at {:#x} (+{:#x}) -> {dst:#x}: read back in list order", pre(o).at.load(Relaxed), src - pre(o).at.load(Relaxed));
         }
+        bufwrites::record(dst, bytes, bufwrites::KIND_BUFFER_COPY);
         let c = CopyOut::new(o, src, dst, bytes);
         pre(this).copy_outs.lock().unwrap().push((0, c));
         return;
@@ -7195,6 +7222,7 @@ unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64
     if MEMORY_COPIES.hit() <= 8 {
         host::log!("gfx: list slot 62: {bytes} bytes {src:#x} -> {dst:#x} (flags {flags:#x})");
     }
+    bufwrites::record(dst, bytes, bufwrites::KIND_BUFFER_COPY);
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.CopyBufferRegion)(r, d.resource.as_raw(), d.offset, s.resource.as_raw(), s.offset, bytes)
@@ -7297,6 +7325,12 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
     };
     if n == 0 {
         return;
+    }
+    if !dst.is_null() && kind_of(dst) == Some(Kind::Resource) {
+        let dst_va = pre(dst).at.load(Relaxed);
+        if dst_va != 0 {
+            bufwrites::record(dst_va + off, n as u64 * 8, bufwrites::KIND_QUERY_RESOLVE);
+        }
     }
     unsafe {
         let (v, r) = pc::<List>(this);
@@ -7468,6 +7502,12 @@ unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c
     rangewatch::before(this, "copy"); // lane I2 (diag)
     still_home(dst, "a buffer copy into");
     still_home(src, "a buffer copy from");
+    if n != 0 && !dst.is_null() && kind_of(dst) == Some(Kind::Resource) {
+        let dst_va = pre(dst).at.load(Relaxed);
+        if dst_va != 0 {
+            bufwrites::record(dst_va + dst_off, n, bufwrites::KIND_BUFFER_COPY);
+        }
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         // A split resource's bytes are in several real ones: copy part by part.
@@ -7502,6 +7542,45 @@ unsafe fn location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> D3D12_TEXTURE_COPY_
         c
     }
 }
+pub(crate) unsafe fn note_placed_footprint_copy(dst: *const D3D12_TEXTURE_COPY_LOCATION) {
+    if dst.is_null() {
+        return;
+    }
+    let loc = unsafe { &*dst };
+    if loc.Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+        return;
+    }
+    let g_dst = unsafe { *(dst as *const *mut c_void) };
+    if g_dst.is_null() || kind_of(g_dst) != Some(Kind::Resource) {
+        return;
+    }
+    let dst_va = pre(g_dst).at.load(Relaxed);
+    if dst_va == 0 {
+        return;
+    }
+    let fp = unsafe { loc.Anonymous.PlacedFootprint };
+    let w = unsafe { typed::<ID3D12Resource>(g_dst).GetDesc().Width };
+    let foot = (fp.Footprint.RowPitch as u64)
+        .saturating_mul(fp.Footprint.Height.max(1) as u64)
+        .saturating_mul(fp.Footprint.Depth.max(1) as u64);
+    let span = w.saturating_sub(fp.Offset).min(foot.max(fp.Footprint.RowPitch as u64));
+    bufwrites::record(dst_va + fp.Offset, span, bufwrites::KIND_BUFFER_COPY);
+}
+
+pub(crate) fn note_whole_buffer_copy(dst: *mut c_void) {
+    if dst.is_null() || kind_of(dst) != Some(Kind::Resource) {
+        return;
+    }
+    let dst_va = pre(dst).at.load(Relaxed);
+    if dst_va == 0 {
+        return;
+    }
+    let d = unsafe { typed::<ID3D12Resource>(dst).GetDesc() };
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        bufwrites::record(dst_va, d.Width, bufwrites::KIND_BUFFER_COPY);
+    }
+}
+
 unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
     let _ours = crate::ours_at(79, "list_copy_texture_region");
     rangewatch::before(this, "copy"); // lane I2 (diag)
@@ -7513,6 +7592,7 @@ unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *cons
         if copy_unlike(&d, &s) {
             return;
         }
+        note_placed_footprint_copy(dst);
         let (v, r) = pc::<List>(this);
         let raw = |l: &D3D12_TEXTURE_COPY_LOCATION| l.pResource.as_ref().map_or(std::ptr::null_mut(), |p| p.as_raw());
         states::read(this, raw(&s), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
@@ -7533,6 +7613,7 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
         if resources_unlike(real_of(dst), real_of(src)) {
             return;
         }
+        note_whole_buffer_copy(dst);
         let (v, r) = pc::<List>(this);
         states::read(this, real_of(src), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         states::write(this, real_of(dst), D3D12_RESOURCE_STATE_COPY_DEST.0);
@@ -8609,9 +8690,13 @@ unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, ad
     if engine::on() {
         return pre(this).ceng.lock().unwrap().view(root, addr);
     }
+    let (gpu, limit) = if addr == 0 { (0, 0) } else { root_view(addr, mem::Access::Write) };
+    if limit != 0 {
+        bufwrites::record(addr, limit as u64, bufwrites::KIND_ROOT_UAV);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetComputeRootUnorderedAccessView)(r, root, root_view_address(addr, mem::Access::Write))
+        (v.SetComputeRootUnorderedAccessView)(r, root, gpu)
     }
 }
 unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, addr: u64) {
@@ -8620,9 +8705,13 @@ unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, a
     if engine::on() {
         return pre(this).eng.lock().unwrap().view(root, addr);
     }
+    let (gpu, limit) = if addr == 0 { (0, 0) } else { root_view(addr, mem::Access::Write) };
+    if limit != 0 {
+        bufwrites::record(addr, limit as u64, bufwrites::KIND_ROOT_UAV);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
-        (v.SetGraphicsRootUnorderedAccessView)(r, root, root_view_address(addr, mem::Access::Write))
+        (v.SetGraphicsRootUnorderedAccessView)(r, root, gpu)
     }
 }
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).

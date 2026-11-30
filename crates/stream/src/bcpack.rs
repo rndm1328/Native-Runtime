@@ -1426,4 +1426,138 @@ mod tests {
             eprintln!("all formats on {threads} threads: {:.0} MB/s out ({:.1} MB/s a thread)", bytes as f64 / secs / 1e6, bytes as f64 / secs / 1e6 / threads as f64);
         }
     }
+
+    /// Local-only differential check and throughput benchmark against an external BCPack DLL named
+    /// by `VICTORY_KIT_BCPACK`. Skips cleanly when `VICTORY_KIT_BCPACK` is unset.
+    #[test]
+    fn matches_and_times_the_kit_bcpack_library() {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let Ok(path) = std::env::var("VICTORY_KIT_BCPACK") else {
+            eprintln!("SKIPPED: VICTORY_KIT_BCPACK not set");
+            return;
+        };
+        if !std::path::Path::new(&path).is_file() {
+            eprintln!("SKIPPED: no BCPack library at VICTORY_KIT_BCPACK");
+            return;
+        }
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let lib = unsafe { LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())) }.expect("LoadLibraryW(VICTORY_KIT_BCPACK)");
+        type CompressFn = unsafe extern "C" fn(usize, *mut usize, *mut u8, usize, *const u8, usize) -> i32;
+        type DecompressFn = unsafe extern "C" fn(usize, *mut u8, usize, *const u8, usize) -> i32;
+        let compress: CompressFn = unsafe { std::mem::transmute(GetProcAddress(lib, windows::core::s!("BCPackCompress")).expect("BCPackCompress")) };
+        let decompress: DecompressFn = unsafe { std::mem::transmute(GetProcAddress(lib, windows::core::s!("BCPackDecompress")).expect("BCPackDecompress")) };
+
+        let Ok(t) = Tables::get() else {
+            eprintln!("SKIPPED: stream.bcpack.bin not present in sites_dir()");
+            return;
+        };
+
+        // Build compressible multi-block surfaces across BC1, BC3, BC4, BC5, BC6H, and BC7, plus
+        // include any local real-chunk cases if configured.
+        let mut streams: Vec<(u8, String, Vec<u8>, usize)> = Vec::new();
+        let blocks = 4096usize;
+        for bc in [1u8, 3, 4, 5, 6, 7] {
+            let (_, _, bsz) = layout(bc).unwrap();
+            let raw_len = blocks * bsz;
+            let mut raw = vec![0u8; raw_len];
+            for (i, blk) in raw.chunks_exact_mut(bsz).enumerate() {
+                let g = (i / 4) as u8;
+                let d = (i & 3) as u8;
+                match bc {
+                    1 | 4 => {
+                        blk[0] = g;
+                        blk[1] = g.wrapping_add(16);
+                        blk[2..].fill(d.wrapping_mul(0x55));
+                    }
+                    3 | 5 => {
+                        blk[0] = g;
+                        blk[1] = g.wrapping_add(8);
+                        blk[8] = g.wrapping_mul(3);
+                        blk[9] = g.wrapping_mul(3).wrapping_add(4);
+                        blk[10..].fill(d.wrapping_mul(0x11));
+                    }
+                    6 => {
+                        // Mode 0x00 (2-bit code 0b00) with smoothly varying endpoint/index bits.
+                        blk[0] = (g & 0x3c) << 2;
+                        blk[1] = g >> 2;
+                        blk[8..].fill(d);
+                    }
+                    _ => {
+                        // BC7 mode 6 (bit 6 set = 0x40): 1 subset, all payload bit patterns valid.
+                        blk[0] = 0x40 | ((g & 1) << 7);
+                        blk[1] = g;
+                        blk[2] = g.wrapping_add(4);
+                        blk[3] = g.wrapping_add(8);
+                        blk[12..].fill(d.wrapping_mul(0x33));
+                    }
+                }
+            }
+            let mut packed = vec![0u8; raw_len];
+            let mut packed_len = 0usize;
+            let hr = unsafe { compress(usize::from(bc), &mut packed_len, packed.as_mut_ptr(), packed.len(), raw.as_ptr(), raw.len()) };
+            assert_eq!(hr, 0, "BC{bc} compress failed with {hr:#x}");
+            assert!(packed_len > 0 && packed_len <= raw.len());
+            packed.truncate(packed_len);
+            streams.push((bc, format!("synthetic-bc{bc}"), packed, raw_len));
+        }
+
+        let kinds = ["bc1", "bc3", "bc4", "bc5", "bc6", "bc7"];
+        if let Some(cases) = crate::cases::load("real_chunks_match_the_old_decoder", &kinds) {
+            for c in cases {
+                let bc: u8 = c.kind[2..].parse().unwrap();
+                streams.push((bc, format!("real-{}", c.kind), c.source(), c.dst_len));
+            }
+        }
+
+        let rounds = 40usize;
+        let mut by_tag: std::collections::BTreeMap<String, (usize, f64, f64, f64)> = std::collections::BTreeMap::new();
+        for (bc, tag, packed, dst_len) in &streams {
+            let mut kit_out = vec![0u8; *dst_len];
+            let mut rust_wide = vec![0u8; *dst_len];
+            let mut rust_scalar = vec![0u8; *dst_len];
+
+            let hr = unsafe { decompress(usize::from(*bc), kit_out.as_mut_ptr(), kit_out.len(), packed.as_ptr(), packed.len()) };
+            assert_eq!(hr, 0, "{tag}: kit decompress failed with {hr:#x}");
+            decode(*bc, packed, &mut rust_wide, t).unwrap();
+            decode_with(*bc, packed, &mut rust_scalar, t, false).unwrap();
+            assert_eq!(rust_wide, kit_out, "{tag}: Rust wide decode differs from kit BCPackDecompress");
+            assert_eq!(rust_scalar, kit_out, "{tag}: Rust scalar decode differs from kit BCPackDecompress");
+
+            let t0 = std::time::Instant::now();
+            for _ in 0..rounds {
+                let hr = unsafe { decompress(usize::from(*bc), kit_out.as_mut_ptr(), kit_out.len(), packed.as_ptr(), packed.len()) };
+                assert_eq!(hr, 0);
+            }
+            let kit_s = t0.elapsed().as_secs_f64();
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..rounds {
+                decode(*bc, packed, &mut rust_wide, t).unwrap();
+            }
+            let wide_s = t1.elapsed().as_secs_f64();
+
+            let t2 = std::time::Instant::now();
+            for _ in 0..rounds {
+                decode_with(*bc, packed, &mut rust_scalar, t, false).unwrap();
+            }
+            let scalar_s = t2.elapsed().as_secs_f64();
+
+            let e = by_tag.entry(tag.clone()).or_insert((0, 0.0, 0.0, 0.0));
+            e.0 += dst_len * rounds;
+            e.1 += kit_s;
+            e.2 += wide_s;
+            e.3 += scalar_s;
+        }
+
+        for (tag, (bytes, kit_s, wide_s, scalar_s)) in &by_tag {
+            let mb = *bytes as f64 / 1e6;
+            eprintln!(
+                "bcpack bench [{tag}]: kit {:>7.1} MB/s | rust-wide {:>7.1} MB/s ({:.2}x kit) | rust-scalar {:>7.1} MB/s",
+                mb / kit_s,
+                mb / wide_s,
+                kit_s / wide_s,
+                mb / scalar_s,
+            );
+        }
+    }
 }
