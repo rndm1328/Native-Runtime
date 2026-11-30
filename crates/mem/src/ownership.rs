@@ -803,10 +803,25 @@ pub(crate) fn note_gpu_write(va: u64, len: u64, kind: u8) {
 
 /// Push a batch of `bufguard` observations into the unified ownership table (called out-of-lock).
 pub(crate) fn sync_guard_batch(items: &[GuardSync], in_world: bool) {
+    sync_guard_batch_opt(items, in_world, false);
+}
+
+pub(crate) fn try_sync_guard_batch(items: &[GuardSync], in_world: bool) {
+    sync_guard_batch_opt(items, in_world, true);
+}
+
+fn sync_guard_batch_opt(items: &[GuardSync], in_world: bool, try_only: bool) {
     if !on() || items.is_empty() {
         return;
     }
-    let mut g = OWNERSHIP.write().unwrap_or_else(|e| e.into_inner());
+    let mut g = if try_only {
+        match OWNERSHIP.try_write() {
+            Ok(g) => g,
+            Err(_) => return,
+        }
+    } else {
+        OWNERSHIP.write().unwrap_or_else(|e| e.into_inner())
+    };
     let t = g.get_or_insert_with(OwnershipTable::default);
     for item in items {
         let idx = if let Some(&i) = t.live_buffers.get(&item.va) {
@@ -835,15 +850,32 @@ pub(crate) fn sync_guard_batch(items: &[GuardSync], in_world: bool) {
             r.last_touch_secs = item.last_touch_secs;
         }
     }
-    rebuild_slow_index_from(t, in_world);
+    if !try_only {
+        rebuild_slow_index_from(t, in_world);
+    }
 }
 
 /// Push a batch of `bufdetect` observations into the unified ownership table (called out-of-lock).
 pub(crate) fn sync_detect_batch(items: &[DetectSync], cr: CardResultsDetectSync, in_world: bool) {
+    sync_detect_batch_opt(items, cr, in_world, false);
+}
+
+pub(crate) fn try_sync_detect_batch(items: &[DetectSync], cr: CardResultsDetectSync, in_world: bool) {
+    sync_detect_batch_opt(items, cr, in_world, true);
+}
+
+fn sync_detect_batch_opt(items: &[DetectSync], cr: CardResultsDetectSync, in_world: bool, try_only: bool) {
     if !on() {
         return;
     }
-    let mut g = OWNERSHIP.write().unwrap_or_else(|e| e.into_inner());
+    let mut g = if try_only {
+        match OWNERSHIP.try_write() {
+            Ok(g) => g,
+            Err(_) => return,
+        }
+    } else {
+        OWNERSHIP.write().unwrap_or_else(|e| e.into_inner())
+    };
     let t = g.get_or_insert_with(OwnershipTable::default);
     t.card_results_detect = cr;
     for item in items {
@@ -876,7 +908,9 @@ pub(crate) fn sync_detect_batch(items: &[DetectSync], cr: CardResultsDetectSync,
             r.last_touch_secs = item.last_touch_secs;
         }
     }
-    rebuild_slow_index_from(t, in_world);
+    if !try_only {
+        rebuild_slow_index_from(t, in_world);
+    }
 }
 
 /// O4: Record one slow-form bind of PC memory at `va` (`homes.rs::slow_bind`).
@@ -924,11 +958,15 @@ pub fn slow_by_owner_line() -> String {
 
 /// Compute aggregate ownership, caller-group, and reconciliation summary.
 pub fn summarize(in_world: bool, detect_on: bool, guard_on: bool) -> OwnershipSummary {
-    let mut sum = OwnershipSummary { demotions: demotions(), ..Default::default() };
     let g = OWNERSHIP.read().unwrap_or_else(|e| e.into_inner());
     let Some(t) = g.as_ref() else {
-        return sum;
+        return OwnershipSummary { demotions: demotions(), ..Default::default() };
     };
+    summarize_table(t, in_world, detect_on, guard_on)
+}
+
+fn summarize_table(t: &OwnershipTable, in_world: bool, detect_on: bool, guard_on: bool) -> OwnershipSummary {
+    let mut sum = OwnershipSummary { demotions: demotions(), ..Default::default() };
     sum.card_results_sync = t.card_results_detect;
     for r in t.records.iter().filter(|r| r.live) {
         sum.live_ranges += 1;
@@ -977,6 +1015,10 @@ pub(crate) fn publish_gauges(in_world: bool) {
         return;
     }
     let s = summarize(in_world, crate::bufdetect::on(), crate::bufguard::on());
+    publish_gauges_from(&s);
+}
+
+fn publish_gauges_from(s: &OwnershipSummary) {
     let mb = |b: u64| (b >> 20) as f64;
     host::meter::gauge("mem: ownership gpu-only MB", mb(s.bytes_by_owner[OwnerClass::GpuOnly as usize]));
     host::meter::gauge("mem: ownership cpu-write-only MB", mb(s.bytes_by_owner[OwnerClass::CpuWriteOnly as usize]));
@@ -1108,34 +1150,38 @@ fn summary_lines(s: &OwnershipSummary, detect_on: bool, guard_on: bool) -> Vec<S
 }
 
 /// Write `logs\<run>.ownership.tsv` and log summary lines (`host::on_write`).
+/// Uses non-blocking `try_lock` on instrument mutexes so a background thread terminated mid-tick
+/// by `ExitProcess` never blocks exit output (`OWNERSHIP` already holds the last 0.5 s tick).
 pub(crate) fn write_report() {
     if !on() {
         return;
     }
-    // Flush both instruments BEFORE taking `OWNERSHIP` (strict lock order).
     let in_world = host::meter::world_secs().is_some();
-    crate::bufguard::flush_to_ownership(in_world);
-    crate::bufdetect::flush_to_ownership(in_world);
-    publish_gauges(in_world);
+    crate::bufguard::try_flush_to_ownership(in_world);
+    crate::bufdetect::try_flush_to_ownership(in_world);
 
     let (detect_on, guard_on) = (crate::bufdetect::on(), crate::bufguard::on());
-    let sum = summarize(in_world, detect_on, guard_on);
-    let tsv = {
-        let g = OWNERSHIP.read().unwrap_or_else(|e| e.into_inner());
-        g.as_ref().map(|t| format_tsv(t, in_world, detect_on, guard_on))
+    let (sum, tsv) = {
+        let Ok(g) = OWNERSHIP.try_read() else {
+            host::log!("mem: ownership report skipped (table locked at exit)");
+            return;
+        };
+        let Some(t) = g.as_ref() else { return };
+        let sum = summarize_table(t, in_world, detect_on, guard_on);
+        let tsv = format_tsv(t, in_world, detect_on, guard_on);
+        (sum, tsv)
     };
+    publish_gauges_from(&sum);
     for line in summary_lines(&sum, detect_on, guard_on) {
         host::log!("{line}");
     }
-    if let Some(tsv) = tsv {
-        let dir = host::paths::logs_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("{}.ownership.tsv", host::run_name()));
-        if let Err(e) = std::fs::write(&path, tsv) {
-            host::log!("mem: ownership report {}: {e}", path.display());
-        } else {
-            host::log!("mem: ownership report written to {} ({} live ranges)", path.display(), sum.live_ranges);
-        }
+    let dir = host::paths::logs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("{}.ownership.tsv", host::run_name()));
+    if let Err(e) = std::fs::write(&path, tsv) {
+        host::log!("mem: ownership report {}: {e}", path.display());
+    } else {
+        host::log!("mem: ownership report written to {} ({} live ranges)", path.display(), sum.live_ranges);
     }
 }
 

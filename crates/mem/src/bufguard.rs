@@ -921,24 +921,45 @@ fn summarize(in_world: bool) -> (Summary, String, Vec<String>) {
     (sum, line, details)
 }
 
-fn snapshot_guard_sync() -> Vec<GuardSync> {
+fn snapshot_guard_sync(try_only: bool) -> Option<Vec<GuardSync>> {
     let now_s = host::meter::since_launch();
-    let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(t) = g.as_mut() else { return Vec::new() };
+    let mut g = if try_only {
+        match GUARD.try_lock() {
+            Ok(g) => g,
+            Err(_) => return None,
+        }
+    } else {
+        GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let Some(t) = g.as_mut() else { return Some(Vec::new()) };
     for b in &mut t.buffers {
         b.refresh_last_touch(now_s);
     }
-    t.buffers.iter().map(GuardedBuf::to_sync).collect()
+    Some(t.buffers.iter().map(GuardedBuf::to_sync).collect())
 }
 
 /// Push current `bufguard` observations into `crate::ownership` (strict lock order: drops `GUARD`
-/// before calling `ownership::sync_guard_batch`).
+/// before calling `ownership::sync_guard_batch`). When `try_only` is true (exit report), skips
+/// if `GUARD` is held by another/terminated thread rather than blocking.
 pub(crate) fn flush_to_ownership(in_world: bool) {
+    flush_to_ownership_opt(in_world, false);
+}
+
+pub(crate) fn try_flush_to_ownership(in_world: bool) {
+    flush_to_ownership_opt(in_world, true);
+}
+
+fn flush_to_ownership_opt(in_world: bool, try_only: bool) {
     if !on() || !crate::ownership::on() {
         return;
     }
-    let items = snapshot_guard_sync();
-    crate::ownership::sync_guard_batch(&items, in_world);
+    if let Some(items) = snapshot_guard_sync(try_only) {
+        if try_only {
+            crate::ownership::try_sync_guard_batch(&items, in_world);
+        } else {
+            crate::ownership::sync_guard_batch(&items, in_world);
+        }
+    }
 }
 
 fn tick(world_secs: Option<f64>, require_opened: bool) -> (Summary, String, Vec<String>) {

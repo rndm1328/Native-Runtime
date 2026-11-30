@@ -400,17 +400,36 @@ fn build_detect_sync(s: &State, in_world: bool) -> (Vec<DetectSync>, CardResults
 }
 
 /// Push current `bufdetect` observations into `crate::ownership` (strict lock order: drops `STATE`
-/// before calling `ownership::sync_detect_batch`).
+/// before calling `ownership::sync_detect_batch`). `try_flush_to_ownership` uses `try_lock` for
+/// exit callbacks so a thread terminated mid-poll during `ExitProcess` never stalls exit output.
+#[allow(dead_code)]
 pub(crate) fn flush_to_ownership(in_world: bool) {
+    flush_to_ownership_opt(in_world, false);
+}
+
+pub(crate) fn try_flush_to_ownership(in_world: bool) {
+    flush_to_ownership_opt(in_world, true);
+}
+
+fn flush_to_ownership_opt(in_world: bool, try_only: bool) {
     if !on() || !crate::ownership::on() {
         return;
     }
-    let snapshot = {
+    let snapshot = if try_only {
+        match STATE.try_lock() {
+            Ok(g) => g.as_ref().map(|s| build_detect_sync(s, in_world)),
+            Err(_) => None,
+        }
+    } else {
         let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
         g.as_ref().map(|s| build_detect_sync(s, in_world))
     };
     if let Some((items, cr)) = snapshot {
-        crate::ownership::sync_detect_batch(&items, cr, in_world);
+        if try_only {
+            crate::ownership::try_sync_detect_batch(&items, cr, in_world);
+        } else {
+            crate::ownership::sync_detect_batch(&items, cr, in_world);
+        }
     }
 }
 
