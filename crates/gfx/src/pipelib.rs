@@ -29,8 +29,14 @@
 //! - **The warm-up**, at device creation: workers (cores − 2, idle priority) rebuild every row of
 //!   the last run's `warm-bound.tsv`. Each is loaded from the library, or made and stored there, then put
 //!   in the map. A row whose root or program file is gone is dropped as stale.
-//! - **The switch**: `VICTORY_PIPELINE_CACHE=off`: pipelib does nothing (no files, no warm-up,
-//!   no keys or counts); every pipeline is made directly.
+//! - **The switches**:
+//!   - `VICTORY_PIPELINE_CACHE=off`: pipelib does nothing (no files, no warm-up, no keys or
+//!     counts); every pipeline is made directly.
+//!   - `VICTORY_PIPELINE_LIBRARY=on|off|auto` (default `auto`): controls whether
+//!     `ID3D12PipelineLibrary1` is used. `auto` bypasses the library (and its `ONE_AT_A_TIME`
+//!     mutex) on AMD (`0x1002`) adapters reporting `D3D12_SHADER_CACHE_SUPPORT_DRIVER_MANAGED_CACHE`,
+//!     creating pipelines directly in parallel against the driver's disk cache.
+//!   - `VICTORY_PIPELINE_WARMUP=0`: disables the background warm-up thread at device creation.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -393,6 +399,18 @@ static LIB: Mutex<Option<Lib>> = Mutex::new(None);
 /// are created in parallel directly on the device.
 static LIB_BYPASSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Pure predicate for [`bypass_library`], testable without depending on shell environment.
+fn bypass_library_for(override_val: Option<&str>, vendor: u32, driver_managed: bool) -> bool {
+    if let Some(v) = override_val {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" => return false,
+            "off" | "0" | "false" => return true,
+            _ => {}
+        }
+    }
+    vendor == 0x1002 && driver_managed
+}
+
 /// Whether to bypass `ID3D12PipelineLibrary1` for `dev`:
 /// - `VICTORY_PIPELINE_LIBRARY=on|1|true`: always use the pipeline library.
 /// - `VICTORY_PIPELINE_LIBRARY=off|0|false`: always bypass the pipeline library.
@@ -400,18 +418,8 @@ static LIB_BYPASSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 ///   `D3D12_SHADER_CACHE_SUPPORT_DRIVER_MANAGED_CACHE`, where `ID3D12PipelineLibrary1` stores
 ///   only small metadata stubs for DXIL shaders while `ONE_AT_A_TIME` serializes all workers.
 fn bypass_library(dev: &ID3D12Device, h: &[u8; 64]) -> bool {
-    if let Ok(v) = std::env::var("VICTORY_PIPELINE_LIBRARY") {
-        let v = v.trim().to_ascii_lowercase();
-        match v.as_str() {
-            "on" | "1" | "true" => return false,
-            "off" | "0" | "false" => return true,
-            _ => {}
-        }
-    }
+    let override_val = std::env::var("VICTORY_PIPELINE_LIBRARY").ok();
     let vendor = u32::from_le_bytes(h[8..12].try_into().unwrap());
-    if vendor != 0x1002 {
-        return false;
-    }
     let mut feat = D3D12_FEATURE_DATA_SHADER_CACHE::default();
     let ok = unsafe {
         dev.CheckFeatureSupport(
@@ -421,7 +429,8 @@ fn bypass_library(dev: &ID3D12Device, h: &[u8; 64]) -> bool {
         )
     }
     .is_ok();
-    ok && (feat.SupportFlags.0 & D3D12_SHADER_CACHE_SUPPORT_DRIVER_MANAGED_CACHE.0) != 0
+    let driver_managed = ok && (feat.SupportFlags.0 & D3D12_SHADER_CACHE_SUPPORT_DRIVER_MANAGED_CACHE.0) != 0;
+    bypass_library_for(override_val.as_deref(), vendor, driver_managed)
 }
 
 // 3: streams stored with their padding zeroed (a library of 2 holds leftovers that refuse loads).
@@ -1344,13 +1353,21 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
         held_now.lock().unwrap().clear();
         host::log!("gfx: prebuild: card memory in use {} MB with them let go", card_in_use(dev) >> 20);
     }
-    host::log!("gfx: prebuild: built in {build_s:.1} s; writing the library");
+    if bypassed {
+        host::log!("gfx: prebuild: built in {build_s:.1} s; flushing metadata (pipeline library bypassed)");
+    } else {
+        host::log!("gfx: prebuild: built in {build_s:.1} s; writing the library");
+    }
     let made_keys: String = PREBUILD_MADE.lock().unwrap().iter().map(|k| hex(*k) + "\n").collect();
     let _ = std::fs::write(dir().join("prebuild-made.txt"), made_keys);
     let t2 = std::time::Instant::now();
     flush();
     let flush_s = t2.elapsed().as_secs_f64();
-    host::log!("gfx: prebuild: library written in {flush_s:.1} s");
+    if bypassed {
+        host::log!("gfx: prebuild: metadata flushed in {flush_s:.1} s (pipeline library bypassed)");
+    } else {
+        host::log!("gfx: prebuild: library written in {flush_s:.1} s");
+    }
     let held = LIB.lock().unwrap().as_ref().map_or(0, |l| l.held.len());
     let size = LIB.lock().unwrap().as_ref().and_then(|l| std::fs::metadata(lib_file(&l.header)).ok()).map_or(0, |m| m.len());
     let (made, loaded, unkeyed, misses) = (MADE.get() - made0, LOADED.get() - loaded0, UNKEYED.get() - unkeyed0, LOAD_MISSES.get() - miss0);
@@ -1363,13 +1380,18 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
     } else {
         String::new()
     };
+    let flush_part = if bypassed {
+        format!("flush {flush_s:.1} s (library bypassed)")
+    } else {
+        format!("library write {flush_s:.1} s")
+    };
     let cache_line = if bypassed {
-        "driver-managed shader cache (pipeline library bypassed; parallel creates)".to_string()
+        "cache: driver-managed shader cache (pipeline library bypassed; parallel creates)".to_string()
     } else {
         format!("library: {held_before} keys before, {held} after, {:.1} MB", size as f64 / 1048576.0)
     };
     (format!(
-        "prebuild: {} descriptions from {} lists on {workers} threads, engine cache {}\n  built {} (made {made}, loaded from the library {loaded}), refused {}, container missing {}, unkeyed {unkeyed}, held but refused at load {misses}\n  build {build_s:.1} s ({:.1} s per thousand), library write {flush_s:.1} s, total {:.1} s\n  {cache_line}\n  seconds per thousand, in order: {}{removed_note}",
+        "prebuild: {} descriptions from {} lists on {workers} threads, engine cache {}\n  built {} (made {made}, loaded from the library {loaded}), refused {}, container missing {}, unkeyed {unkeyed}, held but refused at load {misses}\n  build {build_s:.1} s ({:.1} s per thousand), {flush_part}, total {:.1} s\n  {cache_line}\n  seconds per thousand, in order: {}{removed_note}",
         rows.len(),
         lists.len(),
         crate::engine::dir().display(),

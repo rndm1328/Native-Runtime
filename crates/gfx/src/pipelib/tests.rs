@@ -322,6 +322,19 @@ fn the_stores_list_gives_compute_containers_and_graphics_cover() {
     assert_eq!((covered, rest), (1, vec![0x21]));
 }
 
+#[test]
+fn bypass_library_predicate_handles_vendor_flag_and_overrides() {
+    assert!(bypass_library_for(None, 0x1002, true), "AMD + DRIVER_MANAGED_CACHE bypasses by default");
+    assert!(!bypass_library_for(None, 0x1002, false), "AMD without DRIVER_MANAGED_CACHE keeps library");
+    assert!(!bypass_library_for(None, 0x1414, true), "WARP keeps library by default");
+    assert!(!bypass_library_for(None, 0x10de, true), "non-AMD keeps library by default");
+    assert!(!bypass_library_for(Some("on"), 0x1002, true), "explicit on forces library");
+    assert!(!bypass_library_for(Some("1"), 0x1002, true), "explicit 1 forces library");
+    assert!(bypass_library_for(Some("off"), 0x1414, false), "explicit off forces bypass");
+    assert!(bypass_library_for(Some("0"), 0x1414, false), "explicit 0 forces bypass");
+    assert!(bypass_library_for(Some("auto"), 0x1002, true), "explicit auto uses default heuristic");
+}
+
 /// When `ID3D12PipelineLibrary1` is bypassed (e.g. AMD driver-managed shader cache), pipelines
 /// are created directly in parallel without touching `ONE_AT_A_TIME` or writing a library file,
 /// while `warm-bound.tsv` and `warm_up` still operate normally.
@@ -339,7 +352,8 @@ fn driver_cache_bypass_runs_parallel_without_library_lock() {
 
     let dev = warp();
     let h = header(&dev);
-    assert!(!bypass_library(&dev, &h), "WARP must keep using ID3D12PipelineLibrary1 by default");
+    let warp_vendor = u32::from_le_bytes(h[8..12].try_into().unwrap());
+    assert!(!bypass_library_for(None, warp_vendor, true), "WARP must keep using ID3D12PipelineLibrary1 by default");
 
     // Simulate driver-managed cache bypass mode.
     LIB_BYPASSED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -350,27 +364,33 @@ fn driver_cache_bypass_runs_parallel_without_library_lock() {
     let rs_bytes = unsafe { std::slice::from_raw_parts(rs_blob.GetBufferPointer() as *const u8, rs_blob.GetBufferSize()) }.to_vec();
     let root: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, &rs_bytes) }.unwrap();
     root_made(root.as_raw() as usize, &rs_bytes);
-    let cs = compile("[numthreads(1,1,1)] void main() {}", windows::core::s!("cs_5_1"));
+    let cs = std::sync::Arc::new(compile("[numthreads(1,1,1)] void main() {}", windows::core::s!("cs_5_1")));
 
-    // Hold ONE_AT_A_TIME on this thread while 4 worker threads create pipelines through pipelib:
-    // proves neither load() nor store() acquires ONE_AT_A_TIME when bypassed.
+    // Hold ONE_AT_A_TIME on this thread while 4 worker threads create pipelines through pipelib
+    // under a bounded timeout: fails cleanly instead of hanging if a regression acquires the lock.
     {
         let _hold_one = ONE_AT_A_TIME.lock().unwrap();
         let loaded0 = LOADED.get();
-        std::thread::scope(|sc| {
-            for _ in 0..4 {
-                sc.spawn(|| {
-                    let cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
-                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const _, BytecodeLength: cs.len() },
-                        ..Default::default()
-                    };
-                    let p = compute(&cdesc, &cs, |desc| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(desc) });
-                    let _ = std::mem::ManuallyDrop::into_inner(cdesc.pRootSignature);
-                    assert!(p.is_ok(), "direct compute create must succeed while ONE_AT_A_TIME is held");
-                });
-            }
-        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..4 {
+            let (dev_c, root_c, cs_c, tx_c) = (dev.clone(), root.clone(), cs.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root_c)),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_c.as_ptr() as *const _, BytecodeLength: cs_c.len() },
+                    ..Default::default()
+                };
+                let ok = compute(&cdesc, &cs_c, |desc| unsafe { dev_c.CreateComputePipelineState::<ID3D12PipelineState>(desc) }).is_ok();
+                let _ = std::mem::ManuallyDrop::into_inner(cdesc.pRootSignature);
+                let _ = tx_c.send(ok);
+            });
+        }
+        for i in 0..4 {
+            let ok = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("worker {i} blocked on ONE_AT_A_TIME in bypass mode"));
+            assert!(ok, "direct compute create must succeed while ONE_AT_A_TIME is held");
+        }
         assert_eq!(LOADED.get(), loaded0, "bypass mode must not load from ID3D12PipelineLibrary1");
         assert!(PENDING.lock().unwrap().is_empty(), "bypass mode must not queue PENDING stores");
         flush();
@@ -423,38 +443,45 @@ fn card_driver_cache_bypass_and_parallel_creates() {
     .unwrap();
     let driver_managed = feat.SupportFlags.0 & D3D12_SHADER_CACHE_SUPPORT_DRIVER_MANAGED_CACHE.0 != 0;
     println!("[CARD] vendor={vendor:#06x} shader_cache_flags={:#x} driver_managed={driver_managed}", feat.SupportFlags.0);
-    if vendor == 0x1002 && driver_managed {
-        assert!(bypass_library(&dev, &h));
+    assert_eq!(vendor, 0x1002, "hardware test expects an AMD adapter");
+    assert!(driver_managed, "AMD adapter must report D3D12_SHADER_CACHE_SUPPORT_DRIVER_MANAGED_CACHE");
+    assert!(bypass_library_for(None, vendor, driver_managed));
+    if std::env::var_os("VICTORY_PIPELINE_LIBRARY").is_none() {
         let opened = open(&dev);
         assert!(opened.is_none(), "AMD driver-managed cache must bypass ID3D12PipelineLibrary1");
         assert!(LIB_BYPASSED.load(std::sync::atomic::Ordering::Relaxed));
-
-        let rs_desc = D3D12_ROOT_SIGNATURE_DESC::default();
-        let mut rs_blob: Option<ID3DBlob> = None;
-        unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, None) }.unwrap();
-        let rs_blob = rs_blob.unwrap();
-        let rs_bytes = unsafe { std::slice::from_raw_parts(rs_blob.GetBufferPointer() as *const u8, rs_blob.GetBufferSize()) };
-        let root: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, rs_bytes) }.unwrap();
-        let cs = compile("[numthreads(64,1,1)] void main() {}", windows::core::s!("cs_5_1"));
-
-        let _hold_one = ONE_AT_A_TIME.lock().unwrap();
-        let t0 = std::time::Instant::now();
-        std::thread::scope(|sc| {
-            for _ in 0..16 {
-                sc.spawn(|| {
-                    for _ in 0..4 {
-                        let cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
-                            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const _, BytecodeLength: cs.len() },
-                            ..Default::default()
-                        };
-                        let _: ID3D12PipelineState = unsafe { dev.CreateComputePipelineState(&cdesc) }.unwrap();
-                        let _ = std::mem::ManuallyDrop::into_inner(cdesc.pRootSignature);
-                    }
-                });
-            }
-        });
-        println!("[CARD] 16-thread 64x parallel CreateComputePipelineState (ONE_AT_A_TIME held): {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
     }
+
+    let rs_desc = D3D12_ROOT_SIGNATURE_DESC::default();
+    let mut rs_blob: Option<ID3DBlob> = None;
+    unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, None) }.unwrap();
+    let rs_blob = rs_blob.unwrap();
+    let rs_bytes = unsafe { std::slice::from_raw_parts(rs_blob.GetBufferPointer() as *const u8, rs_blob.GetBufferSize()) };
+    let root: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, rs_bytes) }.unwrap();
+    let cs = std::sync::Arc::new(compile("[numthreads(64,1,1)] void main() {}", windows::core::s!("cs_5_1")));
+
+    let _hold_one = ONE_AT_A_TIME.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t0 = std::time::Instant::now();
+    for _ in 0..16 {
+        let (dev_c, root_c, cs_c, tx_c) = (dev.clone(), root.clone(), cs.clone(), tx.clone());
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root_c.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_c.as_ptr() as *const _, BytecodeLength: cs_c.len() },
+                    ..Default::default()
+                };
+                let _: ID3D12PipelineState = unsafe { dev_c.CreateComputePipelineState(&cdesc) }.unwrap();
+                let _ = std::mem::ManuallyDrop::into_inner(cdesc.pRootSignature);
+            }
+            let _ = tx_c.send(());
+        });
+    }
+    for i in 0..16 {
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("card worker {i} timed out while ONE_AT_A_TIME was held"));
+    }
+    println!("[CARD] 16-thread 64x parallel CreateComputePipelineState (ONE_AT_A_TIME held): {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
     LIB_BYPASSED.store(false, std::sync::atomic::Ordering::Relaxed);
 }
