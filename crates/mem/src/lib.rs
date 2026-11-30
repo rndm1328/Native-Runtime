@@ -342,6 +342,16 @@ static DEFAULT_ALLOCS: host::Counter = host::Counter::new("mem: XMemAllocDefault
 static STATE_HOLDS: Mutex<Vec<(&'static str, u32, u64, u64, u64, u64, u64)>> = Mutex::new(Vec::new());
 static STATE_HOLDS_REG: std::sync::Once = std::sync::Once::new();
 
+/// Thread ID currently holding `STATE`, or 0 when unlocked. Used by VEH handlers to avoid
+/// re-entering or waiting on `STATE`-guarded work from a thread that already owns `STATE`.
+static STATE_OWNER_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[inline]
+pub(crate) fn state_owned_by_current_thread() -> bool {
+    let owner = STATE_OWNER_TID.load(Ordering::Acquire);
+    owner != 0 && owner == unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
+}
+
 struct StateGuard {
     guard: std::mem::ManuallyDrop<std::sync::MutexGuard<'static, State>>,
     file: &'static str,
@@ -366,6 +376,7 @@ impl std::ops::DerefMut for StateGuard {
 impl Drop for StateGuard {
     fn drop(&mut self) {
         let held_ns = self.taken.elapsed().as_nanos() as u64;
+        STATE_OWNER_TID.store(0, Ordering::Release);
         // Release `STATE` first so meter/table locks never nest inside `STATE`.
         unsafe { std::mem::ManuallyDrop::drop(&mut self.guard) };
         let waited_ns = self.waited_ns;
@@ -408,6 +419,7 @@ fn state() -> StateGuard {
     let loc = std::panic::Location::caller();
     let start = std::time::Instant::now();
     let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    STATE_OWNER_TID.store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Release);
     let now = std::time::Instant::now();
     let waited_ns = (now - start).as_nanos() as u64;
     StateGuard { guard: std::mem::ManuallyDrop::new(guard), file: loc.file(), line: loc.line(), taken: now, waited_ns }

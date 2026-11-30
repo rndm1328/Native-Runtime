@@ -1513,3 +1513,53 @@ fn concurrent_reads_survive_partial_unmap_view_splits() {
         let _ = VirtualFree(a as _, 0, MEM_RELEASE);
     }
 }
+
+/// Regression test for the view-split VEH deadlock hazard:
+/// 1. `SPLIT_RECENT` entries expire after `SPLIT_RECENT_TTL_MS` so stale ranges do not linger.
+/// 2. A fault on a thread already holding `mem::STATE` never deadlocks in `split_remap_fault`.
+/// 3. A `PAGE_NOACCESS` page (e.g. guarded by `bufguard`) inside a recently split range passes
+///    through (`EXCEPTION_CONTINUE_SEARCH`) instead of being retried forever.
+#[test]
+fn split_fault_handler_never_deadlocks_while_state_held_and_expires_recent_ranges() {
+    let _serial = crate::serial();
+    let a = va(4 * PAGE, 0x2040_2000, 0x21, 0x04);
+    assert_ne!(a, 0);
+    let p = pages(2);
+    assert_eq!(map(a, &p), a);
+
+    // Trigger one partial-unmap view split so [a, a + PAGE) is recorded in SPLIT_RECENT.
+    assert_eq!(unsafe { map_physical_pages(a + PAGE, 1, std::ptr::null()) }, a + PAGE);
+    let now = crate::pages::test_now_tick_ms();
+    assert!(crate::pages::test_recent_split_matches_at(a, now), "fresh split range must match within TTL");
+    assert!(
+        !crate::pages::test_recent_split_matches_at(a, now + crate::pages::TEST_SPLIT_RECENT_TTL_MS + 1),
+        "recent split range must expire once TTL elapses"
+    );
+
+    // Holding mem::STATE on the faulting thread must bail immediately (0 = EXCEPTION_CONTINUE_SEARCH).
+    {
+        let _s = crate::state();
+        assert!(crate::state_owned_by_current_thread());
+        let res = unsafe { crate::pages::test_invoke_split_fault_handler(a, false) };
+        assert_eq!(res, 0, "fault while holding mem::STATE must not deadlock or claim the fault");
+    }
+    assert!(!crate::state_owned_by_current_thread());
+
+    // Without holding STATE, a readable live page inside the fresh recent split range retries (-1).
+    let res = unsafe { crate::pages::test_invoke_split_fault_handler(a, false) };
+    assert_eq!(res, -1, "mapped readable page in fresh recent split window should retry cleanly");
+
+    // A PAGE_NOACCESS page (such as a bufguard page) in a recently split range must pass through (0).
+    let mut old = PAGE_PROTECTION_FLAGS(0);
+    unsafe { VirtualProtect(a as _, 4096, PAGE_NOACCESS, &mut old) }.expect("VirtualProtect NOACCESS");
+    let res_noaccess = unsafe { crate::pages::test_invoke_split_fault_handler(a, false) };
+    unsafe { VirtualProtect(a as _, 4096, old, &mut old) }.expect("restore protect");
+    assert_eq!(res_noaccess, 0, "PAGE_NOACCESS page must pass through to bufguard / outer handlers");
+
+    assert_eq!(unsafe { map_physical_pages(a, 1, std::ptr::null()) }, a);
+    freed(a, 4 * PAGE, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(2, p.as_ptr());
+        let _ = VirtualFree(a as _, 0, MEM_RELEASE);
+    }
+}

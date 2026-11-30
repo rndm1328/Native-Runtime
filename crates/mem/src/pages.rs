@@ -12,7 +12,8 @@ use std::sync::Once;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, EXCEPTION_ACCESS_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS};
 use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, SwitchToThread};
 
 pub const PAGE: usize = 0x10000;
 /// The game packs `page >> 4` into 21 bits: a real limit of the game's own encoding.
@@ -42,6 +43,33 @@ pub(crate) static TRACKED_MAP_FALLBACK: host::Counter = host::Counter::new("mem:
 pub(crate) static SPLIT_FAULT_RETRIED: host::Counter = host::Counter::new("mem: concurrent faults during partial-unmap view split or live remap retried once the view returned");
 
 const SPLIT_RECENT_CAP: usize = 16;
+/// Grace window after a split/remap completes during which a thread whose `#PF` entered kernel
+/// dispatch just before `MapViewOfFile3` finished can still retry cleanly; stale ranges expire
+/// automatically so later faults (e.g. buffer-guard faults) never enter the retry path.
+const SPLIT_RECENT_TTL_MS: u64 = 250;
+/// Upper bound waiting for an in-flight `UnmapViewOfFile2` -> `MapViewOfFile3` split to finish.
+const SPLIT_WAIT_CAP_MS: u64 = 200;
+/// Upper bound retrying non-blocking `VIEWS_CACHE.try_read()` in the VEH handler.
+const SPLIT_VIEW_TRY_CAP_MS: u64 = 5;
+
+struct RecentSplitSlot {
+    lo: AtomicUsize,
+    hi: AtomicUsize,
+    /// Monotonic `GetTickCount64().max(1)` timestamp written on `SplitGuard::enter` and refreshed
+    /// on `SplitGuard::drop`; `0` means unused.
+    stamp_ms: AtomicU64,
+}
+
+impl RecentSplitSlot {
+    const fn empty() -> Self {
+        Self {
+            lo: AtomicUsize::new(0),
+            hi: AtomicUsize::new(0),
+            stamp_ms: AtomicU64::new(0),
+        }
+    }
+}
+
 static SPLIT_VEH: Once = Once::new();
 static SPLIT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SPLIT_OWNER_TID: AtomicU32 = AtomicU32::new(0);
@@ -49,11 +77,17 @@ static SPLIT_ACTIVE_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Active transiently-unmapped kept/remapped ranges (slot 0 = map replace, 1 = unmap left, 2 = unmap right).
 static SPLIT_ACTIVE: [(AtomicUsize, AtomicUsize); 3] =
     [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 3];
-/// Recent kept/remapped ranges so a thread whose `#PF` entered kernel dispatch just before
-/// `MapViewOfFile3` finished still retries cleanly once `VirtualQuery` confirms the view is back.
-static SPLIT_RECENT: [(AtomicUsize, AtomicUsize); SPLIT_RECENT_CAP] =
-    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; SPLIT_RECENT_CAP];
+/// Recent kept/remapped ranges with a short monotonic TTL (`SPLIT_RECENT_TTL_MS`) so a thread
+/// whose `#PF` entered kernel dispatch just before `MapViewOfFile3` finished still retries cleanly
+/// once `VirtualQuery` confirms the view is back, without keeping old ranges eligible for the run.
+static SPLIT_RECENT: [RecentSplitSlot; SPLIT_RECENT_CAP] =
+    [const { RecentSplitSlot::empty() }; SPLIT_RECENT_CAP];
 static SPLIT_RECENT_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn now_tick_ms() -> u64 {
+    unsafe { GetTickCount64() }.max(1)
+}
 
 #[inline]
 fn va_in_slots(va: usize, slots: &[(AtomicUsize, AtomicUsize)]) -> bool {
@@ -70,6 +104,65 @@ fn va_in_slots(va: usize, slots: &[(AtomicUsize, AtomicUsize)]) -> bool {
     false
 }
 
+#[inline]
+fn va_in_recent_at(va: usize, now_ms: u64) -> bool {
+    for slot in &SPLIT_RECENT {
+        let stamp = slot.stamp_ms.load(Ordering::Acquire);
+        if stamp == 0 || now_ms.saturating_sub(stamp) > SPLIT_RECENT_TTL_MS {
+            continue;
+        }
+        let hi = slot.hi.load(Ordering::Acquire);
+        if hi == 0 || va >= hi {
+            continue;
+        }
+        let lo = slot.lo.load(Ordering::Acquire);
+        if lo != 0
+            && va >= lo
+            && slot.hi.load(Ordering::Acquire) == hi
+            && slot.stamp_ms.load(Ordering::Acquire) == stamp
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Non-blocking check that `va` is covered by a real (non-virtual-only) mapped view in `VIEWS_CACHE`.
+/// Uses `try_read()` with a brief bounded spin/yield so the VEH handler can never deadlock against
+/// any lock held on the faulting thread.
+fn view_is_mapped_nonblocking(va: usize) -> bool {
+    let deadline = now_tick_ms().saturating_add(SPLIT_VIEW_TRY_CAP_MS);
+    let mut spins = 0u32;
+    loop {
+        match VIEWS_CACHE.try_read() {
+            Ok(g) => {
+                return g
+                    .range(..=va)
+                    .next_back()
+                    .is_some_and(|(&b, v)| !v.virtual_only && va < b + v.len);
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let g = e.into_inner();
+                return g
+                    .range(..=va)
+                    .next_back()
+                    .is_some_and(|(&b, v)| !v.virtual_only && va < b + v.len);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if now_tick_ms() > deadline {
+                    return false;
+                }
+                spins = spins.wrapping_add(1);
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    unsafe { let _ = SwitchToThread(); }
+                }
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn split_remap_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
     const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
@@ -83,23 +176,34 @@ unsafe extern "system" fn split_remap_fault(info: *mut EXCEPTION_POINTERS) -> i3
     if SPLIT_EPOCH.load(Ordering::Acquire) == 0 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    if unsafe { GetCurrentThreadId() } == SPLIT_OWNER_TID.load(Ordering::Relaxed) {
+    let tid = unsafe { GetCurrentThreadId() };
+    if tid == SPLIT_OWNER_TID.load(Ordering::Relaxed) || crate::state_owned_by_current_thread() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let is_write = rec.ExceptionInformation[0] == 1;
     let fault_va = rec.ExceptionInformation[1];
-    let hit = (SPLIT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 && va_in_slots(fault_va, &SPLIT_ACTIVE))
-        || va_in_slots(fault_va, &SPLIT_RECENT);
-    if !hit {
+    let in_active = SPLIT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 && va_in_slots(fault_va, &SPLIT_ACTIVE);
+    if !in_active && !va_in_recent_at(fault_va, now_tick_ms()) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    // Synchronize on `mem::STATE`: if a view split or in-place remap is mid-flight, this waits
-    // until `MapViewOfFile3` finishes re-mapping the kept/replaced pages.
-    let mapped = {
-        let s = crate::state();
-        s.pages.page_at(fault_va).is_some()
-    };
-    if !mapped {
+    // Wait lock-free while another thread is mid-flight between `UnmapViewOfFile2` and
+    // `MapViewOfFile3` for `fault_va`. Never acquire blocking `mem::STATE` inside a VEH.
+    if in_active {
+        let deadline = now_tick_ms().saturating_add(SPLIT_WAIT_CAP_MS);
+        let mut spins = 0u32;
+        while SPLIT_ACTIVE_COUNT.load(Ordering::Acquire) > 0 && va_in_slots(fault_va, &SPLIT_ACTIVE) {
+            if now_tick_ms() > deadline {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            spins = spins.wrapping_add(1);
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                unsafe { let _ = SwitchToThread(); }
+            }
+        }
+    }
+    if !view_is_mapped_nonblocking(fault_va) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let mut m = MEMORY_BASIC_INFORMATION::default();
@@ -116,6 +220,7 @@ unsafe extern "system" fn split_remap_fault(info: *mut EXCEPTION_POINTERS) -> i3
 /// adjacent pages retry cleanly instead of crashing with `0xc0000005`.
 struct SplitGuard {
     slot: usize,
+    recent_slot: usize,
     active: bool,
     prev_owner: u32,
 }
@@ -123,15 +228,18 @@ struct SplitGuard {
 impl SplitGuard {
     fn enter(slot: usize, lo: usize, hi: usize) -> Self {
         if hi <= lo {
-            return Self { slot, active: false, prev_owner: 0 };
+            return Self { slot, recent_slot: 0, active: false, prev_owner: 0 };
         }
         SPLIT_VEH.call_once(|| unsafe {
             AddVectoredExceptionHandler(1, Some(split_remap_fault));
         });
+        let now = now_tick_ms();
         let r = SPLIT_RECENT_NEXT.fetch_add(1, Ordering::Relaxed) % SPLIT_RECENT_CAP;
-        SPLIT_RECENT[r].1.store(0, Ordering::Release);
-        SPLIT_RECENT[r].0.store(lo, Ordering::Release);
-        SPLIT_RECENT[r].1.store(hi, Ordering::Release);
+        SPLIT_RECENT[r].stamp_ms.store(0, Ordering::Release);
+        SPLIT_RECENT[r].hi.store(0, Ordering::Release);
+        SPLIT_RECENT[r].lo.store(lo, Ordering::Release);
+        SPLIT_RECENT[r].hi.store(hi, Ordering::Release);
+        SPLIT_RECENT[r].stamp_ms.store(now, Ordering::Release);
 
         SPLIT_ACTIVE[slot].1.store(0, Ordering::Release);
         SPLIT_ACTIVE[slot].0.store(lo, Ordering::Release);
@@ -141,19 +249,51 @@ impl SplitGuard {
         let prev_owner = SPLIT_OWNER_TID.swap(tid, Ordering::Relaxed);
         SPLIT_ACTIVE_COUNT.fetch_add(1, Ordering::Release);
         SPLIT_EPOCH.fetch_add(1, Ordering::Release);
-        Self { slot, active: true, prev_owner }
+        Self { slot, recent_slot: r, active: true, prev_owner }
     }
 }
 
 impl Drop for SplitGuard {
     fn drop(&mut self) {
         if self.active {
+            // Refresh the completion timestamp so the short grace window runs from when
+            // `MapViewOfFile3` + `VIEWS_CACHE` finished, then clear the active slot.
+            SPLIT_RECENT[self.recent_slot].stamp_ms.store(now_tick_ms(), Ordering::Release);
             SPLIT_ACTIVE[self.slot].1.store(0, Ordering::Release);
             SPLIT_ACTIVE[self.slot].0.store(0, Ordering::Release);
             SPLIT_ACTIVE_COUNT.fetch_sub(1, Ordering::Release);
             SPLIT_OWNER_TID.store(self.prev_owner, Ordering::Relaxed);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_recent_split_matches_at(va: usize, now_ms: u64) -> bool {
+    va_in_recent_at(va, now_ms)
+}
+
+#[cfg(test)]
+pub(crate) fn test_now_tick_ms() -> u64 {
+    now_tick_ms()
+}
+
+#[cfg(test)]
+pub(crate) const TEST_SPLIT_RECENT_TTL_MS: u64 = SPLIT_RECENT_TTL_MS;
+
+#[cfg(test)]
+pub(crate) unsafe fn test_invoke_split_fault_handler(fault_va: usize, is_write: bool) -> i32 {
+    use windows::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
+    let mut rec = EXCEPTION_RECORD::default();
+    rec.ExceptionCode = NTSTATUS(EXCEPTION_ACCESS_VIOLATION.0);
+    rec.NumberParameters = 2;
+    rec.ExceptionInformation[0] = usize::from(is_write);
+    rec.ExceptionInformation[1] = fault_va;
+    let mut ctx = CONTEXT::default();
+    let mut ep = EXCEPTION_POINTERS {
+        ExceptionRecord: &mut rec,
+        ContextRecord: &mut ctx,
+    };
+    unsafe { split_remap_fault(&mut ep) }
 }
 
 /// A map or unmap, as lane E (`stream`) and anyone else listening sees it.
