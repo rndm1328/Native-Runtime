@@ -35,7 +35,19 @@ use crate::ownership::{GuardStatus, GuardSync};
 const SYS_PAGE: usize = 4096;
 const TICK_EVERY: Duration = Duration::from_millis(500);
 const DEFAULT_REARM_SECS: f64 = 30.0;
+const DEFAULT_GRAPHICS_CHUNK_KB: usize = 4096; // 4 MiB/tick -> full 174 MiB swept in ~22 s with <0.1 ms GUARD lock holds
 const MAX_RIPS_PER_PHASE: usize = 8;
+const MAX_PART_RIPS: usize = 16;
+
+const PFLAG_ARMED: u8 = 1 << 0;
+const PFLAG_READ_GAME: u8 = 1 << 1;
+const PFLAG_READ_OURS: u8 = 1 << 2;
+const PFLAG_READ_OTHER: u8 = 1 << 3;
+const PFLAG_WRITE_GAME: u8 = 1 << 4;
+const PFLAG_WRITE_OURS: u8 = 1 << 5;
+const PFLAG_WRITE_OTHER: u8 = 1 << 6;
+const PFLAG_READ_ANY: u8 = PFLAG_READ_GAME | PFLAG_READ_OURS | PFLAG_READ_OTHER;
+const PFLAG_WRITE_ANY: u8 = PFLAG_WRITE_GAME | PFLAG_WRITE_OURS | PFLAG_WRITE_OTHER;
 
 const HELD_NOACCESS: u8 = 0;
 const HELD_READONLY: u8 = 1;
@@ -116,6 +128,24 @@ fn rearm_secs() -> f64 {
             .filter(|v| v.is_finite() && *v >= 1.0)
             .unwrap_or(DEFAULT_REARM_SECS)
     })
+}
+
+fn graphics_chunk_bytes() -> usize {
+    static CHUNK: OnceLock<usize> = OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        std::env::var("VICTORY_BUF_GUARD_CHUNK_KB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_GRAPHICS_CHUNK_KB)
+            .saturating_mul(1024)
+            .max(crate::pages::PAGE)
+            .next_multiple_of(crate::pages::PAGE)
+    })
+}
+
+#[inline]
+fn is_graphics_heap(what: &str) -> bool {
+    what.starts_with("graphics heap")
 }
 
 fn matches_region(mask: u8, what: &str) -> bool {
@@ -281,6 +311,223 @@ struct PageEntry {
     held: u8,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PartRip {
+    rip: usize,
+    src: u8,
+    offset: usize,
+    hits: u32,
+}
+
+#[derive(Clone, Debug)]
+struct PartBreakdown {
+    base: usize,
+    end: usize,
+    what: &'static str,
+    read_src: [u64; 3],
+    write_src: [u64; 3],
+    min_read_off: usize,
+    max_read_off: usize,
+    min_write_off: usize,
+    max_write_off: usize,
+    read_rips: Vec<PartRip>,
+    write_rips: Vec<PartRip>,
+}
+
+impl PartBreakdown {
+    fn new(base: usize, end: usize, what: &'static str) -> Self {
+        Self {
+            base,
+            end,
+            what,
+            read_src: [0; 3],
+            write_src: [0; 3],
+            min_read_off: usize::MAX,
+            max_read_off: 0,
+            min_write_off: usize::MAX,
+            max_write_off: 0,
+            read_rips: Vec::new(),
+            write_rips: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, is_write: bool, src: usize, offset: usize, rip: usize) {
+        let s = src.min(2);
+        let rips = if is_write {
+            self.write_src[s] = self.write_src[s].saturating_add(1);
+            self.min_write_off = self.min_write_off.min(offset);
+            self.max_write_off = self.max_write_off.max(offset);
+            &mut self.write_rips
+        } else {
+            self.read_src[s] = self.read_src[s].saturating_add(1);
+            self.min_read_off = self.min_read_off.min(offset);
+            self.max_read_off = self.max_read_off.max(offset);
+            &mut self.read_rips
+        };
+        if let Some(e) = rips.iter_mut().find(|r| r.rip == rip) {
+            e.hits = e.hits.saturating_add(1);
+            return;
+        }
+        if rips.len() < MAX_PART_RIPS {
+            rips.push(PartRip { rip, src: s as u8, offset, hits: 1 });
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GraphicsBreakdown {
+    base: usize,
+    page_flags: Vec<u8>,
+    parts: Vec<PartBreakdown>,
+    sweeps_completed: u32,
+}
+
+impl GraphicsBreakdown {
+    fn new(lo: usize, hi: usize, fallback_what: &'static str, regions: &[crate::Region]) -> Self {
+        let mut parts: Vec<PartBreakdown> = regions
+            .iter()
+            .filter(|r| r.home == crate::Home::Part && r.base < hi && r.base.saturating_add(r.size) > lo)
+            .map(|r| {
+                let plo = r.base.max(lo);
+                let phi = r.base.saturating_add(r.size).min(hi);
+                PartBreakdown::new(plo, phi, r.what)
+            })
+            .collect();
+        parts.sort_by_key(|p| p.base);
+        if parts.is_empty() {
+            parts.push(PartBreakdown::new(lo, hi, fallback_what));
+        }
+        Self {
+            base: lo,
+            page_flags: vec![0u8; hi.saturating_sub(lo) / SYS_PAGE],
+            parts,
+            sweeps_completed: 0,
+        }
+    }
+
+    fn mark_armed(&mut self, page: usize) {
+        if page >= self.base {
+            let i = (page - self.base) / SYS_PAGE;
+            if let Some(f) = self.page_flags.get_mut(i) {
+                *f |= PFLAG_ARMED;
+            }
+        }
+    }
+
+    fn record_fault(&mut self, at: usize, is_write: bool, src: usize, rip: usize) {
+        let page = at & !(SYS_PAGE - 1);
+        if page >= self.base {
+            let i = (page - self.base) / SYS_PAGE;
+            if let Some(f) = self.page_flags.get_mut(i) {
+                let bit = match (is_write, src.min(2)) {
+                    (false, 0) => PFLAG_READ_GAME,
+                    (false, 1) => PFLAG_READ_OURS,
+                    (false, _) => PFLAG_READ_OTHER,
+                    (true, 0) => PFLAG_WRITE_GAME,
+                    (true, 1) => PFLAG_WRITE_OURS,
+                    (true, _) => PFLAG_WRITE_OTHER,
+                };
+                *f |= bit;
+            }
+        }
+        if let Some(p) = self.parts.iter_mut().find(|p| at >= p.base && at < p.end) {
+            p.record(is_write, src, at - p.base, rip);
+        }
+    }
+
+    fn format_lines(&self, total_armed_pages: usize) -> Vec<String> {
+        let total_pages = self.page_flags.len();
+        let mut out = Vec::with_capacity(self.parts.len() * 3 + 1);
+        out.push(format!(
+            "mem bufguard graphics-heap parts (world, sweeps {}, armed {}/{} pages = {} MB):",
+            self.sweeps_completed,
+            total_armed_pages,
+            total_pages,
+            (total_armed_pages * SYS_PAGE) >> 20,
+        ));
+        let fmt_rips = |rips: &[PartRip], tag: char| -> String {
+            let mut sorted = rips.to_vec();
+            sorted.sort_unstable_by_key(|r| std::cmp::Reverse(r.hits));
+            sorted
+                .into_iter()
+                .take(6)
+                .map(|r| {
+                    format!(
+                        "{}x {tag}@{}({}+off {:#x})",
+                        r.hits,
+                        host::place(r.rip),
+                        ["game", "ours", "other"][r.src as usize],
+                        r.offset
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for p in &self.parts {
+            let i0 = p.base.saturating_sub(self.base) / SYS_PAGE;
+            let i1 = (p.end.saturating_sub(self.base) / SYS_PAGE).min(self.page_flags.len());
+            let mut armed = 0usize;
+            let mut gpu_only = 0usize;
+            let mut cpu_wo = 0usize;
+            let mut cpu_ro = 0usize;
+            let mut cpu_rw = 0usize;
+            for &f in &self.page_flags[i0..i1] {
+                if f & PFLAG_ARMED == 0 {
+                    continue;
+                }
+                armed += 1;
+                match (f & PFLAG_READ_ANY != 0, f & PFLAG_WRITE_ANY != 0) {
+                    (false, false) => gpu_only += 1,
+                    (false, true) => cpu_wo += 1,
+                    (true, false) => cpu_ro += 1,
+                    (true, true) => cpu_rw += 1,
+                }
+            }
+            let mb = |pg: usize| (pg * SYS_PAGE) as f64 / (1024.0 * 1024.0);
+            let r_off = if p.min_read_off <= p.max_read_off {
+                format!("{:#x}..{:#x}", p.min_read_off, p.max_read_off)
+            } else {
+                "none".into()
+            };
+            let w_off = if p.min_write_off <= p.max_write_off {
+                format!("{:#x}..{:#x}", p.min_write_off, p.max_write_off)
+            } else {
+                "none".into()
+            };
+            out.push(format!(
+                "  - {} ({} MB, armed {}/{} pages): gpu-only {} ({:.1} MB), cpu-wo {} ({:.1} MB), cpu-ro {} ({:.1} MB), cpu-rw {} ({:.1} MB) | faults R(g/o/x) {}/{}/{}, W(g/o/x) {}/{}/{} | read_off {} | write_off {}",
+                p.what,
+                (p.end - p.base) >> 20,
+                armed,
+                i1.saturating_sub(i0),
+                gpu_only,
+                mb(gpu_only),
+                cpu_wo,
+                mb(cpu_wo),
+                cpu_ro,
+                mb(cpu_ro),
+                cpu_rw,
+                mb(cpu_rw),
+                p.read_src[0],
+                p.read_src[1],
+                p.read_src[2],
+                p.write_src[0],
+                p.write_src[1],
+                p.write_src[2],
+                r_off,
+                w_off,
+            ));
+            if !p.read_rips.is_empty() {
+                out.push(format!("      read RIPs: [{}]", fmt_rips(&p.read_rips, 'R')));
+            }
+            if !p.write_rips.is_empty() {
+                out.push(format!("      write RIPs: [{}]", fmt_rips(&p.write_rips, 'W')));
+            }
+        }
+        out
+    }
+}
+
 struct GuardedBuf {
     va: usize,
     len: usize,
@@ -295,6 +542,10 @@ struct GuardedBuf {
     rearm_count: u32,
     guard_lo: usize,
     guard_hi: usize,
+    /// Next VA for chunked arming/re-arming (`graphics heap*` buffers); `0` when idle.
+    chunk_cursor: usize,
+    /// Optional per-part R/W breakdown for `graphics heap*` buffers.
+    graphics: Option<GraphicsBreakdown>,
     ever: PhaseStats,
     world: PhaseStats,
     last_seen_faults: u64,
@@ -425,6 +676,9 @@ unsafe extern "system" fn bufguard_hit(p: *mut EXCEPTION_POINTERS) -> i32 {
         b.ever.record(is_write, src, off, rip);
         if in_world && b.armed_world {
             b.world.record(is_write, src, off, rip);
+            if let Some(gb) = b.graphics.as_mut() {
+                gb.record_fault(at, is_write, src, rip);
+            }
         }
     }
     drop(g);
@@ -519,6 +773,8 @@ pub(crate) fn buffer_made(va: usize, byte_len: usize, uav_flag: bool, what: &'st
         rearm_count: 0,
         guard_lo: 0,
         guard_hi: 0,
+        chunk_cursor: 0,
+        graphics: None,
         ever: PhaseStats::default(),
         world: PhaseStats::default(),
         last_seen_faults: 0,
@@ -728,6 +984,97 @@ fn arm_buffer(t: &mut GuardTable, idx: usize, lo: usize, hi: usize, target_epoch
     (newly_armed, already_armed, vp_calls)
 }
 
+/// Arm or re-arm one 64 KiB-capped subrange `[sub_lo, sub_hi)` of a chunked `graphics heap*`
+/// buffer whose full interior is `[lo, hi)`. Caller holds `GUARD` only for this single subrange
+/// (~0.02 ms), preventing lock stalls on concurrent render-thread faults.
+fn arm_buffer_subrange(
+    t: &mut GuardTable,
+    idx: usize,
+    lo: usize,
+    hi: usize,
+    sub_lo: usize,
+    sub_hi: usize,
+    target_epoch: u32,
+) -> (usize, usize, usize) {
+    if sub_hi <= sub_lo || hi <= lo {
+        return (0, 0, 0);
+    }
+    install_veh();
+    let idx_u32 = idx as u32;
+    let mut already_armed = 0usize;
+    let mut to_protect = Vec::new();
+    for p in (sub_lo..sub_hi).step_by(SYS_PAGE) {
+        match t.pages.get(&p) {
+            Some(e) if e.buf_idx == idx_u32 && e.held == HELD_NOACCESS => {
+                already_armed += 1;
+            }
+            None => {
+                t.pages.insert(p, PageEntry { buf_idx: idx_u32, held: HELD_NOACCESS });
+                to_protect.push(p);
+            }
+            Some(e) if e.buf_idx == idx_u32 => {
+                t.pages.insert(p, PageEntry { buf_idx: idx_u32, held: HELD_NOACCESS });
+                to_protect.push(p);
+            }
+            Some(_) => {}
+        }
+    }
+    let mut newly_armed = 0usize;
+    let mut vp_calls = 0usize;
+    let mut armed_ok: Vec<usize> = Vec::with_capacity(to_protect.len() + already_armed);
+    if already_armed > 0 {
+        for p in (sub_lo..sub_hi).step_by(SYS_PAGE) {
+            if t.pages.get(&p).is_some_and(|e| e.buf_idx == idx_u32 && e.held == HELD_NOACCESS) && !to_protect.contains(&p) {
+                armed_ok.push(p);
+            }
+        }
+    }
+    let mut i = 0;
+    while i < to_protect.len() {
+        let start = to_protect[i];
+        let chunk = start & !(crate::pages::PAGE - 1);
+        let mut j = i + 1;
+        while j < to_protect.len()
+            && to_protect[j] == start + (j - i) * SYS_PAGE
+            && (to_protect[j] & !(crate::pages::PAGE - 1)) == chunk
+        {
+            j += 1;
+        }
+        let run_pages = j - i;
+        vp_calls += 1;
+        if protect(start, run_pages * SYS_PAGE, PAGE_NOACCESS) {
+            newly_armed += run_pages;
+            armed_ok.extend_from_slice(&to_protect[i..j]);
+        } else {
+            PROTECT_FAILED.hit();
+            for &p in &to_protect[i..j] {
+                t.pages.remove(&p);
+            }
+        }
+        i = j;
+    }
+    let b = &mut t.buffers[idx];
+    if !armed_ok.is_empty() {
+        b.guard_lo = lo;
+        b.guard_hi = hi;
+        b.armed_initial = true;
+        b.status = GuardStatus::Guarded;
+        if target_epoch >= 1 && !b.armed_world {
+            b.world = PhaseStats::default();
+            b.armed_world = true;
+        }
+        if let Some(gb) = b.graphics.as_mut() {
+            for p in armed_ok {
+                gb.mark_armed(p);
+            }
+        }
+        if newly_armed > 0 {
+            ARMED_PAGES.add(newly_armed as u64);
+        }
+    }
+    (newly_armed, already_armed, vp_calls)
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Summary {
     pub live_guarded: usize,
@@ -748,7 +1095,18 @@ pub struct Summary {
 }
 
 fn summarize(in_world: bool) -> (Summary, String, Vec<String>) {
-    let g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    summarize_opt(in_world, false)
+}
+
+fn summarize_opt(in_world: bool, try_only: bool) -> (Summary, String, Vec<String>) {
+    let g = if try_only {
+        match GUARD.try_lock() {
+            Ok(g) => g,
+            Err(_) => return (Summary::default(), String::new(), Vec::new()),
+        }
+    } else {
+        GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    };
     let Some(t) = g.as_ref() else {
         return (Summary::default(), String::new(), Vec::new());
     };
@@ -757,8 +1115,15 @@ fn summarize(in_world: bool) -> (Summary, String, Vec<String>) {
     let mut by_class: BTreeMap<&'static str, [(usize, u64); 4]> = BTreeMap::new();
     let mut read_samples: Vec<(usize, &'static str, Class, u32, u32, usize, usize, usize, usize, Vec<RipSample>)> = Vec::new();
     let mut write_only_samples: Vec<(usize, &'static str, u32, usize, usize, usize, Vec<RipSample>)> = Vec::new();
+    let mut graphics_lines: Vec<String> = Vec::new();
 
     for b in t.buffers.iter().filter(|b| b.live && b.is_gpu_written()) {
+        if let Some(gb) = b.graphics.as_ref() {
+            let armed = gb.page_flags.iter().filter(|&&f| f & PFLAG_ARMED != 0).count();
+            if armed > 0 {
+                graphics_lines.extend(gb.format_lines(armed));
+            }
+        }
         if b.status == GuardStatus::SkippedSmall {
             sum.small_skipped += 1;
             small_b += b.len as u64;
@@ -918,6 +1283,7 @@ fn summarize(in_world: bool) -> (Summary, String, Vec<String>) {
             .collect();
         details.push(format!("mem bufguard CPU-write-only buffers: {}", items.join("; ")));
     }
+    details.extend(graphics_lines);
     (sum, line, details)
 }
 
@@ -963,10 +1329,20 @@ fn flush_to_ownership_opt(in_world: bool, try_only: bool) {
 }
 
 fn tick(world_secs: Option<f64>, require_opened: bool) -> (Summary, String, Vec<String>) {
-    tick_with_period(world_secs, rearm_secs(), require_opened)
+    tick_with_period_and_chunk(world_secs, rearm_secs(), graphics_chunk_bytes(), require_opened)
 }
 
+#[cfg(test)]
 fn tick_with_period(world_secs: Option<f64>, rearm_period: f64, require_opened: bool) -> (Summary, String, Vec<String>) {
+    tick_with_period_and_chunk(world_secs, rearm_period, graphics_chunk_bytes(), require_opened)
+}
+
+fn tick_with_period_and_chunk(
+    world_secs: Option<f64>,
+    rearm_period: f64,
+    chunk_bytes: usize,
+    require_opened: bool,
+) -> (Summary, String, Vec<String>) {
     let in_world = world_secs.is_some();
     IN_WORLD.store(in_world, Ordering::Relaxed);
     let target_epoch: u32 = match world_secs {
@@ -976,7 +1352,7 @@ fn tick_with_period(world_secs: Option<f64>, rearm_period: f64, require_opened: 
     let mask = filter_mask();
     let min_b = min_bytes();
     let now_s = host::meter::since_launch();
-    let (candidates, epoch_advanced): (Vec<(usize, usize)>, bool) = {
+    let (candidates, epoch_advanced): (Vec<(usize, usize, bool)>, bool) = {
         let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let t = g.get_or_insert_with(Default::default);
         let advanced = target_epoch > t.world_epoch;
@@ -1004,8 +1380,13 @@ fn tick_with_period(world_secs: Option<f64>, rearm_period: f64, require_opened: 
                 b.status = GuardStatus::SkippedSmall;
                 continue;
             }
-            if !b.armed_initial || b.last_rearm_epoch < target_epoch {
-                out.push((i, b.va));
+            let chunked = is_graphics_heap(b.what);
+            // Defer guarding the 174 MiB graphics heap until world entry so boot / present 1 is never stalled.
+            if chunked && !in_world {
+                continue;
+            }
+            if !b.armed_initial || b.last_rearm_epoch < target_epoch || (chunked && b.chunk_cursor != 0) {
+                out.push((i, b.va, chunked));
             }
         }
         (out, advanced)
@@ -1018,14 +1399,94 @@ fn tick_with_period(world_secs: Option<f64>, rearm_period: f64, require_opened: 
         let mut total_already_armed = 0usize;
         let mut total_vp_calls = 0usize;
         let mut max_lock_ms = 0.0f64;
+        let mut sweep_logs: Vec<Vec<String>> = Vec::new();
 
-        for (idx, va) in candidates {
+        for (idx, va, chunked) in candidates {
             if require_opened && !crate::homes::is_opened(va) {
                 let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(t) = g.as_mut() {
                     if let Some(b) = t.buffers.get_mut(idx) {
                         if b.live && !b.armed_initial {
                             b.status = GuardStatus::SkippedNotOpened;
+                        }
+                    }
+                }
+                continue;
+            }
+            if chunked {
+                // Snapshot regions outside GUARD (strict lock order: never call mem::STATE under GUARD).
+                let regions_snap = crate::regions();
+                let plan: Option<(usize, usize, usize, usize)> = {
+                    let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(t) = g.as_mut() else { continue };
+                    if !t.buffers.get(idx).is_some_and(|b| b.live) {
+                        None
+                    } else {
+                        let range = if t.buffers[idx].guard_hi > t.buffers[idx].guard_lo {
+                            Ok((t.buffers[idx].guard_lo, t.buffers[idx].guard_hi))
+                        } else {
+                            exclusive_interior(t, idx)
+                        };
+                        match range {
+                            Ok((lo, hi)) => {
+                                let b = &mut t.buffers[idx];
+                                if b.graphics.is_none() {
+                                    b.graphics = Some(GraphicsBreakdown::new(lo, hi, b.what, &regions_snap));
+                                }
+                                let cur = if b.chunk_cursor >= lo && b.chunk_cursor < hi { b.chunk_cursor } else { lo };
+                                let slice_hi = cur.saturating_add(chunk_bytes.max(crate::pages::PAGE)).min(hi);
+                                Some((lo, hi, cur, slice_hi))
+                            }
+                            Err(status) => {
+                                if t.buffers[idx].guard_hi > t.buffers[idx].guard_lo {
+                                    disarm_buffer(t, idx);
+                                }
+                                t.buffers[idx].armed_initial = false;
+                                t.buffers[idx].chunk_cursor = 0;
+                                t.buffers[idx].status = status;
+                                None
+                            }
+                        }
+                    }
+                };
+                let Some((lo, hi, cur, slice_hi)) = plan else { continue };
+                let mut step_lo = cur;
+                while step_lo < slice_hi {
+                    let step_hi = step_lo.saturating_add(crate::pages::PAGE).min(slice_hi);
+                    let t_lock = Instant::now();
+                    let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(t) = g.as_mut() {
+                        if t.buffers.get(idx).is_some_and(|b| b.live) {
+                            let (newly, already, vp) =
+                                arm_buffer_subrange(t, idx, lo, hi, step_lo, step_hi, target_epoch);
+                            total_newly_armed += newly;
+                            total_already_armed += already;
+                            total_vp_calls += vp;
+                        } else {
+                            break;
+                        }
+                    }
+                    drop(g);
+                    max_lock_ms = max_lock_ms.max(t_lock.elapsed().as_secs_f64() * 1e3);
+                    step_lo = step_hi;
+                }
+                bufs_processed += 1;
+                let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(t) = g.as_mut() {
+                    if let Some(b) = t.buffers.get_mut(idx) {
+                        if b.live {
+                            if slice_hi < hi {
+                                b.chunk_cursor = slice_hi;
+                            } else {
+                                b.chunk_cursor = 0;
+                                b.last_rearm_epoch = target_epoch;
+                                b.rearm_count = b.rearm_count.saturating_add(1);
+                                if let Some(gb) = b.graphics.as_mut() {
+                                    gb.sweeps_completed = gb.sweeps_completed.saturating_add(1);
+                                    let armed = gb.page_flags.iter().filter(|&&f| f & PFLAG_ARMED != 0).count();
+                                    sweep_logs.push(gb.format_lines(armed));
+                                }
+                            }
                         }
                     }
                 }
@@ -1072,13 +1533,18 @@ fn tick_with_period(world_secs: Option<f64>, rearm_period: f64, require_opened: 
                 host::meter::since_launch()
             );
         }
+        for lines in sweep_logs {
+            for line in lines {
+                host::log!("{line}");
+            }
+        }
     }
     flush_to_ownership(in_world);
     summarize(in_world)
 }
 
 fn write_report() {
-    let (_, line, details) = summarize(IN_WORLD.load(Ordering::Relaxed));
+    let (_, line, details) = summarize_opt(IN_WORLD.load(Ordering::Relaxed), true);
     if !line.is_empty() {
         host::log!("{line}");
         for d in details {
@@ -1094,10 +1560,15 @@ pub(crate) fn start() {
     let _ = host::GPU_WRITE_HOOK.set(crate::note_gpu_write);
     REGISTER_EXIT.call_once(|| host::on_write(write_report));
     let period = rearm_secs();
+    let mask = filter_mask();
     host::log!(
-        "mem: GPU-written buffer read-vs-write guard on (VICTORY_BUF_GUARD filter={:#x}, min={} KiB, world re-arm every {period:.0} s from first world present)",
-        filter_mask(),
-        min_bytes() >> 10
+        "mem: GPU-written buffer read-vs-write guard on (VICTORY_BUF_GUARD filter={mask:#x}, min={} KiB, world re-arm every {period:.0} s from first world present{})",
+        min_bytes() >> 10,
+        if mask & FILTER_GRAPHICS != 0 {
+            format!(", graphics-heap chunk={} KiB world-only", graphics_chunk_bytes() >> 10)
+        } else {
+            String::new()
+        }
     );
     std::thread::Builder::new()
         .name("mem bufguard".into())
@@ -1606,6 +2077,92 @@ mod tests {
         unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as _ }) }.unwrap();
         restore_guard(prev);
         assert!(sec_noaccess, "section view must accept PAGE_NOACCESS");
+    }
+
+    #[test]
+    fn guard_chunks_graphics_heap_in_world_and_breaks_down_subparts() {
+        let _serial = crate::serial();
+        let prev = reset_guard(FILTER_GRAPHICS);
+        let len = 3 * PAGE; // 192 KiB = three 64 KiB sub-parts
+        let base = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        unsafe { std::slice::from_raw_parts_mut(base as *mut u8, len) }.fill(0x55);
+
+        let parts = [
+            (base, PAGE, "graphics heap part (tables and constants)"),
+            (base + PAGE, PAGE, "graphics heap part (write-combined)"),
+            (base + 2 * PAGE, PAGE, "graphics heap part (cached)"),
+        ];
+        {
+            let mut s = crate::state();
+            for &(p_base, p_len, p_what) in &parts {
+                s.regions.push(crate::Region {
+                    base: p_base,
+                    size: p_len,
+                    ty: 0x2040_6000,
+                    flags: 0x27,
+                    protect: 0x2004,
+                    kind: crate::Kind::PerFrame,
+                    home: crate::Home::Part,
+                    what: p_what,
+                });
+            }
+            crate::sync_regions_cache(&s.regions);
+        }
+
+        buffer_made(base, len, true, "graphics heap part (tables and constants)");
+
+        // Startup: graphics heap must NOT be armed yet (never stalls boot / present 1).
+        let (s_boot, _, _) = tick_with_period_and_chunk(None, 30.0, PAGE, false);
+        assert_eq!(s_boot.live_guarded, 0, "graphics heap must stay unarmed during startup");
+        assert_eq!(protection(base).1, PAGE_READWRITE);
+
+        // World entry: arm in 64 KiB chunks across 3 ticks (1 chunk/tick).
+        let _ = tick_with_period_and_chunk(Some(0.5), 30.0, PAGE, false);
+        assert_eq!(protection(base).1, PAGE_NOACCESS, "chunk 0 must be armed after tick 1");
+        assert_eq!(protection(base + PAGE).1, PAGE_READWRITE, "chunk 1 must not be armed yet");
+
+        let _ = tick_with_period_and_chunk(Some(1.0), 30.0, PAGE, false);
+        assert_eq!(protection(base + PAGE).1, PAGE_NOACCESS, "chunk 1 must be armed after tick 2");
+        assert_eq!(protection(base + 2 * PAGE).1, PAGE_READWRITE, "chunk 2 must not be armed yet");
+
+        let _ = tick_with_period_and_chunk(Some(1.5), 30.0, PAGE, false);
+        assert_eq!(protection(base + 2 * PAGE).1, PAGE_NOACCESS, "chunk 2 must be armed after tick 3");
+
+        // Part 0 (tables and constants): read page 0, write page 1.
+        assert_eq!(unsafe { std::ptr::read_volatile(base as *const u8) }, 0x55);
+        unsafe { std::ptr::write_volatile((base + SYS_PAGE) as *mut u8, 0xAA) };
+        // Part 1 (write-combined): write pages 0 and 1 only (never read).
+        unsafe { std::ptr::write_volatile((base + PAGE) as *mut u8, 0xBB) };
+        unsafe { std::ptr::write_volatile((base + PAGE + SYS_PAGE) as *mut u8, 0xCC) };
+        // Part 2 (cached): untouched.
+
+        // Sweep 2 (epoch 2 at 31 s): re-arms all 3 chunks; read part 0 page 1 to prove write->read becomes cpu-rw.
+        let _ = tick_with_period_and_chunk(Some(31.0), 30.0, PAGE, false);
+        let _ = tick_with_period_and_chunk(Some(31.5), 30.0, PAGE, false);
+        let _ = tick_with_period_and_chunk(Some(32.0), 30.0, PAGE, false);
+        assert_eq!(unsafe { std::ptr::read_volatile((base + SYS_PAGE) as *const u8) }, 0xAA);
+
+        let (_, _, details) = summarize(true);
+        let joined = details.join("\n");
+        assert!(joined.contains("mem bufguard graphics-heap parts (world, sweeps 2, armed 48/48 pages"), "{joined}");
+        assert!(joined.contains("graphics heap part (tables and constants)"), "{joined}");
+        assert!(joined.contains("gpu-only 14 (0.1 MB), cpu-wo 0 (0.0 MB), cpu-ro 1 (0.0 MB), cpu-rw 1 (0.0 MB)"), "{joined}");
+        assert!(joined.contains("graphics heap part (write-combined)"), "{joined}");
+        assert!(joined.contains("gpu-only 14 (0.1 MB), cpu-wo 2 (0.0 MB), cpu-ro 0 (0.0 MB), cpu-rw 0 (0.0 MB)"), "{joined}");
+        assert!(joined.contains("graphics heap part (cached)"), "{joined}");
+        assert!(joined.contains("gpu-only 16 (0.1 MB), cpu-wo 0 (0.0 MB), cpu-ro 0 (0.0 MB), cpu-rw 0 (0.0 MB)"), "{joined}");
+        assert!(joined.contains("read RIPs:"), "{joined}");
+        assert!(joined.contains("write RIPs:"), "{joined}");
+
+        buffer_released(base);
+        {
+            let mut s = crate::state();
+            s.regions.retain(|r| r.base < base || r.base >= base + len);
+            crate::sync_regions_cache(&s.regions);
+        }
+        restore_guard(prev);
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) }.unwrap();
     }
 
     #[test]
