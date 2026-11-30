@@ -45,13 +45,22 @@ fn main() {
         }
         return;
     }
-    // `xlate one <container.dxbc> <out stem>`: one container as `build` translates it (wave 32,
-    // the slot remap, VICTORY_PORT_CBV as set), validated: <stem>.dxil and <stem>.bind, or why not.
-    if args.get(1).map(String::as_str) == Some("one") && args.len() == 4 {
-        xlate::emit::set_host_max_wave(32);
-        // SAFETY: set before any thread starts; the translator reads it once.
-        unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
-        if xlate::emit::constants_raw() {
+    // `xlate one <container.dxbc> <out stem> [--max-wave N] [--rdna] [--rt-fast-miss] [--no-port-cbv]`:
+    // one container as `build` translates it (slot remap and port-5 raw CBVs on by default),
+    // validated: <stem>.dxil and <stem>.bind, or why not.
+    if args.get(1).map(String::as_str) == Some("one") && args.len() >= 4 {
+        let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
+        xlate::emit::set_host_max_wave(num("--max-wave", 32));
+        if args.iter().any(|a| a == "--rdna") {
+            xlate::emit::set_host_rdna(true);
+        }
+        if args.iter().any(|a| a == "--rt-fast-miss") {
+            xlate::emit::set_rt_fast_miss(true);
+        }
+        let port_cbv = !args.iter().any(|a| a == "--no-port-cbv") && std::env::var("VICTORY_PORT_CBV").as_deref() != Ok("0");
+        xlate::emit::set_constants_raw(port_cbv);
+        xlate::emit::set_slot_remap(true);
+        if port_cbv {
             xlate::emit::set_raw_views(xlate::emit::SLOT_STRIDES_COUNT);
         }
         let r = std::fs::read(&args[2]).map_err(|e| e.to_string()).and_then(|c| {
@@ -203,28 +212,27 @@ fn main() {
         Some("build") if args.len() >= 5 && args[3] == "--out" => {
             let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
             // What the translation is made for (each changes the output; all in the marker
-            // line): the host's widest wave (the RTX 3080: 32), the view heap's null slot (0: no
-            // limit), where raw twins of views start (0: none), and the slot-remap table (gfx's
-            // game slot to host slot map; on unless --no-slot-remap).
+            // line): the host's widest wave (default 32; pass --max-wave 64 --rdna on AMD RDNA),
+            // the view heap's null slot (0: no limit), where raw twins of views start (0: none),
+            // the slot-remap table (on unless --no-slot-remap), and renderer port 5 raw CBVs
+            // (on unless --no-port-cbv or VICTORY_PORT_CBV=0).
             xlate::emit::set_host_max_wave(num("--max-wave", 32));
             xlate::emit::set_view_heap_limit(num("--view-limit", 0));
             if args.iter().any(|a| a == "--rdna") {
                 xlate::emit::set_host_rdna(true);
             }
             if args.iter().any(|a| a == "--rt-fast-miss") {
-                // SAFETY: set before any thread starts; the translator reads it once.
-                unsafe { std::env::set_var("VICTORY_RT_FAST_MISS", "1") };
+                xlate::emit::set_rt_fast_miss(true);
             }
             let remap = !args.iter().any(|a| a == "--no-slot-remap");
-            if remap {
-                // SAFETY: set before any thread starts; the translator reads it once.
-                unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
-            }
-            // Renderer port 5 (VICTORY_PORT_CBV=1) reads constant buffers through raw twins;
-            // under the slot remap those are the table's second run, so they start at its
-            // entry count (SLOT_REMAP_TWIN_BYTES) and no other place will do.
+            xlate::emit::set_slot_remap(remap);
+            // Renderer port 5 (port_cbv=1, default on for `xlate build`) reads constant buffers
+            // through raw twins on 16-byte lines; under the slot remap those are the table's
+            // second run, so they start at its entry count (SLOT_STRIDES_COUNT).
+            let port_cbv = !args.iter().any(|a| a == "--no-port-cbv") && std::env::var("VICTORY_PORT_CBV").as_deref() != Ok("0");
+            xlate::emit::set_constants_raw(port_cbv);
             let twins = xlate::emit::SLOT_STRIDES_COUNT;
-            let raw = num("--raw-views", if remap && xlate::emit::constants_raw() { twins } else { 0 });
+            let raw = num("--raw-views", if remap && port_cbv { twins } else { 0 });
             if remap && raw != 0 && raw != twins {
                 eprintln!("xlate: with the slot remap, --raw-views is {twins} or 0");
                 std::process::exit(1);
@@ -232,26 +240,38 @@ fn main() {
             xlate::emit::set_raw_views(raw);
             build(&args[2], &args[4], num("--threads", 16) as usize)
         }
-        // (lane H) `xlate contract <shaders.rpf> --out <tsv> [--threads N]`: the compute
-        // programs' contract table (CONTRACTS.md), translated as `build` translates them.
+        // (lane H) `xlate contract <shaders.rpf> --out <tsv> [--threads N] [--max-wave N] [--rdna] [--no-port-cbv]`:
+        // the compute programs' contract table (CONTRACTS.md), translated as `build` translates them.
         Some("contract") if args.len() >= 5 && args[3] == "--out" => {
             let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
-            xlate::emit::set_host_max_wave(32);
-            // SAFETY: set before any thread starts; the translator reads it once.
-            unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
-            xlate::emit::set_raw_views(if xlate::emit::constants_raw() { xlate::emit::SLOT_STRIDES_COUNT } else { 0 });
+            xlate::emit::set_host_max_wave(num("--max-wave", 32));
+            if args.iter().any(|a| a == "--rdna") {
+                xlate::emit::set_host_rdna(true);
+            }
+            let port_cbv = !args.iter().any(|a| a == "--no-port-cbv") && std::env::var("VICTORY_PORT_CBV").as_deref() != Ok("0");
+            xlate::emit::set_constants_raw(port_cbv);
+            xlate::emit::set_slot_remap(true);
+            xlate::emit::set_raw_views(if port_cbv { xlate::emit::SLOT_STRIDES_COUNT } else { 0 });
             contract(&args[2], &args[4], num("--threads", 8) as usize).map(|_| 0)
         }
-        // (lane G) `xlate meshfit <native shader cache> --out <cache folder>`: the mesh programs
-        // `build` left in misses.tsv for their outputs' size, made per pixel program
+        // (lane G) `xlate meshfit <native shader cache> --out <cache folder> [--max-wave N] [--rdna] [--no-port-cbv]`:
+        // the mesh programs `build` left in misses.tsv for their outputs' size, made per pixel program
         // (`xlate::meshfit`): meshpairs\<mesh>.<pixel>.{ms,ps}.{dxil,bind}, meshpairs.tsv.
         Some("meshfit") if args.len() >= 5 && args[3] == "--out" => {
-            xlate::emit::set_host_max_wave(32);
-            // SAFETY: set before any thread starts; the translator reads it once.
-            unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+            let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
+            xlate::emit::set_host_max_wave(num("--max-wave", 32));
+            if args.iter().any(|a| a == "--rdna") {
+                xlate::emit::set_host_rdna(true);
+            }
+            let port_cbv = !args.iter().any(|a| a == "--no-port-cbv") && std::env::var("VICTORY_PORT_CBV").as_deref() != Ok("0");
+            xlate::emit::set_constants_raw(port_cbv);
+            xlate::emit::set_slot_remap(true);
+            if port_cbv {
+                xlate::emit::set_raw_views(xlate::emit::SLOT_STRIDES_COUNT);
+            }
             meshfit_cmd(&args[2], &args[4]).map(|_| 0)
         }
-        _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N] [--max-wave N] [--view-limit N] [--raw-views N] [--no-slot-remap] [--rdna] [--rt-fast-miss]".into()),
+        _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N] [--max-wave N] [--view-limit N] [--raw-views N] [--no-slot-remap] [--no-port-cbv] [--rdna] [--rt-fast-miss]".into()),
     };
     match r {
         Err(e) => {
@@ -444,9 +464,17 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
             (key.clone(), (list[*k].1.clone(), c.clone(), shader::container::hash(c).map_or(String::new(), |h| hex(&h))))
         })
         .collect();
-    let (covered, pair_report) = match mesh_pairs(&host::paths::cache_dir().join("shader"), &out, &over, &by_lh) {
+    let native_shader_dir = host::paths::cache_dir().join("shader");
+    let (covered, pair_report) = match mesh_pairs(&native_shader_dir, &out, &over, &by_lh) {
         Ok(r) => r,
-        Err(e) => (Default::default(), format!("mesh pairs not made: {e}\n")),
+        Err(e) => {
+            let hint = if !native_shader_dir.join("entry0.bin").is_file() {
+                " (run `shader-tool extract` into VICTORY_CACHE first, or use scripts/build-cache.ps1)"
+            } else {
+                ""
+            };
+            (Default::default(), format!("mesh pairs not made: {e}{hint}\n"))
+        }
     };
     let mut reasons: std::collections::BTreeMap<String, (usize, String)> = Default::default();
     for (k, kind, key, res) in &rows {

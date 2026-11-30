@@ -485,3 +485,28 @@ fn card_driver_cache_bypass_and_parallel_creates() {
     println!("[CARD] 16-thread 64x parallel CreateComputePipelineState (ONE_AT_A_TIME held): {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
     LIB_BYPASSED.store(false, std::sync::atomic::Ordering::Relaxed);
 }
+
+#[test]
+fn warm_marker_clears_stale_warm_list_on_shader_cache_change() {
+    let d = std::env::temp_dir().join(format!("pipelib-warm-marker-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let warm = d.join(WARM_FILE);
+    std::fs::write(&warm, "key\tkind\tfirst_present\tasked\troot\tstages\tlayout\tstream\n").unwrap();
+
+    // Existing warm-bound.tsv with no marker file is cleared once and stamped.
+    assert!(sync_warm_marker(&d, "engine\tsource=aaa\trdna=0"));
+    assert!(!warm.exists());
+
+    // Refilled warm-bound.tsv on the same marker is preserved.
+    std::fs::write(&warm, "key\tkind\tfirst_present\tasked\troot\tstages\tlayout\tstream\n").unwrap();
+    assert!(!sync_warm_marker(&d, "engine\tsource=aaa\trdna=0"));
+    assert!(warm.exists());
+
+    // Switching/rebuilding the shader cache clears the stale warm-bound.tsv again.
+    assert!(sync_warm_marker(&d, "engine\tsource=bbb\trdna=15"));
+    assert!(!warm.exists());
+    assert_eq!(std::fs::read_to_string(d.join(WARM_MARKER_FILE)).unwrap().trim(), "engine\tsource=bbb\trdna=15");
+
+    let _ = std::fs::remove_dir_all(&d);
+}

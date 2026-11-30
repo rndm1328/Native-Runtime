@@ -42,7 +42,7 @@ fn main() {
             }
             Ok(())
         }
-        _ => Err("usage: shader-tool extract | census <out.md> | dis <key> | lift <out.md> | ps-inputs <out.md>".into()),
+        _ => Err("usage: shader-tool extract | containers <out.md> | census <out.md> | dis <key> | lift <out.md> | ps-inputs <out.md>".into()),
     };
     if let Err(e) = r {
         host::log!("shader-tool: {e}");
@@ -53,7 +53,7 @@ fn main() {
 fn extract() -> Result<(), String> {
     let game = host::paths::game_dir();
     let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
-    let exe = Exe::load(&game.join("game_scarlett_master.exe"))?;
+    let exe = Exe::load(&host::paths::exe())?;
     let mut pack = Pack::open(&game.join("shaders.rpf"), &exe, &sites)?;
     host::log!("shaders.rpf: {} entries", pack.entries.len());
     let out = host::paths::cache_dir().join("shader");

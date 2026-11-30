@@ -66,7 +66,10 @@ pub(crate) fn dir() -> std::path::PathBuf {
         let first = std::fs::read_to_string(d.join("index.tsv")).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default();
         let has = |w: &str| first.split('\t').any(|x| x == w);
         if !cfg!(test) && !(has("engine=container") && has("slot_remap=1")) {
-            host::log!("gfx: the engine cache's index ({}) first line is {first:?}", d.display());
+            host::log!(
+                "gfx: the engine cache's index ({}) first line is {first:?} (set VICTORY_ENGINE_CACHE and build with scripts/build-cache.ps1 or `xlate build`)",
+                d.display()
+            );
             host::stop!("gfx: the engine cache is not an engine=container, slot_remap=1 cache (used as it is)", ());
         }
         d

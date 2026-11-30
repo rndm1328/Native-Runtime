@@ -117,20 +117,33 @@ pub struct Validator {
 unsafe impl Send for Validator {}
 
 impl Validator {
-    /// Where `dxil.dll` is looked for.
+    /// Where `dxil.dll` is looked for:
+    /// 1. `VICTORY_DXIL` (file path, or folder containing `dxil.dll`)
+    /// 2. `VICTORY_DXC` (folder containing `dxil.dll`)
+    /// 3. Newest Windows 10/11 SDK (`%ProgramFiles(x86)%\Windows Kits\10\bin\*\x64\dxil.dll`)
+    /// 4. Newest Microsoft PIX install (`%ProgramFiles%\Microsoft PIX\*\AgilitySDK\dxil.dll`)
+    /// 5. `None` (standard DLL search path / `PATH`)
     pub fn default_path() -> Option<PathBuf> {
-        if let Some(p) = std::env::var_os("VICTORY_DXIL") {
-            return Some(p.into());
+        if let Some(p) = std::env::var_os("VICTORY_DXIL").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(p);
+            return Some(if p.is_dir() { p.join("dxil.dll") } else { p });
         }
-        let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let mut versions: Vec<PathBuf> = std::fs::read_dir(&kits)
-            .ok()?
-            .filter_map(Result::ok)
-            .map(|e| e.path().join(r"x64\dxil.dll"))
-            .filter(|p| p.exists())
-            .collect();
-        versions.sort();
-        versions.pop()
+        if let Some(dir) = std::env::var_os("VICTORY_DXC").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(dir).join("dxil.dll");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let pf86 = std::env::var_os("ProgramFiles(x86)")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+        if let Some(p) = newest_dxil(&pf86.join(r"Windows Kits\10\bin"), r"x64\dxil.dll") {
+            return Some(p);
+        }
+        let pf = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        newest_dxil(&pf.join(r"Microsoft PIX"), r"AgilitySDK\dxil.dll")
     }
 
     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
@@ -217,5 +230,37 @@ impl Drop for Validator {
     fn drop(&mut self) {
         // SAFETY: we own one reference.
         unsafe { release(self.object) };
+    }
+}
+
+fn newest_dxil(root: &std::path::Path, rel: &str) -> Option<PathBuf> {
+    let mut versions: Vec<PathBuf> = std::fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path().join(rel))
+        .filter(|p| p.is_file())
+        .collect();
+    versions.sort();
+    versions.pop()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_dxil_picks_latest_complete_version() {
+        let root = std::env::temp_dir().join(format!("victory-validator-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join("10.0.19041.0").join("x64");
+        let mid = root.join("10.0.22621.0").join("x64");
+        let empty = root.join("10.0.99999.0").join("x64");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&mid).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(old.join("dxil.dll"), b"old").unwrap();
+        std::fs::write(mid.join("dxil.dll"), b"mid").unwrap();
+        assert_eq!(newest_dxil(&root, r"x64\dxil.dll"), Some(mid.join("dxil.dll")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

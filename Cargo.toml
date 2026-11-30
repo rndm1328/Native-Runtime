@@ -4,6 +4,7 @@ members = ["crates/host", "crates/sys", "crates/mem", "crates/gfx", "crates/shad
 
 [workspace.package]
 edition = "2021"
+rust-version = "1.95"
 publish = false
 
 # The whole allowed third-party list. Ask the orchestrator before adding to it.

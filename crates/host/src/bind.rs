@@ -578,6 +578,9 @@ fn read_sites() -> Vec<Site> {
     let mut files: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path())
         .filter(|p| p.to_string_lossy().ends_with(".patches.txt")).collect();
     files.sort();
+    if files.is_empty() {
+        crate::log!("host: no *.patches.txt files found in VICTORY_SITES ({}); runtime hooks will not be patched (set VICTORY_SITES to your external sites folder)", dir.display());
+    }
     let mut out = Vec::new();
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap_or_else(|e| {

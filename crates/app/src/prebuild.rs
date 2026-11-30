@@ -1,5 +1,5 @@
 //! The standalone pipeline prebuild (`victory-prebuild`): delegates to `prebuild_cli`.
-//! Prefer `victory-native-run --prebuild` on adapters whose driver shader cache is keyed by
+//! Prefer `victory-native --prebuild` on adapters whose driver shader cache is keyed by
 //! executable basename (such as AMD's DxcCache).
 
 mod prebuild_cli;

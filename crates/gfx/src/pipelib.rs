@@ -265,6 +265,42 @@ static BOUND: Mutex<Option<Bound>> = Mutex::new(None);
 
 /// The warm list's file.
 const WARM_FILE: &str = "warm-bound.tsv";
+/// Shader-cache marker matching the rows in [`WARM_FILE`]. When the shader cache is rebuilt or
+/// switched, `warm-bound.tsv`'s DXIL hashes no longer match the new cache, so stale rows are
+/// cleared automatically instead of being rebuilt on every boot.
+const WARM_MARKER_FILE: &str = "warm-marker.txt";
+
+fn current_shader_marker() -> Option<String> {
+    let (mode, index) = if crate::engine::on() {
+        ("engine", crate::engine::dir().join("index.tsv"))
+    } else {
+        ("lifter", host::paths::cache_dir().join("shader").join("index.tsv"))
+    };
+    let first = std::fs::read_to_string(index).ok()?.lines().next()?.trim().to_string();
+    (!first.is_empty()).then(|| format!("{mode}\t{first}"))
+}
+
+/// Checks `WARM_MARKER_FILE` in `pipelines_dir` against `current`. When the marker changed (or
+/// was absent while an older `warm-bound.tsv` existed), removes the stale `warm-bound.tsv` and
+/// records `current`. Returns `true` when an existing `warm-bound.tsv` was cleared.
+fn sync_warm_marker(pipelines_dir: &Path, current: &str) -> bool {
+    let current = current.trim();
+    if current.is_empty() {
+        return false;
+    }
+    let marker_path = pipelines_dir.join(WARM_MARKER_FILE);
+    if std::fs::read_to_string(&marker_path).is_ok_and(|s| s.trim() == current) {
+        return false;
+    }
+    let warm_path = pipelines_dir.join(WARM_FILE);
+    let cleared = warm_path.exists() && std::fs::remove_file(&warm_path).is_ok();
+    let _ = std::fs::create_dir_all(pipelines_dir);
+    let tmp = marker_path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, format!("{current}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &marker_path);
+    }
+    cleared
+}
 
 fn bound<T>(f: impl FnOnce(&mut Bound) -> T) -> T {
     let mut g = BOUND.lock().unwrap();
@@ -842,6 +878,11 @@ pub(crate) fn start(dev: &ID3D12Device) {
         host::log!("gfx: pipeline library off (VICTORY_PIPELINE_CACHE=off): no files, no warm-up");
         return;
     }
+    if let Some(m) = current_shader_marker() {
+        if sync_warm_marker(&dir(), &m) {
+            host::log!("gfx: pipeline warm-up list ({WARM_FILE}) cleared (shader cache marker changed; will refill this run)");
+        }
+    }
     let rows = read_warm(&dir().join(WARM_FILE));
     seed(&rows);
     *LIB.lock().unwrap() = open(dev);
@@ -1179,6 +1220,11 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
     PREBUILDING.store(true, Relaxed);
     let t0 = std::time::Instant::now();
     *LIB.lock().unwrap() = open(dev);
+    if let Some(m) = current_shader_marker() {
+        if sync_warm_marker(&dir(), &m) {
+            host::log!("gfx: prebuild: cleared stale {WARM_FILE} (shader cache marker changed)");
+        }
+    }
     let bypassed = LIB_BYPASSED.load(Relaxed);
     let held_before = LIB.lock().unwrap().as_ref().map_or(0, |l| l.held.len());
     let mut rows = read_descriptions(lists, &mut HashSet::new());
@@ -1187,10 +1233,19 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
     } else {
         host::log!("gfx: prebuild: {} descriptions read in {:.1} s; the library holds {held_before}", rows.len(), t0.elapsed().as_secs_f64());
     }
-    let containers = host::paths::cache_dir().join("shader").join("containers");
+    let native_shader = host::paths::cache_dir().join("shader");
+    let containers = native_shader.join("containers");
+    let native_index = native_shader.join("index.tsv");
+    if !containers.is_dir() || !native_index.is_file() {
+        host::log!(
+            "gfx: prebuild: {} or {} missing (run `shader-tool extract` and `shader-tool containers` into VICTORY_CACHE, or scripts/build-cache.ps1)",
+            containers.display(),
+            native_index.display()
+        );
+    }
     // The game's own list: every compute record's container, as slot 67 makes it (the engine
     // program and its root signature; no run needed), beside the descriptions' compute ones.
-    let store = read_store(&std::fs::read_to_string(host::paths::cache_dir().join("shader").join("index.tsv")).unwrap_or_default());
+    let store = read_store(&std::fs::read_to_string(&native_index).unwrap_or_default());
     let (covered, uncovered) = store_cover(&store, &rows);
     let _ = std::fs::write(dir().join("prebuild-store-uncovered.txt"), uncovered.iter().map(|r| format!("{r:016x}\n")).collect::<String>());
     let described: HashSet<String> = rows.iter().filter(|d| d.stages.len() == 1 && d.stages[0].0 == "CS").map(|d| d.stages[0].2.clone()).collect();

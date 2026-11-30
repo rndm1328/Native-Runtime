@@ -1,0 +1,185 @@
+<#
+.SYNOPSIS
+Clean-room launcher for victory-native with preflight checks and AMD-tested defaults.
+
+.DESCRIPTION
+Validates external paths, free system commit memory (>= 24 GB recommended), engine shader cache,
+and optional Agility SDK DLL staging; builds `victory-native` (unless -NoBuild); optionally warms
+recorded pipelines via scripts\prebuild.ps1; and launches the runner.
+
+.EXAMPLE
+.\scripts\run.ps1 -Name test1 -Profile diag
+
+.EXAMPLE
+.\scripts\run.ps1 -Name perf1 -Profile release -Output 1440 -Seconds 150
+#>
+[CmdletBinding()]
+param(
+    [string]$Name = "",
+
+    [ValidateSet("diag", "release")]
+    [string]$Profile = "diag",
+
+    [int]$Seconds = 0,
+    [int]$Output = 1440,
+
+    [bool]$MemPoolInPc = $true,
+    [bool]$AreaShared = $true,
+    [bool]$RtOff = $true,
+    [bool]$Sound = $true,
+    [bool]$TrimCardResults = $true,
+
+    [string]$PrebuildDir = "",
+    [string]$DriverFaultsFile = "",
+    [string[]]$GameArgs = @(),
+    [hashtable]$ExtraEnv = @{},
+
+    [switch]$NoBuild,
+    [switch]$Offline,
+    [switch]$SkipCommitCheck
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+
+if ([string]::IsNullOrWhiteSpace($Name)) {
+    $Name = "local-" + (Get-Date -Format "yyyyMMdd-HHmmss")
+}
+
+# Refuse concurrent runs.
+$running = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^victory-native' }
+if ($running) {
+    throw "Another victory-native process is already running (PID $($running[0].Id))."
+}
+
+# Validate required external environment variables.
+$missing = @()
+foreach ($v in @("VICTORY_GAME", "VICTORY_SITES", "VICTORY_CACHE", "VICTORY_ENGINE_CACHE", "VICTORY_LOGS", "VICTORY_STORAGE")) {
+    $val = [Environment]::GetEnvironmentVariable($v)
+    if ([string]::IsNullOrWhiteSpace($val)) { $missing += $v }
+}
+if ($missing.Count -gt 0) {
+    throw "Missing required environment variable(s): $($missing -join ', '). See README.md for setup."
+}
+
+if (-not (Test-Path $env:VICTORY_GAME)) { throw "VICTORY_GAME does not exist: $($env:VICTORY_GAME)" }
+if (-not (Test-Path $env:VICTORY_SITES)) { throw "VICTORY_SITES does not exist: $($env:VICTORY_SITES)" }
+
+$engineIndex = Join-Path $env:VICTORY_ENGINE_CACHE "shader\index.tsv"
+if (-not (Test-Path $engineIndex)) {
+    throw "Engine shader cache not found at $engineIndex. Run .\scripts\build-cache.ps1 first."
+}
+
+if (-not $SkipCommitCheck) {
+    $os = Get-CimInstance Win32_OperatingSystem
+    $freeCommitGb = [int]($os.FreeVirtualMemory / 1MB)
+    Write-Host "Free virtual commit at launch: ${freeCommitGb} GB"
+    if ($freeCommitGb -lt 24) {
+        throw "Under 24 GB free virtual commit (${freeCommitGb} GB). Increase the Windows page file or pass -SkipCommitCheck."
+    }
+}
+
+New-Item -ItemType Directory -Force -Path $env:VICTORY_LOGS | Out-Null
+New-Item -ItemType Directory -Force -Path $env:VICTORY_STORAGE | Out-Null
+
+Push-Location $RepoRoot
+try {
+    if (-not $NoBuild) {
+        $cargoArgs = @("build", "--profile", $Profile, "-p", "app", "--bin", "victory-native")
+        if ($Offline) { $cargoArgs += "--offline" }
+        Write-Host "Building victory-native ($Profile)..."
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            & cargo @cargoArgs
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+    }
+
+    $exe = Join-Path $RepoRoot "target\$Profile\victory-native.exe"
+    if (-not (Test-Path $exe)) { throw "Missing $exe" }
+
+    if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_AGILITY_SDK)) {
+        $agilityDll = Join-Path $RepoRoot "target\$Profile\D3D12\D3D12Core.dll"
+        if (-not (Test-Path $agilityDll)) {
+            throw "VICTORY_AGILITY_SDK=$($env:VICTORY_AGILITY_SDK) is set, but $agilityDll is missing. Run .\scripts\setup-agility.ps1 -Profile $Profile first."
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($DriverFaultsFile)) {
+        $DriverFaultsFile = Join-Path $env:VICTORY_CACHE "driver-faults.txt"
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($PrebuildDir)) {
+        $pbArgs = @{
+            ListsDir = $PrebuildDir
+            Profile = $Profile
+            DriverFaultsFile = $DriverFaultsFile
+            NoBuild = $true
+        }
+        & (Join-Path $PSScriptRoot "prebuild.ps1") @pbArgs
+    }
+
+    $envMap = @{
+        "VICTORY_RUN" = $Name
+        "VICTORY_SHADERS" = "engine"
+        "VICTORY_MISSING_PROGRAMS" = "skip"
+        "VICTORY_STREAM_CONVERTER" = "0"
+        "VICTORY_MEM_POOL_IN_PC" = $(if ($MemPoolInPc) { "1" } else { "0" })
+        "VICTORY_AREA_SHARED" = $(if ($AreaShared) { "1" } else { "0" })
+        "VICTORY_RT_OFF" = $(if ($RtOff) { "1" } else { "0" })
+        "VICTORY_SOUND" = $(if ($Sound) { "1" } else { "0" })
+        "VICTORY_OUTPUT" = "$Output"
+        "VICTORY_OWNERSHIP_TRIM_CARD_RESULTS" = $(if ($TrimCardResults) { "1" } else { "0" })
+    }
+    if ($Profile -eq "diag") {
+        $envMap["VICTORY_UNWRITTEN"] = "continue"
+        $envMap["VICTORY_LISTEN"] = "1"
+    }
+    if (Test-Path $DriverFaultsFile) {
+        $envMap["VICTORY_DRIVER_FAULTS"] = $DriverFaultsFile
+    }
+    foreach ($k in $ExtraEnv.Keys) {
+        $envMap[$k] = [string]$ExtraEnv[$k]
+    }
+
+    $savedEnv = @{}
+    foreach ($k in $envMap.Keys) {
+        $savedEnv[$k] = [Environment]::GetEnvironmentVariable($k, "Process")
+        [Environment]::SetEnvironmentVariable($k, $envMap[$k], "Process")
+    }
+
+    try {
+        Write-Host "Launching $exe (run=$Name, profile=$Profile, output=$Output)..."
+        $startParams = @{
+            FilePath = $exe
+            NoNewWindow = $true
+            PassThru = $true
+        }
+        if ($GameArgs.Count -gt 0) {
+            $startParams["ArgumentList"] = $GameArgs
+        }
+        $proc = Start-Process @startParams
+
+        if ($Seconds -gt 0) {
+            if (-not $proc.WaitForExit($Seconds * 1000)) {
+                Write-Host "Run '$Name' reached ${Seconds}s limit; stopping..."
+                try { $proc.Kill() } catch {}
+                $proc.WaitForExit(5000) | Out-Null
+            }
+        } else {
+            $proc.WaitForExit()
+        }
+        Write-Host "Run '$Name' exited with code $($proc.ExitCode). Log: $(Join-Path $env:VICTORY_LOGS "$Name.log")"
+    } finally {
+        foreach ($k in $savedEnv.Keys) {
+            [Environment]::SetEnvironmentVariable($k, $savedEnv[$k], "Process")
+        }
+    }
+} finally {
+    Pop-Location
+}

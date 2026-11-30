@@ -327,32 +327,35 @@ void main(uint3 id : SV_DispatchThreadID) {
 "#;
 
 fn dxc_compile(src: &str) -> Vec<u8> {
-    unsafe {
-        let dir = std::env::var("RT_DXC_DIR").unwrap_or(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64".into());
-        let w = |s: String| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        // dxil.dll first, so the compiler signs what it makes.
-        LoadLibraryW(PCWSTR(w(format!(r"{dir}\dxil.dll")).as_ptr())).expect("dxil.dll (set RT_DXC_DIR)");
-        let m: HMODULE = LoadLibraryW(PCWSTR(w(format!(r"{dir}\dxcompiler.dll")).as_ptr())).expect("dxcompiler.dll (set RT_DXC_DIR)");
-        type Create = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
-        let create: Create = std::mem::transmute(GetProcAddress(m, windows::core::s!("DxcCreateInstance")).unwrap());
-        let mut p = std::ptr::null_mut();
-        create(&CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut p).ok().unwrap();
-        let c = IDxcCompiler3::from_raw(p);
-        let args: Vec<Vec<u16>> = ["-T", "cs_6_5", "-E", "main"].iter().map(|a| w(a.to_string())).collect();
-        let argp: Vec<PCWSTR> = args.iter().map(|a| PCWSTR(a.as_ptr())).collect();
-        let buf = DxcBuffer { Ptr: src.as_ptr() as *const c_void, Size: src.len(), Encoding: DXC_CP_UTF8.0 };
-        let r: IDxcResult = c.Compile(&buf, Some(&argp), None).unwrap();
-        if r.GetStatus().unwrap().is_err() {
-            let mut e: Option<IDxcBlobUtf8> = None;
-            r.GetOutput(DXC_OUT_ERRORS, &mut None, &mut e).unwrap();
-            let e = e.unwrap();
-            panic!("dxc: {}", String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize())));
+    if let Ok(dir) = std::env::var("RT_DXC_DIR") {
+        unsafe {
+            let w = |s: String| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            // dxil.dll first, so the compiler signs what it makes.
+            LoadLibraryW(PCWSTR(w(format!(r"{dir}\dxil.dll")).as_ptr())).expect("dxil.dll (set RT_DXC_DIR or VICTORY_DXC)");
+            let m: HMODULE = LoadLibraryW(PCWSTR(w(format!(r"{dir}\dxcompiler.dll")).as_ptr())).expect("dxcompiler.dll (set RT_DXC_DIR or VICTORY_DXC)");
+            type Create = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+            let create: Create = std::mem::transmute(GetProcAddress(m, windows::core::s!("DxcCreateInstance")).unwrap());
+            let mut p = std::ptr::null_mut();
+            create(&CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut p).ok().unwrap();
+            let c = IDxcCompiler3::from_raw(p);
+            let args: Vec<Vec<u16>> = ["-T", "cs_6_5", "-E", "main"].iter().map(|a| w(a.to_string())).collect();
+            let argp: Vec<PCWSTR> = args.iter().map(|a| PCWSTR(a.as_ptr())).collect();
+            let buf = DxcBuffer { Ptr: src.as_ptr() as *const c_void, Size: src.len(), Encoding: DXC_CP_UTF8.0 };
+            let r: IDxcResult = c.Compile(&buf, Some(&argp), None).unwrap();
+            if r.GetStatus().unwrap().is_err() {
+                let mut e: Option<IDxcBlobUtf8> = None;
+                r.GetOutput(DXC_OUT_ERRORS, &mut None, &mut e).unwrap();
+                let e = e.unwrap();
+                panic!("dxc: {}", String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize())));
+            }
+            let mut o: Option<IDxcBlob> = None;
+            r.GetOutput(DXC_OUT_OBJECT, &mut None, &mut o).unwrap();
+            let o = o.unwrap();
+            return std::slice::from_raw_parts(o.GetBufferPointer() as *const u8, o.GetBufferSize()).to_vec();
         }
-        let mut o: Option<IDxcBlob> = None;
-        r.GetOutput(DXC_OUT_OBJECT, &mut None, &mut o).unwrap();
-        let o = o.unwrap();
-        std::slice::from_raw_parts(o.GetBufferPointer() as *const u8, o.GetBufferSize()).to_vec()
     }
+    let dxc = shader::dxc::Dxc::new().expect("DXC (install Windows SDK or set VICTORY_DXC / RT_DXC_DIR)");
+    dxc.compile(src, "cs_6_5", &[]).expect("dxc compile")
 }
 
 /// The walk emitter's text in the hook's terms (`uint v{n}` / `s{n}`): registers set from the

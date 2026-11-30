@@ -186,15 +186,29 @@ fn native_rt_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_RT").is_some_and(|v| v == "1" || v == "check"))
 }
 
+/// [`rt_fast_miss`] as set in code (0: the switch's, 1 off, 2 on).
+static RT_FAST_MISS_SET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets [`rt_fast_miss`] for every translation from now on, whatever the switch says (a cache's
+/// marker, `crate::cache`, or `xlate build --rt-fast-miss`).
+pub fn set_rt_fast_miss(on: bool) {
+    RT_FAST_MISS_SET.store(1 + u8::from(on), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Fast-miss ray tracing (`VICTORY_RT_FAST_MISS=1`, off by default): when ray tracing is off
 /// (`VICTORY_RT_OFF=1`), `image_bvh*` returns an immediate constant miss (`[NONE; 4]` for box
 /// nodes, `MISS` for triangles/others) without looking up the title-memory directory or running
 /// the software node test. Keeps miss-bin classification intact for downstream sky/miss passes.
-/// Part of the translation: automatically recorded in the shader cache marker's `switches`.
+/// Part of the translation: carried in the shader cache marker (`rt_fast_miss`).
 pub fn rt_fast_miss() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_RT_FAST_MISS.get() {
         return on;
+    }
+    match RT_FAST_MISS_SET.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_FAST_MISS").is_some_and(|v| v == "1"))

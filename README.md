@@ -70,43 +70,54 @@ descends from is [Marvisak/VIctory](https://github.com/Marvisak/VIctory) and its
 | `crates/shader` | shader store reading, the lifter to HLSL, the shader cache, DXC loading |
 | `crates/xlate` | the shader conversion engine (console shader containers to DXIL, edition 2024), the `xlate` tool |
 | `crates/rt` | ray-tracing structures on the PC's hardware, including the title's packed geometry forms |
-| `crates/app` | the runner (`victory-native`) and the pipeline prebuild tool (`victory-prebuild`) |
+| `crates/app` | the runner (`victory-native`) and the standalone pipeline prebuild tool (`victory-prebuild`) |
+| `scripts/` | clean-room PowerShell helpers for Agility SDK staging, shader cache builds, pipeline prebuilds, and runs |
 | `tools/pix` | PIX capture inspection and comparison tooling |
 
 ## Building
 
-You need Windows x64, Rust stable with the MSVC toolchain (`stable-x86_64-pc-windows-msvc`, tested with
-1.100), and the Visual Studio C++ build tools for the linker. The `windows` crate is the only third-party
-dependency.
+### Prerequisites
+
+- **OS:** Windows 11 x64 or Windows 10 x64 (Windows 10 requires the DirectX 12 Agility SDK below for enhanced barriers).
+- **Rust:** Stable `x86_64-pc-windows-msvc` toolchain, **Rust 1.95+** (tested with 1.100; `crates/xlate` uses edition 2024 and `crates/gfx` uses `if let` match guards).
+- **C++ Linker:** Visual Studio C++ Build Tools (MSVC linker for `/BASE:` and `/EXPORT:` args; no LLVM/clang required).
+- **Windows SDK:** Provides `dxcompiler.dll` and `dxil.dll` for shader compilation/validation (auto-discovered from `%ProgramFiles(x86)%\Windows Kits\10\bin\*\x64` or `%ProgramFiles%\Microsoft PIX\*\AgilitySDK`, or override via `VICTORY_DXC` / `VICTORY_DXIL`).
+- **System commit:** At least **24 GB free virtual commit** (RAM + page file) is recommended before launching live runs.
+- **Dependencies:** Third-party crates are intentionally minimal (`windows`, plus `windows-sys` in `sys`).
 
 ```powershell
 cargo build --profile diag -p app
 ```
 
 This writes `target\diag\victory-native.exe` and `target\diag\victory-prebuild.exe`. The `diag` profile is release
-with debug symbols, debug assertions and overflow checks.
+with debug symbols, debug assertions, and overflow checks. Use `--profile release` for clean performance runs.
 
 ### DirectX 12 Agility SDK (optional on Windows 11, required on Windows 10)
 
 Windows 11 ships with enhanced barriers and GPU upload heaps (`D3D12_HEAP_TYPE_GPU_UPLOAD`) out of the box, while
 Windows 10's inbox Direct3D 12 lacks enhanced barriers (no `ID3D12Device10`). To pin a specific Agility SDK runtime on
-Windows 11—or to run on Windows 10—set `VICTORY_AGILITY_SDK` to the `D3D12SDKVersion` of your Agility SDK package. This
-number is the package's minor version, so package `1.620.x` gives `620`:
+Windows 11—or to run on Windows 10—set `VICTORY_AGILITY_SDK` to the `D3D12SDKVersion` of your Agility SDK package
+(the package's minor version, e.g. `1.620.2` -> `620`):
 
 ```powershell
+# Download Microsoft.Direct3D.D3D12 (and Microsoft.Direct3D.WARP for tests) into .local-deps\
+# and stage D3D12\D3D12Core.dll, d3d12SDKLayers.dll, and d3d10warp.dll beside target\diag\
+# (pass -Crate <name> to also build and stage next to that crate's Cargo test executables):
+.\scripts\setup-agility.ps1 -Download -Profile diag -IncludeTests
+
 $env:VICTORY_AGILITY_SDK = "620"
 cargo build --profile diag -p app
 ```
 
-Then copy `D3D12Core.dll` from the package's `build\native\bin\x64` folder into a `D3D12\` folder beside the
-executable, as `target\diag\D3D12\`. The package is the `Microsoft.Direct3D.D3D12` NuGet package. Copy
-`d3d12SDKLayers.dll` as well if you want the debug layer. Test executables that create a device need the same
-folder beside them. Tests that run on WARP also need `d3d10warp.dll` beside the test executable itself, not in
-`D3D12\`.
+Or stage DLLs manually from the `Microsoft.Direct3D.D3D12` NuGet package (`build\native\bin\x64`): copy
+`D3D12Core.dll` (and `d3d12SDKLayers.dll` for the debug layer) into `target\<profile>\D3D12\`. Test executables
+that create a device need the same `D3D12\` folder beside each test executable (under `target\<profile>\deps\` or
+Cargo's `target\<profile>\build\<crate>\<hash>\out\`), and WARP tests also need `d3d10warp.dll` (from the
+`Microsoft.Direct3D.WARP` NuGet package) directly beside the test executable, not inside `D3D12\`.
 
-When the variable is set, `crates/host` defines `D3D12SDKVersion` and `D3D12SDKPath` (`.\D3D12\`). The app
-binaries and the test executables that create devices export these symbols. When it is not set, nothing is
-exported and the system's Direct3D 12 is used.
+When `VICTORY_AGILITY_SDK` is set, `crates/host` defines `D3D12SDKVersion` and `D3D12SDKPath` (`.\D3D12\`) and every
+binary / device-creating test crate exports them. When it is unset, nothing is exported and the system Direct3D 12 is
+used unchanged.
 
 ### Tests
 
@@ -114,33 +125,116 @@ exported and the system's Direct3D 12 is used.
 cargo test --profile diag -p <crate>
 ```
 
-### Shader cache
+Unit and WARP tests in `host`, `gfx`, and `xlate` run without external title files (install Windows Graphics Tools or
+stage `d3d12SDKLayers.dll` if a test enables the D3D12 debug layer). Tests in `mem`, `shader`, and `stream` that load
+title-derived tables require external `VICTORY_SITES` files.
 
-The runner uses an offline cache of converted shaders, made from the title's `shaders.rpf` with `xlate`:
+### Offline Shader Cache
+
+The runner (`VICTORY_SHADERS=engine`) uses an offline cache built from your own copy's `shaders.rpf`. Both `xlate build`
+(for mesh-pixel pair fitting) and `--prebuild` (for raw console containers) also read extracted shader store metadata
+from `VICTORY_CACHE\shader\`.
+
+Use the clean-room helper script to run all four steps (`shader-tool extract`, `shader-tool containers`, `xlate build`,
+and `xlate pack`):
 
 ```powershell
-cargo build --profile diag -p xlate --bin xlate
-.\target\diag\xlate.exe build <game folder>\shaders.rpf --out <engine cache>\shader --threads 8 --max-wave 32
+# AMD RDNA GPUs (64-lane waves + RDNA float mode; add -RtFastMiss when running with VICTORY_RT_OFF=1):
+.\scripts\build-cache.ps1 -MaxWave 64 -Rdna
+
+# Non-AMD / 32-lane GPUs:
+.\scripts\build-cache.ps1 -MaxWave 32 -Rdna:$false
 ```
 
-A cache matches one translator build. Rebuild it after any change to `crates/xlate`.
+Or run the commands manually:
+
+```powershell
+cargo build --profile release -p shader --bin shader-tool -p xlate --bin xlate
+.\target\release\shader-tool.exe extract
+.\target\release\shader-tool.exe containers "$env:VICTORY_CACHE\shader\containers-report.md"
+.\target\release\xlate.exe build "$env:VICTORY_GAME\shaders.rpf" --out "$env:VICTORY_ENGINE_CACHE\shader" --threads 12 --max-wave 64 --rdna
+.\target\release\xlate.exe pack "$env:VICTORY_ENGINE_CACHE\shader"
+```
+
+Notes:
+- `xlate build` enables renderer port 5 raw CBVs (`port_cbv=1`, `raw_views=2097152`) and slot remapping by default so
+  caches run without extra alignment patches (pass `--no-port-cbv` or `VICTORY_PORT_CBV=0` to opt out).
+- `--rt-fast-miss` is recorded directly in the cache's `index.tsv` marker (`rt_fast_miss=1`), so runtime on-demand
+  translation adopts it automatically when ray tracing is off (`VICTORY_RT_OFF=1`).
+- A cache matches one translator build (`xlate` version and source hash). Rebuild it after any change to `crates/xlate`.
+
+### Pipeline Prebuild
+
+Live runs record `<run>.pipelines.tsv` under `VICTORY_LOGS`. Prebuilding recorded lists warms pipelines ahead of boot:
+
+```powershell
+.\scripts\prebuild.ps1 -ListsDir "$env:VICTORY_LOGS" -Profile release
+```
+
+Important notes for AMD GPUs:
+- **Use `victory-native --prebuild` (not `victory-prebuild`):** On AMD GPUs (`0x1002`) with driver-managed shader
+  caching, `pipelib` bypasses `ID3D12PipelineLibrary1` and creates pipelines in parallel into AMD's driver cache, which
+  is keyed by executable basename. Running `victory-prebuild.exe` warms the wrong cache entry for `victory-native.exe`.
+- **Driver-compiler fault isolation:** `scripts\prebuild.ps1` runs parallel prebuild first, and if a driver compiler
+  crash or hang occurs, falls back to single-threaded isolation (`VICTORY_PREBUILD_THREADS=1`), records offending stage
+  hashes in `<VICTORY_CACHE>\driver-faults.txt`, and resumes automatically. Pass the same file at runtime via
+  `VICTORY_DRIVER_FAULTS`.
+- **Warm-list invalidation:** `pipelib` stamps `<VICTORY_CACHE>\pipelines\warm-marker.txt` with the active shader cache
+  marker and automatically clears stale `warm-bound.tsv` entries whenever you switch or rebuild the shader cache.
 
 ## Running
 
-The default paths in `crates/host/src/paths.rs` belong to upstream's PC. Set these variables instead:
+The fallback paths in `crates/host/src/paths.rs` are upstream defaults. Set your own paths before building caches or
+launching:
 
-| Variable | What it names |
+| Variable | Required | What it names |
+|---|---|---|
+| `VICTORY_GAME` | Yes | Folder holding your own console dump (the executable, its DLLs, and packs) |
+| `VICTORY_EXE` | Optional | Explicit path to the title executable (defaults to `<VICTORY_GAME>\game_scarlett_master.exe`) |
+| `VICTORY_SITES` | Yes | External folder holding game-derived patch sites and tables (never in git; see below) |
+| `VICTORY_CACHE` | Yes | Disk cache folder (extracted store/containers under `shader\`, pipeline metadata under `pipelines\`) |
+| `VICTORY_ENGINE_CACHE` | Yes | Engine shader cache folder built by `xlate` (parent of its `shader\` folder) |
+| `VICTORY_LOGS` | Yes | Output folder for `<run>.log`, `<run>.frames.tsv`, `<run>.pipelines.tsv`, and stills |
+| `VICTORY_STORAGE` | Yes | Folder for the title's persistent local storage and saves |
+| `VICTORY_MODS` | Optional | Folder for shader overrides (`mods\shaders\<key>.dxil` / `.hlsl`) |
+| `VICTORY_DXC` / `VICTORY_DXIL` | Optional | Override folder for `dxcompiler.dll`+`dxil.dll`, or explicit path to `dxil.dll` |
+| `VICTORY_AGILITY_SDK` | Win10 / Opt-in | Agility SDK minor version (e.g. `620`) set at build time |
+
+### External `VICTORY_SITES` Files
+
+Game-derived data is never checked into git. Place your own title-matched site files under `VICTORY_SITES`:
+
+| File | Role |
 |---|---|
-| `VICTORY_GAME` | the folder of your own dump of the title (the exe, its DLLs and packs) |
-| `VICTORY_SITES` | the site files: game-derived patch sites and tables, loaded at run time, never in this repository |
-| `VICTORY_ENGINE_CACHE` | the shader cache folder made by `xlate` (the parent of its `shader\` folder) |
-| `VICTORY_CACHE` | disk caches, including the pipeline library |
-| `VICTORY_DXC` | a folder that holds `dxcompiler.dll` and `dxil.dll`, for example the Windows SDK's `bin\<version>\x64` |
-| `VICTORY_LOGS`, `VICTORY_STORAGE` | run logs and the title's own saves and local storage |
+| `*.patches.txt` | Hash-checked runtime patch sites (`host::bind` logs a warning if none are found) |
+| `shader.pack.txt` | Archive/store magic and layout keys used by `shader-tool` and `xlate` |
+| `gfx.sites.txt` | Graphics runtime site offsets/constants |
+| `mem.sites.txt` | Memory budget/layout site constants |
+| `stream.bcpack.bin` | Streaming compression dictionary tables |
+| `stream.watchdog.txt` | Optional streaming watchdog layout keys |
+| `host.probe.txt`, `host.accept.txt`, `load.watch.expr.txt` | Optional diagnostic listener/watch tables (`diag` runs) |
 
-Run with `VICTORY_SHADERS=engine` so that the runner uses the converted cache. Ray tracing is on unless you
-set `VICTORY_RT_OFF=1`. Set it until the open faults above are fixed. The site files and the shader cache are made for one
-exact build of the title, and they are derived from it, so they are not part of this repository.
+### Launching
+
+Use the clean-room runner script (performs commit-memory, cache, and Agility DLL preflight checks):
+
+```powershell
+.\scripts\run.ps1 -Name first_test -Profile release -Output 1440
+```
+
+Key runtime switches (handled automatically by `scripts\run.ps1`, or set manually when invoking `victory-native.exe`):
+
+| Switch | Recommended | Purpose |
+|---|---|---|
+| `VICTORY_SHADERS=engine` | Required | Use the offline `xlate` engine shader cache |
+| `VICTORY_RUN=<name>` | Recommended | Enable `<name>.log`, `<name>.frames.tsv`, scorecards, and `<name>.pipelines.tsv` |
+| `VICTORY_RT_OFF=1` | Recommended | Disable ray tracing until native RT faults are resolved |
+| `VICTORY_MEM_POOL_IN_PC=1` | Recommended (16 GB GPUs) | Keep the write-only streaming pool in PC RAM to avoid local VRAM oversubscription |
+| `VICTORY_AREA_SHARED=1` | Recommended | Share the render-target area heap (+1.3–2.6 GB VRAM headroom with no FPS cost) |
+| `VICTORY_OUTPUT=1440` | Optional (`0` = 4K) | Scale output-sized targets to 2560x1440 instead of 3840x2160 |
+| `VICTORY_SOUND=1` | Recommended | Enable software XMA2 audio decoding |
+| `VICTORY_DRIVER_FAULTS=<path>` | Recommended (AMD) | Skip shaders recorded by `prebuild.ps1` as crashing/hanging the driver compiler |
+| `VICTORY_MISSING_PROGRAMS=skip` | Recommended | Skip draws/dispatches for skipped/missing programs instead of stopping |
 
 ## Licence
 

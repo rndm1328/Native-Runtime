@@ -115,11 +115,20 @@ pub fn make(c: &[u8], v: &mut Result<Validator, String>) -> Result<Made, String>
     Ok(Made { files, rect, quad, tc })
 }
 
-/// The translator's settings a cache's marker (its `index.tsv` first line) names, applied to
-/// every translation from now on: `max_wave`, `view_limit`, `raw_views`, `rdna`, `slot_remap`,
-/// `port_cbv`, `fp16_rtz` and `e5` (off where a marker has none). Refused where the marker is no engine cache's, or one another translator made
-/// (`xlate` version or source): its files and these would not agree.
-pub fn apply_marker(marker: &str) -> Result<(), String> {
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedMarker {
+    max_wave: u32,
+    view_limit: u32,
+    raw_views: u32,
+    rdna: u32,
+    slot_remap: bool,
+    port_cbv: bool,
+    fp16_rtz: bool,
+    e5: u8,
+    rt_fast_miss: bool,
+}
+
+fn parse_marker(marker: &str) -> Result<ParsedMarker, String> {
     let field = |name: &str| marker.split('\t').find_map(|f| f.strip_prefix(name)?.strip_prefix('='));
     if field("engine") != Some("container") {
         return Err(format!("not an engine cache's marker: {marker}"));
@@ -133,16 +142,36 @@ pub fn apply_marker(marker: &str) -> Result<(), String> {
         return Err(format!("the cache was made with switches [{made}], this process has [{here}]"));
     }
     let num = |name: &str| -> Result<u32, String> { field(name).and_then(|v| v.parse().ok()).ok_or(format!("the marker has no {name}: {marker}")) };
-    crate::emit::set_host_max_wave(num("max_wave")?);
-    crate::emit::set_view_heap_limit(num("view_limit")?);
-    crate::emit::set_raw_views(num("raw_views")?);
-    crate::emit::set_host_rdna(num("rdna")? != 0);
-    crate::emit::set_slot_remap(num("slot_remap")? != 0);
-    crate::emit::set_constants_raw(num("port_cbv")? != 0);
-    crate::emit::set_fp16_rtz(field("fp16_rtz").is_some_and(|v| v != "0"));
-    crate::emit::set_e5_export(field("e5").and_then(|v| v.parse().ok()).unwrap_or(0));
+    Ok(ParsedMarker {
+        max_wave: num("max_wave")?,
+        view_limit: num("view_limit")?,
+        raw_views: num("raw_views")?,
+        rdna: num("rdna")?,
+        slot_remap: num("slot_remap")? != 0,
+        port_cbv: num("port_cbv")? != 0,
+        fp16_rtz: field("fp16_rtz").is_some_and(|v| v != "0"),
+        e5: field("e5").and_then(|v| v.parse().ok()).unwrap_or(0),
+        rt_fast_miss: field("rt_fast_miss").is_some_and(|v| v != "0"),
+    })
+}
+
+/// The translator's settings a cache's marker (its `index.tsv` first line) names, applied to
+/// every translation from now on: `max_wave`, `view_limit`, `raw_views`, `rdna`, `slot_remap`,
+/// `port_cbv`, `fp16_rtz`, `e5`, and `rt_fast_miss` (off where a marker has none). Refused where the marker is no engine cache's, or one another translator made
+/// (`xlate` version or source): its files and these would not agree.
+pub fn apply_marker(marker: &str) -> Result<(), String> {
+    let p = parse_marker(marker)?;
+    crate::emit::set_host_max_wave(p.max_wave);
+    crate::emit::set_view_heap_limit(p.view_limit);
+    crate::emit::set_raw_views(p.raw_views);
+    crate::emit::set_host_rdna(p.rdna != 0);
+    crate::emit::set_slot_remap(p.slot_remap);
+    crate::emit::set_constants_raw(p.port_cbv);
+    crate::emit::set_fp16_rtz(p.fp16_rtz);
+    crate::emit::set_e5_export(p.e5);
+    crate::emit::set_rt_fast_miss(p.rt_fast_miss);
     // (`rdna` is the float mode's bits: a host that is not RDNA has 0)
-    if crate::emit::host_settings() != [num("max_wave")?, num("view_limit")?, num("raw_views")?, num("rdna")?] {
+    if crate::emit::host_settings() != [p.max_wave, p.view_limit, p.raw_views, p.rdna] {
         return Err(format!("the translator does not take the marker's settings: {marker}"));
     }
     Ok(())
@@ -157,6 +186,7 @@ const NOT_TRANSLATION: &[&str] = &[
     "VICTORY_CARD",
     "VICTORY_CARD_HELD",
     "VICTORY_WARP",
+    "VICTORY_DXC",
     "VICTORY_DXIL",
     "VICTORY_PC_DXC",
     "VICTORY_CONSOLE_DXC",
@@ -168,6 +198,7 @@ const NOT_TRANSLATION: &[&str] = &[
     "VICTORY_PORT_CBV",
     "VICTORY_FP16_RTZ",
     "VICTORY_E5_EXPORT",
+    "VICTORY_RT_FAST_MISS",
 ];
 
 /// Every other `VICTORY_*` switch the translator reads that is set in this process, as
@@ -190,13 +221,14 @@ pub fn marker() -> String {
     let [wave, limit, raw, rdna] = e::host_settings();
     let t = char::from(9);
     format!(
-        "engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}{t}port_cbv={}{t}fp16_rtz={}{t}e5={}{t}switches={}",
+        "engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}{t}port_cbv={}{t}fp16_rtz={}{t}e5={}{t}rt_fast_miss={}{t}switches={}",
         crate::TRANSLATOR_VERSION,
         env!("VICTORY_SHADER_SOURCE_HASH"),
         e::slot_remap() as u8,
         e::constants_raw() as u8,
         e::fp16_rtz() as u8,
         e::e5_export(),
+        e::rt_fast_miss() as u8,
         set_switches()
     )
 }
@@ -246,5 +278,26 @@ pub fn stage_number(kind: &str) -> &'static str {
         "gs" => "3",
         "cs" => "7",
         _ => "-",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_carries_rt_fast_miss_without_switches_mismatch() {
+        assert!(NOT_TRANSLATION.contains(&"VICTORY_DXC"));
+        assert!(NOT_TRANSLATION.contains(&"VICTORY_RT_FAST_MISS"));
+        let base = marker();
+        assert!(base.contains("\trt_fast_miss="));
+        let parsed = parse_marker(&base).expect("current marker parses");
+        assert_eq!(parsed.rt_fast_miss, crate::emit::rt_fast_miss());
+        let toggled = base.replace("\trt_fast_miss=0\t", "\trt_fast_miss=1\t");
+        let parsed_on = parse_marker(&toggled).expect("marker with rt_fast_miss=1 parses even without env var");
+        assert!(parsed_on.rt_fast_miss);
+        // Older markers without rt_fast_miss default to false.
+        let legacy = base.replace("\trt_fast_miss=0", "").replace("\trt_fast_miss=1", "");
+        assert!(!parse_marker(&legacy).expect("legacy marker parses").rt_fast_miss);
     }
 }
