@@ -339,9 +339,136 @@ fn reserved_key(d: &D3D12_RESOURCE_DESC) -> ReservedKey {
     (d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.SampleDesc.Count, d.Flags.0)
 }
 const MAX_RESERVED_POOL: usize = 4096;
+const PERIODIC_MAX_TEX_ITEMS: usize = 64;
+const PERIODIC_MAX_WIN_TILES: usize = 512;
 static RESERVED_REUSED: host::Counter = host::Counter::new("stream: reserved textures reused from pool (no CreateReservedResource2)");
 static RESERVED_CREATED: host::Counter = host::Counter::new("stream: reserved textures created via CreateReservedResource2 (pool miss)");
 static COMMITTED_PREMADE: host::Counter = host::Counter::new("stream: non-reserved textures created via CreateCommittedResource3 (arrays/3D/non-reserved premade)");
+static COM_DROPS_QUEUED: host::Counter = host::Counter::new("stream: COM objects queued for off-lock drop");
+static COM_DROPS_OVER_1MS: host::Counter = host::Counter::new("stream: COM object drops over 1 ms (off wire lock)");
+static COMPACT_SHELLS_PREMADE: host::Counter = host::Counter::new("stream: compaction scratch shells pre-created off the wire lock");
+static COMPACT_SHELLS_INLINE: host::Counter = host::Counter::new("stream: compaction scratch shells created under the wire lock");
+
+enum DropItem {
+    One(windows::core::IUnknown),
+    Many(Vec<windows::core::IUnknown>),
+    Sync(std::sync::mpsc::Sender<()>),
+}
+
+// SAFETY: Direct3D 12 COM objects (`ID3D12Heap`, `ID3D12Resource`, `IUnknown`) are free-threaded
+// and may be released on any thread.
+unsafe impl Send for DropItem {}
+
+/// Dedicated background thread that calls `IUnknown::Release()` on retired `ID3D12Heap`s,
+/// `ID3D12Resource`s, and `Slot::held` objects outside `wire_lock`.
+struct Dropper {
+    tx: Option<std::sync::mpsc::Sender<DropItem>>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Dropper {
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<DropItem>();
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p = pending.clone();
+        let handle = std::thread::Builder::new()
+            .name("stream com drop".into())
+            .spawn(move || {
+                while let Ok(item) = rx.recv() {
+                    match item {
+                        DropItem::One(u) => {
+                            let t = std::time::Instant::now();
+                            drop(u);
+                            let us = t.elapsed().as_micros() as u64;
+                            p.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                            host::meter::count("stream: microseconds dropping COM objects (off wire lock)", us, false);
+                            if us >= 1000 {
+                                COM_DROPS_OVER_1MS.hit();
+                            }
+                        }
+                        DropItem::Many(v) => {
+                            let n = v.len();
+                            let t = std::time::Instant::now();
+                            drop(v);
+                            let us = t.elapsed().as_micros() as u64;
+                            p.fetch_sub(n, std::sync::atomic::Ordering::Release);
+                            host::meter::count("stream: microseconds dropping COM objects (off wire lock)", us, false);
+                            if us >= 1000 {
+                                COM_DROPS_OVER_1MS.hit();
+                            }
+                        }
+                        DropItem::Sync(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })
+            .expect("stream com drop thread");
+        Self { tx: Some(tx), pending, handle: Some(handle) }
+    }
+
+    fn send_one(&self, u: windows::core::IUnknown) {
+        if let Some(tx) = &self.tx {
+            self.pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            COM_DROPS_QUEUED.hit();
+            if let Err(std::sync::mpsc::SendError(DropItem::One(u))) = tx.send(DropItem::One(u)) {
+                self.pending.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                drop(u);
+            }
+        } else {
+            drop(u);
+        }
+    }
+
+    fn send_many(&self, v: Vec<windows::core::IUnknown>) {
+        let n = v.len();
+        if n == 0 {
+            return;
+        }
+        if let Some(tx) = &self.tx {
+            self.pending.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+            COM_DROPS_QUEUED.add(n as u64);
+            if let Err(std::sync::mpsc::SendError(DropItem::Many(v))) = tx.send(DropItem::Many(v)) {
+                self.pending.fetch_sub(n, std::sync::atomic::Ordering::Release);
+                drop(v);
+            }
+        } else {
+            drop(v);
+        }
+    }
+
+    fn pending(&self) -> usize {
+        self.pending.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Blocks until every drop queued before this call has completed on the dropper thread.
+    fn drain(&self) {
+        if let Some(tx) = &self.tx {
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            if tx.send(DropItem::Sync(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+    }
+}
+
+impl Drop for Dropper {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Work planned under `wire_lock` for a periodic compaction pass so missing scratch shells can be
+/// created off-lock on the flusher thread before `run_periodic_compact` executes.
+pub(crate) struct CompactPlan {
+    pub device: ID3D12Device,
+    pub shells: Vec<D3D12_RESOURCE_DESC>,
+    pub need_win_buf: bool,
+}
 
 pub struct D3dCard {
     /// Descriptions answered "there already" (`Known`), dropped when the texture at their
@@ -442,8 +569,13 @@ pub struct D3dCard {
     compact_buf: Option<ID3D12Resource>,
     /// Last steady-state compaction check (`VICTORY_HEAP_COMPACT=1`).
     last_compact: Option<std::time::Instant>,
+    /// Last over-budget `give_spares_with_drops` compaction that moved 0 tiles (500 ms backoff).
+    last_empty_compact: Option<std::time::Instant>,
     /// Guard against re-entrant `compact_heaps` when `compact_heaps` allocates a copy `slot()`.
     compacting: bool,
+    /// Dedicated background thread releasing retired COM objects off `wire_lock`.
+    /// Must be last so it joins after `sub` and all card resources are torn down.
+    dropper: Dropper,
 }
 
 /// In tests: the debug layer said nothing against this card's calls (checked when the card
@@ -466,6 +598,8 @@ impl Drop for D3dCard {
                 let _ = unsafe { windows::Win32::Foundation::CloseHandle(e) };
             }
         }
+        // Drain any queued off-lock COM drops before checking debug-layer errors in tests.
+        self.dropper.drain();
         #[cfg(test)]
         {
             let e = crate::testdev::errors(&self.device);
@@ -906,7 +1040,7 @@ pub(crate) static AT_HELD_STAGING: std::sync::atomic::AtomicUsize = std::sync::a
 fn stage(device: &ID3D12Device, staging: &SharedStaging, orphans: &Orphans, len: u64, mut fps: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, rows: Vec<u32>) -> windows::core::Result<Upload> {
     // A test stands in for a driver that blocks while staging is made, on stream's workers only.
     #[cfg(test)]
-    if HOLD_STAGING.load(std::sync::atomic::Ordering::Acquire) && std::thread::current().name().is_some_and(|n| n.starts_with("stream worker")) {
+    if HOLD_STAGING.load(std::sync::atomic::Ordering::Acquire) && std::thread::current().name().is_some_and(|n| n.starts_with("stream worker") || n.starts_with("stream urgent")) {
         AT_HELD_STAGING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         while HOLD_STAGING.load(std::sync::atomic::Ordering::Acquire) {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -985,12 +1119,29 @@ fn make_committed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> windows:
     Ok(r)
 }
 
-fn make_reserved(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
+pub(crate) fn make_reserved(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
     let d = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..*desc };
     let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
     let dev: ID3D12Device12 = device.cast()?;
     let mut r: Option<ID3D12Resource> = None;
     unsafe { dev.CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
+    Ok(r.unwrap())
+}
+
+pub(crate) fn make_compact_buf(device: &ID3D12Device) -> windows::core::Result<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: TILE_CHUNK * crate::pool::TILE,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
     Ok(r.unwrap())
 }
 
@@ -1472,7 +1623,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), tile_buf: Vec::new(), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, open: None, batched: 0, open_since: None, open_res: Vec::new(), open_win_tiles: Vec::new(), open_unknown: false, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), compact_buf: None, last_compact: None, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new(), known: Known::default() })
+        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), tile_buf: Vec::new(), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, open: None, batched: 0, open_since: None, open_res: Vec::new(), open_win_tiles: Vec::new(), open_unknown: false, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), compact_buf: None, last_compact: None, last_empty_compact: None, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new(), known: Known::default(), dropper: Dropper::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one. Every caller declares what
@@ -1538,15 +1689,22 @@ impl D3dCard {
         let done = unsafe { self.fence.GetCompletedValue() };
         if self.slots.front().is_some_and(|s| s.value <= done) {
             let mut s = self.slots.pop_front().unwrap();
-            s.held.clear();
-            unsafe {
-                s.alloc.Reset()?;
-                s.list.Reset(&s.alloc, None)?;
+            if !s.held.is_empty() {
+                self.dropper.send_many(std::mem::take(&mut s.held));
             }
+            let t = std::time::Instant::now();
+            let res = unsafe {
+                s.alloc.Reset()?;
+                s.list.Reset(&s.alloc, None)
+            };
+            host::meter::count("stream: microseconds in slot alloc/list Reset or Create (under the wire lock)", t.elapsed().as_micros() as u64, false);
+            res?;
             return Ok(s);
         }
+        let t = std::time::Instant::now();
         let alloc: ID3D12CommandAllocator = unsafe { self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)? };
         let list: ID3D12GraphicsCommandList = unsafe { self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc, None)? };
+        host::meter::count("stream: microseconds in slot alloc/list Reset or Create (under the wire lock)", t.elapsed().as_micros() as u64, false);
         let n = COPY_LISTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             let _ = list.SetName(&windows::core::HSTRING::from(format!("stream copy {n}")));
@@ -1916,7 +2074,10 @@ impl D3dCard {
     }
 
     /// Runs of tiles and staging whose last use the copy queue has passed go back.
+    /// Retired COM objects (`ID3D12Heap`, staging `ID3D12Resource`, evicted reserved shells) are
+    /// handed to `self.dropper` so `IUnknown::Release()` never runs under `wire_lock`.
     fn reclaim(&mut self) {
+        let t = std::time::Instant::now();
         let orphaned = std::mem::take(&mut *self.orphans.lock().unwrap());
         let mut staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
         for (c, s, n) in orphaned {
@@ -1945,18 +2106,25 @@ impl D3dCard {
         // them, and a job's own reference keeps a chunk until the job drops.
         // ponytail: a burst that empties and refills one chunk makes it again; keep more spares if
         // "staging chunks given back" climbs with the made count.
+        let mut drop_batch: Vec<windows::core::IUnknown> = Vec::new();
         for (c, _) in staging.uploads.release_empties(1) {
-            staging.chunks[c] = None;
+            if let Some((res, _)) = staging.chunks[c].take() {
+                drop_batch.push(res.into());
+            }
             STAGING_GIVEN_BACK.hit();
         }
         drop(staging);
         // Heaps wholly free go (their tiles were mapped away and the card is past every use).
         for c in self.tiles.release_empty() {
-            self.tile_heaps[c] = None;
+            if let Some(h) = self.tile_heaps[c].take() {
+                drop_batch.push(h.into());
+            }
             HEAPS_GIVEN_UP.hit();
         }
         for c in self.page_tiles.release_empty() {
-            self.page_heaps[c] = None;
+            if let Some(h) = self.page_heaps[c].take() {
+                drop_batch.push(h.into());
+            }
             HEAPS_GIVEN_UP.hit();
         }
         while self.retire_small.front().is_some_and(|r| r.0 <= done && r.1.passed()) {
@@ -1968,8 +2136,9 @@ impl D3dCard {
             while self.free_reserved_count >= MAX_RESERVED_POOL {
                 let Some(old_k) = self.free_reserved_order.pop_front() else { break };
                 if let Some(v) = self.free_reserved.get_mut(&old_k) {
-                    if v.pop().is_some() {
+                    if let Some(evicted) = v.pop() {
                         self.free_reserved_count -= 1;
+                        drop_batch.push(evicted.into());
                     }
                     if v.is_empty() {
                         self.free_reserved.remove(&old_k);
@@ -1981,19 +2150,15 @@ impl D3dCard {
             self.free_reserved_count += 1;
         }
         for c in self.small_tiles.release_empty() {
-            self.small_heaps[c] = None;
+            if let Some(h) = self.small_heaps[c].take() {
+                drop_batch.push(h.into());
+            }
             HEAPS_GIVEN_UP.hit();
         }
-        if compact_on() && !self.compacting && self.open.is_none() && self.last_compact.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(4)) {
-            let tf = self.tiles.fill();
-            let wf = self.page_tiles.fill();
-            let tex_sparse = (tf.quarters[0] + tf.quarters[1] > 0) && tf.partly_free >= 6 * TILE_CHUNK;
-            let win_sparse = (wf.quarters[0] + wf.quarters[1] > 0) && wf.partly_free >= 3 * TILE_CHUNK;
-            if tex_sparse || win_sparse {
-                self.last_compact = Some(std::time::Instant::now());
-                self.compact_heaps(2, 2, TILE_CHUNK);
-            }
+        if !drop_batch.is_empty() {
+            self.dropper.send_many(drop_batch);
         }
+        host::meter::count("stream: microseconds in reclaim() (under the wire lock)", t.elapsed().as_micros() as u64, false);
     }
 
     /// Whether `desc` is eligible for PC Direct3D 12 4 KiB small-resource placement alignment
@@ -2763,6 +2928,10 @@ impl D3dCard {
     /// copy in flight. Returns `(bytes_released, dropped_heaps)` so callers can drop the
     /// `ID3D12Heap` COM objects outside the wire lock.
     pub fn give_spares_with_drops(&mut self) -> (u64, Vec<ID3D12Heap>) {
+        self.give_spares_inner(compact_on())
+    }
+
+    fn give_spares_inner(&mut self, do_compact: bool) -> (u64, Vec<ID3D12Heap>) {
         self.reclaim();
         // What the heaps hold unused at this ask, before anything goes (a line every five seconds).
         static LINE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -2792,9 +2961,14 @@ impl D3dCard {
             }
             bytes += n * 4096;
         }
-        if compact_on() && !self.compacting {
+        if do_compact && !self.compacting && self.last_empty_compact.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500)) {
             self.last_compact = Some(std::time::Instant::now());
-            self.compact_heaps(4, 3, 0);
+            let moved = self.compact_heaps(4, 3, 0);
+            if moved == 0 {
+                self.last_empty_compact = Some(std::time::Instant::now());
+            } else {
+                self.last_empty_compact = None;
+            }
         }
         SPARES_GIVEN.add(bytes);
         (bytes, dropped)
@@ -2814,6 +2988,7 @@ impl D3dCard {
             return Ok(res);
         }
         RESERVED_CREATED.hit();
+        COMPACT_SHELLS_INLINE.hit();
         self.reserved(desc)
     }
 
@@ -2882,25 +3057,131 @@ impl D3dCard {
         self.push_tile(crate::submit::Op::Tiles { res: scratch.clone(), region: None, heap: None, start: 0 });
     }
 
+    /// Plans a periodic steady-state compaction pass for wire's flusher thread so any missing
+    /// scratch `ID3D12Resource` shells can be created outside `wire_lock` before
+    /// `run_periodic_compact` runs. Returns `None` if compaction is off, recently ran (< 4 s),
+    /// or no heap meets the sparsity trigger.
+    pub(crate) fn plan_periodic_compact(&mut self) -> Option<CompactPlan> {
+        if !compact_on() {
+            return None;
+        }
+        self.plan_periodic_compact_inner()
+    }
+
+    fn plan_periodic_compact_inner(&mut self) -> Option<CompactPlan> {
+        if self.compacting || self.last_compact.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4)) {
+            return None;
+        }
+        let tf = self.tiles.fill();
+        let wf = self.page_tiles.fill();
+        let tex_sparse = (tf.quarters[0] + tf.quarters[1] > 0) && tf.partly_free >= 6 * TILE_CHUNK;
+        let win_sparse = (wf.quarters[0] + wf.quarters[1] > 0) && wf.partly_free >= 3 * TILE_CHUNK;
+        if !tex_sparse && !win_sparse {
+            return None;
+        }
+        self.last_compact = Some(std::time::Instant::now());
+        let mut shells = Vec::new();
+        if tex_sparse {
+            let mut live = vec![0u64; self.tiles.chunk_len()];
+            for t in self.textures.values().filter(|t| t.reserved) {
+                for &(c, _, k) in t.heaps.values().flatten().chain(t.packed_heap.iter().flatten()) {
+                    if let Some(slot) = live.get_mut(c) {
+                        *slot += k;
+                    }
+                }
+            }
+            let evac = self.tiles.peek_compact_candidates(&live, 1, 2, TILE_CHUNK);
+            if !evac.is_empty() {
+                let mut items: Vec<(u64, Option<u32>)> = Vec::new();
+                for (&va, t) in &self.textures {
+                    if !t.reserved {
+                        continue;
+                    }
+                    for (&sub, runs) in &t.heaps {
+                        if runs.iter().any(|r| evac.contains(&r.0)) {
+                            items.push((va, Some(sub)));
+                        }
+                    }
+                    if t.packed_heap.as_ref().is_some_and(|runs| runs.iter().any(|r| evac.contains(&r.0))) {
+                        items.push((va, None));
+                    }
+                }
+                items.sort_unstable();
+                items.truncate(PERIODIC_MAX_TEX_ITEMS);
+                let mut needed: HashMap<ReservedKey, (usize, D3D12_RESOURCE_DESC)> = HashMap::new();
+                for (va, sub_opt) in items {
+                    let t = &self.textures[&va];
+                    let n = match sub_opt {
+                        Some(sub) => {
+                            let s = t.tiling[sub as usize];
+                            s.WidthInTiles * s.HeightInTiles as u32 * s.DepthInTiles as u32
+                        }
+                        None => t.packed.NumTilesForPackedMips,
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    let k = reserved_key(&t.desc);
+                    needed.entry(k).or_insert((0, t.desc)).0 += 2;
+                }
+                for (k, (want, desc)) in needed {
+                    let have = self.free_reserved.get(&k).map_or(0, Vec::len);
+                    for _ in have..want {
+                        shells.push(desc);
+                    }
+                }
+            }
+        }
+        let need_win_buf = win_sparse && self.compact_buf.is_none();
+        Some(CompactPlan { device: self.device.clone(), shells, need_win_buf })
+    }
+
+    /// Installs scratch shells/buffer pre-created off-lock by the flusher and runs a bounded
+    /// steady-state compaction pass (`max_heaps = 1`, `PERIODIC_MAX_TEX_ITEMS` subresources,
+    /// `PERIODIC_MAX_WIN_TILES` window tiles).
+    pub(crate) fn run_periodic_compact(&mut self, premade_shells: Vec<(D3D12_RESOURCE_DESC, ID3D12Resource)>, premade_buf: Option<ID3D12Resource>) -> u64 {
+        for (desc, res) in premade_shells {
+            let k = reserved_key(&desc);
+            self.free_reserved.entry(k).or_default().push(res);
+            self.free_reserved_order.push_back(k);
+            self.free_reserved_count += 1;
+            COMPACT_SHELLS_PREMADE.hit();
+        }
+        if let Some(buf) = premade_buf {
+            if self.compact_buf.is_none() {
+                self.compact_buf = Some(buf);
+            } else {
+                self.dropper.send_one(buf.into());
+            }
+        }
+        self.compact_heaps_bounded(1, 2, TILE_CHUNK, PERIODIC_MAX_TEX_ITEMS, PERIODIC_MAX_WIN_TILES)
+    }
+
     /// Evacuate up to `max_heaps` emptiest partly-used texture and window tile heaps into fuller
     /// ones on `stream`'s copy queue (`VICTORY_HEAP_COMPACT=1`), retiring old runs behind the copy
     /// fence and `gfx::card_mark()` so no in-flight copy or game read is overtaken. Returns total
     /// 64 KiB tiles moved.
     pub fn compact_heaps(&mut self, max_heaps: usize, max_used_quarters: u64, keep_free: u64) -> u64 {
+        self.compact_heaps_bounded(max_heaps, max_used_quarters, keep_free, usize::MAX, usize::MAX)
+    }
+
+    fn compact_heaps_bounded(&mut self, max_heaps: usize, max_used_quarters: u64, keep_free: u64, max_tex_items: usize, max_win_tiles: usize) -> u64 {
         if self.compacting || max_heaps == 0 {
             return 0;
         }
+        let t = std::time::Instant::now();
         self.compacting = true;
-        let tex_moved = self.compact_texture_heaps(max_heaps, max_used_quarters, keep_free).unwrap_or(0);
-        let win_moved = self.compact_window_heaps(max_heaps, max_used_quarters, keep_free / 2).unwrap_or(0);
+        let tex_moved = self.compact_texture_heaps(max_heaps, max_used_quarters, keep_free, max_tex_items).unwrap_or(0);
+        let win_moved = self.compact_window_heaps(max_heaps, max_used_quarters, keep_free / 2, max_win_tiles).unwrap_or(0);
         if tex_moved + win_moved > 0 {
             COMPACT_PASSES.hit();
         }
         self.compacting = false;
+        host::meter::count("stream: microseconds in compact_heaps() (under the wire lock)", t.elapsed().as_micros() as u64, false);
         tex_moved + win_moved
     }
 
-    fn compact_texture_heaps(&mut self, max_heaps: usize, max_used_quarters: u64, keep_free: u64) -> windows::core::Result<u64> {
+    fn compact_texture_heaps(&mut self, max_heaps: usize, max_used_quarters: u64, keep_free: u64, max_items: usize) -> windows::core::Result<u64> {
         let mut live = vec![0u64; self.tiles.chunk_len()];
         for t in self.textures.values().filter(|t| t.reserved) {
             for &(c, _, k) in t.heaps.values().flatten().chain(t.packed_heap.iter().flatten()) {
@@ -2933,6 +3214,8 @@ impl D3dCard {
             }
         }
         items.sort_unstable();
+        let partial = items.len() > max_items;
+        items.truncate(max_items);
 
         struct TexMove {
             va: u64,
@@ -3045,6 +3328,11 @@ impl D3dCard {
                 self.retire.push_back((val, gfx::card_mark(), true, old));
             }
         }
+        if partial {
+            for &c in &evac {
+                self.tiles.unmark_draining(c);
+            }
+        }
         COMPACT_TEX_TILES.add(moved_tiles);
         Ok(moved_tiles)
     }
@@ -3053,25 +3341,12 @@ impl D3dCard {
         if let Some(b) = &self.compact_buf {
             return Ok(b.clone());
         }
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: TILE_CHUNK * crate::pool::TILE,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut r: Option<ID3D12Resource> = None;
-        unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
-        let r = r.unwrap();
+        let r = make_compact_buf(&self.device)?;
         self.compact_buf = Some(r.clone());
         Ok(r)
     }
 
-    fn compact_window_heaps(&mut self, max_heaps: usize, max_used_quarters: u64, keep_free: u64) -> windows::core::Result<u64> {
+    fn compact_window_heaps(&mut self, max_heaps: usize, max_used_quarters: u64, keep_free: u64, max_tiles: usize) -> windows::core::Result<u64> {
         let Some(w) = self.window.as_ref() else { return Ok(0) };
         let mut live = vec![0u64; self.page_tiles.chunk_len()];
         for (&tile, &(c, _, k)) in &w.runs {
@@ -3097,6 +3372,8 @@ impl D3dCard {
             .map(|(&t, &r)| (t, r))
             .collect();
         tiles.sort_unstable_by_key(|x| x.0);
+        let partial = tiles.len() > max_tiles;
+        tiles.truncate(max_tiles);
 
         let mut total_moved = 0u64;
         for chunk in tiles.chunks(TILE_CHUNK as usize) {
@@ -3135,6 +3412,11 @@ impl D3dCard {
                 total_moved += 1;
             }
         }
+        if partial {
+            for &c in &evac {
+                self.page_tiles.unmark_draining(c);
+            }
+        }
         COMPACT_WIN_TILES.add(total_moved);
         Ok(total_moved)
     }
@@ -3147,6 +3429,7 @@ impl D3dCard {
         let (held, empty) = staging.uploads.chunk_counts();
         host::meter::gauge("stream: staging chunks held (64 MiB, more for a larger run)", held as f64);
         host::meter::gauge("stream: staging chunks in flight (a run in them not back)", (held - empty) as f64);
+        host::meter::gauge("stream: COM objects waiting in off-lock drop queue", self.dropper.pending() as f64);
         host::meter::gauge("gfx: oldest card mark not passed, seconds (stream's tile runs wait for marks)", gfx::oldest_unpassed_mark_secs());
         let mb = |units: u64, unit: u64| (units * unit >> 20) as f64;
         let tile = crate::pool::TILE;
@@ -5653,5 +5936,118 @@ mod fill_tests {
 
         wait_idle(&mut card);
         mem::clear_outer_home(base as usize);
+    }
+
+    /// Off-lock COM dropper drains retired heaps/slots cleanly off `wire_lock`, `reclaim()` no
+    /// longer triggers periodic compaction inline, two-phase `plan_periodic_compact` +
+    /// `run_periodic_compact` pre-creates scratch shells off-lock with zero inline shell creation,
+    /// and `give_spares_with_drops` backs off for 500 ms after an empty compaction pass.
+    #[test]
+    fn off_lock_dropper_and_flusher_periodic_compact() {
+        use crate::card::tests::{wait_idle, WINDOW_TESTS};
+        use crate::pool::TILE;
+        let _one = WINDOW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = crate::testdev::warp();
+        let mut card = D3dCard::new(dev.clone(), |_, _| {}).unwrap();
+        card.small_ok = false;
+
+        // 1. Off-lock dropper: send a resource and drain; pending returns to 0 and counter advances.
+        let drops_before = COM_DROPS_QUEUED.get();
+        let tmp = buffer(&dev, D3D12_HEAP_TYPE_UPLOAD, 4096, D3D12_RESOURCE_STATE_GENERIC_READ).unwrap();
+        card.dropper.send_one(tmp.into());
+        card.dropper.drain();
+        assert_eq!(card.dropper.pending(), 0, "dropper drained all queued COM objects");
+        assert!(COM_DROPS_QUEUED.get() >= drops_before + 1);
+
+        // 2. Set up 7 partly-used texture heaps: heaps 0..5 each hold a 512x512 RGBA8 texture
+        //    (16 tiles live), and heap 6 holds a 256x256 RGBA8 texture (4 tiles live). Add each
+        //    heap right before populating it so `reclaim()` never frees unused empty spares.
+        let td = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        let td_full = D3D12_RESOURCE_DESC1 { Width: 512, Height: 512, ..td };
+        let mut next = 0u64;
+        let mut fillers = Vec::new();
+        for idx in 0..6u64 {
+            let h = make_heap(&dev, TILE_CHUNK, TEXTURE_TILES).unwrap();
+            card.add_heap(h, TILE_CHUNK, false);
+            let va_h = 0x7_c100_0000u64 + (idx << 24);
+            let ranges_h = card.texture(va_h, &td_full, &mut |_, _| {
+                next += 1;
+                next
+            });
+            let r = ranges_h[0];
+            let src_h = vec![0x55u8; r.1 as usize];
+            card.send(r.2, r.0, &src_h);
+            for (rid, gpu, len, ticket) in card.take_queued() {
+                let mut j = card.begin(rid, gpu, len, ticket).unwrap();
+                j.fill(&src_h);
+                card.finish(j);
+            }
+            assert_eq!(card.textures[&va_h].heaps[&0][0].0, idx as usize, "texture landed in heap {idx}");
+            fillers.push(card.tiles.take_pieces(TILE_CHUNK - 16).unwrap());
+        }
+        // Place the 256x256 (4-tile) target texture into heap 6.
+        let h6 = make_heap(&dev, TILE_CHUNK, TEXTURE_TILES).unwrap();
+        card.add_heap(h6, TILE_CHUNK, false);
+        let va = 0x7_c000_0000u64;
+        let ranges = card.texture(va, &td, &mut |_, _| {
+            next += 1;
+            next
+        });
+        let r0 = ranges[0];
+        let src = vec![0x42u8; r0.1 as usize];
+        card.send(r0.2, r0.0, &src);
+        for (rid, gpu, len, ticket) in card.take_queued() {
+            let mut j = card.begin(rid, gpu, len, ticket).unwrap();
+            j.fill(&src);
+            card.finish(j);
+        }
+        card.flush().unwrap();
+        wait_idle(&mut card);
+        assert_eq!(card.textures[&va].heaps[&0][0].0, 6, "target texture landed in heap 6");
+        for run_vec in fillers {
+            for (c, s, k) in run_vec {
+                card.tiles.give(c, s, k);
+            }
+        }
+        // Verify `reclaim()` does NOT trigger compaction even when sparse!
+        let passes_before = COMPACT_PASSES.get();
+        card.reclaim();
+        assert_eq!(COMPACT_PASSES.get(), passes_before, "reclaim() must not run periodic compaction inline");
+
+        // 3. Two-phase periodic compaction: plan under lock, create shells off-lock, run bounded pass.
+        let plan = card.plan_periodic_compact_inner().expect("sparse heaps trigger periodic compact plan");
+        assert_eq!(plan.shells.len(), 2, "plan requested exactly 2 scratch shells for the 1 subresource");
+        let premade_shells: Vec<_> = plan.shells.into_iter().map(|d| (d, make_reserved(&plan.device, &d).unwrap())).collect();
+        let premade_buf = plan.need_win_buf.then(|| make_compact_buf(&plan.device).unwrap());
+
+        let premade_before = COMPACT_SHELLS_PREMADE.get();
+        let inline_before = COMPACT_SHELLS_INLINE.get();
+        let moved = card.run_periodic_compact(premade_shells, premade_buf);
+        assert_eq!(moved, 4, "evacuated 4 tiles from heap 6 into fuller heap 0");
+        assert_eq!(card.textures[&va].heaps[&0][0].0, 0, "texture moved into heap 0");
+        assert_eq!(COMPACT_SHELLS_PREMADE.get(), premade_before + 2, "counted 2 premade shells");
+        assert_eq!(COMPACT_SHELLS_INLINE.get(), inline_before, "zero inline scratch shells created under lock");
+        // Cooldown prevents an immediate second periodic plan within 4 s.
+        assert!(card.plan_periodic_compact_inner().is_none(), "4 s cooldown holds back immediate re-plan");
+
+        // 4. `give_spares_inner(true)` backoff when compaction moves 0 tiles: set up fresh card
+        //    with nothing compactable and verify `last_empty_compact` is set.
+        let mut card2 = D3dCard::new(dev, |_, _| {}).unwrap();
+        let _ = card2.give_spares_inner(true);
+        assert!(card2.last_empty_compact.is_some(), "empty compaction sets 500 ms backoff timestamp");
+
+        wait_idle(&mut card);
+        let _ = TILE;
+        mem::clear_home(0, 0);
     }
 }

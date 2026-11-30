@@ -139,6 +139,59 @@ impl Runs {
         empty
     }
 
+    /// Read-only preview of `compact_candidates` without mutating `self.draining` (used by
+    /// `D3dCard::plan_periodic_compact` to determine which scratch shells to pre-create off-lock).
+    pub fn peek_compact_candidates(&self, live_by_chunk: &[u64], max_chunks: usize, max_used_quarters: u64, keep_free: u64) -> Vec<usize> {
+        if max_chunks == 0 || max_used_quarters == 0 {
+            return Vec::new();
+        }
+        let mut free_by = vec![0u64; self.sizes.len()];
+        for &(c, _, l) in &self.free {
+            free_by[c] += l;
+        }
+        let would_drain = |c: usize| -> bool {
+            self.draining[c] || (self.sizes[c] > 0 && free_by[c] < self.sizes[c] && live_by_chunk.get(c).copied().unwrap_or(0) == 0)
+        };
+        let mut avail_free: u64 = (0..self.sizes.len())
+            .filter(|&c| {
+                let sz = self.sizes[c];
+                sz > 0 && free_by[c] > 0 && free_by[c] < sz && !would_drain(c)
+            })
+            .map(|c| free_by[c])
+            .sum();
+        let mut cands: Vec<(usize, u64)> = (0..self.sizes.len())
+            .filter_map(|c| {
+                let sz = self.sizes[c];
+                let live = live_by_chunk.get(c).copied().unwrap_or(0);
+                (sz > 0 && !would_drain(c) && free_by[c] < sz && live > 0 && live.saturating_mul(4) <= sz.saturating_mul(max_used_quarters)).then_some((c, live))
+            })
+            .collect();
+        cands.sort_unstable_by_key(|&(c, live)| (live, std::cmp::Reverse(c)));
+        let mut chosen = Vec::new();
+        let mut needed = 0u64;
+        for (c, live) in cands {
+            if chosen.len() >= max_chunks {
+                break;
+            }
+            let lose = free_by[c];
+            let next_avail = avail_free.saturating_sub(lose);
+            if needed.saturating_add(live).saturating_add(keep_free) <= next_avail {
+                avail_free = next_avail;
+                needed += live;
+                chosen.push(c);
+            }
+        }
+        chosen
+    }
+
+    /// Clears the `draining` flag on `chunk` when a bounded compaction pass evacuated only part
+    /// of it so subsequent passes can finish evacuating its remaining live tiles.
+    pub fn unmark_draining(&mut self, chunk: usize) {
+        if let Some(d) = self.draining.get_mut(chunk) {
+            *d = false;
+        }
+    }
+
     /// Pick up to `max_chunks` partly used, non-draining chunks with the fewest `live_by_chunk`
     /// units (at most `max_used_quarters / 4` of each chunk's capacity) whose live units fit into
     /// existing free space inside fuller partly used chunks while leaving at least `keep_free`
