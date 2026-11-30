@@ -54,7 +54,6 @@ struct WatchedBuf {
     len: usize,
     what: &'static str,
     uav_flag: bool,
-    card_results: bool,
     gpu_write_mask: u8,
     created: Instant,
     created_in_world: bool,
@@ -70,7 +69,7 @@ struct WatchedBuf {
 
 impl WatchedBuf {
     fn is_gpu_written(&self) -> bool {
-        self.uav_flag || self.card_results || self.gpu_write_mask != 0
+        self.uav_flag || self.gpu_write_mask != 0
     }
 
     fn unpinned_count(&self) -> usize {
@@ -111,6 +110,7 @@ struct RawPage {
 #[derive(Default)]
 struct State {
     pc_buffers_seen: usize,
+    max_buf_len: usize,
     buffers: Vec<WatchedBuf>,
     live_by_va: BTreeMap<usize, usize>,
     raw_pages: HashMap<usize, RawPage>,
@@ -134,7 +134,7 @@ fn sample_addrs(va: usize, len: usize) -> Vec<usize> {
 }
 
 /// Record a game `ID3D12Resource` buffer homed in PC memory.
-pub(crate) fn buffer_made(va: usize, byte_len: usize, uav_flag: bool, what: &'static str, card_results: bool) {
+pub(crate) fn buffer_made(va: usize, byte_len: usize, uav_flag: bool, what: &'static str) {
     if !on() || byte_len == 0 {
         return;
     }
@@ -144,6 +144,7 @@ pub(crate) fn buffer_made(va: usize, byte_len: usize, uav_flag: bool, what: &'st
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.get_or_insert_with(Default::default);
     s.pc_buffers_seen += 1;
+    s.max_buf_len = s.max_buf_len.max(byte_len);
     if let Some(&old) = s.live_by_va.get(&va) {
         s.buffers[old].live = false;
     }
@@ -159,7 +160,6 @@ pub(crate) fn buffer_made(va: usize, byte_len: usize, uav_flag: bool, what: &'st
         len: byte_len,
         what,
         uav_flag,
-        card_results,
         gpu_write_mask: 0,
         created: Instant::now(),
         created_in_world: in_world,
@@ -273,9 +273,12 @@ pub fn note_gpu_write(va: u64, len: u64, kind: u8) {
     let s = g.get_or_insert_with(Default::default);
     let mut covered = false;
     for (&b_va, &idx) in s.live_by_va.range(..va.saturating_add(span)).rev() {
+        if va.saturating_sub(b_va) >= s.max_buf_len {
+            break;
+        }
         let b = &mut s.buffers[idx];
         if b_va + b.len <= va {
-            break;
+            continue;
         }
         b.gpu_write_mask |= bit;
         if va >= b_va && va.saturating_add(span) <= b_va + b.len {
@@ -321,6 +324,7 @@ fn drop_and_check_pinned(ranges: &[(usize, usize)], addrs: &[usize]) -> Vec<bool
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Summary {
     pub pc_bufs_seen: usize,
+    pub retired_gpu_bufs: usize,
     pub gpu_bufs_total: usize,
     pub gpu_bufs_mb: u64,
     pub gpu_bufs_pinned: usize,
@@ -480,6 +484,10 @@ fn tick(now: Instant, in_world: bool) -> (Summary, String, Option<String>) {
     let mut top_touched: Vec<(usize, &'static str, usize, usize)> = Vec::new();
 
     for b in s.buffers.iter().filter(|b| b.dropped_initial && b.is_gpu_written()) {
+        if !b.live {
+            sum.retired_gpu_bufs += 1;
+            continue;
+        }
         let bytes = b.len as u64;
         sum.gpu_bufs_total += 1;
         total_bytes += bytes;
@@ -558,10 +566,11 @@ fn tick(now: Instant, in_world: bool) -> (Summary, String, Option<String>) {
         .map(|(w, (pin, unt, tch))| format!("{w} untouched {} MB / touched {} MB (pinned {} MB)", unt >> 20, tch >> 20, pin >> 20))
         .collect();
     let line = format!(
-        "mem bufdetect at {:.0} s ({}; {} PC buffers made): GPU-written buffers watched {} ({} MB), pinned {} ({} MB), unpinned {} ({} MB) -> NEVER touched after startup {} of {} ({} MB; never touched ever {} / {} MB), touched {} ({} MB) [{}]; card-results 64K pages untouched {} MB / touched {} MB (pinned {} MB); ad-hoc GPU-written 64K pages [{}] ({ms} ms)",
+        "mem bufdetect at {:.0} s ({}; {} PC buffers made, {} retired GPU-written): live GPU-written buffers watched {} ({} MB), pinned {} ({} MB), unpinned {} ({} MB) -> NEVER touched after startup {} of {} ({} MB; never touched ever {} / {} MB), touched {} ({} MB) [{}]; card-results 64K pages untouched {} MB / touched {} MB (pinned {} MB); ad-hoc GPU-written 64K pages [{}] ({ms} ms)",
         host::meter::since_launch(),
         if in_world { "world" } else { "startup" },
         sum.pc_bufs_seen,
+        sum.retired_gpu_bufs,
         sum.gpu_bufs_total,
         sum.gpu_bufs_mb,
         sum.gpu_bufs_pinned,
@@ -596,6 +605,7 @@ pub(crate) fn start() {
     if !on() {
         return;
     }
+    let _ = host::GPU_WRITE_HOOK.set(note_gpu_write);
     host::log!("mem: GPU-written buffer working-set detector on (2 Hz, world reset at {WORLD_AT_SECS:.0} s; VICTORY_BUF_READ_DETECT=1)");
     for r in crate::regions().into_iter().filter(|r| r.kind == crate::Kind::CardResults) {
         card_results_region(r.base, r.size, r.what);
@@ -798,12 +808,12 @@ mod tests {
             let st = g.as_mut().unwrap();
             for (k, (va, addrs)) in [(base, addrs_a), (base + PAGE, addrs_b)].into_iter().enumerate() {
                 let n = addrs.len();
+                st.max_buf_len = PAGE;
                 st.buffers.push(WatchedBuf {
                     va,
                     len: PAGE,
                     what: "coherent pool",
                     uav_flag: true,
-                    card_results: true,
                     gpu_write_mask: 1,
                     created: now - Duration::from_secs(5),
                     created_in_world: false,
@@ -832,7 +842,69 @@ mod tests {
         let (sum3, _, _) = tick(now + Duration::from_millis(1500), true);
         assert_eq!((sum3.gpu_bufs_untouched_world, sum3.gpu_bufs_touched_world), (1, 1));
 
+        // Releasing buffer A retires it from live summary counts without double-counting.
+        {
+            let mut g = STATE.lock().unwrap();
+            let st = g.as_mut().unwrap();
+            st.live_by_va.remove(&base);
+            st.buffers[0].live = false;
+        }
+        let (sum4, _, _) = tick(now + Duration::from_secs(2), true);
+        assert_eq!((sum4.gpu_bufs_total, sum4.retired_gpu_bufs), (1, 1));
+
         *STATE.lock().unwrap() = None;
+        {
+            let mut s = crate::state();
+            s.regions.retain(|r| r.base != base);
+            crate::sync_regions_cache(&s.regions);
+        }
+        unsafe { VirtualFree(base as _, 0, MEM_RELEASE) }.unwrap();
+    }
+
+    #[test]
+    fn gpu_write_hook_tags_non_uav_and_enclosing_buffers_only() {
+        let _serial = crate::serial();
+        let prev_enabled = ENABLED.swap(2, Ordering::SeqCst);
+        let base = unsafe { VirtualAlloc(None, 6 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        {
+            let mut s = crate::state();
+            s.regions.push(crate::Region {
+                base,
+                size: 6 * PAGE,
+                ty: 0x20003000,
+                flags: 0x183,
+                protect: 0x22004,
+                kind: crate::Kind::CardResults,
+                home: crate::Home::Plain,
+                what: "coherent pool",
+            });
+            crate::sync_regions_cache(&s.regions);
+        }
+        *STATE.lock().unwrap() = Some(State::default());
+        *SEEN_WRITES.write().unwrap() = None;
+
+        // Enclosing 4-page non-UAV buffer, inner 1-page non-UAV sub-buffer, and separate unwritten 1-page buffer.
+        buffer_made(base, 4 * PAGE, false, "coherent pool");
+        buffer_made(base + PAGE, PAGE, false, "coherent pool");
+        buffer_made(base + 5 * PAGE, PAGE, false, "coherent pool");
+
+        // GPU copy write at page 3 (past the inner sub-buffer) must still tag the enclosing 4-page buffer.
+        let _ = host::GPU_WRITE_HOOK.set(note_gpu_write);
+        (host::GPU_WRITE_HOOK.get().unwrap())((base + 3 * PAGE) as u64, 128, 2);
+
+        {
+            let g = STATE.lock().unwrap();
+            let st = g.as_ref().unwrap();
+            assert!(st.buffers[0].is_gpu_written(), "enclosing buffer tagged past shorter inner buffer");
+            assert_eq!(st.buffers[0].gpu_write_mask, 1 << 2);
+            assert!(!st.buffers[1].is_gpu_written(), "disjoint inner buffer stays unwritten");
+            assert!(!st.buffers[2].is_gpu_written(), "unwritten coherent-pool buffer is not marked GPU-written");
+        }
+
+        *STATE.lock().unwrap() = None;
+        *SEEN_WRITES.write().unwrap() = None;
+        ENABLED.store(prev_enabled, Ordering::SeqCst);
         {
             let mut s = crate::state();
             s.regions.retain(|r| r.base != base);

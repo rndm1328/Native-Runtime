@@ -888,6 +888,9 @@ pub fn exports() -> host::Exports {
     host::set_describer(describe);
     // The game's own VirtualFree comes here first (host's override), then goes to Windows.
     let _ = host::FREE_HOOK.set(freed);
+    if bufdetect::on() {
+        let _ = host::GPU_WRITE_HOOK.set(bufdetect::note_gpu_write);
+    }
     &EXPORTS
 }
 

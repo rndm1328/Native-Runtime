@@ -169,6 +169,14 @@ pub(crate) fn first_discard(real: *mut c_void, sub: [u64; 3]) -> bool {
     true
 }
 
+/// Clear `real`'s initialised ranges when an overlapping placed target on the shared area heap
+/// takes over its heap pages, so `real`'s next activation out of `UNDEFINED` gets `DISCARD` again.
+pub(crate) fn uninitialise(real: usize) {
+    if let Some(m) = INITIALISED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.remove(&real);
+    }
+}
+
 /// Texture `real` was made in layout `layout` (a new texture at that address: its old layouts gone).
 pub(crate) fn made(real: *mut c_void, layout: u32) {
     if let Some(m) = INITIALISED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
