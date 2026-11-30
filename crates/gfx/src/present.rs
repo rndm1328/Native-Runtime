@@ -264,6 +264,14 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
         unsafe { *p.source_rects }
     };
     let presents = PRESENTS.hit();
+    {
+        static LAST_DRAWS: AtomicU64 = AtomicU64::new(0);
+        let d = crate::TALLIED[crate::DRAW].get();
+        let delta = d.saturating_sub(LAST_DRAWS.swap(d, Relaxed));
+        if delta > 100 {
+            host::meter::note_world_present(presents, delta);
+        }
+    }
     crate::pix::at_present(presents);
     if presents == 1 {
         host::log!("gfx: first present: {n} plane, {} resource, rect {},{} {}x{}, surface {}x{} format {}, color space {}",

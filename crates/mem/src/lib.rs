@@ -39,6 +39,7 @@ mod homes;
 pub mod ledger;
 pub mod residency;
 mod honest;
+pub mod ownership;
 mod pages;
 mod release;
 mod resident;
@@ -59,6 +60,7 @@ pub use card::{attach_device, in_write_only_pool, write_combined, write_combined
 pub fn note_gpu_write(va: u64, len: u64, kind: u8) {
     bufdetect::note_gpu_write(va, len, kind);
     bufguard::note_gpu_write(va, len, kind);
+    ownership::note_gpu_write(va, len, kind);
 }
 pub use homes::{aligned_home, outer_filled, has_any_texture_home, has_texture_home, buffer_home, buffer_homes, card_reads, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
 pub use pages::{MapEvent, PAGE};
@@ -223,6 +225,7 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
         card::range_freed(addr, len);
         bufdetect::range_freed(addr, len);
         bufguard::range_freed(addr, len);
+        ownership::range_freed(addr, len);
         let l: Vec<fn(usize, usize)> = FREE_LISTENERS.read().unwrap_or_else(|e| e.into_inner()).clone();
         for f in l {
             f(addr, len);
@@ -530,6 +533,7 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
             host::log!("mem: {} {} MiB answered with the processor window at {b:#x}: one view of the pool (VICTORY_MEM_ONE_POOL_WINDOW=0 keeps two), from {from:#x}", c.what, size >> 20);
             streaming::region_made(c.what, b, size);
             census::region(c.what, b, size);
+            ownership::region_made(b, size, c.kind, c.what);
             return b;
         }
     }
@@ -584,6 +588,7 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
     if c.kind == Kind::CardResults {
         bufdetect::card_results_region(base, size, c.what);
     }
+    ownership::region_made(base, size, c.kind, c.what);
     streaming::region_made(c.what, base, size);
     census::region(c.what, base, size);
     base
@@ -1070,7 +1075,7 @@ pub fn exports() -> host::Exports {
     host::set_describer(describe);
     // The game's own VirtualFree comes here first (host's override), then goes to Windows.
     let _ = host::FREE_HOOK.set(freed);
-    if bufdetect::on() || bufguard::on() {
+    if bufdetect::on() || bufguard::on() || ownership::on() {
         let _ = host::GPU_WRITE_HOOK.set(note_gpu_write);
     }
     &EXPORTS

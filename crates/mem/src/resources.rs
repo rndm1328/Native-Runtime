@@ -308,11 +308,14 @@ pub fn resource_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> Resource
 /// heap of its own size cannot hold its views.
 pub fn buffer_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> ResourceHome {
     let out = made(va, len, flags, true);
-    if matches!(out, ResourceHome::PcMemory) {
+    let uav = flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+    if matches!(out, ResourceHome::PcMemory) || crate::ownership::on() {
         let what = crate::region_at(va as usize).map_or("outside mem regions", |r| r.what);
-        let uav = flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
-        crate::bufdetect::buffer_made(va as usize, len as usize, uav, what);
-        crate::bufguard::buffer_made(va as usize, len as usize, uav, what);
+        crate::ownership::buffer_made(va as usize, len as usize, uav, what, &out);
+        if matches!(out, ResourceHome::PcMemory) {
+            crate::bufdetect::buffer_made(va as usize, len as usize, uav, what);
+            crate::bufguard::buffer_made(va as usize, len as usize, uav, what);
+        }
     }
     out
 }
@@ -427,6 +430,7 @@ pub fn resource_released(va: u64) {
     let va = va as usize;
     crate::bufdetect::buffer_released(va);
     crate::bufguard::buffer_released(va);
+    crate::ownership::buffer_released(va);
     let gone = LIVE.lock().unwrap().remove(&va);
     if let Some(before) = CARD_WRITTEN.lock().unwrap().remove(&va) {
         if samples(va, before.len() * PAGE) != before && CARD_WRITTEN_PC_CHANGED.hit() <= 16 {
@@ -1161,6 +1165,9 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
             }
             crate::watch::moved(va, len);
             crate::census::remade(va, len);
+            crate::card::write_combined_range(va, len);
+            let what = crate::region_at(va).map_or("write-only placeholder area", |r| r.what);
+            crate::ownership::note_write_combined(va, len, crate::ownership::RangeKind::WriteCombinedPiece, what);
             Ok((heap, res))
         }
         other => {

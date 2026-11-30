@@ -79,13 +79,15 @@ static NO_DEVICE: host::Counter = host::Counter::new("mem: graphics heap chunks 
 static LATE_BINDS: host::Counter = host::Counter::new("mem: ring addresses asked for a chunk already flushed (its later writes are not on the card)");
 
 /// A place for `len` bytes, in a block no submission still reads.
-fn place(r: &mut Ring, len: usize) -> Option<(usize, usize)> {
+/// Returns `(block_idx, offset, newly_allocated_block: Option<(cpu, size, on_card)>)`.
+fn place(r: &mut Ring, len: usize) -> Option<(usize, usize, Option<(usize, usize, bool)>)> {
     if let Some(i) = r.cur {
         let b = &r.blocks[i];
         if b.used.next_multiple_of(ALIGN) + len <= b.len {
-            return Some((i, b.used.next_multiple_of(ALIGN)));
+            return Some((i, b.used.next_multiple_of(ALIGN), None));
         }
     }
+    let mut new_block = None;
     let i = match (0..r.blocks.len()).find(|&i| Some(i) != r.cur && r.blocks[i].len >= len && r.blocks[i].free()) {
         Some(i) => i,
         None => {
@@ -105,29 +107,40 @@ fn place(r: &mut Ring, len: usize) -> Option<(usize, usize)> {
             BLOCKS.hit();
             crate::GROWTH.hit();
             let gpu = unsafe { res.GetGPUVirtualAddress() };
+            let on_card = ty == D3D12_HEAP_TYPE_GPU_UPLOAD;
+            new_block = Some((cpu, size, on_card));
             r.blocks.push(Block { res, cpu, gpu, len: size, used: 0, unflushed: 0, owners: Vec::new() });
             r.blocks.len() - 1
         }
     };
     r.blocks[i].used = 0;
     r.cur = Some(i);
-    Some((i, 0))
+    Some((i, 0, new_block))
 }
 
 /// The game handed out a chunk of `len` bytes at `va` (from the patch at its refill function).
 pub fn chunk_handed(va: usize, len: usize) {
     HANDED.hit();
-    let mut r = RING.lock().unwrap();
-    let Some((block, off)) = place(&mut r, len) else { return };
-    let b = &mut r.blocks[block];
-    b.used = off + len;
-    b.unflushed += 1;
-    if let Some(old) = r.chunks.insert(va, Chunk { len, block, off, flushed: false }) {
-        if !old.flushed {
-            r.blocks[old.block].unflushed -= 1;
+    let new_block = {
+        let mut r = RING.lock().unwrap();
+        let Some((block, off, new_block)) = place(&mut r, len) else { return };
+        let b = &mut r.blocks[block];
+        b.used = off + len;
+        b.unflushed += 1;
+        if let Some(old) = r.chunks.insert(va, Chunk { len, block, off, flushed: false }) {
+            if !old.flushed {
+                r.blocks[old.block].unflushed -= 1;
+            }
         }
+        r.pending.push(va);
+        new_block
+    };
+    if let Some((cpu, size, on_card)) = new_block {
+        if on_card {
+            crate::card::write_combined_range(cpu, size);
+        }
+        crate::ownership::note_ring_block(cpu, size, on_card);
     }
-    r.pending.push(va);
 }
 
 /// After each call of the game's chunk pool pop (two call-hook sites in `sites\mem.patches.txt`,

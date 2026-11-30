@@ -286,10 +286,11 @@ pub enum Access {
 /// Binds the card made into PC memory, by region class and access (read, write, unknown).
 static SLOW: [[std::sync::atomic::AtomicU64; 3]; 32] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 32];
 
-fn slow_bind(what: &'static str, a: Access) {
+fn slow_bind(va: usize, what: &'static str, a: Access) {
     SLOW_BINDS.hit();
     let k = crate::class_index(what);
     SLOW[k.min(31)][a as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::ownership::note_slow_bind(va, a);
 }
 
 /// The slow-form binds so far, by class, and the bytes bound in PC memory the card reads over
@@ -401,6 +402,7 @@ pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
         crate::resources::homed(va, resource);
     }
     let e = Entry::new(va, len, resource, offset);
+    let on_card = e.pc == 0;
     let mut gone = Vec::new();
     {
         let texture = unsafe { resource.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -422,6 +424,7 @@ pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
     // (the replaced homes' ranges too: their pages past this one's lose their home)
     let mut ranges: Vec<(usize, usize)> = gone.iter().map(|(b, x)| (*b, x.len)).collect();
     drop(gone); // outside the lock: a dropped home's resource goes to gfx's deferred release
+    crate::ownership::note_home_set(va, len, on_card);
     ranges.push((va, len));
     changed(&ranges);
 }
@@ -460,12 +463,16 @@ pub fn set_outer_homes_filled(parts: &[(usize, usize, ID3D12Resource)], filled: 
     };
     let mut ranges: Vec<(usize, usize)> = gone.iter().map(|(b, e)| (*b, e.len)).collect();
     drop(gone);
+    for &(va, len, _) in parts {
+        crate::ownership::note_home_set(va, len, true);
+    }
     ranges.extend(parts.iter().map(|(va, len, _)| (*va, *len)));
     changed(&ranges);
 }
 
 fn set_outer(va: usize, e: Entry) {
     let len = e.len;
+    let on_card = e.pc == 0;
     let gone: Vec<(usize, Entry)> = {
         let mut g = OUTER.write().unwrap();
         let (keep, gone) = std::mem::take(&mut *g).into_iter().partition(|(b, x)| b + x.len <= va || *b >= va + len);
@@ -475,6 +482,7 @@ fn set_outer(va: usize, e: Entry) {
     };
     let mut ranges: Vec<(usize, usize)> = gone.iter().map(|(b, e)| (*b, e.len)).collect();
     drop(gone);
+    crate::ownership::note_home_set(va, len, on_card);
     ranges.push((va, len));
     changed(&ranges);
 }
@@ -739,7 +747,7 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
         NO_DEVICE.hit();
         return None;
     };
-    slow_bind(region.what, access);
+    slow_bind(va, region.what, access);
     if access == Access::Write {
         crate::note_gpu_write(va as u64, 0, 4);
     }
@@ -763,7 +771,11 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
                     let s = crate::state();
                     (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
                 };
-                opened(true, sec, || open_section(&dev, handle), pages * crate::PAGE as u64, &dev)
+                let out = opened(true, sec, || open_section(&dev, handle), pages * crate::PAGE as u64, &dev);
+                if out.is_some() {
+                    crate::ownership::note_opened_region(region.base, region.size);
+                }
+                out
             })?;
             Some(GpuHome { resource: r, offset: off, gpu: if gpu != 0 { gpu + off } else { 0 }, contiguous: left as u64, pc })
         }
@@ -961,6 +973,10 @@ fn opened(
                 host::log!("mem: the streaming pool's section ({} MiB) opened as a Direct3D 12 heap for the card (slow form), from {}", size >> 20, host::callers(4));
             }
             m.insert(key, OpenedHeap { heap, size, phases: [Some((Res(r.clone()), gpu)), None, None], view });
+            drop(g);
+            if !is_section {
+                crate::ownership::note_opened_region(key, size as usize);
+            }
             Some((r, gpu))
         }
         Err(e) => {

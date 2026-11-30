@@ -5290,7 +5290,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             real = t.into_raw();
             S_OK
         }
-        None => match if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { mem::buffer_made(va, len, d.Flags) } else { mem::resource_made(va, len, d.Flags) } {
+        None => match if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { mem::buffer_made(va, d.Width, d.Flags) } else { mem::resource_made(va, len, d.Flags) } {
         mem::ResourceHome::Card if let Some((heap, offset, run_bytes)) = mem::area_shared_home(va) => {
             if d.SampleDesc.Count > 1 {
                 mem::area_shared_fallback(va, mem::AreaFallback::Multisampled);
