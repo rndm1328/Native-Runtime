@@ -442,6 +442,7 @@ fn give(want: u64) -> u64 {
 /// Submits an open copy batch about once a millisecond (the game's queues wait for its value).
 fn flusher() {
     let mut last_watch = std::time::Instant::now();
+    let mut last_compact_check = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1));
         let r = std::panic::catch_unwind(|| {
@@ -449,11 +450,15 @@ fn flusher() {
                 make_heaps_ahead();
             }
             if GIVE.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                let (freed, _dropped_heaps) = {
+                let (freed, dropped_heaps) = {
                     let mut g = wire_lock!();
                     live(&mut g).and_then(|l| l.card.as_mut()).map_or((0, Vec::new()), |c| c.give_spares_with_drops())
                 };
-                // `_dropped_heaps` released here, outside `wire_lock!()`.
+                if !dropped_heaps.is_empty() {
+                    let t = std::time::Instant::now();
+                    drop(dropped_heaps);
+                    host::meter::count("stream: microseconds dropping spare heaps on flusher (off wire lock)", t.elapsed().as_micros() as u64, false);
+                }
                 GIVEN.fetch_add(freed, std::sync::atomic::Ordering::AcqRel);
             }
             if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -468,6 +473,39 @@ fn flusher() {
             last_watch = std::time::Instant::now();
             let _ = std::panic::catch_unwind(watch_holds);
         }
+        if last_compact_check.elapsed() >= std::time::Duration::from_millis(500) {
+            last_compact_check = std::time::Instant::now();
+            if std::panic::catch_unwind(maybe_compact).is_err() {
+                FLUSHER_PANICKED.hit();
+                host::log!("stream: the flusher's periodic compaction panicked (it goes on)");
+            }
+        }
+    }
+}
+
+/// Opportunistic steady-state heap compaction on the flusher thread: checks sparsity via a
+/// non-blocking `try_lock`, creates any missing scratch reserved shells off `wire_lock`, and
+/// runs a bounded compaction pass under `wire_lock!()`.
+fn maybe_compact() {
+    let plan = {
+        let Ok(mut g) = LIVE.try_lock() else { return };
+        g.as_mut().and_then(|l| l.card.as_mut()).and_then(|c| c.plan_periodic_compact())
+    };
+    let Some(plan) = plan else { return };
+    let mut premade_shells = Vec::with_capacity(plan.shells.len());
+    for desc in plan.shells {
+        if let Ok(res) = crate::card::make_reserved(&plan.device, &desc) {
+            premade_shells.push((desc, res));
+        }
+    }
+    let premade_buf = if plan.need_win_buf {
+        crate::card::make_compact_buf(&plan.device).ok()
+    } else {
+        None
+    };
+    let mut g = wire_lock!();
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.run_periodic_compact(premade_shells, premade_buf);
     }
 }
 
@@ -880,11 +918,14 @@ fn convert_batch(batch: Vec<(u64, u64, u64, u64)>) {
     }
 }
 
-/// A batch of queued window copies, on a stream worker: all staging allocations and page
-/// memcpys run without the wire lock, then the whole batch is validated and recorded under a
-/// single `wire_lock!(task)` hold. `CopyBatchEnded` ensures `COPIES_RECORDED` always advances.
+/// A batch of queued window copies, on a dedicated urgent worker: all staging allocations and
+/// page memcpys run without the wire lock, then the whole batch is validated and recorded under
+/// a single `wire_lock!()` hold (bypassing `TASK_GATE` so render submissions waiting in
+/// `settle_window_copies` never stall behind background texture conversions). `CopyBatchEnded`
+/// ensures `COPIES_RECORDED` always advances.
 fn convert_pages(ctx: crate::card::PagePlanCtx, batch: Vec<(u32, u64, u32, u64, u64)>) {
     let mut ended = crate::card::CopyBatchEnded::new(batch.iter().map(|&(tile, _, _, _, _)| tile));
+    let t_fill = std::time::Instant::now();
     let mut ready = Vec::with_capacity(batch.len());
     for (idx, (tile, gen, page, lo, hi)) in batch.into_iter().enumerate() {
         let Some(mut job) = ctx.plan(tile, gen, lo, hi).make() else { continue };
@@ -896,8 +937,9 @@ fn convert_pages(ctx: crate::card::PagePlanCtx, batch: Vec<(u32, u64, u32, u64, 
         job.fill(unsafe { std::slice::from_raw_parts(at.add(lo as usize), (hi - lo) as usize) });
         ready.push((idx, job));
     }
+    host::meter::count("stream: microseconds in convert_pages staging+fill (outside the wire lock)", t_fill.elapsed().as_micros() as u64, false);
     if !ready.is_empty() {
-        let mut g = wire_lock!(task);
+        let mut g = wire_lock!();
         if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
             for (idx, job) in ready {
                 if c.finish_page(job) {

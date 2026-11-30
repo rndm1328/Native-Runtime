@@ -647,9 +647,6 @@ fn settle(o: &mut Order) {
 // never waits behind them for a worker.
 
 enum Job {
-    /// Latency-critical window copy (`convert_page`) that render submissions may block on:
-    /// runs ahead of slow disk reads and texture detiling tasks.
-    Urgent(Box<dyn FnOnce() + Send>),
     /// `log`: the request's archive record number (host::archlog), 0 for none.
     Request { seq: u64, req: Request, order: Arc<Mutex<Order>>, log: u64 },
     /// Other stream work kept off the game's threads (a texture's levels converted when its
@@ -670,28 +667,77 @@ pub(crate) fn task_workers() -> usize {
     (workers().n / 2).max(1)
 }
 
-/// Runs batches of stream conversion tasks and urgent window-copy jobs on the worker pool under
-/// a single lock acquisition (called outside the wire lock so workers never contend on it while
-/// work is being queued).
+/// Dedicated 2-thread worker pool for latency-critical window copies (`convert_pages`) that
+/// render submissions may wait on in `settle_window_copies`, kept completely isolated from slow
+/// DirectStorage disk/zlib/BCPack reads and texture detiling tasks.
+struct UrgentWorkers {
+    jobs: Mutex<VecDeque<(Box<dyn FnOnce() + Send>, std::time::Instant)>>,
+    ready: Condvar,
+}
+
+static URGENT_WORKERS: OnceLock<&'static UrgentWorkers> = OnceLock::new();
+
+fn urgent_workers() -> &'static UrgentWorkers {
+    URGENT_WORKERS.get_or_init(|| {
+        let u: &'static UrgentWorkers = Box::leak(Box::new(UrgentWorkers { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
+        for k in 0..2 {
+            std::thread::Builder::new()
+                .name(format!("stream urgent {k}"))
+                .spawn(move || loop {
+                    let (f, enqueued) = {
+                        let mut q = u.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = q.pop_front() {
+                                break item;
+                            }
+                            q = u.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    host::meter::count("stream: microseconds urgent window copies waited for a worker", enqueued.elapsed().as_micros() as u64, false);
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                        PANICKED.hit();
+                    }
+                })
+                .expect("a stream urgent worker thread");
+        }
+        u
+    })
+}
+
+/// Runs batches of stream conversion tasks on the general worker pool and urgent window-copy jobs
+/// on the dedicated urgent pool (called outside the wire lock so workers never contend on it
+/// while work is being queued).
 pub(crate) fn on_worker_batches(tasks: Vec<Box<dyn FnOnce() + Send>>, urgent: Vec<Box<dyn FnOnce() + Send>>) {
-    let total = tasks.len() + urgent.len();
-    if total == 0 {
-        return;
-    }
-    let w = workers();
-    {
-        let mut q = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for f in tasks {
-            q.push_back(Job::Task(f));
+    if !tasks.is_empty() {
+        let n = tasks.len();
+        let w = workers();
+        {
+            let mut q = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            for f in tasks {
+                q.push_back(Job::Task(f));
+            }
         }
-        for f in urgent {
-            q.push_back(Job::Urgent(f));
+        if n == 1 {
+            w.ready.notify_one();
+        } else {
+            w.ready.notify_all();
         }
     }
-    if total == 1 {
-        w.ready.notify_one();
-    } else {
-        w.ready.notify_all();
+    if !urgent.is_empty() {
+        let n = urgent.len();
+        let u = urgent_workers();
+        let now = std::time::Instant::now();
+        {
+            let mut q = u.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            for f in urgent {
+                q.push_back((f, now));
+            }
+        }
+        if n == 1 {
+            u.ready.notify_one();
+        } else {
+            u.ready.notify_all();
+        }
     }
 }
 
@@ -703,28 +749,17 @@ struct Workers {
 
 /// Stream tasks running now (changed under the jobs lock).
 static TASKS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Urgent window-copy jobs running now (changed under the jobs lock): capped so urgent bursts
-/// preempt slow disk/detiling work without piling all workers onto the wire lock at once.
-static URGENT_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The next job, under the jobs lock: urgent window copies first (up to half the workers, max 4),
-/// then the first request, else a task while fewer than half the workers run tasks.
+/// The next job, under the jobs lock: the first request, else a task while fewer than half the
+/// workers run tasks.
 fn next_job(q: &mut VecDeque<Job>, n: usize) -> Option<Job> {
-    let urgent_cap = (n / 2).max(2).min(4);
-    let k = (URGENT_RUNNING.load(Ordering::Relaxed) < urgent_cap)
-        .then(|| q.iter().position(|j| matches!(j, Job::Urgent(_))))
-        .flatten()
-        .or_else(|| q.iter().position(|j| matches!(j, Job::Request { .. })))
+    let k = q
+        .iter()
+        .position(|j| matches!(j, Job::Request { .. }))
         .or_else(|| (TASKS_RUNNING.load(Ordering::Relaxed) < (n / 2).max(1)).then(|| q.iter().position(|j| matches!(j, Job::Task(_)))).flatten())?;
     let j = q.remove(k)?;
-    match &j {
-        Job::Urgent(_) => {
-            URGENT_RUNNING.fetch_add(1, Ordering::Relaxed);
-        }
-        Job::Task(_) => {
-            TASKS_RUNNING.fetch_add(1, Ordering::Relaxed);
-        }
-        Job::Request { .. } => {}
+    if matches!(j, Job::Task(_)) {
+        TASKS_RUNNING.fetch_add(1, Ordering::Relaxed);
     }
     Some(j)
 }
@@ -747,7 +782,8 @@ static STATUSES_SET: host::Counter = host::Counter::new("stream: DirectStorage s
 pub fn write_pending() {
     let now = std::time::Instant::now();
     let jobs = WORKERS.get().and_then(|w| w.jobs.try_lock().ok().map(|j| (j.len(), j.iter().filter(|x| matches!(x, Job::Request { .. })).count())));
-    host::log!("PENDING stream: requests enqueued {}, finished {}; statuses enqueued {}, set {}; worker queue {}", ENQUEUED.get(), FINISHED.get(), STATUSES.get(), STATUSES_SET.get(), jobs.map_or("locked".to_string(), |(n, r)| format!("{n} jobs ({r} requests)")));
+    let urgent_jobs = URGENT_WORKERS.get().and_then(|u| u.jobs.try_lock().ok().map(|j| j.len()));
+    host::log!("PENDING stream: requests enqueued {}, finished {}; statuses enqueued {}, set {}; worker queue {}, urgent queue {}", ENQUEUED.get(), FINISHED.get(), STATUSES.get(), STATUSES_SET.get(), jobs.map_or("locked".to_string(), |(n, r)| format!("{n} jobs ({r} requests)")), urgent_jobs.map_or("idle".to_string(), |n| format!("{n} jobs")));
     for (k, slot) in RUNNING.iter().enumerate() {
         if let Some((q, seq, since)) = slot.try_lock().ok().and_then(|g| *g) {
             let what = if q == 0 { "a stream task".to_string() } else { format!("request {seq} of queue {q:#x}") };
@@ -828,7 +864,7 @@ fn workers() -> &'static Workers {
                                     if let Some(slot) = RUNNING.get(k) {
                                         let mark = match &j {
                                             Job::Request { seq, order, .. } => (Arc::as_ptr(order) as usize, *seq),
-                                            Job::Task(_) | Job::Urgent(_) => (0, 0),
+                                            Job::Task(_) => (0, 0),
                                         };
                                         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((mark.0, mark.1, std::time::Instant::now()));
                                     }
@@ -839,17 +875,6 @@ fn workers() -> &'static Workers {
                         };
                         let (seq, req, order, log) = match job {
                             Job::Request { seq, req, order, log } => (seq, req, order, log),
-                            Job::Urgent(f) => {
-                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
-                                    PANICKED.hit();
-                                }
-                                if let Some(slot) = RUNNING.get(k) {
-                                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                                }
-                                drop(w.jobs.lock().map(|_| URGENT_RUNNING.fetch_sub(1, Ordering::Relaxed)));
-                                w.ready.notify_one();
-                                continue;
-                            }
                             Job::Task(f) => {
                                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
                                     PANICKED.hit();
@@ -1770,6 +1795,49 @@ mod tests {
             assert_eq!(FILE_CLOSES.get(), before + 1);
             assert_eq!(size_and_close(handle(file)), len, "the file stays open after the caller's closes and Close, until the last release");
             release::<DsFile>(file);
+        }
+    }
+
+    /// Dedicated urgent workers run `urgent` jobs immediately on `"stream urgent ..."` threads
+    /// even when every general worker's task slot is blocked.
+    #[test]
+    fn urgent_workers_run_while_general_task_slots_are_blocked() {
+        let cap = task_workers();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut blockers: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            let tx = entered_tx.clone();
+            let rel = release.clone();
+            blockers.push(Box::new(move || {
+                let _ = tx.send(());
+                let (m, cv) = &*rel;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            }));
+        }
+        on_worker_batches(blockers, Vec::new());
+        for _ in 0..cap {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("general task worker entered");
+        }
+        let (urgent_tx, urgent_rx) = std::sync::mpsc::channel();
+        on_worker_batches(
+            Vec::new(),
+            vec![Box::new(move || {
+                let name = std::thread::current().name().unwrap_or("").to_string();
+                let _ = urgent_tx.send(name);
+            })],
+        );
+        let thread_name = urgent_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("urgent job ran without waiting for blocked general task workers");
+        assert!(thread_name.starts_with("stream urgent "), "expected dedicated urgent worker thread, got {thread_name:?}");
+
+        // Unblock general task workers cleanly.
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
         }
     }
 
