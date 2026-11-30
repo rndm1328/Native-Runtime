@@ -1600,3 +1600,91 @@ fn translated_compute_matches_pc() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// A 16-bit typed load and store through a view of an integer format that sits at a fixed place
+/// of a descriptor table: each element copied eight places on in the same buffer. The words
+/// must come back bit for bit, unsigned and signed (taken as halves they read back as zeros).
+/// A view of a float format in the same place still goes through the halves and keeps its
+/// values.
+#[test]
+fn sixteen_bit_integer_views_in_a_table_keep_their_bits() {
+    use super::host::{Dispatch, View};
+    use super::shader::{SLOT_STRIDES, SLOT_STRIDES_BYTES, VIEW_INTEGER, VIEW_SIGNED};
+    let Some((console, _)) = tools() else {
+        eprintln!("no console or PC compiler; skipped");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("victory-diff-int16-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = r#"RWBuffer<half4> hb : register(u3);
+        CS {
+            uint n = d.y * 8 + d.x;
+            if (n < 8) {
+                half4 v = hb[n];
+                hb[n + 8] = v;
+            }
+        }"#;
+    let console_cs = compile(&console, &dir, src, "cs", "cs_6_5");
+    let _ = std::fs::remove_dir_all(&dir);
+    let shader = translate(&console_cs).expect("the program translates");
+    assert!(shader.root_srvs.contains(&SLOT_STRIDES), "the host's word is asked for a table view: {:?}", shader.root_srvs);
+    // Sixteen elements of 16 bits: eight to copy, eight zeroed to receive them. The float
+    // view's are all numbers (a NaN's bits need not survive the widening).
+    let pack = |elements: [u16; 8]| {
+        let mut data = vec![0u32; 8];
+        for (i, e) in elements.iter().enumerate() {
+            data[i / 2] |= u32::from(*e) << (16 * (i % 2));
+        }
+        data
+    };
+    let integers = pack([0x0001, 0x3800, 0x3C00, 0x7BFF, 0xBC00, 0xFFFF, 0x8000, 0x0200]);
+    let halves = pack([0x0001, 0x3800, 0x3C00, 0x7BFF, 0xBC00, 0xC000, 0x8000, 0x0200]);
+    let k = [0u32; 4];
+    let dummy = [[0.0f32; 4]];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("card", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = match host.compute_pipeline(&shader) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{label}: no pipeline ({e}); skipped");
+                continue;
+            }
+        };
+        for (format, name, word, data) in [
+            (DXGI_FORMAT_R16_UINT, "R16_UINT", VIEW_INTEGER | 2, &integers),
+            (DXGI_FORMAT_R16_SINT, "R16_SINT", VIEW_INTEGER | VIEW_SIGNED | 2, &integers),
+            (DXGI_FORMAT_R16_FLOAT, "R16_FLOAT", 2, &halves),
+        ] {
+            // The heap as `CS_RS` lays it out: views 1-4 the SRV table, 5-8 the UAV table; the
+            // buffer under test is u3, view 8, and the host's word for it is the table's dword 8.
+            let views = [
+                View::Texture(1, 1, &dummy),
+                View::Texture(1, 1, &dummy),
+                View::Texture(1, 1, &dummy),
+                View::Texture(1, 1, &dummy),
+                View::Texture(1, 1, &dummy),
+                View::RawUav(16),
+                View::TextureUav(1, 1),
+                View::UintTextureUav(1, 1),
+                View::FormatUavData { data, format, elements: 16 },
+            ];
+            let mut table = vec![0u32; SLOT_STRIDES_BYTES as usize / 4];
+            table[8] = word;
+            let roots = vec![(0, Root::Constants(user_data(&shader, &k))), (1, Root::View { srv: true, data: table })];
+            let out = host
+                .dispatch(&root, &pso, &Dispatch { roots, views: &views, samplers: &[], groups: [1, 1, 1] })
+                .unwrap_or_else(|e| panic!("{label} {name}: {e}"));
+            assert_eq!(out[3][..4], data[..4], "{label} {name}: the elements read are left as they were");
+            assert_eq!(out[3][4..8], data[..4], "{label} {name}: the copies hold the same bits");
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}

@@ -1182,6 +1182,9 @@ pub enum View<'a> {
     RawUav(u32),
     /// A raw buffer UAV holding these dwords (copied in before the dispatch).
     RawUavData(&'a [u32]),
+    /// A typed buffer UAV in this format over these dwords (copied in before the dispatch), of
+    /// this many elements.
+    FormatUavData { data: &'a [u32], format: DXGI_FORMAT, elements: u32 },
     /// An RGBA32F texture UAV (width, height), zeroed.
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
@@ -1442,6 +1445,41 @@ impl Host {
                             at,
                         );
                         keep.push(tex);
+                    }
+                    View::FormatUavData { data, format, elements } => {
+                        let n = data.len() as u32;
+                        let bytes = u64::from(n) * 4;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )?;
+                        let src = upload(data)?;
+                        // (promoted from the common state by the copy)
+                        list.CopyBufferRegion(&b, 0, &src, 0, bytes);
+                        list.ResourceBarrier(&[transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        keep.push(src);
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    NumElements: elements,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((b, None, n, rb));
                     }
                     View::RawUavData(data) => {
                         let n = data.len() as u32;
