@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, EXCEPTION_ACCESS_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS};
 use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
@@ -52,6 +52,8 @@ static AGAIN: host::Counter = host::Counter::new("mem: bufguard: concurrent faul
 static ARMED_PAGES: host::Counter = host::Counter::new("mem: bufguard: 4 KiB pages armed with PAGE_NOACCESS");
 static PROTECT_FAILED: host::Counter = host::Counter::new("mem: bufguard: VirtualProtect calls refused by Windows");
 static WORLD_REARMS: host::Counter = host::Counter::new("mem: bufguard: world re-arm epochs triggered");
+static REARM_MS: host::Counter = host::Counter::new("mem: bufguard: milliseconds spent arming and re-arming guarded pages");
+static REARM_VP_CALLS: host::Counter = host::Counter::new("mem: bufguard: VirtualProtect calls issued during arm and re-arm passes");
 
 /// Cached filter bitmask: `0` = uninitialized, `0x80` = off, `0x80 | mask` = enabled with `mask`.
 static FILTER_CACHE: AtomicU8 = AtomicU8::new(0);
@@ -641,10 +643,11 @@ fn exclusive_interior(t: &GuardTable, idx: usize) -> Result<(usize, usize), Guar
 }
 
 /// Arm or re-arm buffer `idx` over `[lo, hi)` with `PAGE_NOACCESS`. Caller holds `GUARD`.
-fn arm_buffer(t: &mut GuardTable, idx: usize, lo: usize, hi: usize, target_epoch: u32) -> usize {
+/// Returns `(newly_armed_pages, already_armed_pages, virtual_protect_calls)`.
+fn arm_buffer(t: &mut GuardTable, idx: usize, lo: usize, hi: usize, target_epoch: u32) -> (usize, usize, usize) {
     if hi <= lo {
         t.buffers[idx].status = GuardStatus::SkippedNoInterior;
-        return 0;
+        return (0, 0, 0);
     }
     if t.buffers[idx].guard_hi > t.buffers[idx].guard_lo
         && (t.buffers[idx].guard_lo != lo || t.buffers[idx].guard_hi != hi)
@@ -678,6 +681,7 @@ fn arm_buffer(t: &mut GuardTable, idx: usize, lo: usize, hi: usize, target_epoch
     // across two adjacent `MapViewOfFile3` placeholder views (separate VADs); roll back any chunk
     // Windows refuses to protect.
     let mut newly_armed = 0usize;
+    let mut vp_calls = 0usize;
     let mut i = 0;
     while i < to_protect.len() {
         let start = to_protect[i];
@@ -690,6 +694,7 @@ fn arm_buffer(t: &mut GuardTable, idx: usize, lo: usize, hi: usize, target_epoch
             j += 1;
         }
         let run_pages = j - i;
+        vp_calls += 1;
         if protect(start, run_pages * SYS_PAGE, PAGE_NOACCESS) {
             newly_armed += run_pages;
         } else {
@@ -720,7 +725,7 @@ fn arm_buffer(t: &mut GuardTable, idx: usize, lo: usize, hi: usize, target_epoch
     } else {
         b.status = GuardStatus::ProtectFailed;
     }
-    total_armed
+    (newly_armed, already_armed, vp_calls)
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -950,10 +955,11 @@ fn tick_with_period(world_secs: Option<f64>, rearm_period: f64, require_opened: 
     let mask = filter_mask();
     let min_b = min_bytes();
     let now_s = host::meter::since_launch();
-    let candidates: Vec<(usize, usize)> = {
+    let (candidates, epoch_advanced): (Vec<(usize, usize)>, bool) = {
         let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let t = g.get_or_insert_with(Default::default);
-        if target_epoch > t.world_epoch {
+        let advanced = target_epoch > t.world_epoch;
+        if advanced {
             t.world_epoch = target_epoch;
             if target_epoch >= 1 {
                 WORLD_REARMS.hit();
@@ -981,37 +987,69 @@ fn tick_with_period(world_secs: Option<f64>, rearm_period: f64, require_opened: 
                 out.push((i, b.va));
             }
         }
-        out
+        (out, advanced)
     };
 
-    for (idx, va) in candidates {
-        if require_opened && !crate::homes::is_opened(va) {
-            let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(t) = g.as_mut() {
-                if let Some(b) = t.buffers.get_mut(idx) {
-                    if b.live && !b.armed_initial {
-                        b.status = GuardStatus::SkippedNotOpened;
+    if !candidates.is_empty() || (epoch_advanced && target_epoch >= 1) {
+        let t_pass = Instant::now();
+        let mut bufs_processed = 0usize;
+        let mut total_newly_armed = 0usize;
+        let mut total_already_armed = 0usize;
+        let mut total_vp_calls = 0usize;
+        let mut max_lock_ms = 0.0f64;
+
+        for (idx, va) in candidates {
+            if require_opened && !crate::homes::is_opened(va) {
+                let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(t) = g.as_mut() {
+                    if let Some(b) = t.buffers.get_mut(idx) {
+                        if b.live && !b.armed_initial {
+                            b.status = GuardStatus::SkippedNotOpened;
+                        }
                     }
                 }
+                continue;
             }
-            continue;
-        }
-        let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(t) = g.as_mut() else { continue };
-        if !t.buffers.get(idx).is_some_and(|b| b.live) {
-            continue;
-        }
-        match exclusive_interior(t, idx) {
-            Ok((lo, hi)) => {
-                arm_buffer(t, idx, lo, hi, target_epoch);
+            let t_lock = Instant::now();
+            let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(t) = g.as_mut() else { continue };
+            if !t.buffers.get(idx).is_some_and(|b| b.live) {
+                continue;
             }
-            Err(status) => {
-                if t.buffers[idx].guard_hi > t.buffers[idx].guard_lo {
-                    disarm_buffer(t, idx);
+            match exclusive_interior(t, idx) {
+                Ok((lo, hi)) => {
+                    let (newly, already, vp) = arm_buffer(t, idx, lo, hi, target_epoch);
+                    bufs_processed += 1;
+                    total_newly_armed += newly;
+                    total_already_armed += already;
+                    total_vp_calls += vp;
                 }
-                t.buffers[idx].armed_initial = false;
-                t.buffers[idx].status = status;
+                Err(status) => {
+                    if t.buffers[idx].guard_hi > t.buffers[idx].guard_lo {
+                        disarm_buffer(t, idx);
+                    }
+                    t.buffers[idx].armed_initial = false;
+                    t.buffers[idx].status = status;
+                }
             }
+            drop(g);
+            max_lock_ms = max_lock_ms.max(t_lock.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let elapsed_ms = t_pass.elapsed().as_secs_f64() * 1e3;
+        REARM_MS.add(elapsed_ms.round() as u64);
+        REARM_VP_CALLS.add(total_vp_calls as u64);
+        host::meter::gauge("mem: bufguard last rearm ms", elapsed_ms);
+        host::meter::gauge("mem: bufguard last rearm worst lock ms", max_lock_ms);
+        if (epoch_advanced && target_epoch >= 1) || elapsed_ms >= 5.0 {
+            let phase = match world_secs {
+                Some(ws) => format!("epoch {target_epoch}, world {ws:.1} s"),
+                None => "startup".into(),
+            };
+            host::log!(
+                "mem bufguard arm/rearm at {:.2} s ({phase}): {bufs_processed} buffers, {total_newly_armed} pages VirtualProtected in {total_vp_calls} calls ({total_already_armed} already NOACCESS) in {elapsed_ms:.2} ms (worst GUARD lock {max_lock_ms:.2} ms)",
+                host::meter::since_launch()
+            );
         }
     }
     flush_to_ownership(in_world);
@@ -1181,9 +1219,12 @@ mod tests {
         let (s0, _, _) = tick_with_period(None, 30.0, false);
         assert_eq!((s0.live_guarded, s0.gpu_only, s0.world_epoch), (1, 1, 0));
 
-        // Epoch 1 (0 s world): a CPU write opens page 0 to PAGE_READWRITE -> CpuWriteOnly.
+        // Epoch 1 (0 s world): untouched pages stay NOACCESS (0 extra VirtualProtect calls).
+        let vp_before_e1 = REARM_VP_CALLS.get();
         let (s1, _, _) = tick_with_period(Some(0.0), 30.0, false);
         assert_eq!((s1.gpu_only, s1.world_epoch), (1, 1));
+        assert_eq!(REARM_VP_CALLS.get(), vp_before_e1, "untouched pages skip VirtualProtect on re-arm");
+        // Now a CPU write opens page 0 to PAGE_READWRITE -> CpuWriteOnly.
         unsafe { std::ptr::write_volatile((base + 0x40) as *mut u8, 0xaa) };
         let (s1_after, _, _) = summarize(true);
         assert_eq!((s1_after.write_only, s1_after.read_write), (1, 0));
@@ -1194,9 +1235,11 @@ mod tests {
         assert_eq!((s1_mid.write_only, s1_mid.world_epoch), (1, 1));
         assert_eq!(protection(base).1, PAGE_READWRITE);
 
-        // Epoch 2 (30 s world): re-arms page 0 to PAGE_NOACCESS while KEEPING epoch-1 write count!
+        // Epoch 2 (30 s world): re-arms ONLY the opened page 0 (1 VirtualProtect call) while KEEPING epoch-1 write count!
+        let vp_before_e2 = REARM_VP_CALLS.get();
         let (s2, _, _) = tick_with_period(Some(30.0), 30.0, false);
         assert_eq!((s2.write_only, s2.read_write, s2.world_epoch), (1, 0, 2), "epoch 2 preserves earlier world writes");
+        assert_eq!(REARM_VP_CALLS.get(), vp_before_e2 + 1, "re-arm VirtualProtects only the opened page");
         assert_eq!(protection(base).1, PAGE_NOACCESS, "epoch 2 re-arms opened page back to PAGE_NOACCESS");
 
         // Now a late CPU read on the same page faults and promotes CpuWriteOnly -> CpuReadWrite.

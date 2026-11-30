@@ -100,6 +100,8 @@ pub fn wait_ours(ms: f64) {
 
 #[derive(Clone, Copy, Default)]
 struct Frame {
+    /// 1-based present number of this frame (0 for synthetic unit-test frames).
+    present: u64,
     ms: f64,
     card: f64,
     rt: f64,
@@ -173,17 +175,13 @@ pub fn presents() -> u64 {
 }
 
 /// Record that a world frame (a present with > 100 draws) has occurred. The first call stamps
-/// the start of world rendering so memory instruments can key world resets and periodic re-arms
-/// to the real first world present rather than a fixed wall-clock guess.
-pub fn note_world_present() {
-    note_world_present_at(presents().saturating_add(1));
-}
-
-fn note_world_present_at(p: u64) {
+/// the start of world rendering so memory instruments and world frame-rate lows key off the real
+/// first world present rather than a fixed wall-clock guess.
+pub fn note_world_present(present: u64, draws: u64) {
     if FIRST_WORLD_AT.set(Instant::now()).is_ok() {
-        let p = p.max(1);
+        let p = present.max(1);
         FIRST_WORLD_PRESENT.store(p, Ordering::Release);
-        boot(&format!("first world present (present {p})"));
+        boot(&format!("first world present (present {p}, {draws} draws)"));
     }
 }
 
@@ -236,10 +234,11 @@ pub fn present() {
         totals();
     }
     let now = Instant::now();
+    let present_num = PRESENTS.load(Ordering::Relaxed) + 1;
     {
         let mut g = meter();
         let Some(m) = g.as_mut() else { return };
-        frame(m, now);
+        frame(m, now, present_num);
     }
     crate::stills::after_present(PRESENTS.fetch_add(1, Ordering::Relaxed) + 1);
 }
@@ -284,9 +283,9 @@ pub fn gauge(name: &'static str, value: f64) {
     }
 }
 
-fn frame(m: &mut Meter, now: Instant) {
+fn frame(m: &mut Meter, now: Instant, present: u64) {
     let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e6;
-    let mut f = Frame { card: m.card, rt: m.rt, wait: take(&OURS_WAIT), paced: take(&PACED), left_out: LEFT_OUT.swap(0, Ordering::Relaxed), ..Default::default() };
+    let mut f = Frame { present, card: m.card, rt: m.rt, wait: take(&OURS_WAIT), paced: take(&PACED), left_out: LEFT_OUT.swap(0, Ordering::Relaxed), ..Default::default() };
     for (i, o) in OURS.iter().enumerate() {
         f.ours[i] = take(o);
     }
@@ -407,6 +406,49 @@ pub(crate) fn start() {
     });
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FrameTimeStats {
+    frames: usize,
+    median: f64,
+    p99: f64,
+    p999: f64,
+    worst: f64,
+    fps_median: f64,
+    fps_low_1pct: f64,
+    fps_low_0_1pct: f64,
+}
+
+fn frame_time_stats(mut ms: Vec<f64>) -> FrameTimeStats {
+    let frames = ms.len();
+    let median = pct(&mut ms, 0.5);
+    let p99 = pct(&mut ms, 0.99);
+    let p999 = pct(&mut ms, 0.999);
+    let worst = ms.iter().cloned().fold(f64::NAN, f64::max);
+    let fps_of = |frame_ms: f64| if frame_ms.is_finite() && frame_ms > 0.0 { 1000.0 / frame_ms } else { f64::NAN };
+    FrameTimeStats {
+        frames,
+        median,
+        p99,
+        p999,
+        worst,
+        fps_median: fps_of(median),
+        fps_low_1pct: fps_of(p99),
+        fps_low_0_1pct: fps_of(p999),
+    }
+}
+
+/// Compute whole-run and world-only frame time statistics. World frames are strictly after
+/// `first_world` (`f.present > fw`), excluding both boot/loading frames and the transition
+/// interval ending at the first world present itself.
+fn split_frame_stats(fs: &[Frame], first_world: Option<u64>) -> (FrameTimeStats, FrameTimeStats) {
+    let all = frame_time_stats(fs.iter().map(|f| f.ms).collect());
+    let world_ms: Vec<f64> = match first_world {
+        Some(fw) => fs.iter().filter(|f| f.present > fw).map(|f| f.ms).collect(),
+        None => Vec::new(),
+    };
+    (all, frame_time_stats(world_ms))
+}
+
 /// Write the scorecard: `<run>.score.json` and `.md` in the logs folder. Once.
 pub(crate) fn scorecard() {
     static WRITTEN: AtomicBool = AtomicBool::new(false);
@@ -419,12 +461,11 @@ pub(crate) fn scorecard() {
     if WRITTEN.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut ms: Vec<f64> = fs.iter().map(|f| f.ms).collect();
+    let fw = first_world_present();
+    let (all, world) = split_frame_stats(&fs, fw);
+    let (fps_scope, fps) = if world.frames > 0 { ("world", world) } else { ("all", all) };
     let mut card: Vec<f64> = fs.iter().map(|f| f.card).collect();
     let mut rt: Vec<f64> = fs.iter().map(|f| f.rt).collect();
-    let (median, p99, p999, worst) = (pct(&mut ms, 0.5), pct(&mut ms, 0.99), pct(&mut ms, 0.999), ms.iter().cloned().fold(f64::NAN, f64::max));
-    let fps_of = |frame_ms: f64| if frame_ms.is_finite() && frame_ms > 0.0 { 1000.0 / frame_ms } else { f64::NAN };
-    let (fps_median, fps_low_1pct, fps_low_0_1pct) = (fps_of(median), fps_of(p99), fps_of(p999));
     let paced = fs.iter().filter(|f| (f.ms - 33.333).abs() <= 2.0).count() as f64 / fs.len().max(1) as f64;
     let within40 = fs.iter().filter(|f| f.ms <= 40.0).count() as f64 / fs.len().max(1) as f64;
     let share = |l| fs.iter().filter(|f| f.label() == l).count() as f64 / fs.len().max(1) as f64;
@@ -438,10 +479,16 @@ pub(crate) fn scorecard() {
     let counts = crate::counters();
     let (frames_md, frames_json) = crate::frames::score();
     let num = |x: f64| if x.is_finite() { format!("{x:.3}") } else { "null".into() };
+    let fw_json = fw.map_or_else(|| "null".into(), |p| p.to_string());
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let json = format!(
-        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"p999\": {}, \"worst\": {} }},\n  \"fps\": {{ \"median\": {}, \"low_1_percent\": {}, \"low_0_1_percent\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"game_sleeps\": {{ \"calls\": {}, \"of_0_ms\": {}, \"asked_ms\": {:.1}, \"took_ms\": {:.1} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"gauges\": {{ {} }},\n{}  \"counts\": {{ {} }}\n}}\n",
-        esc(&run.to_string_lossy()), secs, num(cpu / secs.max(1e-9)), fs.len(), num(median), num(p99), num(p999), num(worst), num(fps_median), num(fps_low_1pct), num(fps_low_0_1pct), num(first), num(second), settled, num(within40), num(paced), card_reports,
+        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"p999\": {}, \"worst\": {} }},\n  \"world\": {{ \"first_present\": {}, \"frames\": {}, \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"p999\": {}, \"worst\": {} }}, \"fps\": {{ \"median\": {}, \"low_1_percent\": {}, \"low_0_1_percent\": {} }} }},\n  \"fps\": {{ \"scope\": \"{}\", \"median\": {}, \"low_1_percent\": {}, \"low_0_1_percent\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"game_sleeps\": {{ \"calls\": {}, \"of_0_ms\": {}, \"asked_ms\": {:.1}, \"took_ms\": {:.1} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"gauges\": {{ {} }},\n{}  \"counts\": {{ {} }}\n}}\n",
+        esc(&run.to_string_lossy()), secs, num(cpu / secs.max(1e-9)), fs.len(),
+        num(all.median), num(all.p99), num(all.p999), num(all.worst),
+        fw_json, world.frames, num(world.median), num(world.p99), num(world.p999), num(world.worst),
+        num(world.fps_median), num(world.fps_low_1pct), num(world.fps_low_0_1pct),
+        fps_scope, num(fps.fps_median), num(fps.fps_low_1pct), num(fps.fps_low_0_1pct),
+        num(first), num(second), settled, num(within40), num(paced), card_reports,
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
         ours.iter().map(|(k, v)| format!("\"{k}\": {}", num(*v))).collect::<Vec<_>>().join(", "),
         num(share(Label::Card)), num(share(Label::Processor)), num(share(Label::Ours)),
@@ -451,9 +498,25 @@ pub(crate) fn scorecard() {
         gauges.iter().map(|(k, v, m)| format!("\"{}\": {{ \"last\": {}, \"max\": {} }}", esc(k), num(*v), num(*m))).collect::<Vec<_>>().join(", "),
         frames_json,
         counts.iter().map(|(k, v)| format!("\"{}\": {v}", esc(k))).collect::<Vec<_>>().join(", "));
+    let world_md = if world.frames > 0 {
+        format!(
+            "| World frame ms median / p99 / p99.9 / worst ({} frames after present {}) | {} / {} / {} / {} |\n",
+            world.frames,
+            fw.unwrap_or(0),
+            num(world.median),
+            num(world.p99),
+            num(world.p999),
+            num(world.worst),
+        )
+    } else {
+        String::new()
+    };
     let md = format!(
-        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / p99.9 / worst | {} / {} / {} / {} |\n| Frame rate median / 1% low / 0.1% low (fps) | {} / {} / {} |\n{}| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n| Game sleeps (of 0 ms; asked, took) | {} ({}; {:.1} ms, {:.1} ms) |\n\n## Named counts\n\n{}\n\n## Gauges (last, max)\n\n{}\n\n## Counts\n\n{}\n",
-        run.to_string_lossy(), secs, fs.len(), card_reports, num(median), num(p99), num(p999), num(worst), num(fps_median), num(fps_low_1pct), num(fps_low_0_1pct), frames_md,
+        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / p99.9 / worst (all {} frames) | {} / {} / {} / {} |\n{}| Frame rate median / 1% low / 0.1% low (fps, {}) | {} / {} / {} |\n{}| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n| Game sleeps (of 0 ms; asked, took) | {} ({}; {:.1} ms, {:.1} ms) |\n\n## Named counts\n\n{}\n\n## Gauges (last, max)\n\n{}\n\n## Counts\n\n{}\n",
+        run.to_string_lossy(), secs, fs.len(), card_reports,
+        all.frames, num(all.median), num(all.p99), num(all.p999), num(all.worst),
+        world_md,
+        fps_scope, num(fps.fps_median), num(fps.fps_low_1pct), num(fps.fps_low_0_1pct), frames_md,
         if settled { "yes" } else { "no" }, num(first), num(second), num(within40), num(paced),
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
         ours.iter().map(|(k, v)| format!("{k} {}", num(*v))).collect::<Vec<_>>().join(", "),
@@ -488,13 +551,25 @@ pub(crate) fn scorecard() {
             crate::log!("host: scorecard {}: {e}", p.display());
         }
     }
-    crate::log!(
-        "host: scorecard written ({} frames; fps median {} / 1% low {} / 0.1% low {})",
-        fs.len(),
-        num(fps_median),
-        num(fps_low_1pct),
-        num(fps_low_0_1pct)
-    );
+    if world.frames > 0 {
+        crate::log!(
+            "host: scorecard written ({} frames, {} world after present {}; world fps median {} / 1% low {} / 0.1% low {})",
+            fs.len(),
+            world.frames,
+            fw.unwrap_or(0),
+            num(world.fps_median),
+            num(world.fps_low_1pct),
+            num(world.fps_low_0_1pct)
+        );
+    } else {
+        crate::log!(
+            "host: scorecard written ({} frames; all-frames fps median {} / 1% low {} / 0.1% low {})",
+            fs.len(),
+            num(all.fps_median),
+            num(all.fps_low_1pct),
+            num(all.fps_low_0_1pct)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -530,26 +605,43 @@ mod tests {
     }
 
     #[test]
-    fn percentiles_give_1pct_and_0_1pct_lows_and_world_clock_stamps_once() {
-        // 1,001 frames (indices 0..=1000): 0..990 at 33.333 ms, 990..999 at 100.0 ms, 999..1001 at 250.0 ms.
-        let mut ms = vec![33.333; 990];
-        ms.extend(std::iter::repeat_n(100.0, 9));
-        ms.extend(std::iter::repeat_n(250.0, 2));
-        let p50 = pct(&mut ms, 0.5);
-        let p99 = pct(&mut ms, 0.99);
-        let p999 = pct(&mut ms, 0.999);
-        assert!((p50 - 33.333).abs() < 1e-3);
-        assert!((p99 - 100.0).abs() < 1e-3, "p99={p99}");
-        assert!((p999 - 250.0).abs() < 1e-3, "p999={p999}");
-        assert!(((1000.0 / p99) - 10.0).abs() < 1e-3);
-        assert!(((1000.0 / p999) - 4.0).abs() < 1e-3);
+    fn world_lows_exclude_boot_and_loading_stalls_and_clock_stamps_once() {
+        // Boot / loading frames (presents 2..=100) with severe loading stalls, plus present 101
+        // (the transition into first world present) at 1,800 ms.
+        let mut fs: Vec<Frame> = (2..=98).map(|p| Frame { present: p, ms: 33.333, ..Default::default() }).collect();
+        fs.push(Frame { present: 99, ms: 2000.0, ..Default::default() });
+        fs.push(Frame { present: 100, ms: 1500.0, ..Default::default() });
+        fs.push(Frame { present: 101, ms: 1800.0, ..Default::default() });
+        // 1,001 world frames strictly after present 101 (presents 102..=1102):
+        // 990 at 33.333 ms, 9 at 100.0 ms, 2 at 250.0 ms.
+        for i in 0..990u64 {
+            fs.push(Frame { present: 102 + i, ms: 33.333, ..Default::default() });
+        }
+        for i in 0..9u64 {
+            fs.push(Frame { present: 1092 + i, ms: 100.0, ..Default::default() });
+        }
+        for i in 0..2u64 {
+            fs.push(Frame { present: 1101 + i, ms: 250.0, ..Default::default() });
+        }
+
+        let (all, world) = split_frame_stats(&fs, Some(101));
+        assert_eq!(all.frames, 1101);
+        assert_eq!(world.frames, 1001);
+        // All-frames 0.1% low is dominated by the boot loading stall (>= 1,800 ms).
+        assert!(all.p999 >= 1800.0, "all.p999={}", all.p999);
+        // World-only 1% and 0.1% lows exclude boot/loading and the transition into present 101.
+        assert!((world.median - 33.333).abs() < 1e-3);
+        assert!((world.p99 - 100.0).abs() < 1e-3, "world.p99={}", world.p99);
+        assert!((world.p999 - 250.0).abs() < 1e-3, "world.p999={}", world.p999);
+        assert!((world.fps_low_1pct - 10.0).abs() < 1e-3);
+        assert!((world.fps_low_0_1pct - 4.0).abs() < 1e-3);
 
         // World present stamp is idempotent once set (does not mutate global `PRESENTS`).
-        note_world_present_at(42);
+        note_world_present(42, 1500);
         let first = first_world_present().expect("first world present stamped");
         assert_eq!(first, 42);
         assert!(world_secs().is_some_and(|s| s >= 0.0));
-        note_world_present_at(99);
+        note_world_present(99, 1800);
         assert_eq!(first_world_present(), Some(42), "subsequent world presents do not overwrite the first");
     }
 }
