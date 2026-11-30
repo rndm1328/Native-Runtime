@@ -10,12 +10,60 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Mutex;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 const CHUNK: u32 = 1 << 16;
+const SHARDS: usize = 16;
+
+/// Fast non-cryptographic hasher for internal `Key` lookups (no SipHash overhead on 56-byte keys).
+#[derive(Default)]
+struct FxHasher(u64);
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut i = 0;
+        while i + 8 <= bytes.len() {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(0x517cc1b727220a95);
+            i += 8;
+        }
+        while i < bytes.len() {
+            h = (h.rotate_left(5) ^ bytes[i] as u64).wrapping_mul(0x517cc1b727220a95);
+            i += 1;
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+#[inline]
+fn shard_of(key: &Key) -> usize {
+    let mut h = key.1 as u64 ^ ((key.0 as u64) << 1) ^ key.3[0] ^ key.3[1].rotate_left(17);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    ((h >> 32) as usize) & (SHARDS - 1)
+}
 
 static HITS: host::Counter = host::Counter::new("gfx: views copied from the view cache (made before)");
 static MADE: host::Counter = host::Counter::new("gfx: views made into the view cache (first of their kind)");
@@ -34,14 +82,14 @@ struct Entry {
 
 #[derive(Default)]
 struct Cache {
-    map: HashMap<Key, Entry>,
+    map: FxMap<Key, Entry>,
     heaps: Vec<(ID3D12DescriptorHeap, usize)>,
     next: u32,
     free: Vec<u32>,
     incr: usize,
 }
 
-static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+static CACHE: [Mutex<Option<Cache>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
 static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn on() -> bool {
@@ -156,8 +204,7 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
     if !on() {
         return make(dest);
     }
-    // ponytail: one lock for every thread; shard by key if the probe shows it contended.
-    let mut g = CACHE.lock().unwrap();
+    let mut g = CACHE[shard_of(&key)].lock().unwrap();
     let c = g.get_or_insert_with(|| Cache { incr: unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize, ..Default::default() });
     let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
     let slot = match c.map.get_mut(&key) {
@@ -206,7 +253,12 @@ pub(crate) static OTHER_FAMILY: host::Counter = host::Counter::new("gfx: views i
 /// formats the texture was made castable to. A BC1 view of a BC7 texture is the game's new
 /// texture at an address that still holds the old one (gate4y: error 28, then device removal).
 pub(crate) fn format_fits(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
-    let Some(d) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }).map(|r| unsafe { r.GetDesc() }) else { return true };
+    let d = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
+    format_fits_desc(d.as_ref(), f)
+}
+
+fn format_fits_desc(d: Option<&D3D12_RESOURCE_DESC>, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
+    let Some(d) = d else { return true };
     if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || f.0 == 0 || f == d.Format {
         return true;
     }
@@ -224,14 +276,15 @@ pub(crate) fn format_fits(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::C
 /// the view paths take it (`format_fits`). For a view made again over a texture replaced at its
 /// address (w-r3n): the unordered path does not check the format itself.
 pub(crate) fn in_class(res: *mut c_void, f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, srv: bool) -> bool {
+    let d = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
     let f = crate::packed_view(res, crate::pcrange::format(f, if srv { "a shader-resource view" } else { "an unordered-access view" }));
-    format_fits(res, texture_view_format(res, f, srv))
+    format_fits_desc(d.as_ref(), texture_view_format_desc(d.as_ref(), f, srv))
 }
 
-/// Whether real resource `res` is a texture with a single plane, or no resource at all (a null
+/// Whether real resource `d` is a texture with a single plane, or no resource at all (a null
 /// view has one plane: the game's stencil-plane view of a texture gfx answers null).
-fn one_plane(res: *mut c_void) -> bool {
-    unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() }).is_none_or(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !crate::planar(d.Format))
+fn one_plane_desc(d: Option<&D3D12_RESOURCE_DESC>) -> bool {
+    d.is_none_or(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !crate::planar(d.Format))
 }
 
 static NO_FORMAT: host::Counter = host::Counter::new("gfx: texture views with no format, given the texture's");
@@ -242,8 +295,8 @@ static DENIED: host::Counter = host::Counter::new("gfx: shader-resource views of
 /// a shader is its colour reading (R32_FLOAT, R16_UNORM, the depth plane of the two-plane ones);
 /// an sRGB one written by a shader is its linear twin (the PC writes no sRGB views). A format
 /// outside the texture's cast class is counted and named.
-fn texture_view_format(res: *mut c_void, f: DXGI_FORMAT, srv: bool) -> DXGI_FORMAT {
-    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }).map(|r| unsafe { r.GetDesc() }).filter(|r| r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) else { return f };
+fn texture_view_format_desc(r: Option<&D3D12_RESOURCE_DESC>, f: DXGI_FORMAT, srv: bool) -> DXGI_FORMAT {
+    let Some(r) = r.filter(|r| r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) else { return f };
     let f = match f.0 {
         0 => {
             NO_FORMAT.hit();
@@ -285,19 +338,20 @@ fn cube_array_as_2d() -> bool {
 
 /// A shader-resource view (None: the resource's default view).
 pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // Query `GetDesc()` once instead of 4-5 separate COM vtable calls per view.
+    let rdesc = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
     // A texture made to deny shader reads (the console's hint) takes no view: a null one.
-    let denied = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.is_some_and(|r| unsafe { r.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0);
+    let denied = rdesc.is_some_and(|r| r.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0);
     if denied {
         DENIED.hit();
     }
     // lane H: shader reads of a depth texture with a twin (they read the depth side).
     if crate::twin::ANY.load(std::sync::atomic::Ordering::Relaxed) && crate::twin::of(res as usize).is_some() && crate::twin::READS.hit() <= 8 {
-        let r = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
-        host::log!("gfx: a shader-resource view in format {} on a depth texture with a twin ({:?})", d.map_or(0, |d| d.Format.0), r.map(|r| (r.Width, r.Height, r.DepthOrArraySize, r.Format.0)));
+        host::log!("gfx: a shader-resource view in format {} on a depth texture with a twin ({:?})", d.map_or(0, |d| d.Format.0), rdesc.map(|r| (r.Width, r.Height, r.DepthOrArraySize, r.Format.0)));
     }
     let d = d.map(|d| {
         let f = crate::packed_view(res, crate::pcrange::format(d.Format, "a shader-resource view"));
-        let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER { f } else { texture_view_format(res, f, true) }, ..*d };
+        let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER { f } else { texture_view_format_desc(rdesc.as_ref(), f, true) }, ..*d };
         // A cube-array view of a depth texture is made a 2D-array view of the same faces. The
         // console's light programs read their shadow cubes as a
         // 2D array of faces (the contract's "another dimension" row: expected 5, found 10),
@@ -305,16 +359,15 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
         // reads then return what the card pleases. A program that read such a view as cubes
         // would read it wrong from here on (the contract check names it: expected 10, found 5).
         // DIAGNOSTIC `VICTORY_CUBE_ARRAY_AS_2D=1`: every cube-array view, a test of that reading.
-        let of = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
-        if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY && (cube_array_as_2d() || of.is_some_and(|r| read_by_faces(r.Flags.0, r.Format, r.MipLevels))) {
+        if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY && (cube_array_as_2d() || rdesc.is_some_and(|r| read_by_faces(r.Flags.0, r.Format, r.MipLevels))) {
             let c = unsafe { d.Anonymous.TextureCubeArray };
-            let slices = of.map_or(0, |r| r.DepthOrArraySize as u32);
+            let slices = rdesc.map_or(0, |r| r.DepthOrArraySize as u32);
             let size = if c.NumCubes == u32::MAX { slices.saturating_sub(c.First2DArrayFace) } else { c.NumCubes.saturating_mul(6).min(slices.saturating_sub(c.First2DArrayFace)) };
             if size != 0 {
                 if cube_array_as_2d() {
                     CUBE_AS_2D.hit();
                 } else if FACES.hit() <= 4 {
-                    host::log!("gfx: a cube-array view made a 2D-array view of its faces: {:?}, view format {}, slices {}..{}", of.map(|r| (r.Width, r.Height, r.DepthOrArraySize, r.Format.0)), d.Format.0, c.First2DArrayFace, c.First2DArrayFace + size);
+                    host::log!("gfx: a cube-array view made a 2D-array view of its faces: {:?}, view format {}, slices {}..{}", rdesc.map(|r| (r.Width, r.Height, r.DepthOrArraySize, r.Format.0)), d.Format.0, c.First2DArrayFace, c.First2DArrayFace + size);
                 }
                 d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
                 d.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: c.MostDetailedMip, MipLevels: c.MipLevels, FirstArraySlice: c.First2DArrayFace, ArraySize: size, PlaneSlice: 0, ResourceMinLODClamp: c.ResourceMinLODClamp };
@@ -323,7 +376,7 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
         // Diag: the cube-array views left as they are, by texture (which ones the game makes).
         if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY {
             static SEEN: std::sync::Mutex<Vec<(u64, u32, u16, i32, i32)>> = std::sync::Mutex::new(Vec::new());
-            if let Some(r) = of {
+            if let Some(r) = rdesc {
                 let key = (r.Width, r.Height, r.DepthOrArraySize, r.Format.0, d.Format.0);
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 if seen.len() < 12 && !seen.contains(&key) {
@@ -333,7 +386,7 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
             }
         }
         // A second plane asked of a texture with one (the console's stencil views: error 344).
-        if one_plane(res) {
+        if one_plane_desc(rdesc.as_ref()) {
             unsafe {
                 if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D {
                     d.Anonymous.Texture2D.PlaneSlice = 0;
@@ -352,7 +405,7 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
                 OFF_LINE.hit();
                 b.FirstElement &= !3;
             }
-            fit_buffer(res, b.FirstElement, &mut b.NumElements, elem);
+            fit_buffer_desc(rdesc.as_ref(), b.FirstElement, &mut b.NumElements, elem);
         }
         d
     });
@@ -361,8 +414,9 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
     }
     let d = d.as_ref();
     let res = if denied && d.is_some() { std::ptr::null_mut() } else { res };
+    let rdesc = if denied && d.is_some() { None } else { rdesc };
     if crate::views::truth::on() {
-        let null = d.is_some_and(|d| !fits(res, d.ViewDimension.0) || !format_fits(res, d.Format) || (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && unsafe { d.Anonymous.Buffer.NumElements } == 0));
+        let null = d.is_some_and(|d| !fits_desc(rdesc.as_ref(), d.ViewDimension.0) || !format_fits_desc(rdesc.as_ref(), d.Format) || (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && unsafe { d.Anonymous.Buffer.NumElements } == 0));
         let (first, bytes) = d.filter(|d| d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER).map_or((0, 0), |d| {
             let b = unsafe { d.Anonymous.Buffer };
             let elem = if b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { crate::format_bytes(d.Format.0 as u32).unwrap_or(0) };
@@ -373,7 +427,7 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
     let key = (0, res as usize, 0, words(d));
     view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe {
         MAKING.set(Some((res as usize, "a shader-resource view", words(d))));
-        let null = d.filter(|d| !fits(res, d.ViewDimension.0) || !format_fits(res, d.Format) || (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_srv);
+        let null = d.filter(|d| !fits_desc(rdesc.as_ref(), d.ViewDimension.0) || !format_fits_desc(rdesc.as_ref(), d.Format) || (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_srv);
         let (r, d) = match &null { Some(n) => (std::ptr::null_mut(), Some(n)), None => (res, d) };
         (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), r, d.map_or(std::ptr::null(), |d| d as *const _), at);
         MAKING.set(None);
@@ -407,9 +461,8 @@ static EMPTY: host::Counter = host::Counter::new("gfx: buffer views of 0 element
 /// buffer holds: none when the view starts past its end (then a null view, below).
 pub(crate) static PAST_END: host::Counter = host::Counter::new("gfx: buffer views running past their buffer's end (cut to it: the PC refuses them)");
 
-fn fit_buffer(res: *mut c_void, first: u64, n: &mut u32, elem: u64) {
-    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }) else { return };
-    let d = unsafe { r.GetDesc() };
+fn fit_buffer_desc(d: Option<&D3D12_RESOURCE_DESC>, first: u64, n: &mut u32, elem: u64) {
+    let Some(d) = d else { return };
     if elem == 0 || d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         return;
     }
@@ -448,9 +501,8 @@ static MISFITS: host::Counter = host::Counter::new("gfx: views whose dimension d
 /// 4-7 2D, 8 3D; SRV 9-10 cube) fits the real resource `res` the driver gets. Checked here, where
 /// every view is made, because the resource can be another than the game's (a stream-made
 /// texture, a split resource's part): a misfit is logged once per shape and made null.
-fn fits(res: *mut c_void, view: i32) -> bool {
-    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }) else { return true };
-    let d = unsafe { r.GetDesc() };
+fn fits_desc(d: Option<&D3D12_RESOURCE_DESC>, view: i32) -> bool {
+    let Some(d) = d else { return true };
     let ok = match view {
         1 => d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER,
         2 | 3 => d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D,
@@ -502,10 +554,11 @@ pub(crate) fn target_fits(res: *mut c_void, view: i32, depth: bool) -> bool {
 
 /// An unordered-access view (None: the resource's default view).
 pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let rdesc = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
     let d = d.map(|d| {
         let f = crate::packed_view(res, crate::pcrange::format(d.Format, "an unordered-access view"));
-        let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: if d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER { f } else { texture_view_format(res, f, false) }, ..*d };
-        if one_plane(res) {
+        let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: if d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER { f } else { texture_view_format_desc(rdesc.as_ref(), f, false) }, ..*d };
+        if one_plane_desc(rdesc.as_ref()) {
             unsafe {
                 if d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D {
                     d.Anonymous.Texture2D.PlaneSlice = 0;
@@ -517,7 +570,7 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
         if d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
             let b = unsafe { &mut d.Anonymous.Buffer };
             let elem = if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { crate::format_bytes(d.Format.0 as u32).unwrap_or(0) };
-            fit_buffer(res, b.FirstElement, &mut b.NumElements, elem);
+            fit_buffer_desc(rdesc.as_ref(), b.FirstElement, &mut b.NumElements, elem);
         }
         d
     });
@@ -526,7 +579,7 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
     }
     let d = d.as_ref();
     if crate::views::truth::on() {
-        let null = d.is_some_and(|d| !(d.ViewDimension.0 <= 8 && fits(res, d.ViewDimension.0)) || (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && unsafe { d.Anonymous.Buffer.NumElements } == 0));
+        let null = d.is_some_and(|d| !(d.ViewDimension.0 <= 8 && fits_desc(rdesc.as_ref(), d.ViewDimension.0)) || (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && unsafe { d.Anonymous.Buffer.NumElements } == 0));
         let (first, bytes) = d.filter(|d| d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER).map_or((0, 0), |d| {
             let b = unsafe { d.Anonymous.Buffer };
             let elem = if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 { 4 } else if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else { crate::format_bytes(d.Format.0 as u32).unwrap_or(0) };
@@ -539,7 +592,7 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
         MAKING.set(Some((res as usize, "an unordered-access view", words(d))));
         // A format outside the texture's cast class is null, as for shader-resource views (w-r3o:
         // the unordered path made it, an invalid view on the PC).
-        let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits(res, d.ViewDimension.0)) || !format_fits(res, d.Format) || (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_uav);
+        let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits_desc(rdesc.as_ref(), d.ViewDimension.0)) || !format_fits_desc(rdesc.as_ref(), d.Format) || (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_uav);
         let (r, c, d) = match &null { Some(n) => (std::ptr::null_mut(), std::ptr::null_mut(), Some(n)), None => (res, counter, d) };
         (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), r, c, d.map_or(std::ptr::null(), |d| d as *const _), at);
         MAKING.set(None);
@@ -574,8 +627,6 @@ pub(crate) fn frame_done() {
     if now % 64 != 0 {
         return;
     }
-    let mut g = CACHE.lock().unwrap();
-    let Some(c) = g.as_mut() else { return };
     let refs = |r: &Option<ID3D12Resource>| {
         r.as_ref().map_or(2, |r| unsafe {
             let v = Interface::vtable(r);
@@ -583,16 +634,24 @@ pub(crate) fn frame_done() {
             (v.base__.base__.base__.base__.Release)(r.as_raw())
         })
     };
-    let mut gone = Vec::new();
-    c.map.retain(|_, e| {
-        let keep = now - e.used <= 64 && refs(&e._res) > 1 && refs(&e._counter) > 1;
-        if !keep {
-            gone.push(e.slot);
-        }
-        keep
-    });
-    FREED.add(gone.len() as u64);
-    c.free.extend(gone);
+    let mut total_freed = 0u64;
+    for shard in &CACHE {
+        let mut g = shard.lock().unwrap();
+        let Some(c) = g.as_mut() else { continue };
+        let mut gone = Vec::new();
+        c.map.retain(|_, e| {
+            let keep = now - e.used <= 64 && refs(&e._res) > 1 && refs(&e._counter) > 1;
+            if !keep {
+                gone.push(e.slot);
+            }
+            keep
+        });
+        total_freed += gone.len() as u64;
+        c.free.extend(gone);
+    }
+    if total_freed > 0 {
+        FREED.add(total_freed);
+    }
 }
 
 /// A probe, not a test of ours: one raw buffer view on the software renderer under the debug

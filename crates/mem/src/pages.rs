@@ -62,6 +62,26 @@ struct View {
     offset: u64,
 }
 
+/// Read-mostly mirror of `Pages::views`, synced on every map/unmap so `homes::region_home`
+/// resolves `Home::Placeholder | Home::Part` views across render threads without contending on
+/// the global `mem::STATE` mutex.
+static VIEWS_CACHE: std::sync::RwLock<BTreeMap<usize, View>> = std::sync::RwLock::new(BTreeMap::new());
+
+/// Like `Pages::view_at`, reading `VIEWS_CACHE` under a shared read lock (no `STATE` mutex).
+pub(crate) fn view_at_cached(va: usize) -> Option<(usize, u64, usize)> {
+    let g = VIEWS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let (&b, v) = g.range(..=va).next_back()?;
+    if va >= b + v.len {
+        return None;
+    }
+    let (sec, off) = (v.section, v.offset + (va - b) as u64);
+    let mut end = b + v.len;
+    while let Some(n) = g.get(&end).filter(|n| n.section == sec && n.offset == off + (end - va) as u64) {
+        end += n.len;
+    }
+    Some((sec, off, end - va))
+}
+
 pub(crate) struct Pages {
     sections: Vec<Option<Section>>,
     by_first: BTreeMap<u64, usize>,
@@ -352,7 +372,9 @@ impl Pages {
             host::log!("mem: MapViewOfFile3 at {va:#x} refused: {:?}", unsafe { GetLastError() });
             return false;
         }
-        self.views.insert(va, View { len, section: sec, offset: off });
+        let view = View { len, section: sec, offset: off };
+        self.views.insert(va, view);
+        VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner()).insert(va, view);
         self.sections[sec].as_mut().unwrap().views += 1;
         ev.push(MapEvent::Mapped { va, len, section: sec, offset: off });
         true
@@ -370,6 +392,7 @@ impl Pages {
             .collect();
         for (b, v) in hit {
             self.views.remove(&b);
+            VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner()).remove(&b);
             unsafe {
                 if let Err(e) = UnmapViewOfFile2(process(), MEMORY_MAPPED_VIEW_ADDRESS { Value: b as _ }, MEM_PRESERVE_PLACEHOLDER) {
                     host::log!("mem: UnmapViewOfFile2 at {b:#x}: {e}");

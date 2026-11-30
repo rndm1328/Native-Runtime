@@ -257,23 +257,75 @@ fn id_of(ids: &mut HashMap<(u64, u64, bool), u64>, keys: &mut HashMap<u64, (u64,
     })
 }
 
-fn report(l: &mut Live) {
-    forget(l);
-    if let Some(c) = l.card.as_mut() {
-        for (range, gpu, len, ticket) in c.take_queued() {
-            crate::dstorage::on_worker(Box::new(move || convert(range, gpu, len, ticket)));
+/// Work drained under `wire_lock!()` in `report(l)` to be pushed to workers and reported to `mem`
+/// AFTER dropping `wire_lock!()` so queue locks and heap allocations never extend wire-lock holds.
+#[must_use]
+struct PendingWork {
+    queued: Vec<(u64, u64, u64, u64)>,
+    page_ctx: Option<crate::card::PagePlanCtx>,
+    page_queue: Vec<(u32, u64, u32, u64, u64)>,
+    sent_pages: Vec<u32>,
+}
+
+/// Window-copy tiles grouped per urgent worker job: amortizes `wire_lock!(task)` and worker wakeups
+/// across multi-page arrivals while keeping individual batch latency low (~25-40 us).
+const PAGE_BATCH: usize = 8;
+
+impl PendingWork {
+    fn empty() -> Self {
+        Self { queued: Vec::new(), page_ctx: None, page_queue: Vec::new(), sent_pages: Vec::new() }
+    }
+
+    fn dispatch(self) {
+        if !self.queued.is_empty() || !self.page_queue.is_empty() {
+            let tasks: Vec<Box<dyn FnOnce() + Send>> = self
+                .queued
+                .into_iter()
+                .map(|(range, gpu, len, ticket)| -> Box<dyn FnOnce() + Send> { Box::new(move || convert(range, gpu, len, ticket)) })
+                .collect();
+            let urgent: Vec<Box<dyn FnOnce() + Send>> = match self.page_ctx {
+                Some(ctx) if !self.page_queue.is_empty() => {
+                    let mut out = Vec::with_capacity(self.page_queue.len().div_ceil(PAGE_BATCH));
+                    let mut iter = self.page_queue.into_iter();
+                    loop {
+                        let chunk: Vec<_> = iter.by_ref().take(PAGE_BATCH).collect();
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let c = ctx.clone();
+                        out.push(Box::new(move || convert_pages(c, chunk)) as Box<dyn FnOnce() + Send>);
+                    }
+                    out
+                }
+                _ => Vec::new(),
+            };
+            crate::dstorage::on_worker_batches(tasks, urgent);
         }
-        for (tile, gen, page, lo, hi) in c.take_page_queue() {
-            crate::dstorage::on_worker(Box::new(move || convert_page(tile, gen, page, lo, hi)));
+        for page in self.sent_pages {
+            PAGES_SENT.hit();
+            mem::graphics_page_sent(page);
+        }
+    }
+}
+
+fn report(l: &mut Live) -> PendingWork {
+    forget(l);
+    let mut queued = Vec::new();
+    let mut page_ctx = None;
+    let mut page_queue = Vec::new();
+    if let Some(c) = l.card.as_mut() {
+        c.flush_tiles();
+        queued = c.take_queued();
+        page_queue = c.take_page_queue();
+        if !page_queue.is_empty() {
+            page_ctx = Some(c.page_plan_ctx());
         }
     }
     mem::set_streamed(l.pool.system_pages * TILE, l.card.as_ref().map_or(0, |c| c.on_card));
     // From here the card reads only its copies: a processor write to these pages is residue
     // (mem's census, VICTORY_MEM_RESIDUE=1).
-    for page in l.pool.take_sent_pages() {
-        PAGES_SENT.hit();
-        mem::graphics_page_sent(page);
-    }
+    let sent_pages = l.pool.take_sent_pages();
+    PendingWork { queued, page_ctx, page_queue, sent_pages }
 }
 
 /// A card that is not there yet: nothing is described before the device, so this only counts.
@@ -451,20 +503,25 @@ fn on_homes_changed(va: usize, len: usize) {
 fn before_submits() {
     let wanted = crate::card::take_wanted();
     if !wanted.is_empty() {
-        let mut g = wire_lock!();
-        if let Some(l) = live(&mut g) {
-            if let Some(c) = l.card.as_mut() {
-                for va in wanted {
-                    if l.pool.window_fill(va, c) {
-                        crate::card::settle_ask();
-                        FILLED_AT_BIND.hit();
-                    } else {
-                        NOT_FILLED_AT_BIND.hit();
+        let work = {
+            let mut g = wire_lock!();
+            if let Some(l) = live(&mut g) {
+                if let Some(c) = l.card.as_mut() {
+                    for va in wanted {
+                        if l.pool.window_fill(va, c) {
+                            crate::card::settle_ask();
+                            FILLED_AT_BIND.hit();
+                        } else {
+                            NOT_FILLED_AT_BIND.hit();
+                        }
                     }
                 }
+                report(l)
+            } else {
+                PendingWork::empty()
             }
-            report(l);
-        }
+        };
+        work.dispatch();
     }
     crate::card::settle_window_copies();
     if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -509,7 +566,7 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
                     *KNOWN.write().unwrap_or_else(|e| e.into_inner()) = Some(c.known());
                     l.card = Some(c);
                     for (va, d) in std::mem::take(&mut l.early) {
-                        describe_texture(l, va, d, None);
+                        describe_texture(l, va, d, None).dispatch();
                     }
                 }
                 Err(e) => host::log!("stream: the card's copy queue refused: {e}"),
@@ -520,24 +577,27 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
 }
 
 fn on_pool(e: &mem::PoolEvent) {
-    let g = wire_lock!();
-    let n = match e {
-        mem::PoolEvent::Mapped { view: mem::PoolView::Gpu, pages, .. } => pages.len() as u64,
-        _ => 0,
+    let work = {
+        let g = wire_lock!();
+        let n = match e {
+            mem::PoolEvent::Mapped { view: mem::PoolView::Gpu, pages, .. } => pages.len() as u64,
+            _ => 0,
+        };
+        let mut g = window_tiles_ahead(g, n);
+        let Some(l) = live(&mut g) else { return };
+        let view = |v: mem::PoolView| match v {
+            mem::PoolView::Cpu => View::Cpu,
+            mem::PoolView::Gpu => View::Gpu,
+        };
+        match (e, l.card.as_mut()) {
+            (mem::PoolEvent::Mapped { view: v, tile, pages }, Some(c)) => l.pool.map(*tile, pages, view(*v), &at, c),
+            (mem::PoolEvent::Mapped { view: v, tile, pages }, None) => l.pool.map(*tile, pages, view(*v), &at, &mut NoCard),
+            (mem::PoolEvent::Unmapped { view: v, tile, n }, Some(c)) => l.pool.unmap(*tile, *n, view(*v), c),
+            (mem::PoolEvent::Unmapped { view: v, tile, n }, None) => l.pool.unmap(*tile, *n, view(*v), &mut NoCard),
+        }
+        report(l)
     };
-    let mut g = window_tiles_ahead(g, n);
-    let Some(l) = live(&mut g) else { return };
-    let view = |v: mem::PoolView| match v {
-        mem::PoolView::Cpu => View::Cpu,
-        mem::PoolView::Gpu => View::Gpu,
-    };
-    match (e, l.card.as_mut()) {
-        (mem::PoolEvent::Mapped { view: v, tile, pages }, Some(c)) => l.pool.map(*tile, pages, view(*v), &at, c),
-        (mem::PoolEvent::Mapped { view: v, tile, pages }, None) => l.pool.map(*tile, pages, view(*v), &at, &mut NoCard),
-        (mem::PoolEvent::Unmapped { view: v, tile, n }, Some(c)) => l.pool.unmap(*tile, *n, view(*v), c),
-        (mem::PoolEvent::Unmapped { view: v, tile, n }, None) => l.pool.unmap(*tile, *n, view(*v), &mut NoCard),
-    }
-    report(l);
+    work.dispatch();
 }
 
 /// The bytes of a GPU-window range are readable at their own address (mem maps the section
@@ -549,20 +609,23 @@ fn at(gpu: u64) -> *const u8 {
 fn on_gpu_use(u: gfx::GpuUse) {
     match u {
         gfx::GpuUse::Buffer { va, len } => {
-            let mut g = wire_lock!();
-            let Some(l) = live(&mut g) else { return };
-            let id = id_of(&mut l.ids, &mut l.keys, &mut l.next_id, (va, len, false));
-            match l.card.as_mut() {
-                Some(c) => {
-                    let filled = l.pool.fill_range(va, len, c);
-                    l.pool.describe(id, va, len, &at, c);
-                    if filled {
-                        crate::card::settle_ask();
+            let work = {
+                let mut g = wire_lock!();
+                let Some(l) = live(&mut g) else { return };
+                let id = id_of(&mut l.ids, &mut l.keys, &mut l.next_id, (va, len, false));
+                match l.card.as_mut() {
+                    Some(c) => {
+                        let filled = l.pool.fill_range(va, len, c);
+                        l.pool.describe(id, va, len, &at, c);
+                        if filled {
+                            crate::card::settle_ask();
+                        }
                     }
+                    None => l.pool.describe(id, va, len, &at, &mut NoCard),
                 }
-                None => l.pool.describe(id, va, len, &at, &mut NoCard),
-            }
-            report(l);
+                report(l)
+            };
+            work.dispatch();
         }
         gfx::GpuUse::Texture { va, desc } => {
             // A description the card has already answered "the texture is there" for, the texture
@@ -578,14 +641,22 @@ fn on_gpu_use(u: gfx::GpuUse) {
                 let Some(l) = live(&mut g) else { return };
                 match premake(l, va, &desc) {
                     crate::card::Pre::Nothing => return,
-                    crate::card::Pre::Here => return describe_texture(l, va, desc, None),
+                    crate::card::Pre::Here => {
+                        let work = describe_texture(l, va, desc, None);
+                        drop(g);
+                        work.dispatch();
+                        return;
+                    }
                     crate::card::Pre::Make(p) => p,
                 }
             };
             let made = pre.make();
-            let mut g = wire_lock!();
-            let Some(l) = live(&mut g) else { return };
-            describe_texture(l, va, desc, made);
+            let work = {
+                let mut g = wire_lock!();
+                let Some(l) = live(&mut g) else { return };
+                describe_texture(l, va, desc, made)
+            };
+            work.dispatch();
         }
     }
 }
@@ -605,25 +676,24 @@ fn premake(l: &Live, va: u64, desc: &windows::Win32::Graphics::Direct3D12::D3D12
     }
 }
 
-fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, premade: Option<crate::card::Premade>) {
+fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, premade: Option<crate::card::Premade>) -> PendingWork {
     let Some(c) = l.card.as_mut() else {
         EARLY.hit();
         l.early.push((va, desc));
-        return;
+        return PendingWork::empty();
     };
     // A view at address 0: no texture (the game makes some before their array is placed); the
     // console's T# reads nothing there either. Counted, in the ledger; gfx's view is null.
     if va == 0 {
         AT_ZERO.hit();
         crate::ledger::made(0, crate::ledger::Route::Unbound, crate::card::desc_tuple(&desc), 0, crate::ledger::Proof::None);
-        return;
+        return PendingWork::empty();
     }
     // Outside the window: a texture the game writes itself (gfx asks for any texture
     // view whose address has no texture home).
     if !(l.gpu..l.gpu + l.window).contains(&va) {
         c.texture_written(va, &desc);
-        report(l);
-        return;
+        return report(l);
     }
     let (ids, keys, next) = (&mut l.ids, &mut l.keys, &mut l.next_id);
     let t0 = std::time::Instant::now();
@@ -633,17 +703,18 @@ fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direc
     // texture took again is described afresh).
     forget(l);
     let t2 = std::time::Instant::now();
-    let Some(c) = l.card.as_mut() else { return };
+    let Some(c) = l.card.as_mut() else { return PendingWork::empty() };
     for (gpu, len, id) in ranges {
         l.pool.describe(id, gpu, len, &at, c);
     }
     let t3 = std::time::Instant::now();
-    report(l);
+    let work = report(l);
     let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
     host::meter::count("stream: a texture description under the wire lock, microseconds: the card's texture made and homed", us(t0, t1), false);
     host::meter::count("stream: a texture description under the wire lock, microseconds: replaced ranges forgotten", us(t1, t2), false);
     host::meter::count("stream: a texture description under the wire lock, microseconds: its ranges described to the pool (sends begun)", us(t2, t3), false);
     host::meter::count("stream: a texture description under the wire lock, microseconds: the report (work handed to workers)", us(t3, std::time::Instant::now()), false);
+    work
 }
 
 static SIZES: host::Counter = host::Counter::new("stream: texture sizes answered in the console layout (the game places textures by them)");
@@ -691,25 +762,31 @@ fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
     }
 }
 
-/// A queued window copy, on a stream worker: staging made under the lock, the page's bytes
-/// copied in through mem's own view of the page without it, the copy recorded under it.
-fn convert_page(tile: u32, gen: u64, page: u32, lo: u64, hi: u64) {
-    // (a game submission waits for every copy queued before it to end: card.rs `settle_window_copies`)
-    let _ended = crate::card::CopyEnded;
-    let plan = {
+/// A batch of queued window copies, on a stream worker: all staging allocations and page
+/// memcpys run without the wire lock, then the whole batch is validated and recorded under a
+/// single `wire_lock!(task)` hold. `CopyBatchEnded` ensures `COPIES_RECORDED` always advances.
+fn convert_pages(ctx: crate::card::PagePlanCtx, batch: Vec<(u32, u64, u32, u64, u64)>) {
+    let mut ended = crate::card::CopyBatchEnded::new(batch.iter().map(|&(tile, _, _, _, _)| tile));
+    let mut ready = Vec::with_capacity(batch.len());
+    for (idx, (tile, gen, page, lo, hi)) in batch.into_iter().enumerate() {
+        let Some(mut job) = ctx.plan(tile, gen, lo, hi).make() else { continue };
+        let Some(at) = mem::pool_page_number(page).and_then(mem::page_bytes) else {
+            host::stub!("stream: a pool page with no view of mem's (window copy dropped)");
+            continue;
+        };
+        // SAFETY: mem's view of the whole 64 KiB page; `hi` is at most the page's end.
+        job.fill(unsafe { std::slice::from_raw_parts(at.add(lo as usize), (hi - lo) as usize) });
+        ready.push((idx, job));
+    }
+    if !ready.is_empty() {
         let mut g = wire_lock!(task);
-        live(&mut g).and_then(|l| l.card.as_mut()).and_then(|c| c.plan_page(tile, gen, lo, hi))
-    };
-    let Some(mut job) = plan.and_then(crate::card::Plan::make) else { return };
-    let Some(at) = mem::pool_page_number(page).and_then(mem::page_bytes) else {
-        host::stub!("stream: a pool page with no view of mem's (window copy dropped)");
-        return;
-    };
-    // SAFETY: mem's view of the whole 64 KiB page; `hi` is at most the page's end.
-    job.fill(unsafe { std::slice::from_raw_parts(at.add(lo as usize), (hi - lo) as usize) });
-    let mut g = wire_lock!(task);
-    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-        c.finish_page(job);
+        if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+            for (idx, job) in ready {
+                if c.finish_page(job) {
+                    ended.mark_tile_done(idx);
+                }
+            }
+        }
     }
 }
 
@@ -941,36 +1018,42 @@ pub fn arrived_at(va: u64, len: u64) {
         ARRIVED_OUTSIDE.add(len);
         return;
     }
-    let g = wire_lock!();
-    let mut g = window_tiles_ahead(g, len / crate::pool::TILE + 2);
-    let Some(l) = live(&mut g) else { return };
-    let base = if va >= l.cpu && va < l.cpu + l.window {
-        l.cpu
-    } else if va >= l.gpu && va < l.gpu + l.window {
-        l.gpu
-    } else {
-        ARRIVED_OUTSIDE.add(len);
-        return;
+    let work = {
+        let g = wire_lock!();
+        let mut g = window_tiles_ahead(g, len / crate::pool::TILE + 2);
+        let Some(l) = live(&mut g) else { return };
+        let base = if va >= l.cpu && va < l.cpu + l.window {
+            l.cpu
+        } else if va >= l.gpu && va < l.gpu + l.window {
+            l.gpu
+        } else {
+            ARRIVED_OUTSIDE.add(len);
+            return;
+        };
+        match l.card.as_mut() {
+            Some(c) => l.pool.arrived_span(va - base, len, &at, c),
+            None => l.pool.arrived_span(va - base, len, &at, &mut NoCard),
+        }
+        report(l)
     };
-    match l.card.as_mut() {
-        Some(c) => l.pool.arrived_span(va - base, len, &at, c),
-        None => l.pool.arrived_span(va - base, len, &at, &mut NoCard),
-    }
-    report(l);
+    work.dispatch();
 }
 
 /// A DirectStorage completion wrote `len` bytes into pages, by the game's page numbers, from
 /// byte `off` of the first.
 pub fn arrived_pages(pages: &[u64], off: u64, len: u64) {
     let idx: Vec<u32> = pages.iter().filter_map(|&p| mem::pool_page(p)).collect();
-    let g = wire_lock!();
-    let mut g = window_tiles_ahead(g, idx.len() as u64);
-    let Some(l) = live(&mut g) else { return };
-    match l.card.as_mut() {
-        Some(c) => l.pool.arrived(&idx, off, len, &at, c),
-        None => l.pool.arrived(&idx, off, len, &at, &mut NoCard),
-    }
-    report(l);
+    let work = {
+        let g = wire_lock!();
+        let mut g = window_tiles_ahead(g, idx.len() as u64);
+        let Some(l) = live(&mut g) else { return };
+        match l.card.as_mut() {
+            Some(c) => l.pool.arrived(&idx, off, len, &at, c),
+            None => l.pool.arrived(&idx, off, len, &at, &mut NoCard),
+        }
+        report(l)
+    };
+    work.dispatch();
 }
 
 // --- The converter: what the game's threads ask (a map, an unmap, a Bink decode, present's

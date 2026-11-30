@@ -33,6 +33,21 @@ static PACING_US: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// This thread's waits inside our calls so far (nanoseconds): taken out of `Ours`.
     static WAITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Thread-local nanosecond accumulator per layer, flushed to global `OURS` in >=64 us
+    /// batches to avoid atomic cache-line bouncing on hot API entries.
+    static LOCAL_OURS: [std::cell::Cell<u64>; 7] = const { [const { std::cell::Cell::new(0) }; 7] };
+}
+
+/// Flush any buffered thread-local `Ours` time for this thread into the global totals.
+pub fn flush_ours_local() {
+    LOCAL_OURS.with(|a| {
+        for (i, c) in a.iter().enumerate() {
+            let v = c.replace(0);
+            if v != 0 {
+                OURS[i].fetch_add(v, Ordering::Relaxed);
+            }
+        }
+    });
 }
 
 /// Time inside our own functions, counted when the guard drops: our layer's working time,
@@ -44,7 +59,17 @@ pub fn ours(l: Layer) -> Ours {
 impl Drop for Ours {
     fn drop(&mut self) {
         let waited = WAITED.get() - self.2;
-        OURS[self.0 as usize].fetch_add((self.1.elapsed().as_nanos() as u64).saturating_sub(waited), Ordering::Relaxed);
+        let ns = (self.1.elapsed().as_nanos() as u64).saturating_sub(waited);
+        let idx = self.0 as usize;
+        LOCAL_OURS.with(|a| {
+            let acc = a[idx].get() + ns;
+            if acc >= 64_000 {
+                a[idx].set(0);
+                OURS[idx].fetch_add(acc, Ordering::Relaxed);
+            } else {
+                a[idx].set(acc);
+            }
+        });
     }
 }
 
@@ -177,6 +202,7 @@ pub(crate) fn totals() {
 
 /// One present the player sees.
 pub fn present() {
+    flush_ours_local();
     if PRESENTS.load(Ordering::Relaxed) == 0 {
         boot("first present returned (our Present to Windows)");
         totals();

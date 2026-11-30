@@ -71,31 +71,66 @@ pub fn write_log(args: fmt::Arguments) {
     }
 }
 
+/// One cache-line-padded shard of a `Counter` so hot counters hit across many render threads
+/// (such as descriptor copies) never bounce a single cache line between cores.
+#[repr(align(64))]
+struct CounterShard(AtomicU64);
+
+const COUNTER_SHARDS: usize = 16;
+const COUNTER_EXACT_PREFIX: u64 = 64;
+
+static NEXT_COUNTER_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static COUNTER_SHARD: usize = NEXT_COUNTER_SHARD.fetch_add(1, Ordering::Relaxed) & (COUNTER_SHARDS - 1);
+}
+
 /// A named count that shows in the scorecard once it has fired.
+/// The first `COUNTER_EXACT_PREFIX` (64) hits update `first` atomically so `== 1` (for `stub!` /
+/// `stop!`) and `<= 48` (for log rate-limiters) return exact cross-thread counts; once `first`
+/// reaches 64 it becomes read-only (Shared MESI state) and all subsequent hits update only the
+/// calling thread's private cache-line shard with zero cross-core bouncing.
+#[repr(align(64))]
 pub struct Counter {
     pub name: &'static str,
-    n: AtomicU64,
+    first: AtomicU64,
+    shards: [CounterShard; COUNTER_SHARDS],
 }
 
 static COUNTERS: Mutex<Vec<&'static Counter>> = Mutex::new(Vec::new());
 
 impl Counter {
     pub const fn new(name: &'static str) -> Self {
-        Self { name, n: AtomicU64::new(0) }
+        Self {
+            name,
+            first: AtomicU64::new(0),
+            shards: [const { CounterShard(AtomicU64::new(0)) }; COUNTER_SHARDS],
+        }
     }
-    /// Count one. Returns the count after it.
+    /// Count one. Returns an exact count for the first 64 hits (and a value > 64 thereafter).
+    #[inline]
     pub fn hit(&'static self) -> u64 {
         self.add(1)
     }
+    #[inline]
     pub fn add(&'static self, by: u64) -> u64 {
-        let before = self.n.fetch_add(by, Ordering::Relaxed);
+        let base = self.first.load(Ordering::Relaxed);
+        if base >= COUNTER_EXACT_PREFIX {
+            let s = COUNTER_SHARD.with(|&i| i);
+            let prev = self.shards[s].0.fetch_add(by, Ordering::Relaxed);
+            return base.saturating_add(prev).saturating_add(by);
+        }
+        let before = self.first.fetch_add(by, Ordering::Relaxed);
         if before == 0 {
             COUNTERS.lock().unwrap().push(self);
         }
         before + by
     }
     pub fn get(&self) -> u64 {
-        self.n.load(Ordering::Relaxed)
+        let mut total = self.first.load(Ordering::Relaxed);
+        for s in &self.shards {
+            total += s.0.load(Ordering::Relaxed);
+        }
+        total
     }
 }
 

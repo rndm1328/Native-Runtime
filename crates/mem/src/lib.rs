@@ -210,6 +210,15 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
     FREED_HOMES.add(homes::forget_range(addr, len) as u64);
 }
 
+/// Read-mostly mirror of `State::regions` so hot lookups (`region_at`) never contend on `STATE`.
+static REGIONS_CACHE: RwLock<Vec<Region>> = RwLock::new(Vec::new());
+
+fn sync_regions_cache(regions: &[Region]) {
+    let mut c = REGIONS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    c.clear();
+    c.extend_from_slice(regions);
+}
+
 /// The bytes a free covers (a release of size 0 is the whole region at `addr`) and the regions
 /// it removed from the table.
 fn freed_range(addr: usize, size: usize, release: bool) -> (usize, usize) {
@@ -222,6 +231,9 @@ fn freed_range(addr: usize, size: usize, release: bool) -> (usize, usize) {
         let before = s.regions.len();
         if release && len != 0 {
             s.regions.retain(|o| o.base + o.size <= addr || o.base >= addr + len);
+            if s.regions.len() != before {
+                sync_regions_cache(&s.regions);
+            }
         }
         (len, before - s.regions.len())
     }
@@ -334,6 +346,7 @@ impl State {
         }
         REGIONS.hit();
         self.regions.push(r);
+        sync_regions_cache(&self.regions);
     }
 }
 
@@ -924,11 +937,12 @@ pub fn section(id: usize) -> Option<(HANDLE, u64)> {
 
 /// The smallest region holding `va`.
 pub fn region_at(va: usize) -> Option<Region> {
-    state().region(va, 1).cloned()
+    let c = REGIONS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    c.iter().filter(|r| va >= r.base && va + 1 <= r.base + r.size).min_by_key(|r| r.size).cloned()
 }
 
 pub fn regions() -> Vec<Region> {
-    state().regions.clone()
+    REGIONS_CACHE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// What memory holds now, by kind (plan 17.2, gate 4).

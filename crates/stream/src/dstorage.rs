@@ -590,6 +590,9 @@ fn settle(o: &mut Order) {
 // never waits behind them for a worker.
 
 enum Job {
+    /// Latency-critical window copy (`convert_page`) that render submissions may block on:
+    /// runs ahead of slow disk reads and texture detiling tasks.
+    Urgent(Box<dyn FnOnce() + Send>),
     /// `log`: the request's archive record number (host::archlog), 0 for none.
     Request { seq: u64, req: Request, order: Arc<Mutex<Order>>, log: u64 },
     /// Other stream work kept off the game's threads (a texture's levels converted when its
@@ -598,10 +601,36 @@ enum Job {
 }
 
 /// Runs `f` on a stream worker.
+#[cfg(test)]
 pub(crate) fn on_worker(f: Box<dyn FnOnce() + Send>) {
     let w = workers();
     w.jobs.lock().unwrap().push_back(Job::Task(f));
     w.ready.notify_one();
+}
+
+/// Runs batches of stream conversion tasks and urgent window-copy jobs on the worker pool under
+/// a single lock acquisition (called outside the wire lock so workers never contend on it while
+/// work is being queued).
+pub(crate) fn on_worker_batches(tasks: Vec<Box<dyn FnOnce() + Send>>, urgent: Vec<Box<dyn FnOnce() + Send>>) {
+    let total = tasks.len() + urgent.len();
+    if total == 0 {
+        return;
+    }
+    let w = workers();
+    {
+        let mut q = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for f in tasks {
+            q.push_back(Job::Task(f));
+        }
+        for f in urgent {
+            q.push_back(Job::Urgent(f));
+        }
+    }
+    if total == 1 {
+        w.ready.notify_one();
+    } else {
+        w.ready.notify_all();
+    }
 }
 
 struct Workers {
@@ -612,15 +641,28 @@ struct Workers {
 
 /// Stream tasks running now (changed under the jobs lock).
 static TASKS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Urgent window-copy jobs running now (changed under the jobs lock): capped so urgent bursts
+/// preempt slow disk/detiling work without piling all workers onto the wire lock at once.
+static URGENT_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The next job, under the jobs lock: the first request, else a task while fewer than half the
-/// workers run tasks.
+/// The next job, under the jobs lock: urgent window copies first (up to half the workers, max 4),
+/// then the first request, else a task while fewer than half the workers run tasks.
 fn next_job(q: &mut VecDeque<Job>, n: usize) -> Option<Job> {
-    let k = q.iter().position(|j| matches!(j, Job::Request { .. }));
-    let k = k.or_else(|| (!q.is_empty() && TASKS_RUNNING.load(Ordering::Relaxed) < (n / 2).max(1)).then_some(0))?;
+    let urgent_cap = (n / 2).max(2).min(4);
+    let k = (URGENT_RUNNING.load(Ordering::Relaxed) < urgent_cap)
+        .then(|| q.iter().position(|j| matches!(j, Job::Urgent(_))))
+        .flatten()
+        .or_else(|| q.iter().position(|j| matches!(j, Job::Request { .. })))
+        .or_else(|| (TASKS_RUNNING.load(Ordering::Relaxed) < (n / 2).max(1)).then(|| q.iter().position(|j| matches!(j, Job::Task(_)))).flatten())?;
     let j = q.remove(k)?;
-    if matches!(j, Job::Task(_)) {
-        TASKS_RUNNING.fetch_add(1, Ordering::Relaxed);
+    match &j {
+        Job::Urgent(_) => {
+            URGENT_RUNNING.fetch_add(1, Ordering::Relaxed);
+        }
+        Job::Task(_) => {
+            TASKS_RUNNING.fetch_add(1, Ordering::Relaxed);
+        }
+        Job::Request { .. } => {}
     }
     Some(j)
 }
@@ -724,7 +766,7 @@ fn workers() -> &'static Workers {
                                     if let Some(slot) = RUNNING.get(k) {
                                         let mark = match &j {
                                             Job::Request { seq, order, .. } => (Arc::as_ptr(order) as usize, *seq),
-                                            Job::Task(_) => (0, 0),
+                                            Job::Task(_) | Job::Urgent(_) => (0, 0),
                                         };
                                         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((mark.0, mark.1, std::time::Instant::now()));
                                     }
@@ -735,6 +777,17 @@ fn workers() -> &'static Workers {
                         };
                         let (seq, req, order, log) = match job {
                             Job::Request { seq, req, order, log } => (seq, req, order, log),
+                            Job::Urgent(f) => {
+                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                                    PANICKED.hit();
+                                }
+                                if let Some(slot) = RUNNING.get(k) {
+                                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                }
+                                drop(w.jobs.lock().map(|_| URGENT_RUNNING.fetch_sub(1, Ordering::Relaxed)));
+                                w.ready.notify_one();
+                                continue;
+                            }
                             Job::Task(f) => {
                                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
                                     PANICKED.hit();
@@ -745,7 +798,7 @@ fn workers() -> &'static Workers {
                                 // Under the jobs lock, so a worker that saw the task limit full
                                 // is waiting when the wake comes.
                                 drop(w.jobs.lock().map(|_| TASKS_RUNNING.fetch_sub(1, Ordering::Relaxed)));
-                                w.ready.notify_all();
+                                w.ready.notify_one();
                                 continue;
                             }
                         };

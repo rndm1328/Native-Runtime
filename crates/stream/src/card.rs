@@ -319,6 +319,18 @@ impl Known {
 static REHOMED: host::Counter = host::Counter::new("stream: streamed textures re-registered in mem after another home cleared them");
 static REHOME_SKIPPED_FOREIGN: host::Counter = host::Counter::new("stream: stale streamed textures dropped instead of overwriting a live foreign texture home at the same address");
 
+/// Key for pooling retired reserved textures (`ID3D12Resource` virtual-address shells with 0 VRAM).
+/// Includes `Flags` alongside dimensions, mips, format, and sample count so pooled shells always
+/// match `CreateReservedResource2` inputs exactly.
+type ReservedKey = (u64, u32, u16, u16, i32, u32, i32);
+fn reserved_key(d: &D3D12_RESOURCE_DESC) -> ReservedKey {
+    (d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.SampleDesc.Count, d.Flags.0)
+}
+const MAX_RESERVED_POOL: usize = 4096;
+static RESERVED_REUSED: host::Counter = host::Counter::new("stream: reserved textures reused from pool (no CreateReservedResource2)");
+static RESERVED_CREATED: host::Counter = host::Counter::new("stream: reserved textures created via CreateReservedResource2 (pool miss)");
+static COMMITTED_PREMADE: host::Counter = host::Counter::new("stream: non-reserved textures created via CreateCommittedResource3 (arrays/3D/non-reserved premade)");
+
 pub struct D3dCard {
     /// Descriptions answered "there already" (`Known`), dropped when the texture at their
     /// address is made, made anew or dropped.
@@ -326,6 +338,17 @@ pub struct D3dCard {
     /// The copy queue's calls, made in order by a thread of its own outside the wire lock
     /// (first, so it ends, after the calls queued, before the lists and heaps they name go).
     sub: crate::submit::Submitter,
+    /// Buffered tile ops flushed to `sub` together before any `Run`/`Signal` barrier or at the
+    /// end of a wire call so the submitter can coalesce `UpdateTileMappings` calls.
+    tile_buf: Vec<crate::submit::Op>,
+    /// Retired reserved texture shells (all tiles already mapped NULL) waiting for the copy fence
+    /// and card mark before returning to `free_reserved`.
+    retire_reserved: VecDeque<(u64, gfx::CardMark, ReservedKey, ID3D12Resource)>,
+    /// Free reserved texture shells (0 VRAM) ready for instant reuse by `ReservedKey`.
+    free_reserved: HashMap<ReservedKey, Vec<ID3D12Resource>>,
+    /// FIFO eviction order for `free_reserved` so one-off startup shapes never wedge the pool.
+    free_reserved_order: VecDeque<ReservedKey>,
+    free_reserved_count: usize,
     /// Small textures' heaps, in 4 KiB units, and runs going back after the card's last use.
     small_tiles: Runs,
     small_heaps: Vec<Option<ID3D12Heap>>,
@@ -505,7 +528,15 @@ static FILLED: std::sync::atomic::AtomicPtr<Filled> = std::sync::atomic::AtomicP
 /// A new window's bits, joined to the list.
 fn new_filled(base: u64, size: u64, words: usize) -> &'static Filled {
     use std::sync::atomic::Ordering::*;
-    let node: &'static mut Filled = Box::leak(Box::new(Filled { base, size, bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(), queued: (0..words * 64).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), why: (0..words * 64).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(), asked: (0..words * 64).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(), next: std::ptr::null() }));
+    let node: &'static mut Filled = Box::leak(Box::new(Filled {
+        base,
+        size,
+        bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        queued: (0..words * 64).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
+        why: (0..words * 64).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+        asked: (0..words * 64).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+        next: std::ptr::null(),
+    }));
     let mut head = FILLED.load(Acquire);
     loop {
         node.next = head;
@@ -597,36 +628,41 @@ static COPIES_RECORDED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static SETTLED: host::Counter = host::Counter::new("stream: game submissions that waited for window copies queued before them to be recorded (the lists read the arrived bytes)");
 static SETTLE_US: host::Counter = host::Counter::new("stream: microseconds game submissions waited for queued window copies to be recorded");
 
-/// gfx's `before_submits`: every window copy queued before this call is recorded on the copy queue
-/// (its fence asked of the game's queues) before the game's lists are submitted. On the console
-/// the bytes of a finished read are in the memory the card reads; here they reach the card by a
-/// worker's copy, which a submission made in between does not wait for (run h3: 6,922 binds into
-/// a tile with such copies queued). A wait of a second or more is named, and goes on.
+static SETTLE_CV: (std::sync::Mutex<()>, std::sync::Condvar) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
+static SETTLE_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// gfx's `before_submits`: wait for every window copy queued before now to be recorded on
+/// the copy queue (its fence asked of the game's queues) before the game's lists are submitted.
+/// Uses a Condvar woken by `CopyEnded::drop` (with `SeqCst` ordering between `SETTLE_WAITERS`
+/// and `COPIES_RECORDED` to prevent missed wakeups) rather than polling with `thread::sleep`.
 pub fn settle_window_copies() {
-    use std::sync::atomic::Ordering::Acquire;
-    // `VICTORY_WINDOW_SETTLE_AT_BINDS=1` (not the default until a card run has shown it: written
-    // with no commit left for a run): the wait only when a bind since the last wait read a tile
-    // whose copy was still queued, or a tile was filled at a bind. Every submission waiting for
-    // every queued copy cost 19 s of a 300 s run in 1,269 waits on the submit path (run be1),
-    // against 1,902 such binds.
-    if !settle_due(SETTLE_ASKED.swap(false, std::sync::atomic::Ordering::AcqRel), settle_at_binds()) {
+    use std::sync::atomic::Ordering::{Acquire, AcqRel, SeqCst};
+    if !settle_on() {
+        return;
+    }
+    if !settle_due(SETTLE_ASKED.swap(false, AcqRel), settle_at_binds()) {
         SETTLES_NOT_ASKED.hit();
         return;
     }
     let want = COPIES_QUEUED.load(Acquire);
-    if COPIES_RECORDED.load(Acquire) >= want || !settle_on() {
+    if COPIES_RECORDED.load(SeqCst) >= want {
         return;
     }
     SETTLED.hit();
     let t = std::time::Instant::now();
     let mut said = 0;
-    while COPIES_RECORDED.load(Acquire) < want {
-        std::thread::sleep(std::time::Duration::from_micros(50));
+    SETTLE_WAITERS.fetch_add(1, SeqCst);
+    let mut g = SETTLE_CV.0.lock().unwrap_or_else(|e| e.into_inner());
+    while COPIES_RECORDED.load(SeqCst) < want {
+        let (ng, _) = SETTLE_CV.1.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+        g = ng;
         if t.elapsed().as_secs() > said {
             said = t.elapsed().as_secs();
-            host::log!("stream: a game submission has waited {said} s for window copies to be recorded ({} of {want})", COPIES_RECORDED.load(Acquire));
+            host::log!("stream: a game submission has waited {said} s for window copies to be recorded ({} of {want})", COPIES_RECORDED.load(SeqCst));
         }
     }
+    drop(g);
+    SETTLE_WAITERS.fetch_sub(1, SeqCst);
     SETTLE_US.add(t.elapsed().as_micros() as u64);
 }
 /// A bind read a window tile whose copy was still queued, or a tile was filled at a bind, since
@@ -650,12 +686,37 @@ fn settle_at_binds() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_WINDOW_SETTLE_AT_BINDS").as_deref() == Ok("1"))
 }
 
-/// A worker's window copy has ended, however it ended (recorded, stale, refused, dropped): held
-/// by the worker for the copy's length (`wire::convert_page`).
-pub(crate) struct CopyEnded;
-impl Drop for CopyEnded {
+/// A worker's batch of window copies has ended, however it ended (recorded, stale, refused,
+/// dropped): held by the worker for the batch's length (`wire::convert_pages`). Guarantees both
+/// `COPIES_RECORDED` and every unfinished tile's `queued` counter are updated once on drop.
+pub(crate) struct CopyBatchEnded {
+    tiles: Vec<(u32, bool)>,
+}
+impl CopyBatchEnded {
+    pub(crate) fn new(tiles: impl IntoIterator<Item = u32>) -> Self {
+        Self { tiles: tiles.into_iter().map(|t| (t, false)).collect() }
+    }
+    pub(crate) fn mark_tile_done(&mut self, idx: usize) {
+        self.tiles[idx].1 = true;
+    }
+}
+impl Drop for CopyBatchEnded {
     fn drop(&mut self) {
-        COPIES_RECORDED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let f = unsafe { FILLED.load(std::sync::atomic::Ordering::Acquire).as_ref() };
+        for &(tile, done) in &self.tiles {
+            if !done {
+                // Worker exited early (e.g. Plan::make or page lookup failed) before finish_page:
+                // decrement the newest window's queued count for `tile`.
+                if let Some(f) = f {
+                    queued_change(f, tile, false);
+                }
+            }
+        }
+        COPIES_RECORDED.fetch_add(self.tiles.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        if SETTLE_WAITERS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            let _g = SETTLE_CV.0.lock().unwrap_or_else(|e| e.into_inner());
+            SETTLE_CV.1.notify_all();
+        }
     }
 }
 
@@ -673,7 +734,7 @@ fn queued_change(f: &Filled, t: u32, up: bool) {
         if up {
             q.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         } else {
-            let _ = q.fetch_update(std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire, |v| v.checked_sub(1));
+            let _ = q.try_update(std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire, |v| v.checked_sub(1));
         }
     }
 }
@@ -934,7 +995,13 @@ impl PreMake {
             AT_HELD_PREMAKE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
         let t = std::time::Instant::now();
-        let res = if self.reserved { make_reserved(&self.device, &self.desc) } else { make_committed(&self.device, &self.desc) };
+        let res = if self.reserved {
+            RESERVED_CREATED.hit();
+            make_reserved(&self.device, &self.desc)
+        } else {
+            COMMITTED_PREMADE.hit();
+            make_committed(&self.device, &self.desc)
+        };
         host::meter::count("stream: microseconds making card textures of descriptions (outside the wire lock)", t.elapsed().as_micros() as u64, false);
         res.ok().map(|res| Premade { res, desc: self.desc, reserved: self.reserved })
     }
@@ -963,6 +1030,31 @@ enum Kind {
 
 // SAFETY: as Job's.
 unsafe impl Send for Plan {}
+
+/// Handles cloned once per `report()` so workers can build window-copy staging plans without
+/// taking the wire lock before `finish_page` (which still validates tile generation and mapping).
+#[derive(Clone)]
+pub(crate) struct PagePlanCtx {
+    device: ID3D12Device,
+    staging: SharedStaging,
+    orphans: Orphans,
+}
+// SAFETY: Direct3D 12 devices and Arc<Mutex<...>> staging/orphans are Send.
+unsafe impl Send for PagePlanCtx {}
+
+impl PagePlanCtx {
+    pub(crate) fn plan(&self, tile: u32, gen: u64, lo: u64, hi: u64) -> Plan {
+        Plan {
+            range: 0,
+            ticket: 0,
+            len: hi - lo,
+            device: self.device.clone(),
+            staging: self.staging.clone(),
+            orphans: self.orphans.clone(),
+            kind: Kind::Page(What::Page { tile, gen, lo }),
+        }
+    }
+}
 
 impl Plan {
     /// The job's staging (and a buffer's card copy) made, with no lock of ours held. None when
@@ -1298,7 +1390,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new(), known: Known::default() })
+        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), tile_buf: Vec::new(), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new(), known: Known::default() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -1364,8 +1456,24 @@ impl D3dCard {
         Ok(())
     }
 
+    /// Buffer a tile mapping op so consecutive ops from the same wire call or batch arrive
+    /// together in the submitter and are coalesced into fewer `UpdateTileMappings` calls.
+    #[inline]
+    fn push_tile(&mut self, op: crate::submit::Op) {
+        self.tile_buf.push(op);
+    }
+
+    /// Hand all buffered tile ops to the submitter atomically (called before any `Run`/`Signal`
+    /// barrier and at the end of wire operations).
+    pub fn flush_tiles(&mut self) {
+        if !self.tile_buf.is_empty() {
+            self.sub.push_many(self.tile_buf.drain(..));
+        }
+    }
+
     /// The open batch submitted and signalled (nothing to do without one).
     pub fn flush(&mut self) -> windows::core::Result<()> {
+        self.flush_tiles();
         let Some(s) = self.open.take() else { return Ok(()) };
         if let Some(t) = self.open_since.take() {
             host::meter::count("stream: microseconds copy batches stayed open", t.elapsed().as_micros() as u64, false);
@@ -1535,9 +1643,10 @@ impl D3dCard {
         if let Some(z) = &zeros {
             for (&(_, len), part) in spans.iter().zip(&parts) {
                 let tiles = (len / tile) as u32;
-                self.sub.push(crate::submit::Op::OneTile { res: part.clone(), at: 0, tiles, heap: z.clone(), start: 0 });
+                self.push_tile(crate::submit::Op::OneTile { res: part.clone(), at: 0, tiles, heap: z.clone(), start: 0 });
                 WINDOW_ZEROED.add(tiles as u64);
             }
+            self.flush_tiles();
         }
         self.window = Some(Window { spans: spans.iter().map(|&(at, len)| (at / tile, len / tile)).collect(), parts, runs: HashMap::new(), gens: HashMap::new(), filled, zeros });
         Ok(())
@@ -1564,6 +1673,11 @@ impl D3dCard {
         std::mem::take(&mut self.page_queue)
     }
 
+    /// Context for workers to build window-page staging plans outside the wire lock.
+    pub(crate) fn page_plan_ctx(&self) -> PagePlanCtx {
+        PagePlanCtx { device: self.device.clone(), staging: self.staging.clone(), orphans: self.orphans.clone() }
+    }
+
     /// The pool's lock held: staging for bytes `lo..hi` of window tile `tile`, at generation
     /// `gen`. None when the tile has moved on.
     pub fn begin_page(&mut self, tile: u32, gen: u64, lo: u64, hi: u64) -> Option<Job> {
@@ -1585,15 +1699,21 @@ impl D3dCard {
     /// The pool's lock held again: filled bytes copied into the window buffer at the tile's
     /// place, unless the tile moved on meanwhile. The game's queues wait for the copy (one wait
     /// per fence, at the largest value): the window is one home, with no per-range visibility.
-    pub fn finish_page(&mut self, mut j: Job) {
+    /// Returns `true` if the tile's `queued` counter was decremented (false only when no window
+    /// exists, so `CopyEnded::drop` knows whether it still needs to decrement).
+    pub fn finish_page(&mut self, mut j: Job) -> bool {
         let What::Page { tile, gen, lo } = j.what else { unreachable!("finish_page on a job that is not a page") };
-        let Some(w) = self.window.as_ref() else { return };
-        queued_change(w.filled, tile, false);
-        if *w.gens.get(&tile).unwrap_or(&0) != gen || !w.runs.contains_key(&tile) {
+        let Some(filled) = self.window.as_ref().map(|w| w.filled) else { return false };
+        let stale = {
+            let w = self.window.as_ref().unwrap();
+            *w.gens.get(&tile).unwrap_or(&0) != gen || !w.runs.contains_key(&tile)
+        };
+        if stale {
             self.stale_job();
-            return;
+            queued_change(filled, tile, false);
+            return true;
         }
-        let (part, at) = w.holding(tile).first().map(|&(p, k)| (p.clone(), k as u64 * crate::pool::TILE + lo)).expect("every window tile is in a part");
+        let (part, at) = self.window.as_ref().unwrap().holding(tile).first().map(|&(p, k)| (p.clone(), k as u64 * crate::pool::TILE + lo)).expect("every window tile is in a part");
         let r = (|| -> windows::core::Result<()> {
             let s = self.slot()?;
             unsafe { s.list.CopyBufferRegion(&part, at, &j.up.buf, j.up.run.1, j.len) };
@@ -1611,6 +1731,10 @@ impl D3dCard {
                 host::log!("stream: a copy into window tile {tile} refused: {e}");
             }
         }
+        // Decrement after `submit` has recorded the copy and registered the fence wait so a
+        // waiter in `settle_window_copies` never wakes before the copy is on the copy queue.
+        queued_change(filled, tile, false);
+        true
     }
 
     /// Runs of tiles and staging whose last use the copy queue has passed go back.
@@ -1660,6 +1784,23 @@ impl D3dCard {
         while self.retire_small.front().is_some_and(|r| r.0 <= done && r.1.passed()) {
             let (_, _, (c, s, n)) = self.retire_small.pop_front().unwrap();
             self.small_tiles.give(c, s, n);
+        }
+        while self.retire_reserved.front().is_some_and(|r| r.0 <= done && r.1.passed()) {
+            let (_, _, key, res) = self.retire_reserved.pop_front().unwrap();
+            while self.free_reserved_count >= MAX_RESERVED_POOL {
+                let Some(old_k) = self.free_reserved_order.pop_front() else { break };
+                if let Some(v) = self.free_reserved.get_mut(&old_k) {
+                    if v.pop().is_some() {
+                        self.free_reserved_count -= 1;
+                    }
+                    if v.is_empty() {
+                        self.free_reserved.remove(&old_k);
+                    }
+                }
+            }
+            self.free_reserved.entry(key).or_default().push(res);
+            self.free_reserved_order.push_back(key);
+            self.free_reserved_count += 1;
         }
         for c in self.small_tiles.release_empty() {
             self.small_heaps[c] = None;
@@ -2112,6 +2253,9 @@ impl D3dCard {
             return Pre::Here;
         }
         let reserved = desc.DepthOrArraySize == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        if reserved && self.free_reserved.get(&reserved_key(&desc)).is_some_and(|v| !v.is_empty()) {
+            return Pre::Here;
+        }
         Pre::Make(PreMake { device: self.device.clone(), desc, reserved })
     }
 
@@ -2196,7 +2340,21 @@ impl D3dCard {
         } else if offered {
             PREMADE_UNUSED.hit();
         }
-        let reserved = if want_reserved { premade.take().map(|p| p.res).or_else(|| self.reserved(&desc).ok()) } else { None };
+        let reserved = if want_reserved {
+            premade.take().map(|p| p.res).or_else(|| {
+                let k = reserved_key(&desc);
+                if let Some(res) = self.free_reserved.get_mut(&k).and_then(Vec::pop) {
+                    self.free_reserved_count -= 1;
+                    RESERVED_REUSED.hit();
+                    Some(res)
+                } else {
+                    RESERVED_CREATED.hit();
+                    self.reserved(&desc).ok()
+                }
+            })
+        } else {
+            None
+        };
         let small_run = small.as_ref().map(|s| s.1);
         let committed = premade.take().map(|p| {
             mem::ledger::resource("stream: textures", &p.res);
@@ -2313,9 +2471,15 @@ impl D3dCard {
             // Every tile mapped away first: its heap may be given up before the resource goes
             // (after the copies recorded before it).
             let _ = self.flush();
-            self.sub.push(crate::submit::Op::Tiles { res: t.res.clone(), region: None, heap: None, start: 0 });
+            self.push_tile(crate::submit::Op::Tiles { res: t.res.clone(), region: None, heap: None, start: 0 });
+            if self.retire_reserved.len() < MAX_RESERVED_POOL {
+                self.retire_reserved.push_back((self.value + 1, gfx::card_mark(), reserved_key(&t.desc), t.res));
+            } else {
+                self.let_go(t.res);
+            }
+        } else {
+            self.let_go(t.res);
         }
-        self.let_go(t.res);
         if let Some(run) = t.small {
             self.retire_small.push_back((self.value + 1, gfx::card_mark(), run));
         }
@@ -2349,7 +2513,7 @@ impl D3dCard {
             let _ = self.flush();
             let at = D3D12_TILED_RESOURCE_COORDINATE { X: 0, Y: 0, Z: 0, Subresource: sub };
             let size = D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() };
-            self.sub.push(crate::submit::Op::Tiles { res: res.clone(), region: Some((at, size)), heap: None, start: 0 });
+            self.push_tile(crate::submit::Op::Tiles { res: res.clone(), region: Some((at, size)), heap: None, start: 0 });
             return;
         };
         let mut off = 0u32;
@@ -2358,7 +2522,7 @@ impl D3dCard {
             let at = Self::tile_coord(sub, packed, w, h, off);
             let size = D3D12_TILE_REGION_SIZE { NumTiles: k, ..Default::default() };
             let heap = self.tile_heaps[c].clone().expect("a run's heap is held while the run is");
-            self.sub.push(crate::submit::Op::Tiles { res: res.clone(), region: Some((at, size)), heap: Some(heap), start: s as u32 });
+            self.push_tile(crate::submit::Op::Tiles { res: res.clone(), region: Some((at, size)), heap: Some(heap), start: s as u32 });
             off += k;
         }
         debug_assert_eq!(off, n);
@@ -2872,7 +3036,8 @@ impl D3dCard {
     /// The queue has passed everything submitted so far.
     /// `fence` signalled to `value` on the copy queue after every call queued before (the
     /// converter's gate, after the copies it submitted).
-    pub fn signal_after(&self, fence: &ID3D12Fence, value: u64) {
+    pub fn signal_after(&mut self, fence: &ID3D12Fence, value: u64) {
+        self.flush_tiles();
         self.sub.push(crate::submit::Op::Signal { fence: fence.clone(), value });
     }
 
@@ -2940,7 +3105,7 @@ impl Card for D3dCard {
             // The same card memory in every part holding the tile.
             for (part, at) in w.holding(tile) {
                 let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() });
-                self.sub.push(crate::submit::Op::Tiles { res: part.clone(), region: Some((coord, size)), heap: Some(heap.clone()), start: offset });
+                self.tile_buf.push(crate::submit::Op::Tiles { res: part.clone(), region: Some((coord, size)), heap: Some(heap.clone()), start: offset });
             }
             w.runs.insert(tile, run);
             set_filled(w.filled, tile, true);
@@ -2984,12 +3149,12 @@ impl Card for D3dCard {
             match &w.zeros {
                 // Back to the tile of zeros: never unmapped (a read of it must come back).
                 Some(z) => {
-                    self.sub.push(crate::submit::Op::OneTile { res: part.clone(), at, tiles: 1, heap: z.clone(), start: 0 });
+                    self.tile_buf.push(crate::submit::Op::OneTile { res: part.clone(), at, tiles: 1, heap: z.clone(), start: 0 });
                     WINDOW_ZEROED.hit();
                 }
                 None => {
                     let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() });
-                    self.sub.push(crate::submit::Op::Tiles { res: part.clone(), region: Some((coord, size)), heap: None, start: 0 });
+                    self.tile_buf.push(crate::submit::Op::Tiles { res: part.clone(), region: Some((coord, size)), heap: None, start: 0 });
                 }
             }
         }
@@ -4581,5 +4746,73 @@ mod fill_tests {
         assert!(r.contains("XG copies found no texture of ours"), "{r}");
         assert!(!r.contains("XG rows copied"), "{r}");
         assert!(fill_report(va + 0x100).contains("never made or filled by stream (nearest below: stream: texture 0x777700000000"));
+    }
+
+    /// Global Condvar settle waits until all queued window copies finish (`CopyBatchEnded::drop`)
+    /// and wakes promptly without polling sleep overshoot.
+    #[test]
+    fn condvar_global_settle_wakes_promptly_on_copy_end() {
+        let base = 0x5555_0000_0000u64;
+        let f = new_filled(base, 4 * crate::pool::TILE, 1);
+        set_filled(f, 0, true);
+        set_filled(f, 1, true);
+        // Queue 2 window copies and release them from another thread via CopyBatchEnded.
+        queued_change(f, 0, true);
+        queued_change(f, 1, true);
+        let ended = CopyBatchEnded::new([0u32, 1u32]);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done2 = done.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            done2.store(true, std::sync::atomic::Ordering::Release);
+            drop(ended);
+        });
+        let t0 = std::time::Instant::now();
+        settle_window_copies();
+        assert!(done.load(std::sync::atomic::Ordering::Acquire), "settle must wait until queued copies finish");
+        assert!(t0.elapsed().as_millis() < 500, "settle must wake promptly via Condvar");
+        h.join().unwrap();
+    }
+
+    /// Dropped reserved textures retire into `free_reserved` once their fence and card mark pass
+    /// and are reused without calling `CreateReservedResource2` again.
+    #[test]
+    fn reserved_texture_pool_reuses_retired_shell() {
+        let dev = crate::testdev::warp();
+        let mut card = D3dCard::new(dev, |_, _| {}).unwrap();
+        let va1 = 0x6666_0000_0000u64;
+        let va2 = va1 + 0x0100_0000;
+        let d = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 4,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        let mut ids = 0u64;
+        card.texture(va1, &d, &mut |_, _| { ids += 1; ids });
+        assert!(card.textures[&va1].reserved);
+        card.drop_texture(va1);
+        assert_eq!(card.retire_reserved.len(), 1);
+        // Advance copy fence past retire point and reclaim.
+        card.value += 1;
+        card.signal_after(&card.fence.clone(), card.value);
+        let t = std::time::Instant::now();
+        while unsafe { card.fence.GetCompletedValue() } < card.value {
+            assert!(t.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        card.reclaim();
+        assert_eq!(card.free_reserved_count, 1, "retired reserved shell returned to pool");
+        assert!(matches!(card.texture_premake(va2, &d), Pre::Here), "pooled shape skips PreMake");
+        let before = RESERVED_REUSED.get();
+        card.texture(va2, &d, &mut |_, _| { ids += 1; ids });
+        assert_eq!(RESERVED_REUSED.get(), before + 1, "second texture reused pooled reserved shell");
+        assert_eq!(card.free_reserved_count, 0);
+        mem::clear_home(0, 0);
     }
 }
