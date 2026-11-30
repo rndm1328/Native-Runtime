@@ -1069,12 +1069,15 @@ pub fn page_bytes(page: u64) -> Option<*mut u8> {
     if let Some(at) = card_page_bytes(page) {
         return Some(at);
     }
-    state().pages.page_bytes(page)
+    match pages::page_bytes_cached(page)? {
+        Ok(ptr) => Some(ptr),
+        Err(()) => state().pages.page_bytes(page),
+    }
 }
 
 /// The section and byte offset of a page number.
 pub fn page_of(page: u64) -> Option<(usize, u64)> {
-    state().pages.lookup(page)
+    pages::lookup_cached(page)
 }
 
 /// The section behind a section id (to open it as a Direct3D 12 heap), and the flags it was made with.
@@ -1109,9 +1112,11 @@ pub(crate) struct Figures {
 pub(crate) fn figures() -> Figures {
     let pool = card::pool_bytes();
     let (mut pieces, ring) = (resources::piece_bytes(), ring::block_bytes());
-    let s = state();
-    let (mut pc, pages_nowhere) = s.pages.bytes_by_kind(|va| s.region(va, 1).map(|r| r.kind as usize));
-    for r in &s.regions {
+    let regs = regions();
+    let (mut pc, pages_nowhere) = pages::bytes_by_kind_cached(|va| {
+        regs.iter().filter(|r| va >= r.base && va + 1 <= r.base + r.size).min_by_key(|r| r.size).map(|r| r.kind as usize)
+    });
+    for r in &regs {
         match r.home {
             // A commit on its own card heap counts with the card pieces.
             Plain if card::commit_on_card_at(r.base) => pieces += r.size,

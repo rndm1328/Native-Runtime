@@ -1252,3 +1252,38 @@ fn pool_page_bytes_matches_page_bytes_and_honors_card_pages() {
         }
     }
 }
+
+/// Read-only lookups (`page_of`, warm `page_bytes`, `pool_page_number`, `figures`,
+/// `resources::resource_spans`) read `SECTIONS_CACHE` / `VIEWS_CACHE` / `REGIONS_CACHE` and
+/// complete immediately even while another thread holds the global `mem::STATE` mutex.
+#[test]
+fn cached_readers_do_not_block_on_mem_state_lock() {
+    let _serial = crate::serial();
+    let a = va(2 * PAGE, 0x2040_2000, 0x23, 0x2404);
+    let p = pages(2);
+    assert_eq!(map(a, &p), a);
+    // Warm the section's own view once before holding `STATE`.
+    let expected_ptr = page_bytes(p[0]).expect("warm page_bytes") as usize;
+    let expected_of = page_of(p[0]).expect("page_of");
+
+    let p0 = p[0];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _hold = state();
+    let t = std::thread::spawn(move || {
+        assert_eq!(page_of(p0), Some(expected_of));
+        assert_eq!(page_bytes(p0).map(|x| x as usize), Some(expected_ptr));
+        assert!(resources::resource_spans(a as u64, PAGE as u64).is_none());
+        let f = figures();
+        assert!(f.pc.iter().sum::<usize>() + f.pages_nowhere > 0);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(2)).expect("cached readers must not block on mem::STATE");
+    drop(_hold);
+    t.join().unwrap();
+
+    unsafe {
+        let _ = map_physical_pages(a, 2, std::ptr::null());
+        free_physical_pages(2, p.as_ptr());
+        let _ = VirtualFree(a as _, 0, MEM_RELEASE);
+    }
+}

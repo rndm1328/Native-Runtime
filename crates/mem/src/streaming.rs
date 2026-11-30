@@ -123,7 +123,7 @@ pub fn pool_page(page: u64) -> Option<u32> {
 /// calls that name pool pages by index (copy-queue page mappings): map it with `mem::map_pages`.
 pub fn pool_page_number(index: u32) -> Option<u64> {
     let w = pool_windows()?;
-    crate::state().pages.page_number(w.section, index as u64)
+    crate::pages::page_number_cached(w.section, index as u64)
 }
 
 /// A processor pointer to the streaming pool's 64 KiB page `index`, through mem's own view of

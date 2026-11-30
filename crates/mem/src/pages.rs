@@ -23,6 +23,14 @@ static PAGES_MAPPED: host::Counter = host::Counter::new("mem: pages mapped");
 static PAGES_UNMAPPED: host::Counter = host::Counter::new("mem: pages unmapped");
 static VIEWS_SPLIT: host::Counter = host::Counter::new("mem: views split by a partial unmap");
 static INDICES_REUSED: host::Counter = host::Counter::new("mem: page-number ranges reused after a free");
+static MAP_VIEW_CALLS: host::Counter = host::Counter::new("mem: MapViewOfFile3 calls (under state lock)");
+static MAP_VIEW_FAILS: host::Counter = host::Counter::new("mem: MapViewOfFile3 calls that failed (placeholder needed split or page-by-page fallback)");
+static MAP_VIEW_PAGE_FALLBACK: host::Counter = host::Counter::new("mem: multi-page map_run calls that fell back to page-by-page mapping");
+static MAP_VIEW_OVER_1MS: host::Counter = host::Counter::new("mem: MapViewOfFile3 calls over 1 ms");
+static UNMAP_VIEW_CALLS: host::Counter = host::Counter::new("mem: UnmapViewOfFile2 calls (under state lock)");
+static UNMAP_VIEW_OVER_1MS: host::Counter = host::Counter::new("mem: UnmapViewOfFile2 calls over 1 ms");
+static SPLIT_CALLS: host::Counter = host::Counter::new("mem: VirtualFree(split) calls (under state lock)");
+static COALESCE_CALLS: host::Counter = host::Counter::new("mem: VirtualFree(coalesce) calls (under state lock)");
 
 /// A map or unmap, as lane E (`stream`) and anyone else listening sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +95,93 @@ pub(crate) fn views_snapshot() -> Vec<(usize, usize, usize, u64)> {
     VIEWS_CACHE.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&va, v)| (va, v.len, v.section, v.offset)).collect()
 }
 
+struct SectionSnap {
+    first: u64,
+    pages: u64,
+    live: u64,
+    own: usize,
+    slot: Option<Vec<u32>>,
+}
+
+struct SectionsCache {
+    sections: Vec<Option<SectionSnap>>,
+    by_first: BTreeMap<u64, usize>,
+}
+
+/// Read-mostly mirror of `Pages::sections` and `Pages::by_first`, synced on the rare section
+/// metadata updates (`alloc`, `lay_out`, `free`, `close`, first `page_bytes` own-view map) so
+/// `page_of`, `page_bytes`, `pool_page_number`, and `figures` never block behind `MapViewOfFile3`
+/// / `UnmapViewOfFile2` on the global `mem::STATE` mutex.
+static SECTIONS_CACHE: std::sync::RwLock<SectionsCache> = std::sync::RwLock::new(SectionsCache { sections: Vec::new(), by_first: BTreeMap::new() });
+
+/// Like `Pages::lookup`, reading `SECTIONS_CACHE` under a shared read lock (no `STATE` mutex).
+pub(crate) fn lookup_cached(page: u64) -> Option<(usize, u64)> {
+    if page == 0 || page & 0xf != 0 {
+        return None;
+    }
+    let i = page >> 4;
+    let c = SECTIONS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let (_, &id) = c.by_first.range(..=i).next_back()?;
+    let s = c.sections[id].as_ref()?;
+    let k = i.checked_sub(s.first).filter(|&k| k < s.pages)?;
+    let at = s.slot.as_ref().map_or(k, |v| if v[k as usize] == NO_SLOT { k } else { v[k as usize] as u64 });
+    Some((id, at * PAGE as u64))
+}
+
+/// Like `Pages::page_bytes` on the warm path (`own != 0`), reading `SECTIONS_CACHE` under a shared
+/// read lock. Returns `Some(Err(()))` if the page is valid but its section's own view is not yet
+/// mapped (caller falls back once to `STATE` to map `s.own`).
+pub(crate) fn page_bytes_cached(page: u64) -> Option<Result<*mut u8, ()>> {
+    if page == 0 || page & 0xf != 0 {
+        return None;
+    }
+    let i = page >> 4;
+    let c = SECTIONS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let (_, &id) = c.by_first.range(..=i).next_back()?;
+    let s = c.sections[id].as_ref()?;
+    let k = i.checked_sub(s.first).filter(|&k| k < s.pages)?;
+    if s.own == 0 {
+        return Some(Err(()));
+    }
+    let at = s.slot.as_ref().map_or(k, |v| if v[k as usize] == NO_SLOT { k } else { v[k as usize] as u64 });
+    Some(Ok((s.own + (at as usize) * PAGE) as *mut u8))
+}
+
+/// Like `Pages::page_number`, reading `SECTIONS_CACHE` under a shared read lock (no `STATE` mutex).
+pub(crate) fn page_number_cached(id: usize, i: u64) -> Option<u64> {
+    let c = SECTIONS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let s = c.sections.get(id)?.as_ref()?;
+    (i < s.pages).then(|| (s.first + i) << 4)
+}
+
+/// Like `Pages::bytes_by_kind`, reading `SECTIONS_CACHE` then `VIEWS_CACHE` without taking
+/// `mem::STATE` (locks acquired sequentially, never nested).
+pub(crate) fn bytes_by_kind_cached(kind_at: impl Fn(usize) -> Option<usize>) -> ([usize; 4], usize) {
+    let lives: Vec<Option<u64>> = {
+        let c = SECTIONS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        c.sections.iter().map(|s| s.as_ref().map(|s| s.live)).collect()
+    };
+    let mut kind = vec![0usize; lives.len()];
+    {
+        let views = VIEWS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        for (&va, v) in views.iter() {
+            if v.section < kind.len() && kind[v.section] == 0 {
+                kind[v.section] = kind_at(va).unwrap_or(0);
+            }
+        }
+    }
+    let (mut by, mut nowhere) = ([0usize; 4], 0);
+    for (id, live) in lives.into_iter().enumerate() {
+        let Some(live) = live else { continue };
+        let b = live as usize * PAGE;
+        match kind[id] {
+            k @ 1..=4 => by[k - 1] += b,
+            _ => nowhere += b,
+        }
+    }
+    (by, nowhere)
+}
+
 pub(crate) struct Pages {
     sections: Vec<Option<Section>>,
     by_first: BTreeMap<u64, usize>,
@@ -102,7 +197,11 @@ fn process() -> HANDLE {
 /// Cut `[va, va+len)` out of the placeholder holding it, as a placeholder of its own.
 /// Fails harmlessly when the range already is one.
 pub(crate) fn split(va: usize, len: usize) -> bool {
-    unsafe { VirtualFree(va as _, len, SPLIT).is_ok() }
+    SPLIT_CALLS.hit();
+    let t = std::time::Instant::now();
+    let ok = unsafe { VirtualFree(va as _, len, SPLIT).is_ok() };
+    host::meter::count("mem: microseconds in VirtualFree(split) (under state lock)", t.elapsed().as_micros() as u64, false);
+    ok
 }
 
 impl Pages {
@@ -161,6 +260,14 @@ impl Pages {
         }
         self.sections.push(Some(Section { handle: h.0 as usize, first, pages: count, live: count, views: 0, flags, own: 0, slot: None, mapped: false }));
         self.by_first.insert(first, id);
+        {
+            let mut c = SECTIONS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            if c.sections.len() <= id {
+                c.sections.resize_with(id + 1, || None);
+            }
+            c.sections[id] = Some(SectionSnap { first, pages: count, live: count, own: 0, slot: None });
+            c.by_first.insert(first, id);
+        }
         Some((first..first + count).map(|i| i << 4).collect())
     }
 
@@ -183,6 +290,7 @@ impl Pages {
     /// parts in an order of its own and reads three parts as one buffer, exe: X-75, X-416).
     /// Only a section never mapped before and exactly the reservation's size.
     pub(crate) fn lay_out(&mut self, va: usize, pages: &[u64], base: usize, size: usize) {
+        let mut dirty: Vec<usize> = Vec::new();
         for (n, &p) in pages.iter().enumerate() {
             let Some((id, _)) = self.lookup(p) else { continue };
             let s = self.sections[id].as_mut().unwrap();
@@ -195,6 +303,9 @@ impl Pages {
                     continue;
                 }
                 s.slot = Some(vec![NO_SLOT; s.pages as usize]);
+                if !dirty.contains(&id) {
+                    dirty.push(id);
+                }
             }
             let k = ((p >> 4) - s.first) as usize;
             let want = ((va + n * PAGE - base) / PAGE) as u32;
@@ -206,6 +317,17 @@ impl Pages {
                 }
                 v[k] = want;
                 LAID_OUT.hit();
+                if !dirty.contains(&id) {
+                    dirty.push(id);
+                }
+            }
+        }
+        if !dirty.is_empty() {
+            let mut c = SECTIONS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            for id in dirty {
+                if let (Some(src), Some(dst)) = (self.sections.get(id).and_then(|x| x.as_ref()), c.sections.get_mut(id).and_then(|x| x.as_mut())) {
+                    dst.slot = src.slot.clone();
+                }
             }
         }
     }
@@ -213,6 +335,7 @@ impl Pages {
     /// The game frees pages (any subset, any order). A section goes when its last page goes.
     pub(crate) fn free(&mut self, pages: &[u64]) -> usize {
         let mut unknown = 0;
+        let mut touched: Vec<usize> = Vec::new();
         for &p in pages {
             let Some((id, _)) = self.lookup(p) else {
                 unknown += 1;
@@ -221,10 +344,28 @@ impl Pages {
             let s = self.sections[id].as_mut().unwrap();
             s.live -= 1;
             if s.live == 0 {
-                self.by_first.remove(&s.first);
-                self.free.insert(s.first, s.pages);
+                let first = s.first;
+                self.by_first.remove(&first);
+                self.free.insert(first, s.pages);
+                {
+                    let mut c = SECTIONS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+                    c.by_first.remove(&first);
+                    if let Some(cs) = c.sections.get_mut(id).and_then(|x| x.as_mut()) {
+                        cs.live = 0;
+                    }
+                }
                 if s.views == 0 {
                     self.close(id);
+                }
+            } else if !touched.contains(&id) {
+                touched.push(id);
+            }
+        }
+        if !touched.is_empty() {
+            let mut c = SECTIONS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            for id in touched {
+                if let (Some(src), Some(dst)) = (self.sections.get(id).and_then(|x| x.as_ref()), c.sections.get_mut(id).and_then(|x| x.as_mut())) {
+                    dst.live = src.live;
                 }
             }
         }
@@ -233,6 +374,14 @@ impl Pages {
 
     fn close(&mut self, id: usize) {
         crate::streaming::invalidate_pool_cache(id);
+        {
+            let mut c = SECTIONS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = c.sections.get_mut(id) {
+                if let Some(old) = slot.take() {
+                    c.by_first.remove(&old.first);
+                }
+            }
+        }
         if let Some(s) = self.sections[id].take() {
             unsafe {
                 if s.own != 0 {
@@ -294,6 +443,10 @@ impl Pages {
                 return None;
             }
             s.own = v.Value as usize;
+            let mut c = SECTIONS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(cs) = c.sections.get_mut(id).and_then(|x| x.as_mut()) {
+                cs.own = s.own;
+            }
         }
         Some((s.own + off as usize) as *mut u8)
     }
@@ -381,12 +534,26 @@ impl Pages {
 
     pub(crate) fn map_run(&mut self, va: usize, len: usize, sec: usize, off: u64, ev: &mut Vec<MapEvent>) -> bool {
         let h = self.section_handle(sec).unwrap();
-        let try_map = || unsafe {
-            MapViewOfFile3(h, Some(process()), Some(va as _), off, len, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None).Value as usize == va
+        let try_map = || {
+            MAP_VIEW_CALLS.hit();
+            let t = std::time::Instant::now();
+            let ok = unsafe {
+                MapViewOfFile3(h, Some(process()), Some(va as _), off, len, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None).Value as usize == va
+            };
+            let us = t.elapsed().as_micros() as u64;
+            host::meter::count("mem: microseconds in MapViewOfFile3 (under state lock)", us, false);
+            if us >= 1000 {
+                MAP_VIEW_OVER_1MS.hit();
+            }
+            if !ok {
+                MAP_VIEW_FAILS.hit();
+            }
+            ok
         };
         let ok = try_map() || (split(va, len) && try_map());
         if !ok {
             if len > PAGE {
+                MAP_VIEW_PAGE_FALLBACK.hit();
                 // The range spans placeholders cut earlier: page by page always fits.
                 return (0..len / PAGE).all(|k| self.map_run(va + k * PAGE, PAGE, sec, off + (k * PAGE) as u64, ev));
             }
@@ -414,10 +581,17 @@ impl Pages {
         for (b, v) in hit {
             self.views.remove(&b);
             VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner()).remove(&b);
+            UNMAP_VIEW_CALLS.hit();
+            let t = std::time::Instant::now();
             unsafe {
                 if let Err(e) = UnmapViewOfFile2(process(), MEMORY_MAPPED_VIEW_ADDRESS { Value: b as _ }, MEM_PRESERVE_PLACEHOLDER) {
                     host::log!("mem: UnmapViewOfFile2 at {b:#x}: {e}");
                 }
+            }
+            let us = t.elapsed().as_micros() as u64;
+            host::meter::count("mem: microseconds in UnmapViewOfFile2 (under state lock)", us, false);
+            if us >= 1000 {
+                UNMAP_VIEW_OVER_1MS.hit();
             }
             let (lo, hi) = (b.max(va), (b + v.len).min(end));
             PAGES_UNMAPPED.add(((hi - lo) / PAGE) as u64);
@@ -445,9 +619,12 @@ impl Pages {
     /// so the game's own `VirtualFree(base, 0, MEM_RELEASE)` frees the whole region.
     pub(crate) fn coalesce(&self, base: usize, size: usize) {
         if self.views.range(base..base + size).next().is_none() {
+            COALESCE_CALLS.hit();
+            let t = std::time::Instant::now();
             unsafe {
                 let _ = VirtualFree(base as _, size, COALESCE);
             }
+            host::meter::count("mem: microseconds in VirtualFree(coalesce) (under state lock)", t.elapsed().as_micros() as u64, false);
         }
     }
 }

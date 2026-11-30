@@ -69,7 +69,7 @@ pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
     if on_card(va, len) && PIECES.lock().unwrap().range(..=va).next_back().is_some_and(|(&b, p)| va + len <= b + p.len) {
         return None;
     }
-    if crate::state().pages.view_at(va).is_some_and(|(_, _, left)| left >= len) {
+    if crate::pages::view_at_cached(va).is_some_and(|(_, _, left)| left >= len) {
         return None;
     }
     let mut parts: Vec<crate::Region> = crate::regions().into_iter().filter(|r| r.home == crate::Home::Part && r.base < va + len && r.base + r.size > va).collect();
