@@ -560,7 +560,7 @@ pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
     };
     h.filter(GpuHome::is_buffer).map(|h| {
         if h.pc != 0 && access == Access::Write {
-            crate::bufdetect::note_gpu_write(game, bytes, 4);
+            crate::note_gpu_write(game, bytes, 4);
         }
         card_reads(&h, bytes, Use::Bind);
         (h.gpu, h.contiguous)
@@ -649,13 +649,18 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
     };
     slow_bind(region.what, access);
     if access == Access::Write {
-        crate::bufdetect::note_gpu_write(va as u64, 0, 4);
+        crate::note_gpu_write(va as u64, 0, 4);
     }
     let pc = (crate::class_index(region.what).min(31) as u8) + 1;
     match region.home {
         Home::Plain | Home::WriteOnlyPool => {
-            let (r, gpu) = opened_fast(false, region.base)
-                .or_else(|| opened(false, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev))?;
+            let (r, gpu) = opened_fast(false, region.base).or_else(|| {
+                if let Some(sec_h) = crate::bufguard::section_for(region.base) {
+                    opened(false, region.base, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(windows::Win32::Foundation::HANDLE(sec_h as _)) }, region.size as u64, &dev)
+                } else {
+                    opened(false, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev)
+                }
+            })?;
             let off = (va - region.base) as u64;
             Some(GpuHome { resource: r, offset: off, gpu: if gpu != 0 { gpu + off } else { 0 }, contiguous: (region.base + region.size - va) as u64, pc })
         }
@@ -675,6 +680,16 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
 
 static TEXTURE_UNDER_BUFFER: host::Counter = host::Counter::new("mem: buffers asked at an address inside a texture's home (answered with the memory under it, not the texture)");
 static COVERING_OVER_INNER: host::Counter = host::Counter::new("mem: homes covering a whole range past the inner home at its start (the region's or an enclosing one; console practice: a small resource inside a bigger buffer)");
+
+/// Whether the PC memory region or physical-page section backing `va` has already been opened
+/// for the card via `OpenExistingHeapFromAddress` / `OpenExistingHeapFromFileMapping`.
+pub(crate) fn is_opened(va: usize) -> bool {
+    let Some(region) = crate::region_at(va) else { return false };
+    match region.home {
+        Home::Plain | Home::WriteOnlyPool => opened_fast(false, region.base).is_some(),
+        Home::Placeholder | Home::Part => crate::pages::view_at_cached(va).is_some_and(|(sec, _, _)| opened_fast(true, sec).is_some()),
+    }
+}
 
 /// The home holding all of `[game, game+len)` as one buffer: the innermost home at `game` when its
 /// contiguous run covers `len`, else an enclosing home covering the range, else the region's own
@@ -727,7 +742,7 @@ fn covering(game: u64, len: u64, access: Option<Access>) -> Option<GpuHome> {
     });
     let found = outer.or_else(|| access.and_then(|a| region_home(va, a)).filter(|h| h.contiguous >= len));
     if access == Some(Access::Write) && found.as_ref().is_some_and(|h| h.pc != 0) {
-        crate::bufdetect::note_gpu_write(game, len, 4);
+        crate::note_gpu_write(game, len, 4);
     }
     if found.is_some() && inner.is_some() && access.is_some() {
         COVERING_OVER_INNER.hit();

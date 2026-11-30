@@ -91,15 +91,26 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: WINDOW.0 as _, HighestEndingAddress: (WINDOW.1 - 1) as _, Alignment: LINE };
     let mut p = [crate::address_requirements(&mut req)];
     let dev = DEVICE.lock().unwrap().as_ref().map(|d| d.0.clone());
+    // In PC memory (`in_pc`): the game's own memory, opened for the card at its first bind.
+    let dev = dev.filter(|_| !in_pc());
+    let use_section = dev.is_none() && crate::bufguard::wants_section_backing("write-only pool");
+    let reserve_flags = if use_section {
+        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | VIRTUAL_ALLOCATION_TYPE(0x100000)
+    } else {
+        MEM_RESERVE | VIRTUAL_ALLOCATION_TYPE(0x100000)
+    };
     // The pool's range and a slack line after it (see `place`), reserved together.
-    let base = unsafe { VirtualAlloc2(None, None, size + SLACK, MEM_RESERVE | VIRTUAL_ALLOCATION_TYPE(0x100000), PAGE_NOACCESS.0, Some(&mut p)) as usize };
+    let base = unsafe { VirtualAlloc2(None, None, size + SLACK, reserve_flags, PAGE_NOACCESS.0, Some(&mut p)) as usize };
     if base == 0 {
         return 0;
     }
-    // In PC memory (`in_pc`): the game's own memory, opened for the card at its first bind.
-    let dev = dev.filter(|_| !in_pc());
     // Only the address is needed when the card takes the pool at once: no fallback, nothing to carry.
-    if dev.is_none() && unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    if use_section {
+        if !crate::bufguard::map_section_into_placeholder(base, size) {
+            release(base);
+            return 0;
+        }
+    } else if dev.is_none() && unsafe { VirtualAlloc(Some(base as _), size, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         release(base);
         return 0;
     }

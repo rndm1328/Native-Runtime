@@ -605,7 +605,7 @@ pub(crate) fn start() {
     if !on() {
         return;
     }
-    let _ = host::GPU_WRITE_HOOK.set(note_gpu_write);
+    let _ = host::GPU_WRITE_HOOK.set(crate::note_gpu_write);
     host::log!("mem: GPU-written buffer working-set detector on (2 Hz, world reset at {WORLD_AT_SECS:.0} s; VICTORY_BUF_READ_DETECT=1)");
     for r in crate::regions().into_iter().filter(|r| r.kind == crate::Kind::CardResults) {
         card_results_region(r.base, r.size, r.what);
@@ -890,7 +890,7 @@ mod tests {
         buffer_made(base + 5 * PAGE, PAGE, false, "coherent pool");
 
         // GPU copy write at page 3 (past the inner sub-buffer) must still tag the enclosing 4-page buffer.
-        let _ = host::GPU_WRITE_HOOK.set(note_gpu_write);
+        let _ = host::GPU_WRITE_HOOK.set(crate::note_gpu_write);
         (host::GPU_WRITE_HOOK.get().unwrap())((base + 3 * PAGE) as u64, 128, 2);
 
         {

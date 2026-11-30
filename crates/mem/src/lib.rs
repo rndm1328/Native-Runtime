@@ -32,6 +32,7 @@ macro_rules! gap {
 
 mod budget;
 mod bufdetect;
+mod bufguard;
 mod card;
 mod contract;
 mod homes;
@@ -51,8 +52,14 @@ mod watch;
 mod viewed;
 
 pub use budget::set_streamed;
-pub use bufdetect::note_gpu_write;
 pub use card::{attach_device, write_only_heaps, WINDOW};
+
+/// Record a GPU write targeting `[va, va + len)` (`kind`: 0 UAV view, 1 root UAV, 2 copy dest,
+/// 3 query resolve, 4 `homes.rs` `Access::Write` slow-form lookup) for any enabled detector/guard.
+pub fn note_gpu_write(va: u64, len: u64, kind: u8) {
+    bufdetect::note_gpu_write(va, len, kind);
+    bufguard::note_gpu_write(va, len, kind);
+}
 pub use homes::{aligned_home, outer_filled, has_any_texture_home, has_texture_home, buffer_home, buffer_homes, card_reads, on_homes_changed, registered_covering, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{area_shared_fallback, area_shared_home, area_shared_placed, area_shared_twinned, buffer_made, live_resource_at, resource_made, resource_released, resource_spans, AreaFallback, ResourceHome, Span};
@@ -206,6 +213,7 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
     // Free listeners: every decommit or release, with no lock of mem's held (a copy of the list).
     if len != 0 {
         bufdetect::range_freed(addr, len);
+        bufguard::range_freed(addr, len);
         let l: Vec<fn(usize, usize)> = FREE_LISTENERS.read().unwrap_or_else(|e| e.into_inner()).clone();
         for f in l {
             f(addr, len);
@@ -434,6 +442,17 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
         Placeholder => reserve(size, flags & FLAG_32BIT != 0, gpu_window, true),
         // Processor-written, card-read: card memory from the start (a GPU upload heap).
         Plain if c.what == "write-only commit, uncached" => card::commit_on_card(size, flags & FLAG_32BIT != 0).unwrap_or_else(|| reserve(size, flags & FLAG_32BIT != 0, gpu_window, false)),
+        Plain if bufguard::wants_section_backing(c.what) => {
+            let ph = reserve(size, flags & FLAG_32BIT != 0, gpu_window, true);
+            if ph != 0 && bufguard::map_section_into_placeholder(ph, size) {
+                ph
+            } else {
+                if ph != 0 {
+                    let _ = unsafe { VirtualFree(ph as _, 0, MEM_RELEASE) };
+                }
+                reserve(size, flags & FLAG_32BIT != 0, gpu_window, false)
+            }
+        }
         Plain => reserve(size, flags & FLAG_32BIT != 0, gpu_window, false),
         WriteOnlyPool => card::write_only_pool(size),
         Part => {
@@ -888,8 +907,8 @@ pub fn exports() -> host::Exports {
     host::set_describer(describe);
     // The game's own VirtualFree comes here first (host's override), then goes to Windows.
     let _ = host::FREE_HOOK.set(freed);
-    if bufdetect::on() {
-        let _ = host::GPU_WRITE_HOOK.set(bufdetect::note_gpu_write);
+    if bufdetect::on() || bufguard::on() {
+        let _ = host::GPU_WRITE_HOOK.set(note_gpu_write);
     }
     &EXPORTS
 }
