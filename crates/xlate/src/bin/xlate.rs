@@ -208,6 +208,13 @@ fn main() {
             // game slot to host slot map; on unless --no-slot-remap).
             xlate::emit::set_host_max_wave(num("--max-wave", 32));
             xlate::emit::set_view_heap_limit(num("--view-limit", 0));
+            if args.iter().any(|a| a == "--rdna") {
+                xlate::emit::set_host_rdna(true);
+            }
+            if args.iter().any(|a| a == "--rt-fast-miss") {
+                // SAFETY: set before any thread starts; the translator reads it once.
+                unsafe { std::env::set_var("VICTORY_RT_FAST_MISS", "1") };
+            }
             let remap = !args.iter().any(|a| a == "--no-slot-remap");
             if remap {
                 // SAFETY: set before any thread starts; the translator reads it once.
@@ -244,7 +251,7 @@ fn main() {
             unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
             meshfit_cmd(&args[2], &args[4]).map(|_| 0)
         }
-        _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N] [--max-wave N] [--view-limit N] [--raw-views N] [--no-slot-remap]".into()),
+        _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N] [--max-wave N] [--view-limit N] [--raw-views N] [--no-slot-remap] [--rdna] [--rt-fast-miss]".into()),
     };
     match r {
         Err(e) => {

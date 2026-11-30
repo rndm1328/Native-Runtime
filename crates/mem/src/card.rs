@@ -47,6 +47,7 @@ struct Pool {
 }
 
 static DEVICE: Mutex<Option<Dev>> = Mutex::new(None);
+static HAS_DEVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Extra heap flags for the pool's heaps: the probes try D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.
 static POOL_HEAP_FLAGS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
@@ -195,6 +196,7 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
 /// worker threads.
 pub fn attach_device(dev: &ID3D12Device) {
     *DEVICE.lock().unwrap() = Some(Dev(dev.clone()));
+    HAS_DEVICE.store(true, std::sync::atomic::Ordering::Release);
     static TIER: std::sync::Once = std::sync::Once::new();
     TIER.call_once(|| host::log!("{}", heap_tier_line(dev)));
     crate::budget::start(dev);
@@ -219,6 +221,12 @@ pub(crate) fn heap_tier_line(dev: &ID3D12Device) -> String {
         Ok(()) => format!("mem: the card's resource heap tier is {} (2: buffers, targets and other textures may share one heap)", o.ResourceHeapTier.0),
         Err(e) => format!("mem: the card's resource heap tier could not be asked: {e}"),
     }
+}
+
+/// Lock-free check for whether `attach_device` has handed down a D3D12 device.
+#[inline]
+pub(crate) fn has_device() -> bool {
+    HAS_DEVICE.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The device `gfx` handed down, for opening PC memory as heaps.

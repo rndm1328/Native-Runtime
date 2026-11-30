@@ -153,6 +153,8 @@ thread_local! {
     pub(crate) static TEST_RT_SECOND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// [`native_rt`] in tests.
     pub(crate) static TEST_NATIVE_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`rt_fast_miss`] in tests.
+    pub(crate) static TEST_RT_FAST_MISS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// [`native_rt_verify`] in tests.
     pub(crate) static TEST_NATIVE_RT_VERIFY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// [`native_rt_count`] in tests.
@@ -182,6 +184,20 @@ pub fn native_rt() -> bool {
 fn native_rt_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_RT").is_some_and(|v| v == "1" || v == "check"))
+}
+
+/// Fast-miss ray tracing (`VICTORY_RT_FAST_MISS=1`, off by default): when ray tracing is off
+/// (`VICTORY_RT_OFF=1`), `image_bvh*` returns an immediate constant miss (`[NONE; 4]` for box
+/// nodes, `MISS` for triangles/others) without looking up the title-memory directory or running
+/// the software node test. Keeps miss-bin classification intact for downstream sky/miss passes.
+/// Part of the translation: automatically recorded in the shader cache marker's `switches`.
+pub fn rt_fast_miss() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_FAST_MISS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_FAST_MISS").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_NATIVE_RT=check`: the port's check mode of this layer. Native ray tracing with

@@ -1913,3 +1913,63 @@ fn stores_through_a_root_uav_mark_their_pages_on_warp() {
     assert_eq!(all, 2, "only those (marked pages {set:x?}, want {page:x} and {:x})", page + 1);
     assert_eq!(marks[marks.len() - 1] & 1, 0, "trusted");
 }
+
+/// `VICTORY_RT_FAST_MISS=1`: `image_bvh64_intersect_ray` lowers without binding title memory
+/// (`SLOT_MEMORY` / `SLOT_FAULTS`), returns `[NONE; 4]` for box kinds 4/5 and `MISS` for
+/// triangles/others, and leaves inactive lanes untouched.
+#[test]
+fn rt_fast_miss_answers_empty_without_title_memory() {
+    use super::shader::{SLOT_FAULTS, SLOT_MEMORY};
+    let prev = super::TEST_RT_FAST_MISS.replace(Some(true));
+    let built = build(true, WHOLE);
+    super::TEST_RT_FAST_MISS.set(prev);
+    let (shader, res) = built.expect("fast-miss lowers and validates");
+    assert_eq!(res.bvh.len(), 1);
+    assert!(!shader.root_srvs.contains(&SLOT_MEMORY), "fast-miss must not bind SLOT_MEMORY");
+    assert!(!shader.root_uavs.contains(&SLOT_FAULTS), "fast-miss must not bind SLOT_FAULTS");
+
+    let mut s = Scene::new();
+    let n = s.add([0u32; 28], 32);
+    let ray = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
+    let batch: Vec<Case> = (0..THREADS as usize)
+        .map(|t| if t % 9 == 8 { None } else { Some((n, (t % 8) as u32, ray)) })
+        .collect();
+    let data = buffer(&s, &batch, 0x1000_0000);
+
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(true) else {
+        eprintln!("no SM 6.6 WARP device; skipped");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("WARP compute_pipeline");
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; 5]))],
+                views: &[
+                    View::Buffer {
+                        data: &data,
+                        stride: Stride::Raw,
+                    },
+                    View::RawUav(4 * THREADS),
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("WARP dispatch");
+    let miss_bits = bvh::MISS.map(f32::to_bits);
+    for (t, case) in batch.iter().enumerate() {
+        let got: [u32; 4] = out[0][4 * t..4 * t + 4].try_into().unwrap();
+        let want = match case {
+            None => BEFORE,
+            Some((_, 4 | 5, _)) => [bvh::NONE; 4],
+            Some(_) => miss_bits,
+        };
+        assert_eq!(got, want, "thread {t} ({case:?})");
+    }
+}

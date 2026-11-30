@@ -242,11 +242,28 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
 
 /// Read-mostly mirror of `State::regions` so hot lookups (`region_at`) never contend on `STATE`.
 static REGIONS_CACHE: RwLock<Vec<Region>> = RwLock::new(Vec::new());
+/// Compact hot metadata mirror of `State::regions`: `(base, size, home, class_idx, card_only)`
+/// so `homes::region_home` and `homes::gpu_at` never clone `Region` or scan class-name strings.
+static REGIONS_META: RwLock<Vec<(usize, usize, Home, u8, bool)>> = RwLock::new(Vec::new());
 
 fn sync_regions_cache(regions: &[Region]) {
-    let mut c = REGIONS_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    c.clear();
-    c.extend_from_slice(regions);
+    {
+        let mut c = REGIONS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        c.clear();
+        c.extend_from_slice(regions);
+    }
+    let mut m = REGIONS_META.write().unwrap_or_else(|e| e.into_inner());
+    m.clear();
+    for r in regions {
+        m.push((r.base, r.size, r.home, class_index(r.what).min(31) as u8, resources::card_only(r.what)));
+    }
+}
+
+/// Compact metadata of the smallest region holding `va`: `(base, size, home, class_idx, card_only)`.
+#[inline]
+pub(crate) fn region_meta_at(va: usize) -> Option<(usize, usize, Home, u8, bool)> {
+    let m = REGIONS_META.read().unwrap_or_else(|e| e.into_inner());
+    m.iter().filter(|&&(base, size, ..)| va >= base && va < base + size).min_by_key(|&&(_, size, ..)| size).copied()
 }
 
 /// The bytes a free covers (a release of size 0 is the whole region at `addr`) and the regions
