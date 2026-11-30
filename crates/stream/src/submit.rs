@@ -222,6 +222,62 @@ fn entries_overlap(entries: &[TileEntry], at: &D3D12_TILED_RESOURCE_COORDINATE, 
     })
 }
 
+/// UpdateTileMappings calls by what the tiles are mapped to: 0 card memory of their own, 1 the
+/// shared tile of zeros, 2 no memory, 3 a whole resource in one range.
+const MAPPING_CALLS: [&str; 4] = [
+    "stream: UpdateTileMappings calls to card memory",
+    "stream: UpdateTileMappings calls to the tile of zeros",
+    "stream: UpdateTileMappings calls to no memory",
+    "stream: UpdateTileMappings calls for a whole resource",
+];
+const MAPPING_TILES: [&str; 4] = [
+    "stream: tiles passed to UpdateTileMappings, to card memory",
+    "stream: tiles passed to UpdateTileMappings, to the tile of zeros",
+    "stream: tiles passed to UpdateTileMappings, to no memory",
+    "stream: tiles passed to UpdateTileMappings, a whole resource (not counted in tiles)",
+];
+const MAPPING_US: [&str; 4] = [
+    "stream: microseconds in UpdateTileMappings, to card memory",
+    "stream: microseconds in UpdateTileMappings, to the tile of zeros",
+    "stream: microseconds in UpdateTileMappings, to no memory",
+    "stream: microseconds in UpdateTileMappings, a whole resource",
+];
+const MAPPING_SLOW: &str = "stream: microseconds in UpdateTileMappings calls that took over a millisecond";
+
+fn mapping_kind(flag: D3D12_TILE_RANGE_FLAGS, whole: bool) -> usize {
+    if whole {
+        3
+    } else if flag == D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE {
+        1
+    } else if flag == D3D12_TILE_RANGE_FLAG_NULL {
+        2
+    } else {
+        0
+    }
+}
+
+/// One UpdateTileMappings call of `kind` (`mapping_kind`) counted: its time and its tiles.
+fn count_mapping(kind: usize, us: u64, tiles: u64) {
+    host::meter::count(MAPPING_CALLS[kind], 1, false);
+    host::meter::count(MAPPING_US[kind], us, false);
+    if tiles > 0 {
+        host::meter::count(MAPPING_TILES[kind], tiles, false);
+    }
+    if us > 1000 {
+        host::meter::count(MAPPING_SLOW, us, false);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_mapping_call_is_counted_by_what_its_tiles_map_to() {
+    assert_eq!(mapping_kind(D3D12_TILE_RANGE_FLAG_NONE, false), 0);
+    assert_eq!(mapping_kind(D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE, false), 1);
+    assert_eq!(mapping_kind(D3D12_TILE_RANGE_FLAG_NULL, false), 2);
+    assert_eq!(mapping_kind(D3D12_TILE_RANGE_FLAG_NULL, true), 3);
+    assert_eq!(mapping_kind(D3D12_TILE_RANGE_FLAG_NONE, true), 3);
+}
+
 /// Group barrier-free tile ops by resource (preserving exact arrival order per resource, since
 /// distinct resources are independent between `Op::Run`/`Op::Signal` barriers) and coalesce
 /// consecutive same-heap regions on each resource into one `UpdateTileMappings` call.
@@ -233,9 +289,16 @@ fn make_tile_batch(q: &ID3D12CommandQueue, batch: &mut Vec<Op>, s: &Shared) {
             Op::OneTile { tiles, .. } => *tiles as u64,
             _ => 0,
         };
+        let kind = match &op {
+            Op::Tiles { region: None, .. } => 3,
+            Op::Tiles { heap: None, .. } => 2,
+            Op::OneTile { .. } => 1,
+            _ => 0,
+        };
         let t = std::time::Instant::now();
         make(q, op, s);
         let us = t.elapsed().as_micros() as u64;
+        count_mapping(kind, us, tiles);
         host::meter::count("stream: microseconds in UpdateTileMappings (the card submitter; no lock held)", us, false);
         host::meter::count("stream: UpdateTileMappings calls made", 1, false);
         if tiles > 0 {
@@ -289,6 +352,7 @@ fn make_tile_batch(q: &ID3D12CommandQueue, batch: &mut Vec<Op>, s: &Shared) {
         starts.clear();
         counts.clear();
         let mut total_tiles = 0u64;
+        let kind = mapping_kind(entries[0].flag, false);
         for e in entries.drain(..) {
             total_tiles += e.count as u64;
             coords.push(e.coord);
@@ -314,6 +378,7 @@ fn make_tile_batch(q: &ID3D12CommandQueue, batch: &mut Vec<Op>, s: &Shared) {
             );
         }
         let us = t.elapsed().as_micros() as u64;
+        count_mapping(kind, us, total_tiles);
         host::meter::count("stream: microseconds in UpdateTileMappings (the card submitter; no lock held)", us, false);
         host::meter::count("stream: UpdateTileMappings calls made", 1, false);
         if total_tiles > 0 {
@@ -346,6 +411,7 @@ fn make_tile_batch(q: &ID3D12CommandQueue, batch: &mut Vec<Op>, s: &Shared) {
                         unsafe { q.UpdateTileMappings(&res, 1, None, None, None::<&ID3D12Heap>, 1, Some(&flag), None, None, D3D12_TILE_MAPPING_FLAG_NONE) };
                     }
                     let us = t.elapsed().as_micros() as u64;
+                    count_mapping(3, us, 0);
                     host::meter::count("stream: microseconds in UpdateTileMappings (the card submitter; no lock held)", us, false);
                     host::meter::count("stream: UpdateTileMappings calls made", 1, false);
                 }

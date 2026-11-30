@@ -637,6 +637,9 @@ impl<V> Shard<V> {
 static TWIN_SRC: [Shard<TwinSrc>; SHARDS] = [const { Shard::new() }; SHARDS];
 static TWIN_LOCKS: host::Counter = host::Counter::new("gfx: twin map shard locks taken (views made, descriptor copies and publishes that passed the filter)");
 static TWIN_WAITS: host::Counter = host::Counter::new("gfx: twin map shard locks that waited (another thread held the shard)");
+/// Locks a finer filter would save: the handle shared a filter bucket with a twin's, or was the
+/// other end of a copy, and had no entry.
+static TWIN_EMPTY: host::Counter = host::Counter::new("gfx: twin map shard locks taken by a descriptor copy for a handle with no entry (nothing read, nothing changed)");
 #[inline]
 fn twin_shard(game: usize) -> std::sync::MutexGuard<'static, HandleMap<TwinSrc>> {
     TWIN_SRC[shard_of(game)].lock(&TWIN_LOCKS, &TWIN_WAITS)
@@ -714,14 +717,23 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
 fn twin_carry(dst: usize, src: usize) {
     let t = if twin_maybe(src) {
         let m = twin_shard(src);
-        m.get(&src).map(TwinSrc::copy)
+        let t = m.get(&src).map(TwinSrc::copy);
+        if t.is_none() {
+            TWIN_EMPTY.hit();
+        }
+        t
     } else {
         None
     };
     let mut m = twin_shard(dst);
     match t {
         Some(t) => twin_insert(&mut m, dst, t),
-        None => twin_remove(&mut m, dst),
+        None => {
+            if !m.contains_key(&dst) {
+                TWIN_EMPTY.hit();
+            }
+            twin_remove(&mut m, dst)
+        }
     }
 }
 
@@ -1345,13 +1357,19 @@ static SIDE_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 static SIDE_LOCKS: host::Counter = host::Counter::new("gfx: side map shard locks taken (views and copies at handles outside the view table)");
 static SIDE_WAITS: host::Counter = host::Counter::new("gfx: side map shard locks that waited (another thread held the shard)");
 
+/// Reads a filter by handle would answer with no lock.
+static SIDE_EMPTY: host::Counter = host::Counter::new("gfx: side map shard locks taken by a read of a handle with nothing kept (zeros read)");
 /// What is kept for handle `game` (nothing kept: zeros).
 #[inline]
 fn side_read(game: usize) -> Side {
     if SIDE_LIVE.load(Relaxed) == 0 {
         return Side::default();
     }
-    SIDE[shard_of(game)].lock(&SIDE_LOCKS, &SIDE_WAITS).get(&game).copied().unwrap_or_default()
+    let kept = SIDE[shard_of(game)].lock(&SIDE_LOCKS, &SIDE_WAITS).get(&game).copied();
+    if kept.is_none() {
+        SIDE_EMPTY.hit();
+    }
+    kept.unwrap_or_default()
 }
 /// Change what is kept for handle `game` (`change` sees zeros for a handle with nothing kept):
 /// the parts it leaves alone stay.
