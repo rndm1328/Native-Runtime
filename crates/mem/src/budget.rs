@@ -11,12 +11,15 @@
 //! budget when Windows says it changed, and logs the word beside the budget every minute.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HANDLE, LUID};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS_EX};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject};
 
 static SYSTEM: AtomicU64 = AtomicU64::new(0);
 static GRAPHICS_ON_CARD: AtomicU64 = AtomicU64::new(0);
@@ -24,6 +27,8 @@ static CARD_USAGE: AtomicU64 = AtomicU64::new(0);
 static CARD_BUDGET: AtomicU64 = AtomicU64::new(0);
 static WORD: AtomicUsize = AtomicUsize::new(0);
 static STARTED: Once = Once::new();
+static DEBUG_ADAPTER: OnceLock<IDXGIAdapter3> = OnceLock::new();
+const RAM_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Latest DXGI local video-memory headroom (`budget.saturating_sub(usage)`), or `None` before the
 /// budget thread has reported (e.g. unit tests).
@@ -73,6 +78,78 @@ fn committed(va: usize) -> bool {
     let mut m = MEMORY_BASIC_INFORMATION::default();
     let n = unsafe { VirtualQuery(Some(va as _), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
     n != 0 && m.State == MEM_COMMIT
+}
+
+fn ram_log_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VICTORY_RAM_LOG").as_deref() != Ok("0"))
+}
+
+fn adapter_by_luid(luid: LUID) -> windows::core::Result<IDXGIAdapter3> {
+    unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?.EnumAdapterByLuid(luid) }
+}
+
+/// Find the adapter before installing the D3D callback, which must avoid calling D3D.
+pub fn prepare_ram_log(dev: &ID3D12Device) {
+    if ram_log_enabled() && DEBUG_ADAPTER.get().is_none() {
+        match adapter_by_luid(unsafe { dev.GetAdapterLuid() }) {
+            Ok(adapter) => { let _ = DEBUG_ADAPTER.set(adapter); }
+            Err(e) => host::log!("mem: adapter for the D3D error snapshot unavailable: {e}"),
+        }
+    }
+}
+
+/// Take a fresh sample for the debug callback, without taking mem's state locks.
+pub fn ram_error_line() -> Option<String> {
+    if !ram_log_enabled() {
+        return None;
+    }
+    let adapter = DEBUG_ADAPTER.get();
+    let local = adapter.and_then(|a| video_memory(a, DXGI_MEMORY_SEGMENT_GROUP_LOCAL).ok());
+    Some(ram_line(adapter, local.as_ref()))
+}
+
+fn video_memory(adapter: &IDXGIAdapter3, group: DXGI_MEMORY_SEGMENT_GROUP) -> windows::core::Result<DXGI_QUERY_VIDEO_MEMORY_INFO> {
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info)? };
+    Ok(info)
+}
+
+fn physical_memory() -> windows::core::Result<MEMORYSTATUSEX> {
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe { GlobalMemoryStatusEx(&mut m)? };
+    Ok(m)
+}
+
+// GlobalMemoryStatusEx's page-file counters can be capped by the process's commit limit.
+fn system_commit() -> windows::core::Result<(u64, u64)> {
+    let mut p = PERFORMANCE_INFORMATION::default();
+    unsafe { GetPerformanceInfo(&mut p, size_of::<PERFORMANCE_INFORMATION>() as u32)? };
+    let avail = p.CommitLimit.saturating_sub(p.CommitTotal);
+    Ok(((avail * p.PageSize) as u64, (p.CommitLimit * p.PageSize) as u64))
+}
+
+fn process_memory() -> windows::core::Result<PROCESS_MEMORY_COUNTERS_EX> {
+    let mut p = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&mut p as *mut PROCESS_MEMORY_COUNTERS_EX).cast(), p.cb)? };
+    Ok(p)
+}
+
+fn ram_line(adapter: Option<&IDXGIAdapter3>, local: Option<&DXGI_QUERY_VIDEO_MEMORY_INFO>) -> String {
+    let pair = |avail: u64, total: u64| format!("{} of {}", avail >> 20, total >> 20);
+    let phys = physical_memory();
+    let physical = phys.as_ref().map_or_else(|e| format!("unavailable ({e})"), |m| pair(m.ullAvailPhys, m.ullTotalPhys));
+    let process_commit = phys.as_ref().map_or_else(|_| "unavailable".into(), |m| pair(m.ullAvailPageFile, m.ullTotalPageFile));
+    let commit = system_commit().map_or_else(|e| format!("unavailable ({e})"), |(avail, total)| pair(avail, total));
+    let process = process_memory().map_or_else(
+        |e| format!("process memory unavailable ({e})"),
+        |p| format!("process private MB {}, working set MB {}", p.PrivateUsage >> 20, p.WorkingSetSize >> 20),
+    );
+    let video = |info: Option<&DXGI_QUERY_VIDEO_MEMORY_INFO>| {
+        info.map_or_else(|| "unavailable".into(), |v| format!("{}/{}", v.CurrentUsage >> 20, v.Budget >> 20))
+    };
+    let shared = adapter.and_then(|a| video_memory(a, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL).ok());
+    format!("ram: avail phys MB {physical}, system commit avail MB {commit}, process commit avail MB {process_commit}, {process}; card use/budget MB local {}, non-local {}", video(local), video(shared.as_ref()))
 }
 
 /// Start the budget thread, once, when the device comes (from `attach_device`): the memory line
@@ -151,7 +228,7 @@ impl Word {
 }
 
 fn run(sites: Option<(usize, usize)>, luid: LUID) {
-    let adapter: IDXGIAdapter3 = match unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(luid)) } {
+    let adapter = match adapter_by_luid(luid) {
         Ok(a) => a,
         Err(e) => {
             host::log!("mem: budget: the device's adapter is not found: {e}; no memory line, and the word is left as the game wrote it");
@@ -168,15 +245,22 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
     let _cookie = unsafe { adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(event) };
     let mut word = Word::default();
     let mut minute: Option<std::time::Instant> = None;
+    let mut next_ram = ram_log_enabled().then(|| Instant::now() + RAM_INTERVAL);
     loop {
         // Wakes on a budget change, or every second for the line and stream's counts.
-        if unsafe { WaitForSingleObject(event, 1000) }.0 == 0 {
+        let wait_ms = next_ram.map_or(1000, |due| {
+            due.saturating_duration_since(Instant::now()).as_millis().max(1) as u32
+        });
+        if unsafe { WaitForSingleObject(event, wait_ms) }.0 == 0 {
             BUDGET_EVENTS.hit();
         }
-        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.is_err() {
-            continue;
+        let info = video_memory(&adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+        let now = Instant::now();
+        if next_ram.is_some_and(|due| now >= due) {
+            next_ram = Some(now + RAM_INTERVAL);
+            host::log!("mem: {}", ram_line(Some(&adapter), info.as_ref().ok()));
         }
+        let Ok(info) = info else { continue };
         CARD_USAGE.store(info.CurrentUsage, Ordering::Relaxed);
         CARD_BUDGET.store(info.Budget, Ordering::Release);
         crate::residency::pressure(info.CurrentUsage, info.Budget);
@@ -320,8 +404,20 @@ pub(crate) fn line(f: &crate::Figures, streamed_on_card: u64, system: u64, info:
 
 #[cfg(test)]
 mod tests {
-    use super::word_for;
+    use super::{physical_memory, process_memory, system_commit, word_for};
     const M: u64 = 1 << 20;
+
+    #[test]
+    fn ram_snapshot_reports_physical_commit_and_process_memory() {
+        let phys = physical_memory().unwrap();
+        assert!((1..=phys.ullTotalPhys).contains(&phys.ullAvailPhys));
+        assert!((1..=phys.ullTotalPageFile).contains(&phys.ullAvailPageFile));
+        let (avail, limit) = system_commit().unwrap();
+        assert!((1..=limit).contains(&avail));
+        let process = process_memory().unwrap();
+        assert!(process.PrivateUsage > 0);
+        assert!(process.WorkingSetSize > 0);
+    }
 
     #[test]
     fn the_word_follows_the_card_and_never_passes_the_games_value() {

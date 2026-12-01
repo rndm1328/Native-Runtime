@@ -55,7 +55,7 @@ pub mod census;
 mod watch;
 mod viewed;
 
-pub use budget::set_streamed;
+pub use budget::{prepare_ram_log, ram_error_line, set_streamed};
 pub use card::{attach_device, in_write_only_pool, supports_gpu_upload, write_combined, write_combined_range, write_only_heaps, WINDOW};
 
 /// Record a GPU write targeting `[va, va + len)` (`kind`: 0 UAV view, 1 root UAV, 2 copy dest,

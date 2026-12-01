@@ -849,9 +849,9 @@ fn region_home(va: usize, access: Access, bytes: u64) -> Option<GpuHome> {
             let (r, gpu) = opened_fast(false, base, given).or_else(|| {
                 let dev = crate::card::device()?;
                 let made = if let Some(sec_h) = crate::bufguard::section_for(base) {
-                    opened(false, base, || open_section(&dev, windows::Win32::Foundation::HANDLE(sec_h as _)), size as u64, &dev)
+                    opened(false, base, || open_section(&dev, windows::Win32::Foundation::HANDLE(sec_h as _)), size as u64, &dev, "from a guarded section's view", base)
                 } else {
-                    opened(false, base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(base as _) }.map(|h| (h, 0)), size as u64, &dev)
+                    opened(false, base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(base as _) }.map(|h| (h, 0)), size as u64, &dev, "from address", base)
                 };
                 made.and_then(|_| opened_fast(false, base, given))
             })?;
@@ -875,7 +875,7 @@ fn region_home(va: usize, access: Access, bytes: u64) -> Option<GpuHome> {
                     let s = crate::state();
                     (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
                 };
-                let out = opened(true, sec, || open_section(&dev, handle), pages * crate::PAGE as u64, &dev);
+                let out = opened(true, sec, || open_section(&dev, handle), pages * crate::PAGE as u64, &dev, "from a section's view", va);
                 if out.is_some() {
                     crate::ownership::note_opened_region(base, size);
                 }
@@ -1100,6 +1100,8 @@ fn opened(
     open: impl FnOnce() -> windows::core::Result<(ID3D12Heap, usize)>,
     size: u64,
     dev: &ID3D12Device3,
+    source: &str,
+    va: usize,
 ) -> Option<(ID3D12Resource, u64)> {
     unmap_retired();
     let mut g = OPENED_HEAPS.write().unwrap();
@@ -1125,6 +1127,7 @@ fn opened(
     match made {
         Ok((heap, view, r, gpu)) => {
             OPENED.hit();
+            host::log!("mem: opened heap {:p} {source} at VA {va:#x}, {} MB ({size} bytes)", heap.as_raw(), size >> 20);
             // The streaming pool's own section opened whole: its every page is then charged to the
             // card's shared segment, and a page of it can no longer be let go.
             if is_section && crate::streaming::is_pool_section(key) && POOL_SECTION_OPENED.hit() <= 4 {
