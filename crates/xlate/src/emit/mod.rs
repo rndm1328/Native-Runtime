@@ -622,21 +622,32 @@ pub fn bvh_page_cache() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass but the last one below (63).
+/// - unset: every pass except `WIDE` (`DEFAULT`).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
 ///   says about its condition, 16 one read for one place within a block,
 ///   32 a first-lane read of two host waves without the round that asks
-///   which half has a lane (where every lane has one).
-///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   which half has a lane (where every lane has one), 64 wide scalar loads
+///   (off unless asked), 128 immutable metadata loads (`t255`/`t244`) as pure
+///   plus nearest-dominator (LCA) handle hoisting (`VICTORY_OPT_HANDLES=0`
+///   disables independently), 256 read-only buffer/CBV loads as pure in
+///   write-free shaders (`VICTORY_OPT_PURE_CBV=0` disables independently).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        let mut p = parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref());
+        if std::env::var_os("VICTORY_OPT_HANDLES").is_some_and(|v| v == "0") {
+            p &= !bitcode::opt::HANDLES;
+        }
+        if std::env::var_os("VICTORY_OPT_PURE_CBV").is_some_and(|v| v == "0") {
+            p &= !bitcode::opt::PURE_CBV;
+        }
+        p
+    })
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -657,7 +668,11 @@ pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("VICTORY_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
+        let mut bits = parse_set(value.as_deref(), rdna::ALL, rdna::ALL);
+        if std::env::var_os("VICTORY_F16_NATIVE").is_some_and(|v| v == "0") {
+            bits &= !rdna::F16;
+        }
+        bits
     })
 }
 
@@ -675,7 +690,11 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
-    pub const ALL: u32 = 15;
+    /// 16-bit float arithmetic (`v_add_f16`, `v_sub_f16`, `v_mul_f16`, `v_fma_f16`,
+    /// `v_pk_*_f16`, ...): native SM 6.6 `half` operations (bit-exact RTNE on RDNA;
+    /// `VICTORY_F16_NATIVE=0` disables this bit independently).
+    pub const F16: u32 = 16;
+    pub const ALL: u32 = 31;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -2551,12 +2570,12 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 63, "the passes of the builds before the wide loads");
+        assert_eq!(usual, 447, "all passes except wide loads");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

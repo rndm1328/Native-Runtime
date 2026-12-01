@@ -300,4 +300,13 @@ mod tests {
         let legacy = base.replace("\trt_fast_miss=0", "").replace("\trt_fast_miss=1", "");
         assert!(!parse_marker(&legacy).expect("legacy marker parses").rt_fast_miss);
     }
+
+    #[test]
+    fn independent_perf_switches_are_cache_keyed() {
+        let all: Vec<&str> = env!("VICTORY_SHADER_SWITCHES").split(',').collect();
+        for sw in ["VICTORY_F16_NATIVE", "VICTORY_OPT_HANDLES", "VICTORY_OPT_PURE_CBV"] {
+            assert!(all.contains(&sw), "{sw} missing from VICTORY_SHADER_SWITCHES");
+            assert!(!NOT_TRANSLATION.contains(&sw), "{sw} must not be excluded from cache marker switches");
+        }
+    }
 }

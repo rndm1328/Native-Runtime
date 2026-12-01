@@ -2350,3 +2350,102 @@ fn an_lds_access_past_the_programs_lds_reads_0_and_writes_nothing() {
     }
     assert!(places >= 2, "{places} LDS places");
 }
+
+/// Native SM 6.6 `half` lowering (`rdna::F16`): verifies DXIL validation, native `half`
+/// IR emission (no `f16_nearest` emulation), and bit-exact RTNE on the hardware card for
+/// midpoint ties, tie-to-even, overflow to infinity, subnormal preservation, signed zero,
+/// and true fused 1-rounding `v_fma_f16` / `v_pk_fma_f16`.
+#[test]
+fn native_f16_alu_matches_console_rtne_on_card() {
+    let lit = |vreg: u32, val: u32| -> [u32; 2] { [0x7E00_02FF | (vreg << 17), val] };
+    // VOP3 helper: op(10) in bits 16..25, vdst in 0..7; word1: src0(0..8), src1(9..17), src2(18..26).
+    let vop3 = |op: u32, dst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+        [0xD400_0000 | (op << 16) | dst, s0 | (s1 << 9) | (s2 << 18)]
+    };
+    let mut words: Vec<u32> = Vec::new();
+    // 0: v_add_f16 0x3C03 + 0x4000 -> 0x4202 (midpoint tie rounds up to even)
+    words.extend(lit(1, 0x3C03));
+    words.extend(lit(2, 0x4000));
+    words.push(0x6400_0501 | (10 << 17)); // v_add_f16 v10, v1, v2
+    // 1: v_add_f16 0x3C01 + 0x4000 -> 0x4200 (midpoint tie rounds down to even)
+    words.extend(lit(1, 0x3C01));
+    words.push(0x6400_0501 | (11 << 17)); // v_add_f16 v11, v1, v2
+    // 2: v_add_f16 0x7BFF + 0x4C00 -> 0x7C00 (65504 + 16 overflows to +inf)
+    words.extend(lit(1, 0x7BFF));
+    words.extend(lit(2, 0x4C00));
+    words.push(0x6400_0501 | (12 << 17)); // v_add_f16 v12, v1, v2
+    // 3: v_add_f16 0x0001 + 0x0001 -> 0x0002 (subnormal preserved)
+    words.extend(lit(1, 0x0001));
+    words.extend(lit(2, 0x0001));
+    words.push(0x6400_0501 | (13 << 17)); // v_add_f16 v13, v1, v2
+    // 4: v_add_f16 0x8000 + 0x8000 -> 0x8000 (signed zero preserved)
+    words.extend(lit(1, 0x8000));
+    words.extend(lit(2, 0x8000));
+    words.push(0x6400_0501 | (14 << 17)); // v_add_f16 v14, v1, v2
+    // 5: v_fma_f16 (1+2^-10)*(1-2^-11) + (-1.0) = 2^-11 - 2^-21 = 0x0FFE (true fused witness; unfused -> 0x0000)
+    //    VOP3 v_fma_f16 = op 843 = 0x34B (GFX10)
+    words.extend(lit(1, 0x3C01));
+    words.extend(lit(2, 0x3BFF));
+    words.extend(lit(3, 0xBC00));
+    words.extend(vop3(0x34B, 15, 256 + 1, 256 + 2, 256 + 3));
+    // 6: v_pk_fma_f16 packed two lanes:
+    //    lo: 0x3C01 * 0x3BFF + 0xBC00 = 0x0FFE (fused cancel; unfused -> 0x0000)
+    //    hi: 0x5C00 * 0x5C00 + 0xF400 = 256*256 - 16384 = 49152 = 0x7A00 (fused overflow-cancel; unfused -> +inf)
+    //    VOP3P v_pk_fma_f16 = op 0x0E (0xCC00_0000 | (0x0E << 16) | opsel_hi=7<<7 | dst)
+    words.extend(lit(4, 0x5C00_3C01));
+    words.extend(lit(5, 0x5C00_3BFF));
+    words.extend(lit(6, 0xF400_BC00));
+    words.extend([
+        0xCC0E_0000 | (1 << 14) | 16, // v_pk_fma_f16 v16, v4, v5, v6 (opsel_hi=0b111: w0[14] & w1[27:28])
+        (256 + 4) | ((256 + 5) << 9) | ((256 + 6) << 18) | (0b11 << 27),
+    ]);
+    // Store v10..v16 into UAV buffer at byte offsets 0..24.
+    for (idx, reg) in (10u32..=16).enumerate() {
+        words.extend([
+            (0x38 << 26) | (0x1C << 18) | (idx as u32 * 4),
+            (0x80 << 24) | (2 << 16) | (reg << 8),
+        ]);
+    }
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let was = lower::TEST_RDNA.replace(Some(super::rdna::ALL));
+    let shader = lowered(&native, &p, &HashSet::new());
+    lower::TEST_RDNA.set(was);
+    let shader = shader.expect("lower with rdna::F16");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    if let Ok(dxc) = ::shader::dxc::Dxc::new() {
+        let dis = dxc.disassemble(&shader.dxil).expect("disassemble");
+        assert!(dis.contains("fadd half"), "expected native fadd half");
+        assert!(dis.contains("dx.op.tertiary.f16"), "expected native tertiary.f16 FMad");
+        assert!(!dis.contains("legacyF32ToF16"), "expected zero legacyF32ToF16 fallback");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped card check");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(8)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    assert_eq!(out[0][0] & 0xFFFF, 0x4202, "tie up to even");
+    assert_eq!(out[0][1] & 0xFFFF, 0x4200, "tie down to even");
+    assert_eq!(out[0][2] & 0xFFFF, 0x7C00, "overflow to +inf");
+    assert_eq!(out[0][3] & 0xFFFF, 0x0002, "subnormal preserved");
+    assert_eq!(out[0][4] & 0xFFFF, 0x8000, "signed zero preserved");
+    assert_eq!(out[0][5] & 0xFFFF, 0x0FFE, "true fused v_fma_f16");
+    assert_eq!(out[0][6], 0x7A00_0FFE, "true fused v_pk_fma_f16 (fused cancel + overflow-cancel)");
+}

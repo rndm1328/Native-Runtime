@@ -60,12 +60,18 @@ pub const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// Immutable metadata loads (`t255`/`t244`) as pure plus nearest-common-dominator
+/// (LCA) hoisting of uniform descriptor handle chains (`VICTORY_OPT_HANDLES=0` off).
+pub const HANDLES: u32 = 128;
+/// Read-only raw buffer / CBV loads as pure in shaders that write no resource
+/// memory (`VICTORY_OPT_PURE_CBV=0` off).
+pub const PURE_CBV: u32 = 256;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | HANDLES | PURE_CBV;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
+/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=511` asks
 /// for it).
 pub const DEFAULT: u32 = ALL & !WIDE;
 
@@ -79,6 +85,8 @@ pub(crate) struct Usage {
     pub rovs: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// A native 16-bit type (`half` or `i16`), as a result or an operand.
+    pub native_16bit: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -227,9 +235,377 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
+    /// Whether `h` is an annotated handle to one of the host's immutable metadata
+    /// root SRVs (`t255` `SLOT_STRIDES` or `t244` `SLOT_REMAINDERS` in `ROOT_CBV_SPACE=1`).
+    fn is_immutable_meta_srv(&self, h: V) -> bool {
+        let V::Inst(ann_i) = h else { return false };
+        let Op::Call(af, aargs) = &self.insts[ann_i as usize].op else { return false };
+        if self.funcs[*af as usize].name != "dx.op.annotateHandle" || aargs.len() < 2 {
+            return false;
+        }
+        let V::Inst(ch_i) = aargs[1] else { return false };
+        let Op::Call(cf, cargs) = &self.insts[ch_i as usize].op else { return false };
+        if self.funcs[*cf as usize].name != "dx.op.createHandleFromBinding" || cargs.len() < 2 {
+            return false;
+        }
+        let V::Const(ci) = cargs[1] else { return false };
+        let Const::Aggregate(fields) = &self.consts[ci as usize].1 else { return false };
+        if fields.len() != 4 {
+            return false;
+        }
+        let int = |idx: usize| match self.consts[fields[idx] as usize].1 {
+            Const::Int(k) => Some(k),
+            _ => None,
+        };
+        matches!(
+            (int(0), int(1), int(2), int(3)),
+            (Some(255), Some(255), Some(1), Some(0)) | (Some(244), Some(244), Some(1), Some(0))
+        )
+    }
+
+    /// Whether instruction `i` is a `rawBufferLoad` from `t255` or `t244`.
+    fn is_meta_load(&self, i: u32) -> bool {
+        matches!(
+            &self.insts[i as usize].op,
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad")
+                    && args.get(1).is_some_and(|&h| self.is_immutable_meta_srv(h))
+        )
+    }
+
+    /// Whether `h` is an annotated read-only (non-UAV) resource handle.
+    fn is_readonly_annotated_handle(&self, h: V) -> bool {
+        let V::Inst(ann_i) = h else { return false };
+        let Op::Call(af, aargs) = &self.insts[ann_i as usize].op else { return false };
+        if self.funcs[*af as usize].name != "dx.op.annotateHandle" || aargs.len() < 3 {
+            return false;
+        }
+        let V::Const(ci) = aargs[2] else { return false };
+        let Const::Aggregate(fields) = &self.consts[ci as usize].1 else { return false };
+        fields
+            .first()
+            .and_then(|&fc| match self.consts[fc as usize].1 {
+                Const::Int(kind) => Some((kind & 0x1000) == 0),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Whether any reached block writes GPU resource/shared memory or synchronizes
+    /// across threads. Thread-private (`space 0`, e.g. step-budget counter) stores
+    /// and stage outputs/discards do not write buffer/CBV memory.
+    fn writes_resource_memory(&self, effects: &[Effect]) -> bool {
+        let reached = self.reached();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                match &self.insts[i as usize].op {
+                    Op::AtomicRmw(..) | Op::CmpXchg(..) => return true,
+                    Op::Store(ptr, _) => {
+                        let base = match *ptr {
+                            V::Inst(g) => match &self.insts[g as usize].op {
+                                Op::Gep(_, base, _) => *base,
+                                _ => *ptr,
+                            },
+                            _ => *ptr,
+                        };
+                        let private = matches!(base, V::Global(g) if self.globals[g as usize].space == 0);
+                        if !private {
+                            return true;
+                        }
+                    }
+                    Op::Call(f, _) if effects[*f as usize] == Effect::Writes => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let stage_only = name.starts_with("dx.op.storeOutput")
+                            || name.starts_with("dx.op.storeVertexOutput")
+                            || name.starts_with("dx.op.storePrimitiveOutput")
+                            || name == "dx.op.setMeshOutputCounts"
+                            || name == "dx.op.discard"
+                            || name == "dx.op.emitStream"
+                            || name == "dx.op.cutStream";
+                        if !stage_only {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a `createHandleFromHeap` index is clamped (safe to hoist to the
+    /// nearest common dominator without risking an out-of-bounds heap lookup).
+    fn is_clamped_heap_index(&self, idx: V) -> bool {
+        match idx {
+            V::Const(_) => true,
+            V::Inst(i) => match &self.insts[i as usize].op {
+                // `slot_remap`: bitcast(extract(rawBufferLoad(t255, ...)))
+                Op::Cast(Cast::Bitcast, V::Inst(ext)) => matches!(
+                    &self.insts[*ext as usize].op,
+                    Op::Extract(V::Inst(ld), 0) if self.is_meta_load(*ld)
+                ),
+                // `binary.i32` opcode 40 = UMin clamp (sampler / view-limit clamp)
+                Op::Call(f, args) => {
+                    self.funcs[*f as usize].name == "dx.op.binary.i32"
+                        && args.first().and_then(|&v| self.int_value(v)) == Some(40)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// [`HANDLES`]: hoists duplicated uniform descriptor handle chains (`t255`
+    /// remap/stride loads, clamped `createHandleFromHeap`, `annotateHandle`,
+    /// `t244` remainder loads) only as far as the nearest block dominating all
+    /// uses (the dominator-tree LCA), never speculatively to entry above an
+    /// outer guard. Returns whether any instruction moved.
+    fn hoist_handles_lca(&mut self, passes: u32) -> bool {
+        if self.blocks.len() <= 1 {
+            return false;
+        }
+        let effects = self.effects();
+        let writes_mem = self.writes_resource_memory(&effects);
+        let tree = self.dominator_tree();
+        let nb = self.blocks.len();
+        let mut idom = vec![usize::MAX; nb];
+        let mut depth = vec![0usize; nb];
+        idom[0] = 0;
+        for &b in &tree.order {
+            for &c in &tree.children[b] {
+                idom[c] = b;
+                depth[c] = depth[b] + 1;
+            }
+        }
+        let dominates = |a: usize, mut b: usize| -> bool {
+            while depth[b] > depth[a] {
+                b = idom[b];
+            }
+            b == a
+        };
+        let lca = |mut a: usize, mut b: usize| -> usize {
+            while depth[a] > depth[b] {
+                a = idom[a];
+            }
+            while depth[b] > depth[a] {
+                b = idom[b];
+            }
+            while a != b {
+                a = idom[a];
+                b = idom[b];
+            }
+            a
+        };
+
+        let mut block_of: Vec<Option<usize>> = vec![None; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                block_of[i as usize] = Some(b);
+            }
+        }
+
+        let is_hoistable_pure = |m: &Self, i: u32| -> bool {
+            if m.class(&effects, i, passes, writes_mem) != Effect::Pure {
+                return false;
+            }
+            if let Op::Call(f, args) = &m.insts[i as usize].op {
+                let name = m.funcs[*f as usize].name.as_str();
+                if name == "dx.op.getDimensions"
+                    || name.starts_with("dx.op.threadId")
+                    || name == "dx.op.flattenedThreadIdInGroup"
+                    || name.starts_with("dx.op.loadInput")
+                {
+                    return false;
+                }
+                // Only hoist immutable metadata loads (`t255`/`t244`), never general
+                // rawBufferLoads (even in write-free shaders).
+                if name.starts_with("dx.op.rawBufferLoad") && !m.is_meta_load(i) {
+                    return false;
+                }
+                if name == "dx.op.createHandleFromHeap" {
+                    let non_uniform = args.get(3).and_then(|&v| m.int_value(v)) != Some(0);
+                    let clamped = args.get(1).is_some_and(|&idx| m.is_clamped_heap_index(idx));
+                    if non_uniform || !clamped {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+
+        // Canonical value numbering across reached blocks so identical pure handle
+        // chains in sibling blocks share one `vn`.
+        let mut vn: Vec<u32> = (0..self.insts.len() as u32).collect();
+        let mut expr_vn: HashMap<Key, u32> = HashMap::new();
+        let map_v = |vn: &[u32], v: V| match v {
+            V::Inst(x) => V::Inst(vn[x as usize]),
+            other => other,
+        };
+        let mut seed_groups: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
+        let mut seed_order: Vec<u32> = Vec::new();
+
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                if !is_hoistable_pure(self, i) {
+                    continue;
+                }
+                let inst = &self.insts[i as usize];
+                let key = match &inst.op {
+                    Op::Bin(op, a, b_op) => {
+                        let (a, b_op) = (map_v(&vn, *a), map_v(&vn, *b_op));
+                        let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                            && self.int_bits(inst.ty).is_some();
+                        let (a, b_op) = if commutes && b_op < a { (b_op, a) } else { (a, b_op) };
+                        Some(Key::Bin(*op as u8, a, b_op))
+                    }
+                    Op::Cast(op, v) => Some(Key::Cast(*op as u8, inst.ty, map_v(&vn, *v))),
+                    Op::Cmp(p, a, b_op) => Some(Key::Cmp(*p, map_v(&vn, *a), map_v(&vn, *b_op))),
+                    Op::Select(c, t, f) => {
+                        Some(Key::Select(map_v(&vn, *c), map_v(&vn, *t), map_v(&vn, *f)))
+                    }
+                    Op::Extract(a, n) => Some(Key::Extract(map_v(&vn, *a), *n)),
+                    Op::Call(f, args) => {
+                        let mapped: Vec<V> = args.iter().map(|&a| map_v(&vn, a)).collect();
+                        Some(Key::Call(*f, mapped))
+                    }
+                    Op::Gep(ty, p, idx) => {
+                        let mapped: Vec<V> = idx.iter().map(|&x| map_v(&vn, x)).collect();
+                        Some(Key::Gep(*ty, map_v(&vn, *p), mapped))
+                    }
+                    Op::Load(p) => Some(Key::Load(map_v(&vn, *p))),
+                    _ => None,
+                };
+                if let Some(k) = key {
+                    let id = *expr_vn.entry(k).or_insert(i);
+                    vn[i as usize] = id;
+                }
+                let is_seed = self.is_meta_load(i)
+                    || match &self.insts[i as usize].op {
+                        Op::Call(f, args) => match self.funcs[*f as usize].name.as_str() {
+                            "dx.op.createHandleFromHeap" => true,
+                            "dx.op.annotateHandle" => matches!(
+                                args.get(1),
+                                Some(V::Inst(ch))
+                                    if matches!(&self.insts[*ch as usize].op, Op::Call(cf, _) if self.funcs[*cf as usize].name == "dx.op.createHandleFromHeap")
+                            ),
+                            _ => false,
+                        },
+                        Op::Extract(V::Inst(src), _) => self.is_meta_load(*src),
+                        Op::Cast(Cast::Bitcast, V::Inst(src)) => matches!(
+                            &self.insts[*src as usize].op,
+                            Op::Extract(V::Inst(ld), _) if self.is_meta_load(*ld)
+                        ),
+                        _ => false,
+                    };
+                if is_seed {
+                    let g = vn[i as usize];
+                    let list = seed_groups.entry(g).or_insert_with(|| {
+                        seed_order.push(g);
+                        Vec::new()
+                    });
+                    list.push((b, i));
+                }
+            }
+        }
+
+        let mut moved_any = false;
+        for g in seed_order {
+            let occs = &seed_groups[&g];
+            if occs.len() < 2 {
+                continue;
+            }
+            let mut target = occs[0].0;
+            let mut distinct = false;
+            for &(b, _) in &occs[1..] {
+                if b != occs[0].0 {
+                    distinct = true;
+                }
+                target = lca(target, b);
+            }
+            if !distinct {
+                continue;
+            }
+            // If an occurrence is already in `target`, `merge()` already dominates all others.
+            if occs.iter().any(|&(b, _)| b == target) {
+                continue;
+            }
+            let rep = occs[0].1;
+            let Some(rep_b) = block_of[rep as usize] else { continue };
+            if dominates(rep_b, target) {
+                continue;
+            }
+
+            // Collect `rep`'s pure operand cone not yet dominating `target`, in def-before-use order.
+            let mut cone: Vec<u32> = Vec::new();
+            let mut seen: Vec<u32> = Vec::new();
+            let mut ok = true;
+            fn collect(
+                m: &Module,
+                i: u32,
+                target: usize,
+                block_of: &[Option<usize>],
+                dominates: &dyn Fn(usize, usize) -> bool,
+                is_hoistable: &dyn Fn(&Module, u32) -> bool,
+                seen: &mut Vec<u32>,
+                cone: &mut Vec<u32>,
+                ok: &mut bool,
+            ) {
+                if !*ok || seen.contains(&i) {
+                    return;
+                }
+                let Some(b) = block_of[i as usize] else {
+                    *ok = false;
+                    return;
+                };
+                if dominates(b, target) {
+                    return;
+                }
+                if !is_hoistable(m, i) {
+                    *ok = false;
+                    return;
+                }
+                seen.push(i);
+                for_each_operand(&m.insts[i as usize].op, |v| {
+                    if let V::Inst(op) = v {
+                        collect(m, op, target, block_of, dominates, is_hoistable, seen, cone, ok);
+                    }
+                });
+                if *ok {
+                    cone.push(i);
+                }
+            }
+            collect(
+                self,
+                rep,
+                target,
+                &block_of,
+                &dominates,
+                &is_hoistable_pure,
+                &mut seen,
+                &mut cone,
+                &mut ok,
+            );
+            if !ok || cone.is_empty() {
+                continue;
+            }
+            for &id in &cone {
+                if let Some(old_b) = block_of[id as usize] {
+                    self.blocks[old_b].body.retain(|&x| x != id);
+                }
+                self.blocks[target].body.push(id);
+                block_of[id as usize] = Some(target);
+            }
+            moved_any = true;
+        }
+        moved_any
+    }
+
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | HANDLES | PURE_CBV) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -240,6 +616,17 @@ impl Module {
                 }
                 if !changed {
                     break;
+                }
+            }
+            if passes & HANDLES != 0 && self.hoist_handles_lca(passes) {
+                for _ in 0..4 {
+                    let mut changed = self.merge(passes);
+                    if passes & FOLD != 0 {
+                        changed |= self.prune();
+                    }
+                    if !changed {
+                        break;
+                    }
                 }
             }
         }
@@ -735,6 +1122,53 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    // `(a & 0xFFFF) -> a` when `a` is zero-extended from `i16` (16-bit packing).
+                    (Bin::And, _, Some(m)) => {
+                        if let V::Inst(z) = a
+                            && let Op::Cast(Cast::ZExt, src) = self.insts[z as usize].op
+                            && let Some(sb) = self.int_bits(self.type_of(src))
+                            && (m & mask(sb)) == mask(sb)
+                        {
+                            return Some(a);
+                        }
+                        None
+                    }
+                    // `((lo | (hi << 16)) >> 16)` -> `hi` when `lo` fits in low `sh` bits and `hi` fits in `bits - sh` bits.
+                    (Bin::LShr, _, Some(sh)) if sh > 0 && sh < u64::from(bits) => {
+                        let sh = sh as u32;
+                        let fits_in = |v: V, w: u32| -> bool {
+                            let V::Inst(id) = v else {
+                                return self.int_k(v).is_some_and(|(_, k)| (k & !mask(w)) == 0);
+                            };
+                            match self.insts[id as usize].op {
+                                Op::Cast(Cast::ZExt, src) => {
+                                    self.int_bits(self.type_of(src)).is_some_and(|sb| sb <= w)
+                                }
+                                Op::Bin(Bin::And, x, y) => {
+                                    self.int_k(x)
+                                        .or_else(|| self.int_k(y))
+                                        .is_some_and(|(_, k)| (k & !mask(w)) == 0)
+                                }
+                                _ => false,
+                            }
+                        };
+                        let V::Inst(aid) = a else { return None };
+                        if let Op::Bin(Bin::Or, x, y) = self.insts[aid as usize].op {
+                            for (lo, hi) in [(x, y), (y, x)] {
+                                if !fits_in(lo, sh) {
+                                    continue;
+                                }
+                                if let V::Inst(hid) = hi
+                                    && let Op::Bin(Bin::Shl, val, s2) = self.insts[hid as usize].op
+                                    && self.int_k(s2).is_some_and(|(_, k)| k == u64::from(sh))
+                                    && fits_in(val, bits - sh)
+                                {
+                                    return Some(val);
+                                }
+                            }
+                        }
+                        None
+                    }
                     _ => None,
                 }
             }
@@ -879,6 +1313,53 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        // Truncate through a low-bit mask or high-bit OR-shift (16-bit unpack).
+                        if op == Cast::Trunc
+                            && let V::Inst(xid) = x
+                        {
+                            let low_mask = mask(to);
+                            let next = match self.insts[xid as usize].op {
+                                Op::Bin(Bin::And, v, m)
+                                    if self.int_k(m).is_some_and(|(_, k)| (k & low_mask) == low_mask) =>
+                                {
+                                    Some(v)
+                                }
+                                Op::Bin(Bin::And, m, v)
+                                    if self.int_k(m).is_some_and(|(_, k)| (k & low_mask) == low_mask) =>
+                                {
+                                    Some(v)
+                                }
+                                Op::Bin(Bin::Or, a, b) => {
+                                    let shifted_out = |v: V| -> bool {
+                                        let V::Inst(vid) = v else {
+                                            return self.int_k(v).is_some_and(|(_, k)| (k & low_mask) == 0);
+                                        };
+                                        matches!(
+                                            self.insts[vid as usize].op,
+                                            Op::Bin(Bin::Shl, _, sh) if self.int_k(sh).is_some_and(|(_, s)| s >= u64::from(to))
+                                        )
+                                    };
+                                    if shifted_out(b) {
+                                        Some(a)
+                                    } else if shifted_out(a) {
+                                        Some(b)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(v) = next {
+                                if let V::Inst(vid) = v
+                                    && let Op::Cast(Cast::ZExt | Cast::SExt, z) = self.insts[vid as usize].op
+                                    && self.type_of(z) == ty
+                                {
+                                    return Some(z);
+                                }
+                                self.insts[i as usize].op = Op::Cast(Cast::Trunc, v);
+                                *changed = true;
+                            }
+                        }
                         None
                     }
                     _ => None,
@@ -889,7 +1370,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    fn class(&self, effects: &[Effect], i: u32, passes: u32, writes_mem: bool) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -913,7 +1394,21 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                if name.starts_with("dx.op.rawBufferLoad") {
+                    if passes & HANDLES != 0 && self.is_meta_load(i) {
+                        return Effect::Pure;
+                    }
+                    if passes & PURE_CBV != 0
+                        && !writes_mem
+                        && args.get(1).is_some_and(|&h| self.is_readonly_annotated_handle(h))
+                    {
+                        return Effect::Pure;
+                    }
+                }
+                effects[*f as usize]
+            }
         }
     }
 
@@ -957,6 +1452,7 @@ impl Module {
             return false;
         }
         let effects = self.effects();
+        let writes_mem = self.writes_resource_memory(&effects);
         let tree = self.dominator_tree();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -1094,7 +1590,7 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let class = self.class(&effects, i, passes, writes_mem);
                 if passes & REUSE != 0
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
@@ -1258,6 +1754,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let narrow = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -1286,7 +1783,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_16bit |= narrow(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let t = self.type_of(v);
+                    u.int64 |= wide(t);
+                    u.native_16bit |= narrow(t);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -2537,5 +3039,222 @@ mod tests {
         let prev = m.blocks[b].body[pos - 1];
         let Op::Call(_, args) = &m.insts[ch_buf_id as usize].op else { unreachable!() };
         assert_eq!(args[1], V::Inst(prev));
+    }
+
+    #[test]
+    fn lca_handle_hoist_stops_at_nearest_dominator_and_keeps_e7c21f7_guard() {
+        // CFG: entry (b0) -> [guard_ok (b1) | early_ret (b4)]
+        //      guard_ok (b1) -> [left (b2) | right (b3)] -> join (b5)
+        // Both b2 and b3 independently look up the same clamped t255/heap/t244 chain
+        // for a uniform raw buffer (and b3 also calls getDimensions on it). b2 also
+        // creates a single-branch handle (must NOT hoist).
+        let build = || {
+            let mut m = Module::default();
+            let void = m.void();
+            let i32t = m.int(32);
+            let f32t = m.float();
+            let i1t = m.int(1);
+            let i8t = m.int(8);
+            let p_i8 = m.ptr(i8t);
+            let handle = m.named_struct("dx.types.Handle", vec![p_i8]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+            let dims_ty = m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+            let main_ty = m.func_ty(void, vec![]);
+            let _main = m.function("main", main_ty, None, true);
+
+            let b0 = m.new_block();
+            let b1 = m.new_block();
+            let b2 = m.new_block();
+            let b3 = m.new_block();
+            let b4 = m.new_block();
+            let b5 = m.new_block();
+
+            let gid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+            let gid_f = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+            let cfb_ty = m.func_ty(handle, vec![i32t, bind_ty, i32t, i1t]);
+            let cfb_f = m.function("dx.op.createHandleFromBinding", cfb_ty, Some(Attr::ReadNone), false);
+            let cfh_ty = m.func_ty(handle, vec![i32t, i32t, i1t, i1t]);
+            let cfh_f = m.function("dx.op.createHandleFromHeap", cfh_ty, Some(Attr::ReadNone), false);
+            let ann_ty = m.func_ty(handle, vec![i32t, handle, props_ty]);
+            let ann_f = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+            let rbl_ty = m.func_ty(res_ret, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+            let rbl_f = m.function("dx.op.rawBufferLoad.f32", rbl_ty, Some(Attr::ReadOnly), false);
+            let rbs_ty = m.func_ty(void, vec![i32t, handle, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+            let rbs_f = m.function("dx.op.rawBufferStore.i32", rbs_ty, Some(Attr::NoUnwind), false);
+            let dim_ty = m.func_ty(dims_ty, vec![i32t, handle, i32t]);
+            let dim_f = m.function("dx.op.getDimensions", dim_ty, Some(Attr::ReadOnly), false);
+
+            let (zero, one, four, k255, k244) = (m.i32(0), m.i32(1), m.i32(4), m.i32(255), m.i32(244));
+            let (op94, op217, op218, op216, op139, op140, op72) = (m.i32(94), m.i32(217), m.i32(218), m.i32(216), m.i32(139), m.i32(140), m.i32(72));
+            let (f_false, m1, iu) = (m.bool(false), m.i8(1), m.undef(i32t));
+
+            let p_raw = { let k = m.i32(11); m.aggregate(props_ty, &[k, zero]) };
+            let p_rwraw = { let k = m.i32(0x100b); m.aggregate(props_ty, &[k, zero]) };
+            let b_t255 = { let sp = m.i32(1); let cl = m.i8(0); m.aggregate(bind_ty, &[k255, k255, sp, cl]) };
+            let b_t244 = { let sp = m.i32(1); let cl = m.i8(0); m.aggregate(bind_ty, &[k244, k244, sp, cl]) };
+            let t255_raw = m.call(b0, cfb_f, vec![op217, b_t255, k255, f_false]);
+            let t255 = m.call(b0, ann_f, vec![op216, t255_raw, p_raw]);
+            let t244_raw = m.call(b0, cfb_f, vec![op217, b_t244, k244, f_false]);
+            let t244 = m.call(b0, ann_f, vec![op216, t244_raw, p_raw]);
+
+            let g0 = m.call(b0, gid_f, vec![op94, zero]);
+            let g1 = m.call(b0, gid_f, vec![op94, one]);
+            let guard = m.cmp(b0, pred::NE, g0, zero);
+            m.terminate(b0, Term::CondBr(guard, b1, b4));
+            m.terminate(b4, Term::Ret);
+
+            let pick = m.cmp(b1, pred::NE, g1, zero);
+            m.terminate(b1, Term::CondBr(pick, b2, b3));
+
+            let emit_chain = |m: &mut Module, blk: usize, off_c: u32, rw: bool| -> (V, V) {
+                let off = m.i32(off_c);
+                let ld = m.call(blk, rbl_f, vec![op139, t255, off, iu, m1, four]);
+                let ex = m.extract(blk, ld, 0);
+                let slot = m.cast(blk, Cast::Bitcast, ex, i32t);
+                let ch = m.call(blk, cfh_f, vec![op218, slot, f_false, f_false]);
+                let h = m.call(blk, ann_f, vec![op216, ch, if rw { p_rwraw } else { p_raw }]);
+                let two = m.i32(2);
+                let rem_at = m.bin(blk, Bin::Shl, slot, two);
+                let rld = m.call(blk, rbl_f, vec![op139, t244, rem_at, iu, m1, four]);
+                let rex = m.extract(blk, rld, 0);
+                let rem = m.cast(blk, Cast::Bitcast, rex, i32t);
+                (h, rem)
+            };
+
+            // Shared handle in b2 and b3 (off 64) -> must hoist to b1 (LCA), NOT b0!
+            let (h_l, rem_l) = emit_chain(&mut m, b2, 64, true);
+            // Single-branch handle only in b2 (off 128) -> must stay in b2!
+            let (h_only, rem_only) = emit_chain(&mut m, b2, 128, true);
+            let sum_l = m.bin(b2, Bin::Add, rem_l, rem_only);
+            m.call(b2, rbs_f, vec![op140, h_l, zero, iu, sum_l, iu, iu, iu, m1, four]);
+            m.call(b2, rbs_f, vec![op140, h_only, zero, iu, rem_only, iu, iu, iu, m1, four]);
+            m.terminate(b2, Term::Br(b5));
+
+            let (h_r, rem_r) = emit_chain(&mut m, b3, 64, true);
+            let d = m.call(b3, dim_f, vec![op72, h_r, iu]);
+            let d0 = m.extract(b3, d, 0);
+            let sum_r = m.bin(b3, Bin::Add, rem_r, d0);
+            m.call(b3, rbs_f, vec![op140, h_r, zero, iu, sum_r, iu, iu, iu, m1, four]);
+            m.terminate(b3, Term::Br(b5));
+            m.terminate(b5, Term::Ret);
+            (m, b0, b1, b2, b3)
+        };
+
+        let count_cfh = |m: &Module, b: usize| -> usize {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"))
+                .count()
+        };
+
+        // With HANDLES enabled: shared handle moves to b1 (LCA), NEVER b0 (above outer guard);
+        // single-branch handle stays in b2; b3 drops its duplicate.
+        let (mut m, b0, b1, b2, b3) = build();
+        m.optimise(DEFAULT);
+        assert_eq!(count_cfh(&m, b0), 0, "must NOT hoist above outer guard into entry b0");
+        assert_eq!(count_cfh(&m, b1), 1, "shared handle must hoist to LCA b1");
+        assert_eq!(count_cfh(&m, b2), 1, "single-branch handle stays in b2");
+        assert_eq!(count_cfh(&m, b3), 0, "duplicate handle in b3 deduplicated");
+        // e7c21f7 guard still wraps the hoisted uniform buffer handle in b1.
+        assert!(m.guard_buffer_dimensions(), "e7c21f7 guard must still protect hoisted getDimensions handle");
+        let wf_in_b1 = m.blocks[b1]
+            .body
+            .iter()
+            .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32"))
+            .count();
+        assert_eq!(wf_in_b1, 1);
+
+        // With HANDLES cleared (VICTORY_OPT_HANDLES=0): nothing hoisted.
+        let (mut m_off, b0, b1, b2, b3) = build();
+        m_off.optimise(DEFAULT & !HANDLES);
+        assert_eq!(count_cfh(&m_off, b0), 0);
+        assert_eq!(count_cfh(&m_off, b1), 0);
+        assert_eq!(count_cfh(&m_off, b2), 2);
+        assert_eq!(count_cfh(&m_off, b3), 1);
+    }
+
+    #[test]
+    fn pure_cbv_merges_readonly_raw_loads_only_in_write_free_shaders() {
+        let make = |with_uav_write: bool| {
+            let mut m = Module::default();
+            let void = m.void();
+            let i32t = m.int(32);
+            let f32t = m.float();
+            let i1t = m.int(1);
+            let i8t = m.int(8);
+            let p_i8 = m.ptr(i8t);
+            let handle = m.named_struct("dx.types.Handle", vec![p_i8]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+            let main_ty = m.func_ty(void, vec![]);
+            let _main = m.function("main", main_ty, None, true);
+            let b0 = m.new_block();
+            let b1 = m.new_block();
+
+            let cfb_ty = m.func_ty(handle, vec![i32t, bind_ty, i32t, i1t]);
+            let cfb_f = m.function("dx.op.createHandleFromBinding", cfb_ty, Some(Attr::ReadNone), false);
+            let ann_ty = m.func_ty(handle, vec![i32t, handle, props_ty]);
+            let ann_f = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+            let rbl_ty = m.func_ty(res_ret, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+            let rbl_f = m.function("dx.op.rawBufferLoad.f32", rbl_ty, Some(Attr::ReadOnly), false);
+            let out_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t]);
+            let out_f = m.function("dx.op.storeOutput.f32", out_ty, Some(Attr::NoUnwind), false);
+
+            let (zero, four, m1, iu, f_false) = (m.i32(0), m.i32(4), m.i8(1), m.undef(i32t), m.bool(false));
+            let (op217, op216, op139, op5) = (m.i32(217), m.i32(216), m.i32(139), m.i32(5));
+            let p_raw = { let k = m.i32(11); m.aggregate(props_ty, &[k, zero]) };
+            let b_t0 = { let sp = m.i32(1); let cl = m.i8(0); m.aggregate(bind_ty, &[zero, zero, sp, cl]) };
+            let raw_h = m.call(b0, cfb_f, vec![op217, b_t0, zero, f_false]);
+            let cbv = m.call(b0, ann_f, vec![op216, raw_h, p_raw]);
+
+            // Thread-private space-0 store (like step_budget) must NOT block PURE_CBV.
+            let steps = m.private_global("steps", i32t);
+            m.store(b0, steps, zero);
+
+            let l0 = m.call(b0, rbl_f, vec![op139, cbv, four, iu, m1, four]);
+            let v0 = m.extract(b0, l0, 0);
+            if with_uav_write {
+                let p_uav = { let k = m.i32(0x100b); m.aggregate(props_ty, &[k, zero]) };
+                let b_u0 = { let sp = m.i32(1); let cl = m.i8(1); m.aggregate(bind_ty, &[zero, zero, sp, cl]) };
+                let u_raw = m.call(b0, cfb_f, vec![op217, b_u0, zero, f_false]);
+                let uav = m.call(b0, ann_f, vec![op216, u_raw, p_uav]);
+                let rbs_ty = m.func_ty(void, vec![i32t, handle, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+                let rbs_f = m.function("dx.op.rawBufferStore.i32", rbs_ty, Some(Attr::NoUnwind), false);
+                let op140 = m.i32(140);
+                m.call(b0, rbs_f, vec![op140, uav, zero, iu, zero, iu, iu, iu, m1, four]);
+            }
+            m.terminate(b0, Term::Br(b1));
+
+            let l1 = m.call(b1, rbl_f, vec![op139, cbv, four, iu, m1, four]);
+            let v1 = m.extract(b1, l1, 0);
+            let sum = m.bin(b1, Bin::Add, v0, v1);
+            let col = m.i8(0);
+            m.call(b1, out_f, vec![op5, zero, zero, col, sum]);
+            m.terminate(b1, Term::Ret);
+            m
+        };
+        let count_rbl = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32"))
+                .count()
+        };
+
+        let mut ro = make(false);
+        ro.optimise(DEFAULT);
+        assert_eq!(count_rbl(&ro), 1, "write-free shader merges dominated raw CBV loads");
+
+        let mut ro_off = make(false);
+        ro_off.optimise(DEFAULT & !PURE_CBV);
+        assert_eq!(count_rbl(&ro_off), 2, "VICTORY_OPT_PURE_CBV=0 keeps both loads");
+
+        let mut rw = make(true);
+        rw.optimise(DEFAULT);
+        assert_eq!(count_rbl(&rw), 2, "shader with UAV write must NOT treat CBV/raw load as pure");
     }
 }
