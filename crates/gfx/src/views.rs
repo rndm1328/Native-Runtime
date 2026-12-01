@@ -104,6 +104,10 @@ pub(crate) struct Views {
     /// view there that is not raw and kept with the slot (a twin changes when its slot does, so a
     /// list in flight never reads a twin another slot took).
     twins: Box<[AtomicU32]>,
+    /// Per host slot: seqlock state `(seq << 30) | tid` for `mirror_cpu[twins[hs] - 1]` on
+    /// persistent slots (`tid == 0` while being written or released). Enables lock-free, tear-free
+    /// `persistent -> ring` twin copies (`VICTORY_DESC_TWIN_COPY=1`).
+    twin_mirror_state: Box<[std::sync::atomic::AtomicU64]>,
     /// Per host slot: the present count when gfx last put a view in it + 1 (0: never). With `by`,
     /// which lap of the game's ring a table entry's view is from (the contract's unwritten line).
     when: Box<[AtomicU32]>,
@@ -185,6 +189,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         written: (0..host_slots().div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         by: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         twins: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
+        twin_mirror_state: (0..host_slots()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         when: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         slot_twin: (0..slots).map(|_| AtomicU32::new(0)).collect(),
         slot_pending: (0..slots.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
@@ -316,6 +321,61 @@ pub fn set_view_ring(lo: usize, bytes: usize) {
     RING_LO.store(lo, Relaxed);
     RING_HI.store(lo.saturating_add(bytes), Release);
     mem::census::range("gfx: the game's view table ring", lo, bytes);
+}
+
+/// Switch mode for direct `persistent -> ring` twin descriptor copy (`VICTORY_DESC_TWIN_COPY=shadow|1|0`,
+/// default `0` until validated on a shadow + release run per descriptor plan).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TwinCopyMode {
+    Off = 0,
+    Shadow = 1,
+    On = 2,
+}
+
+static TWIN_COPY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static TWIN_COPIED: host::Counter = host::Counter::new("gfx: raw twins copied directly from persistent source mirror slot (VICTORY_DESC_TWIN_COPY=1)");
+static TWIN_COPY_SHADOW_MISMATCHES: host::Counter = host::Counter::new("gfx: VICTORY_DESC_TWIN_COPY=shadow descriptor byte mismatches (must be 0)");
+static TWIN_COPY_RACES: host::Counter = host::Counter::new("gfx: VICTORY_DESC_TWIN_COPY concurrent source-change fallbacks to materialize_twin");
+
+#[inline]
+fn twin_copy_mode() -> TwinCopyMode {
+    let v = TWIN_COPY_MODE.load(Relaxed);
+    if v != 0 {
+        return match v {
+            2 => TwinCopyMode::Shadow,
+            3 => TwinCopyMode::On,
+            _ => TwinCopyMode::Off,
+        };
+    }
+    let m = match std::env::var("VICTORY_DESC_TWIN_COPY").ok().as_deref() {
+        Some("1") | Some("on") | Some("true") => TwinCopyMode::On,
+        Some("shadow") => TwinCopyMode::Shadow,
+        _ => TwinCopyMode::Off,
+    };
+    let enc = match m {
+        TwinCopyMode::Off => 1,
+        TwinCopyMode::Shadow => 2,
+        TwinCopyMode::On => 3,
+    };
+    TWIN_COPY_MODE.store(enc, Relaxed);
+    m
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_twin_copy_mode(m: TwinCopyMode) -> TwinCopyMode {
+    let prev = twin_copy_mode();
+    let enc = match m {
+        TwinCopyMode::Off => 1,
+        TwinCopyMode::Shadow => 2,
+        TwinCopyMode::On => 3,
+    };
+    TWIN_COPY_MODE.store(enc, SeqCst);
+    prev
+}
+
+#[cfg(test)]
+pub(crate) fn test_twin_copy_counters() -> (u64, u64, u64) {
+    (TWIN_COPIED.get(), TWIN_COPY_SHADOW_MISMATCHES.get(), TWIN_COPY_RACES.get())
 }
 
 impl Views {
@@ -499,7 +559,7 @@ impl Views {
     pub(crate) fn publish(&self, dev: &ID3D12Device, game: usize) {
         if let Some(s) = self.slot_of(game) {
             let hs = self.host_slot(s);
-            self.publish_resolved_inner(dev, game, s, hs, None, None);
+            self.publish_resolved_inner(dev, game, s, hs, None, None, None);
         }
     }
     /// Publish using `self.dev` if `game` lies in the view table (returns `true` if handled).
@@ -507,21 +567,40 @@ impl Views {
     pub(crate) fn publish_own(&self, game: usize) -> bool {
         let Some(s) = self.slot_of(game) else { return false };
         let hs = self.host_slot(s);
-        self.publish_resolved_inner(&self.dev, game, s, hs, None, None);
+        self.publish_resolved_inner(&self.dev, game, s, hs, None, None, None);
         true
     }
     /// Same as `publish`, when game slot `s` and host slot `hs` are already resolved.
     #[inline]
     fn publish_resolved(&self, dev: &ID3D12Device, game: usize, s: usize, hs: u32) {
-        self.publish_resolved_inner(dev, game, s, hs, None, None);
+        self.publish_resolved_inner(dev, game, s, hs, None, None, None);
     }
-    /// Same as `publish_resolved`, passing already-loaded flat `twin_id` and `va` directly.
+    /// Same as `publish_resolved`, passing already-loaded flat `twin_id`, `va`, and optional
+    /// persistent source `(ss, shs)` for direct twin descriptor copying (`VICTORY_DESC_TWIN_COPY`).
     #[inline]
-    fn publish_resolved_with_twin(&self, dev: &ID3D12Device, game: usize, s: usize, hs: u32, twin_id: u32, va: u64) {
-        self.publish_resolved_inner(dev, game, s, hs, Some(twin_id), Some(va));
+    fn publish_resolved_with_twin(
+        &self,
+        dev: &ID3D12Device,
+        game: usize,
+        s: usize,
+        hs: u32,
+        twin_id: u32,
+        va: u64,
+        src_persistent: Option<(usize, u32)>,
+    ) {
+        self.publish_resolved_inner(dev, game, s, hs, Some(twin_id), Some(va), src_persistent);
     }
     #[inline]
-    fn publish_resolved_inner(&self, dev: &ID3D12Device, game: usize, s: usize, hs: u32, known_twin_id: Option<u32>, known_va: Option<u64>) {
+    fn publish_resolved_inner(
+        &self,
+        dev: &ID3D12Device,
+        game: usize,
+        s: usize,
+        hs: u32,
+        known_twin_id: Option<u32>,
+        known_va: Option<u64>,
+        src_persistent: Option<(usize, u32)>,
+    ) {
         let diag = crate::descdiag::on();
         let sample = diag && crate::descdiag::sampling_copy_parts();
         if diag {
@@ -534,7 +613,7 @@ impl Views {
         self.by[hs as usize].store(s as u32 + 1, Relaxed);
         self.when[hs as usize].store(host::meter::presents() as u32 + 1, Relaxed);
         let t_tw0 = sample.then(host::frames::qpc);
-        let twin = self.twin(dev, game, hs, s, known_twin_id, known_va);
+        let twin = self.twin(dev, game, hs, s, known_twin_id, known_va, src_persistent);
         let t_tw1 = sample.then(host::frames::qpc);
         crate::engine::slot_mapped(s, hs, twin);
         let h = hs as usize * self.incr;
@@ -550,7 +629,11 @@ impl Views {
         }
     }
     #[inline]
-    fn release_twin_slot(&self, hs: u32) {
+    fn release_twin_slot(&self, hs: u32, is_ring: bool) {
+        if !is_ring {
+            let next_seq = (self.twin_mirror_state[hs as usize].load(Relaxed) >> 30).wrapping_add(1);
+            self.twin_mirror_state[hs as usize].store(next_seq << 30, SeqCst);
+        }
         if self.twins[hs as usize].load(Relaxed) != 0 {
             if let Some(th) = self.twins[hs as usize].swap(0, AcqRel).checked_sub(1) {
                 TWINS_GIVEN_BACK.hit();
@@ -558,35 +641,60 @@ impl Views {
             }
         }
     }
-    fn materialize_twin(&self, dev: &ID3D12Device, hs: u32, s: usize, td: flat::TwinData, known_va: Option<u64>) -> Option<u32> {
-        let th = match self.twins[hs as usize].load(Acquire) {
+    #[inline]
+    fn ensure_twin_slot(&self, hs: u32) -> Option<u32> {
+        match self.twins[hs as usize].load(Acquire) {
             0 => {
                 let Some(n) = self.take_slot() else {
                     return host::stop!("gfx: no host slot left for a raw twin (the slot's own view read raw)", None);
                 };
                 TWIN_SLOTS.hit();
                 self.twins[hs as usize].store(n + 1, Release);
-                n
+                Some(n)
             }
-            n => n - 1,
+            n => Some(n - 1),
+        }
+    }
+    fn materialize_twin(&self, dev: &ID3D12Device, hs: u32, s: usize, tid: u32, td: flat::TwinData, known_va: Option<u64>) -> Option<u32> {
+        let is_ring = self.is_ring_slot(s);
+        let busy_seq = if !is_ring {
+            // Invalidate any concurrent persistent->ring reader before modifying `mirror_cpu[th]`.
+            let next_seq = (self.twin_mirror_state[hs as usize].load(Relaxed) >> 30).wrapping_add(1);
+            self.twin_mirror_state[hs as usize].store(next_seq << 30, SeqCst);
+            next_seq
+        } else {
+            0
         };
+        let th = self.ensure_twin_slot(hs)?;
+        let va = known_va.unwrap_or_else(|| if crate::engine::on() { crate::engine::slot_address_of(s) } else { 0 });
         let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + th as usize * self.incr };
+        let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + th as usize * self.incr };
         let res_raw = td.res_raw as *mut std::ffi::c_void;
         let _twin_scope = if crate::descdiag::on() {
-            let va = known_va.unwrap_or_else(|| if crate::engine::on() { crate::engine::slot_address_of(s) } else { 0 });
             crate::descdiag::d5_note_twin(th, td.res_raw, td.first, td.n, td.rem, td.uav);
             Some(crate::descdiag::enter_twin_scope(va))
         } else {
             None
         };
+        // On a ring slot under I2 bypass (and with slot-truth and twin-copy shadow off), create
+        // directly into the shader-visible host slot to eliminate the redundant mirror->host
+        // CopyDescriptorsSimple. Persistent slots always keep `mirror_cpu[th]` populated so
+        // `persistent -> ring` direct twin copies and `VICTORY_SLOT_TRUTH` can read them safely.
+        let direct_host = is_ring && !truth::on() && twin_copy_mode() != TwinCopyMode::Shadow && crate::viewcache::will_bypass_raw_buf(va);
+        let target = if direct_host { to } else { at };
         if td.uav {
-            crate::viewcache::uav(dev, res_raw, std::ptr::null_mut(), Some(&crate::raw_uav(td.first, td.n)), at);
+            crate::viewcache::raw_buf_uav(dev, res_raw, td.first, td.n, target, va);
         } else {
-            crate::viewcache::srv(dev, res_raw, Some(&crate::raw_srv(td.first, td.n)), at);
+            crate::viewcache::raw_buf_srv(dev, res_raw, td.first, td.n, target, va);
         }
         drop(_twin_scope);
-        let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + th as usize * self.incr };
-        unsafe { dev.CopyDescriptorsSimple(1, to, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        if !direct_host {
+            unsafe { dev.CopyDescriptorsSimple(1, to, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        }
+        if !is_ring && tid != 0 {
+            let ready = (busy_seq.wrapping_add(1) << 30) | (tid as u64 & 0x3FFF_FFFF);
+            self.twin_mirror_state[hs as usize].store(ready, Release);
+        }
         self.mark(th);
         self.by[th as usize].store(s as u32 + 1, Relaxed);
         if let Some(r) = REMAINDERS.get() {
@@ -596,25 +704,132 @@ impl Views {
         TWINS_MADE.hit();
         Some(th)
     }
+    /// Fast path (`VICTORY_DESC_TWIN_COPY=1`): when copying from a persistent table slot whose
+    /// raw twin is already materialized in `mirror_cpu[src_th]`, copy the 32-byte descriptor
+    /// directly without touching `viewcache` (no shard lock, no hash lookup, no driver create).
+    /// Protected by a lock-free generation-tagged seqlock (`twin_mirror_state[shs]`) so any
+    /// concurrent mutation or release of the persistent source falls back cleanly to `materialize_twin`.
+    fn try_copy_persistent_twin(
+        &self,
+        dev: &ID3D12Device,
+        hs: u32,
+        s: usize,
+        tid: u32,
+        td: flat::TwinData,
+        shs: u32,
+    ) -> Option<u32> {
+        let st0 = self.twin_mirror_state[shs as usize].load(Acquire);
+        if (st0 as u32 & 0x3FFF_FFFF) != tid {
+            return None;
+        }
+        let src_th_enc = self.twins[shs as usize].load(Acquire);
+        if src_th_enc == 0 {
+            return None;
+        }
+        let src_th = src_th_enc - 1;
+        let is_ring = self.is_ring_slot(s);
+        let busy_seq = if !is_ring {
+            let next_seq = (self.twin_mirror_state[hs as usize].load(Relaxed) >> 30).wrapping_add(1);
+            self.twin_mirror_state[hs as usize].store(next_seq << 30, SeqCst);
+            next_seq
+        } else {
+            0
+        };
+        let th = self.ensure_twin_slot(hs)?;
+        let src_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + src_th as usize * self.incr };
+        let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + th as usize * self.incr };
+        let keep_mirror = !is_ring || truth::on();
+        unsafe {
+            dev.CopyDescriptorsSimple(1, to, src_at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if keep_mirror {
+                let dst_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + th as usize * self.incr };
+                dev.CopyDescriptorsSimple(1, dst_at, src_at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+        }
+        std::sync::atomic::fence(Acquire);
+        if self.twin_mirror_state[shs as usize].load(Acquire) != st0 || self.twins[shs as usize].load(Acquire) != src_th_enc {
+            TWIN_COPY_RACES.hit();
+            return None;
+        }
+        if !is_ring {
+            let ready = (busy_seq.wrapping_add(1) << 30) | (tid as u64 & 0x3FFF_FFFF);
+            self.twin_mirror_state[hs as usize].store(ready, Release);
+        }
+        if truth::on() {
+            let dst_at = self.mirror_cpu + th as usize * self.incr;
+            let null = td.res_raw == 0 || td.n == 0;
+            truth::host_view(dst_at, if null { 0 } else { td.res_raw }, td.first * 4, td.n as u64 * 4);
+        }
+        if crate::descdiag::on() {
+            crate::descdiag::d5_note_twin(th, td.res_raw, td.first, td.n, td.rem, td.uav);
+        }
+        self.mark(th);
+        self.by[th as usize].store(s as u32 + 1, Relaxed);
+        if let Some(r) = REMAINDERS.get() {
+            r.write_rem(th as usize, td.rem);
+            r.write_facts(th as usize, td.facts());
+        }
+        TWINS_MADE.hit();
+        TWIN_COPIED.hit();
+        Some(th)
+    }
     /// The raw twin of the view just written at game handle `game` (host slot `hs`, game slot `s`):
     /// for a buffer view that is not raw, a raw view of the same bytes in the twin host slot of
     /// `hs`, with its remainder and facts there (the program reads both by the host slot it reads).
-    fn twin(&self, dev: &ID3D12Device, game: usize, hs: u32, s: usize, known_twin_id: Option<u32>, known_va: Option<u64>) -> Option<u32> {
+    fn twin(
+        &self,
+        dev: &ID3D12Device,
+        game: usize,
+        hs: u32,
+        s: usize,
+        known_twin_id: Option<u32>,
+        known_va: Option<u64>,
+        src_persistent: Option<(usize, u32)>,
+    ) -> Option<u32> {
         if !crate::engine::raw_twins() {
             return None;
         }
+        let is_ring = self.is_ring_slot(s);
         match flat::mode() {
             flat::FlatMode::On => {
                 let tid = known_twin_id.unwrap_or_else(|| self.slot_twin[s].load(Acquire));
                 if tid == 0 {
-                    self.release_twin_slot(hs);
+                    self.release_twin_slot(hs, is_ring);
                     return None;
                 }
                 let Some(td) = flat::get_twin(tid) else {
-                    self.release_twin_slot(hs);
+                    self.release_twin_slot(hs, is_ring);
                     return None;
                 };
-                self.materialize_twin(dev, hs, s, td, known_va)
+                if let Some((ss, shs)) = src_persistent {
+                    match twin_copy_mode() {
+                        TwinCopyMode::On => {
+                            if let Some(th) = self.try_copy_persistent_twin(dev, hs, s, tid, td, shs) {
+                                return Some(th);
+                            }
+                        }
+                        TwinCopyMode::Shadow => {
+                            let st0 = self.twin_mirror_state[shs as usize].load(Acquire);
+                            let src_th_enc = self.twins[shs as usize].load(Acquire);
+                            let out = self.materialize_twin(dev, hs, s, tid, td, known_va);
+                            if let (Some(dst_th), true) = (out, (st0 as u32 & 0x3FFF_FFFF) == tid && src_th_enc != 0) {
+                                let src_th = src_th_enc - 1;
+                                let a = unsafe { std::slice::from_raw_parts((self.mirror_cpu + src_th as usize * self.incr) as *const u8, self.incr) };
+                                let b = unsafe { std::slice::from_raw_parts((self.mirror_cpu + dst_th as usize * self.incr) as *const u8, self.incr) };
+                                let same = a == b;
+                                std::sync::atomic::fence(Acquire);
+                                if self.twin_mirror_state[shs as usize].load(Acquire) == st0 && self.twins[shs as usize].load(Acquire) == src_th_enc {
+                                    if !same && TWIN_COPY_SHADOW_MISMATCHES.hit() <= 16 {
+                                        host::log!("gfx: VICTORY_DESC_TWIN_COPY=shadow MISMATCH src_slot={ss} dst_slot={s} tid={tid:#x}");
+                                    }
+                                }
+                            }
+                            return out;
+                        }
+                        TwinCopyMode::Off => {}
+                    }
+                }
+                self.materialize_twin(dev, hs, s, tid, td, known_va)
             }
             flat::FlatMode::Shadow => {
                 let flat_td = flat::get_twin(self.slot_twin[s].load(Acquire));
@@ -627,28 +842,28 @@ impl Views {
                     flat::note_mismatch("Views::twin", game, || format!("old={old_td:?} flat={flat_td:?}"));
                 }
                 match old_td {
-                    Some(td) => self.materialize_twin(dev, hs, s, td, known_va),
+                    Some(td) => self.materialize_twin(dev, hs, s, 0, td, known_va),
                     None => {
-                        self.release_twin_slot(hs);
+                        self.release_twin_slot(hs, is_ring);
                         None
                     }
                 }
             }
             flat::FlatMode::Off => {
                 if !twin_maybe(game) {
-                    self.release_twin_slot(hs);
+                    self.release_twin_slot(hs, is_ring);
                     return None;
                 }
                 let g = twin_shard(game);
                 let Some(t) = g.get(&game) else {
                     // (lane I2) This view needs no twin (raw, structured: raw in its own slot, a texture,
                     // null): a twin the slot had is given back.
-                    self.release_twin_slot(hs);
+                    self.release_twin_slot(hs, is_ring);
                     return None;
                 };
                 let td = t.as_data();
                 // Keep shard guard across materialize_twin in Off mode (identical to pre-I1 COM lifetime).
-                let out = self.materialize_twin(dev, hs, s, td, known_va);
+                let out = self.materialize_twin(dev, hs, s, 0, td, known_va);
                 drop(g);
                 out
             }
@@ -1698,7 +1913,8 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::O3CarryView, t_o3);
 
                 truth::copied(dst, src);
-                v.publish_resolved_with_twin(dev, dst, ds, dhs, src_tid, src_va);
+                let src_persistent = src_res.filter(|&(ss, _)| !v.is_ring_slot(ss));
+                v.publish_resolved_with_twin(dev, dst, ds, dhs, src_tid, src_va, src_persistent);
 
                 match rems {
                     Some(r) => {
@@ -2150,17 +2366,27 @@ pub(crate) fn copy_remainder(dst: usize, src: usize) {
 // The object a view at a game handle was made over (a game resource, or a real resource | 1 for a
 // view at an address), carried by copies: what the first draws of each pipeline log.
 // With it, the view's Direct3D 12 view dimension (0 a constant buffer), for the contract check.
-static OWNERS: std::sync::Mutex<Option<std::collections::HashMap<usize, (usize, u32)>>> = std::sync::Mutex::new(None);
+// Sharded across 256 cache-line-aligned HandleMap shards so multi-threaded diag recording never
+// serializes on a single global mutex across 100M+ descriptor copies.
+static OWNERS: [Shard<(usize, u32)>; SHARDS] = [const { Shard::new() }; SHARDS];
+
+#[inline]
+fn owner_shard(game: usize) -> std::sync::MutexGuard<'static, HandleMap<(usize, u32)>> {
+    OWNERS[shard_of(game)].0.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Diag: the view at game handle `game` was made over `owner`, of view dimension `dim`.
 pub(crate) fn set_owner(game: usize, owner: usize, dim: u32) {
     if cfg!(debug_assertions) {
-        OWNERS.lock().unwrap().get_or_insert_with(Default::default).insert(game, (owner, dim));
+        owner_shard(game).insert(game, (owner, dim));
     }
 }
 /// Diag: the view dimension of the view at game handle `game` (None: unknown).
 pub(crate) fn dim(game: usize) -> Option<u32> {
-    OWNERS.lock().unwrap().as_ref().and_then(|m| m.get(&game).map(|e| e.1))
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    owner_shard(game).get(&game).map(|e| e.1)
 }
 /// Whether gfx put a view in the host slot behind game handle `game` (None: not in the table).
 pub(crate) fn written(game: usize) -> Option<bool> {
@@ -2169,17 +2395,30 @@ pub(crate) fn written(game: usize) -> Option<bool> {
 }
 fn carry_owner(dst: usize, src: usize) {
     if cfg!(debug_assertions) {
-        let mut g = OWNERS.lock().unwrap();
-        let m = g.get_or_insert_with(Default::default);
-        match m.get(&src).copied() {
-            Some(o) => m.insert(dst, o),
-            None => m.remove(&dst),
-        };
+        let s_idx = shard_of(src);
+        let d_idx = shard_of(dst);
+        if s_idx == d_idx {
+            let mut g = OWNERS[s_idx].0.lock().unwrap_or_else(|e| e.into_inner());
+            match g.get(&src).copied() {
+                Some(o) => { g.insert(dst, o); }
+                None => { g.remove(&dst); }
+            }
+        } else {
+            let entry = OWNERS[s_idx].0.lock().unwrap_or_else(|e| e.into_inner()).get(&src).copied();
+            let mut dg = OWNERS[d_idx].0.lock().unwrap_or_else(|e| e.into_inner());
+            match entry {
+                Some(o) => { dg.insert(dst, o); }
+                None => { dg.remove(&dst); }
+            }
+        }
     }
 }
 /// Diag: what the view at game handle `game` was made over (0: unknown).
 pub(crate) fn owner(game: usize) -> usize {
-    OWNERS.lock().unwrap().as_ref().and_then(|m| m.get(&game).map(|e| e.0)).unwrap_or(0)
+    if !cfg!(debug_assertions) {
+        return 0;
+    }
+    owner_shard(game).get(&game).map(|e| e.0).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -2616,5 +2855,36 @@ mod opt_tests {
         }).collect();
         chunks.retired(&remaining, &model);
         assert_eq!(chunks.count(), 0, "all retired chunks must shrink back to 0");
+    }
+
+    /// Sharded `OWNERS` preserves exact `set_owner` / `carry_owner` / `owner` / `dim` behavior
+    /// across both same-shard and cross-shard handle pairs.
+    #[test]
+    fn sharded_owners_track_and_carry_across_shards() {
+        let a = 0x5500_0000usize;
+        let b = 0x5500_0020usize; // adjacent slot (different shard)
+        let c = a + SHARDS * RECORD; // likely different or same shard depending on hash
+        set_owner(a, 0xDEAD_BEEF, 4);
+        assert_eq!(owner(a), 0xDEAD_BEEF);
+        assert_eq!(dim(a), Some(4));
+
+        carry_owner(b, a);
+        assert_eq!(owner(b), 0xDEAD_BEEF);
+        assert_eq!(dim(b), Some(4));
+
+        carry_owner(c, b);
+        assert_eq!(owner(c), 0xDEAD_BEEF);
+        assert_eq!(dim(c), Some(4));
+
+        // Carrying from an unowned source removes the destination entry.
+        let unowned = 0x5500_FFC0usize;
+        carry_owner(b, unowned);
+        assert_eq!(owner(b), 0);
+        assert_eq!(dim(b), None);
+
+        // Self-carry (guaranteed same shard) keeps the entry intact.
+        carry_owner(a, a);
+        assert_eq!(owner(a), 0xDEAD_BEEF);
+        assert_eq!(dim(a), Some(4));
     }
 }

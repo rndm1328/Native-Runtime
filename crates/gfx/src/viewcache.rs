@@ -163,6 +163,12 @@ fn should_bypass(from_cbv: bool, va: u64) -> bool {
     should_bypass_class(from_cbv, mem::view_cache_bypass_class(va as usize))
 }
 
+/// Whether a raw buffer twin at title address `va` takes the direct bypass path under `BypassMode::On`.
+#[inline]
+pub(crate) fn will_bypass_raw_buf(va: u64) -> bool {
+    bypass_mode() == BypassMode::On && va != 0 && should_bypass_class(false, mem::view_cache_bypass_class(va as usize))
+}
+
 /// Per-thread CPU-only scratch descriptor slot for `VICTORY_VIEW_CACHE_BYPASS=shadow` so the
 /// bypass form is validated by Direct3D without overwriting the cached destination handle.
 fn shadow_scratch_handle(dev: &ID3D12Device) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
@@ -735,6 +741,86 @@ pub(crate) fn srv_buf(
 ) {
     let bypass = !res.is_null() && should_bypass(from_cbv, va);
     srv_inner(dev, res, Some(d), dest, bypass);
+}
+
+/// Fast path for a raw-buffer twin SRV (`R32_TYPELESS`, `RAW`) whose `res` is already validated
+/// and bounds-clamped as a buffer in `raw_twin`. Skips `GetDesc()` and texture-format checks,
+/// and applies I2 (`VICTORY_VIEW_CACHE_BYPASS`) for single-use dynamic buffer classes (`va`).
+pub(crate) fn raw_buf_srv(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    first: u64,
+    n: u32,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    va: u64,
+) {
+    let first = if first % 4 != 0 {
+        OFF_LINE.hit();
+        first & !3
+    } else {
+        first
+    };
+    let d = crate::raw_srv(first, n);
+    if crate::views::truth::on() {
+        let null = res.is_null() || n == 0;
+        crate::views::truth::host_view(dest.ptr, if null { 0 } else { res as usize }, first * 4, n as u64 * 4);
+    }
+    let bypass = !res.is_null() && should_bypass(false, va);
+    let make = |at: D3D12_CPU_DESCRIPTOR_HANDLE, count_empty: bool| unsafe {
+        MAKING.set(Some((res as usize, "a raw-twin shader-resource view", srv_words(Some(&d)))));
+        let null = n == 0 && (!count_empty || EMPTY.hit() > 0);
+        let (r, desc) = if null || res.is_null() {
+            (std::ptr::null_mut(), crate::raw_srv(0, 0))
+        } else {
+            (res, d)
+        };
+        (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), r, &desc as *const _, at);
+        MAKING.set(None);
+    };
+    if bypass && bypass_mode() == BypassMode::On {
+        live::made(dest.ptr, res);
+        BYPASSED.hit();
+        return view_direct(dest, crate::descdiag::on(), make);
+    }
+    let key = (0, res as usize, 0, srv_words(Some(&d)));
+    view(dev, key, res, std::ptr::null_mut(), dest, crate::descdiag::ViewShape::Buf, bypass, make);
+}
+
+/// Fast path for a raw-buffer twin UAV (`R32_TYPELESS`, `RAW`) whose `res` is already validated
+/// and bounds-clamped as a buffer in `raw_twin`. Skips `GetDesc()` and texture-format checks,
+/// and applies I2 (`VICTORY_VIEW_CACHE_BYPASS`) for single-use dynamic buffer classes (`va`).
+pub(crate) fn raw_buf_uav(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    first: u64,
+    n: u32,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    va: u64,
+) {
+    let d = crate::raw_uav(first, n);
+    if crate::views::truth::on() {
+        let null = res.is_null() || n == 0;
+        crate::views::truth::host_view(dest.ptr, if null { 0 } else { res as usize }, first * 4, n as u64 * 4);
+    }
+    let bypass = !res.is_null() && should_bypass(false, va);
+    let make = |at: D3D12_CPU_DESCRIPTOR_HANDLE, count_empty: bool| unsafe {
+        MAKING.set(Some((res as usize, "a raw-twin unordered-access view", uav_words(Some(&d)))));
+        let null = n == 0 && (!count_empty || EMPTY.hit() > 0);
+        let (r, desc) = if null || res.is_null() {
+            (std::ptr::null_mut(), crate::raw_uav(0, 0))
+        } else {
+            (res, d)
+        };
+        (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), r, std::ptr::null_mut(), &desc as *const _, at);
+        MAKING.set(None);
+    };
+    if bypass && bypass_mode() == BypassMode::On {
+        live::made(dest.ptr, res);
+        BYPASSED.hit();
+        return view_direct(dest, crate::descdiag::on(), make);
+    }
+    let key = (1, res as usize, 0, uav_words(Some(&d)));
+    view(dev, key, res, std::ptr::null_mut(), dest, crate::descdiag::ViewShape::Buf, bypass, make);
 }
 
 #[cfg(test)]

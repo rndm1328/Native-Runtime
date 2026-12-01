@@ -6035,7 +6035,17 @@ fn raw_twin(game: usize, real: *mut c_void, off: u64, bytes: u64, raw: bool, uav
         TWINS_OFF_LINE.hit();
         return;
     }
-    views::set_twin(game, Some(views::TwinSrc { res: r, first: (off - rem) / 4, n: (rem + bytes).div_ceil(4).max(1) as u32, rem: rem as u32, uav }));
+    let first = (off - rem) / 4;
+    let mut n = (rem + bytes).div_ceil(4).max(1) as u32;
+    let rd = unsafe { r.GetDesc() };
+    if rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return;
+    }
+    let have = (rd.Width / 4).saturating_sub(first);
+    if n as u64 > have {
+        n = have as u32;
+    }
+    views::set_twin(game, Some(views::TwinSrc { res: r, first, n, rem: rem as u32, uav }));
 }
 
 /// The null view in a game view's shape. A buffer view is the null raw one: the game's buffer

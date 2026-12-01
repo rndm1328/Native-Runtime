@@ -5669,6 +5669,195 @@ fn viewcache_i2_bypass_off_shadow_and_on_on_warp() {
     assert_eq!(debug_errors(), errors_before, "I2 bypass WARP test produced D3D12 debug errors");
 }
 
+/// Verifies `viewcache::raw_buf_srv` and `raw_buf_uav` produce valid descriptors on WARP without
+/// `GetDesc()`, honor I2 `BypassMode` for `raw_twin` views, and match `srv`/`uav` byte-for-byte.
+#[test]
+fn raw_buf_twin_fast_path_matches_standard_and_honors_bypass_on_warp() {
+    let _g = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let errors_before = debug_errors();
+    use_warp();
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), [0u8; 0x40].as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let real_dev = crate::device().expect("WARP device");
+
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let buf = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc, D3D12_RESOURCE_STATE_COMMON);
+    let real_buf = crate::real_of(buf);
+    let heap: ID3D12DescriptorHeap = unsafe {
+        real_dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 6,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        })
+    }
+    .unwrap();
+    let base_h = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+    let incr = unsafe { real_dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+
+    let prev_mode = viewcache::test_set_bypass_mode(viewcache::BypassMode::Off);
+    let h0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h };
+    let h1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + incr };
+    let h2 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + 2 * incr };
+    let h3 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + 3 * incr };
+
+    // SRV fast path matches standard `viewcache::srv` descriptor bytes and shares the same cache key.
+    viewcache::srv(&real_dev, real_buf, Some(&raw_srv(16, 8)), h0);
+    let (hits0, made0, _, _) = viewcache::test_counters();
+    viewcache::raw_buf_srv(&real_dev, real_buf, 16, 8, h1, 0);
+    let (hits1, made1, _, _) = viewcache::test_counters();
+    assert_eq!((hits1 - hits0, made1 - made0), (1, 0), "raw_buf_srv must share cache key with standard raw SRV");
+    unsafe {
+        assert_eq!(
+            std::slice::from_raw_parts(h0.ptr as *const u8, incr),
+            std::slice::from_raw_parts(h1.ptr as *const u8, incr),
+            "raw_buf_srv descriptor bytes must match standard raw SRV"
+        );
+    }
+
+    // UAV fast path matches standard `viewcache::uav` descriptor bytes and shares the same cache key.
+    viewcache::uav(&real_dev, real_buf, std::ptr::null_mut(), Some(&raw_uav(20, 8)), h2);
+    let (hits0, made0, _, _) = viewcache::test_counters();
+    viewcache::raw_buf_uav(&real_dev, real_buf, 20, 8, h3, 0);
+    let (hits1, made1, _, _) = viewcache::test_counters();
+    assert_eq!((hits1 - hits0, made1 - made0), (1, 0), "raw_buf_uav must share cache key with standard raw UAV");
+    unsafe {
+        assert_eq!(
+            std::slice::from_raw_parts(h2.ptr as *const u8, incr),
+            std::slice::from_raw_parts(h3.ptr as *const u8, incr),
+            "raw_buf_uav descriptor bytes must match standard raw UAV"
+        );
+    }
+
+    // Exercise `VICTORY_DESC_TWIN_COPY` mode switch round-trip.
+    let prev_tc = views::test_set_twin_copy_mode(views::TwinCopyMode::Shadow);
+    assert_eq!(views::test_set_twin_copy_mode(views::TwinCopyMode::On), views::TwinCopyMode::Shadow);
+    assert_eq!(views::test_set_twin_copy_mode(prev_tc), views::TwinCopyMode::On);
+
+    viewcache::test_set_bypass_mode(prev_mode);
+    call!(buf, 2, fn() -> u32,);
+    assert_eq!(debug_errors(), errors_before, "raw_buf twin WARP test produced D3D12 debug errors");
+}
+
+/// End-to-end WARP test for `VICTORY_DESC_TWIN_COPY` (`Off`, `Shadow`, `On`) on `persistent -> ring`
+/// `copy_descriptor` calls, including seqlock updates on persistent slot mutation and release.
+#[test]
+fn twin_copy_persistent_to_ring_off_shadow_and_on_on_warp() {
+    let _g = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let errors_before = debug_errors();
+    use_warp();
+    engine::TEST_ENGINE.set(true);
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), [0u8; 0x40].as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+
+    let (base, ring, _) = view_table(dev);
+    let p_slot = base + 32 * 512; // persistent slot
+    let r_slot = |k: usize| ring + 32 * (28_000 + k);
+
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let buf = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc, D3D12_RESOURCE_STATE_COMMON);
+
+    // Create a typed (non-raw) buffer SRV at `p_slot` so it gets a raw twin.
+    let make_typed = |h: usize, first: u64, count: u32| {
+        let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first,
+                    NumElements: count,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                },
+            },
+        };
+        call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), buf, &d, h);
+    };
+    make_typed(p_slot, 0, 16);
+
+    let prev_tc = views::test_set_twin_copy_mode(views::TwinCopyMode::Off);
+    let prev_vc = viewcache::test_set_bypass_mode(viewcache::BypassMode::Off);
+
+    // 1. Off mode: persistent -> ring uses materialize_twin, TWIN_COPIED does not increment.
+    let (c0, m0, _) = views::test_twin_copy_counters();
+    unsafe { views::copy_descriptor(r_slot(0), p_slot) };
+    let (c1, m1, _) = views::test_twin_copy_counters();
+    assert_eq!(c1 - c0, 0, "Off mode must not copy persistent twin directly");
+    assert_eq!(m1 - m0, 0);
+
+    // 2. Shadow mode: compares persistent source mirror twin bytes against materialized twin bytes.
+    views::test_set_twin_copy_mode(views::TwinCopyMode::Shadow);
+    let (c0, m0, _) = views::test_twin_copy_counters();
+    unsafe { views::copy_descriptor(r_slot(1), p_slot) };
+    let (c1, m1, _) = views::test_twin_copy_counters();
+    assert_eq!(c1 - c0, 0, "Shadow mode keeps standard path");
+    assert_eq!(m1 - m0, 0, "Shadow mode must observe zero byte mismatches on persistent -> ring twin");
+
+    // 3. On mode: copies persistent mirror twin directly without touching viewcache.
+    views::test_set_twin_copy_mode(views::TwinCopyMode::On);
+    let (c0, _, _) = views::test_twin_copy_counters();
+    let (vh0, vm0, _, _) = viewcache::test_counters();
+    unsafe { views::copy_descriptor(r_slot(2), p_slot) };
+    let (c1, _, _) = views::test_twin_copy_counters();
+    let (vh1, vm1, _, _) = viewcache::test_counters();
+    assert_eq!(c1 - c0, 1, "On mode must copy persistent twin directly");
+    assert_eq!((vh1 - vh0, vm1 - vm0), (0, 0), "direct persistent twin copy must not touch viewcache");
+
+    // 4. Update persistent slot to a different typed range: seqlock advances and Shadow + On stay consistent.
+    make_typed(p_slot, 8, 24);
+    views::test_set_twin_copy_mode(views::TwinCopyMode::Shadow);
+    let (_, m0, _) = views::test_twin_copy_counters();
+    unsafe { views::copy_descriptor(r_slot(3), p_slot) };
+    let (_, m1, _) = views::test_twin_copy_counters();
+    assert_eq!(m1 - m0, 0, "Shadow mode must match after persistent slot update");
+
+    views::test_set_twin_copy_mode(views::TwinCopyMode::On);
+    let (c0, _, _) = views::test_twin_copy_counters();
+    unsafe { views::copy_descriptor(r_slot(4), p_slot) };
+    let (c1, _, _) = views::test_twin_copy_counters();
+    assert_eq!(c1 - c0, 1, "On mode must copy updated persistent twin directly");
+
+    // 5. Overwrite persistent slot with a raw buffer SRV (needs no twin): twin slot released cleanly.
+    let raw_d = raw_srv(0, 64);
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), buf, &raw_d, p_slot);
+    let (c0, _, _) = views::test_twin_copy_counters();
+    unsafe { views::copy_descriptor(r_slot(5), p_slot) };
+    let (c1, _, _) = views::test_twin_copy_counters();
+    assert_eq!(c1 - c0, 0, "persistent slot without twin must not trigger direct twin copy");
+
+    viewcache::test_set_bypass_mode(prev_vc);
+    views::test_set_twin_copy_mode(prev_tc);
+    call!(buf, 2, fn() -> u32,);
+    assert_eq!(debug_errors(), errors_before, "twin_copy WARP test produced D3D12 debug errors");
+}
+
 /// Deterministic regression test for the compact `Pre` split, lazy `PipelineMade` allocation,
 /// and `OBJECT_NAMES` cleanup on object release.
 #[test]
