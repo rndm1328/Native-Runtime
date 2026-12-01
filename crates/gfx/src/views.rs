@@ -1032,10 +1032,13 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
                 if src_pend {
                     let _ = flat_set_meta(dst, sm);
-                    crate::pending::carry(dst, src);
+                    let dst_tracked = crate::pending::carry(dst, src);
+                    if !dst_tracked {
+                        flat_set_pending(dst, false);
+                    }
                 } else if dst_pend {
-                    crate::pending::carry(dst, src);
-                    let _ = flat_set_meta(dst, sm);
+                    let dst_tracked = crate::pending::carry(dst, src);
+                    let _ = flat_set_meta(dst, if dst_tracked { sm | flat::FLAG_PENDING } else { sm });
                 } else if dm != sm {
                     let _ = flat_set_meta(dst, sm);
                 }
@@ -1069,11 +1072,9 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
                     flat_set_pending(dst, true);
                 }
             }
-            crate::pending::carry(dst, src);
-            if let Some(sm) = sm {
-                if (sm & flat::FLAG_PENDING) == 0 {
-                    flat_set_pending(dst, false);
-                }
+            let dst_tracked = crate::pending::carry(dst, src);
+            if !dst_tracked {
+                flat_set_pending(dst, false);
             }
             crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
@@ -1686,11 +1687,14 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
                     if old_dst_meta != src_meta {
                         slot.store(src_meta, Release);
                     }
-                    crate::pending::carry(dst, src);
+                    if !crate::pending::carry(dst, src) {
+                        slot.fetch_and(!flat::FLAG_PENDING, Release);
+                    }
                 } else if dst_pend {
-                    crate::pending::carry(dst, src);
-                    if old_dst_meta != src_meta {
-                        slot.store(src_meta, Release);
+                    let dst_tracked = crate::pending::carry(dst, src);
+                    let final_meta = if dst_tracked { src_meta | flat::FLAG_PENDING } else { src_meta };
+                    if old_dst_meta != final_meta {
+                        slot.store(final_meta, Release);
                     }
                 } else if old_dst_meta != src_meta {
                     slot.store(src_meta, Release);
@@ -1722,10 +1726,16 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
                 if src_pend {
                     let _ = dst_rec.write_all_and_old_meta(snap);
-                    crate::pending::carry(dst, src);
+                    if !crate::pending::carry(dst, src) {
+                        dst_rec.set_pending(false);
+                    }
                 } else if dst_pend {
-                    crate::pending::carry(dst, src);
-                    let _ = dst_rec.write_all_and_old_meta(snap);
+                    let dst_tracked = crate::pending::carry(dst, src);
+                    let mut final_snap = snap;
+                    if dst_tracked {
+                        final_snap.meta |= flat::FLAG_PENDING;
+                    }
+                    let _ = dst_rec.write_all_and_old_meta(final_snap);
                 } else {
                     let _ = dst_rec.write_all_and_old_meta(snap);
                 }

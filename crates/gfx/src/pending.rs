@@ -67,6 +67,8 @@ fn over_maybe(game: usize) -> bool {
 }
 #[inline]
 fn kept_insert(m: &mut HashMap<usize, Pending>, game: usize, p: Pending) {
+    // I1 invariant: every handle inserted into KEPT (keep, carry, or homes_changed) has FLAG_PENDING set.
+    crate::views::flat_set_pending(game, true);
     if m.insert(game, p).is_none() {
         KEPT_MARK[bucket(game)].fetch_add(1, Release);
     }
@@ -93,8 +95,6 @@ fn with<R>(f: impl FnOnce(&mut HashMap<usize, Pending>) -> R) -> R {
 /// The null view just made at game handle `game` waits for a texture at its address.
 pub(crate) fn keep(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: bool) {
     MADE_NULL.hit();
-    // I1 invariant: set FLAG_PENDING before inserting into KEPT so no reader sees a false negative.
-    crate::views::flat_set_pending(game, true);
     with(|m| kept_insert(m, game, Pending { res, view, uav, checked: u64::MAX, replaced: false }));
 }
 
@@ -129,6 +129,8 @@ impl Over {
         }
     }
     fn insert(&mut self, game: usize, p: Pending) {
+        // I1 invariant: every handle inserted into OVER (made_over or carry) has FLAG_PENDING set.
+        crate::views::flat_set_pending(game, true);
         self.remove(game);
         self.at.entry(p.addr()).or_default().insert(game);
         self.by.insert(game, p);
@@ -140,61 +142,79 @@ impl Over {
 pub(crate) fn made_over(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: bool) {
     static LISTEN: std::sync::Once = std::sync::Once::new();
     LISTEN.call_once(|| mem::on_homes_changed(homes_changed));
-    // I1 invariant: set FLAG_PENDING before inserting into OVER so no reader sees a false negative.
-    crate::views::flat_set_pending(game, true);
     over(|o| o.insert(game, Pending { res, view, uav, checked: u64::MAX, replaced: false }));
 }
 
 /// mem: the homes over `[va, va+len)` changed (any thread, some holding stream's lock): the
 /// texture views made at those addresses are kept to be made again.
+/// Holds `OVER` then `KEPT` (canonical lock order) so `forget`/`carry` never observe an entry
+/// vanish from `OVER` before it lands in `KEPT`.
 fn homes_changed(va: usize, len: usize) {
     if OVER_LIVE.load(Relaxed) == 0 {
         return;
     }
     let (lo, hi) = (va as u64, va.saturating_add(len) as u64);
-    let moved: Vec<(usize, Pending)> = over(|o| {
+    let moved_n = over(|o| {
         let games: Vec<usize> = o.at.range(lo..hi).flat_map(|(_, s)| s.iter().copied()).collect();
         let moved: Vec<(usize, Pending)> = games.into_iter().filter_map(|g| o.by.get(&g).copied().map(|p| (g, p))).collect();
+        if moved.is_empty() {
+            return 0usize;
+        }
+        with(|m| {
+            for &(g, p) in &moved {
+                kept_insert(m, g, Pending { checked: u64::MAX, replaced: true, ..p });
+            }
+        });
         for (g, _) in &moved {
             o.remove(*g);
         }
-        moved
+        moved.len()
     });
-    if moved.is_empty() {
-        return;
+    if moved_n > 0 {
+        REPLACED.add(moved_n as u64);
     }
-    REPLACED.add(moved.len() as u64);
-    with(|m| {
-        for (g, p) in moved {
-            kept_insert(m, g, Pending { checked: u64::MAX, replaced: true, ..p });
-        }
-    });
 }
 
 /// A fresh write at `game` (a view made there): what was kept there is gone.
+/// Removes from `OVER` before `KEPT` so `homes_changed` cannot move `game` past us into `KEPT`.
 pub(crate) fn forget(game: usize) {
-    if kept_maybe(game) {
-        with(|m| kept_remove(m, game));
-    }
     if over_maybe(game) {
         over(|o| o.remove(game));
+    }
+    if kept_maybe(game) {
+        with(|m| kept_remove(m, game));
     }
 }
 
 /// A descriptor copy `src` -> `dst`: the kept view goes with it, or `dst`'s is gone.
-pub(crate) fn carry(dst: usize, src: usize) {
+/// Returns `true` if `dst` is now tracked in `OVER` or `KEPT`.
+pub(crate) fn carry(dst: usize, src: usize) -> bool {
+    let mut dst_tracked = false;
     if over_maybe(src) || over_maybe(dst) {
-        over(|o| match o.by.get(&src).copied() {
-            Some(p) => o.insert(dst, p),
-            None => o.remove(dst),
+        dst_tracked |= over(|o| match o.by.get(&src).copied() {
+            Some(p) => {
+                o.insert(dst, p);
+                true
+            }
+            None => {
+                o.remove(dst);
+                false
+            }
         });
     }
     if kept_maybe(src) || kept_maybe(dst) {
-        with(|m| match m.get(&src).copied() {
-            Some(p) => kept_insert(m, dst, p),
-            None => kept_remove(m, dst),
+        dst_tracked |= with(|m| match m.get(&src).copied() {
+            Some(p) => {
+                kept_insert(m, dst, p);
+                true
+            }
+            None => {
+                kept_remove(m, dst);
+                false
+            }
         });
     }
+    dst_tracked
 }
 
 /// The view kept at `game`, if it was not checked at present `now` (marked checked).
