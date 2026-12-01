@@ -5446,3 +5446,99 @@ fn descdiag_d3_spin_burn_matches_target_duration() {
         "spin_burn_ns({target_ns}) x {n}: expected ~{expected_ms:.2} ms, got {elapsed_ms:.2} ms"
     );
 }
+
+/// I3: per-present single-shard viewcache sweep evicts expired entries (>64 presents old) across
+/// 16 incremental presents instead of stalling every 64th present, while keeping fresh entries
+/// (`age <= 64`) intact with zero D3D12 debug errors.
+#[test]
+fn viewcache_i3_single_shard_per_present_sweep_on_warp() {
+    let _g = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let errors_before = debug_errors();
+    use_warp();
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), [0u8; 0x40].as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let real_dev = crate::device().expect("WARP device");
+
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let buf = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc, D3D12_RESOURCE_STATE_COMMON);
+    let real_buf = crate::real_of(buf);
+    let heap: ID3D12DescriptorHeap = unsafe {
+        real_dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 64,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        })
+    }
+    .unwrap();
+    let base_h = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+    let incr = unsafe { real_dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+
+    // Insert 64 distinct raw SRVs spread across all 16 shards (different FirstElement values).
+    let before_entries = viewcache::test_total_entries();
+    for i in 0..64u64 {
+        let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: i * 4,
+                    NumElements: 4,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        viewcache::srv(&real_dev, real_buf, Some(&d), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + (i as usize) * incr });
+    }
+    assert!(viewcache::test_total_entries() >= before_entries + 64, "64 distinct views inserted");
+
+    // Advance 64 presents: every entry has age <= 64, so all 64 must still be retained.
+    for _ in 0..64 {
+        viewcache::frame_done();
+    }
+    let at_64 = viewcache::test_total_entries();
+    assert!(at_64 >= 64, "entries with age <= 64 must stay cached (got {at_64})");
+
+    // Refresh entry 0 so it stays fresh, then advance 16 presents (one full round-robin across
+    // all 16 shards): the 63 stale entries (>64 presents old) must be swept incrementally while
+    // entry 0 remains cached!
+    let fresh = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 4, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+        },
+    };
+    viewcache::srv(&real_dev, real_buf, Some(&fresh), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h });
+
+    let mut drops_per_present = 0usize;
+    let mut prev = viewcache::test_total_entries();
+    for _ in 0..16 {
+        viewcache::frame_done();
+        let cur = viewcache::test_total_entries();
+        if cur < prev {
+            drops_per_present += 1;
+        }
+        prev = cur;
+    }
+    assert!(drops_per_present >= 2, "evictions must spread across multiple presents (saw drops on {drops_per_present}/16 presents)");
+    assert!(prev <= at_64 - 63, "all 63 stale entries evicted after 16 incremental shard sweeps (at_64={at_64}, now={prev})");
+    assert!(prev >= 1, "refreshed entry 0 must survive the sweep");
+
+    call!(buf, 2, fn() -> u32,);
+    assert_eq!(debug_errors(), errors_before, "I3 sweep WARP test produced D3D12 debug errors");
+}

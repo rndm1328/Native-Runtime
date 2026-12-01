@@ -4,9 +4,9 @@
 //! 1.8 us on the software renderer). `VICTORY_VIEW_CACHE=0` makes every view directly instead.
 //!
 //! An entry holds a reference on its resources, so their addresses cannot be reused under it.
-//! Every 64 presents the entries whose resources only the cache still holds, and those not used
-//! in the last 64 presents (views of per-frame data at addresses that do not come back), are
-//! let go and their slots reused: the cache holds about 64 presents' distinct views at most.
+//! Each present sweeps one of the 16 shards (`frame_done`), letting go of entries whose resources
+//! only the cache still holds or that were not used in the last 64 presents (views of per-frame
+//! data at addresses that do not come back) and reusing their slots without a 64-present stall.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -109,6 +109,8 @@ struct Cache {
 }
 
 static CACHE: [Mutex<Option<Cache>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+/// Last-swept live entry count per shard so incremental 1-shard sweeps report an accurate total.
+static SHARD_KEPT: [std::sync::atomic::AtomicU64; SHARDS] = [const { std::sync::atomic::AtomicU64::new(0) }; SHARDS];
 static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn on() -> bool {
@@ -722,12 +724,11 @@ pub(crate) fn cbv(dev: &ID3D12Device, res: *mut c_void, gpu: u64, bytes: u32, de
     view(dev, key, res, std::ptr::null_mut(), dest, shape, |at| unsafe { (Interface::vtable(dev).CreateConstantBufferView)(dev.as_raw(), &d, at) });
 }
 
-/// At presents: every 64th, let go of the entries whose resources only the cache still holds.
+/// At each present, sweep one shard (`(now - 1) % SHARDS`) using the same 64-present age and
+/// sole-owner resource policy. Amortizes eviction across presents instead of stalling every 64th.
 pub(crate) fn frame_done() {
     let now = PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    if now % 64 != 0 {
-        return;
-    }
+    let shard_idx = ((now - 1) as usize) & (SHARDS - 1);
     let diag = crate::descdiag::on();
     let t0 = diag.then(host::frames::qpc);
     let refs = |r: &Option<ID3D12Resource>| {
@@ -737,32 +738,40 @@ pub(crate) fn frame_done() {
             (v.base__.base__.base__.base__.Release)(r.as_raw())
         })
     };
-    let mut total_freed = 0u64;
-    let mut total_kept = 0u64;
-    for shard in &CACHE {
-        let mut g = shard.lock().unwrap();
-        let Some(c) = g.as_mut() else { continue };
-        let mut gone = Vec::new();
-        c.map.retain(|k, e| {
-            let keep = now - e.used <= 64 && refs(&e._res) > 1 && refs(&e._counter) > 1;
-            if !keep {
-                if diag {
-                    crate::descdiag::vc_note_evict(e.diag_tag, key_hash(k), e.uses);
+    let mut freed = 0u64;
+    let mut kept_shard = 0u64;
+    {
+        let mut g = CACHE[shard_idx].lock().unwrap();
+        if let Some(c) = g.as_mut() {
+            let mut gone = Vec::new();
+            c.map.retain(|k, e| {
+                let keep = now.saturating_sub(e.used) <= 64 && refs(&e._res) > 1 && refs(&e._counter) > 1;
+                if !keep {
+                    if diag {
+                        crate::descdiag::vc_note_evict(e.diag_tag, key_hash(k), e.uses);
+                    }
+                    gone.push(e.slot);
                 }
-                gone.push(e.slot);
-            }
-            keep
-        });
-        total_freed += gone.len() as u64;
-        total_kept += c.map.len() as u64;
-        c.free.extend(gone);
+                keep
+            });
+            freed = gone.len() as u64;
+            kept_shard = c.map.len() as u64;
+            c.free.extend(gone);
+        }
     }
-    if total_freed > 0 {
-        FREED.add(total_freed);
+    SHARD_KEPT[shard_idx].store(kept_shard, std::sync::atomic::Ordering::Relaxed);
+    if freed > 0 {
+        FREED.add(freed);
     }
     if let Some(t0) = t0 {
-        crate::descdiag::record_sweep(now, host::frames::qpc().saturating_sub(t0), total_freed, total_kept);
+        let total_kept: u64 = SHARD_KEPT.iter().map(|s| s.load(std::sync::atomic::Ordering::Relaxed)).sum();
+        crate::descdiag::record_sweep(now, host::frames::qpc().saturating_sub(t0), freed, total_kept);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_total_entries() -> usize {
+    CACHE.iter().map(|s| s.lock().unwrap().as_ref().map_or(0, |c| c.map.len())).sum()
 }
 
 /// A probe, not a test of ours: one raw buffer view on the software renderer under the debug
