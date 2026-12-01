@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Builds the offline shader caches required by victory-native (VICTORY_SHADERS=engine) and --prebuild.
+Builds the exclusive `native-runtime-amd` offline shader caches required by victory-native-amd and --prebuild.
 
 .DESCRIPTION
 Runs the complete offline shader workflow in order:

@@ -6,14 +6,15 @@
 //!
 //! Layout: entries `[u32 path bytes][path][u64 size][bytes]`, then an index `[u32 count]` of
 //! `[u32 path bytes][path][u64 offset of the bytes][u64 size]`, then the footer `[u64 index
-//! offset]["VXPKEND\0"]`. Paths are the cache's own (`dxil/<key>.dxil`, forward slashes).
+//! offset]["VXAMDPK\0"]`. Paths are the cache's own (`dxil/<key>.dxil`, forward slashes).
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const END: &[u8; 8] = b"VXPKEND\0";
+/// Fork-exclusive shader pack footer magic (rejects legacy `VXPKEND\0` packs from other Victory apps).
+const END: &[u8; 8] = b"VXAMDPK\0";
 
 /// The pack's file name in `<cache>\shader`.
 pub const NAME: &str = "shader.pack";
@@ -263,6 +264,12 @@ mod tests {
         assert_eq!(pack.get("dxil/b.dxil").unwrap(), vec![9; 70_000]);
         assert_eq!(pack.paths().len(), 2);
         drop(pack);
+        // A legacy Victory shader.pack using the upstream footer magic must be refused.
+        let mut legacy = std::fs::read(&p).unwrap();
+        let n = legacy.len();
+        legacy[n - 8..].copy_from_slice(b"VXPKEND\0");
+        std::fs::write(&p, &legacy).unwrap();
+        assert!(Pack::open(&p).is_err(), "legacy shader.pack footer must be rejected");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

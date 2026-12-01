@@ -133,6 +133,13 @@ fn parse_marker(marker: &str) -> Result<ParsedMarker, String> {
     if field("engine") != Some("container") {
         return Err(format!("not an engine cache's marker: {marker}"));
     }
+    if field("runtime") != Some(crate::RUNTIME_ID) {
+        return Err(format!(
+            "incompatible shader cache from another Victory project (runtime={:?}, expected {}); rebuild a fresh cache with .\\scripts\\build-cache.ps1 -RtFastMiss",
+            field("runtime"),
+            crate::RUNTIME_ID
+        ));
+    }
     if field("xlate") != Some(&crate::TRANSLATOR_VERSION.to_string()) || field("source") != Some(env!("VICTORY_SHADER_SOURCE_HASH")) {
         return Err(format!("the cache was made by another translator ({marker}); this one is xlate={} source={}", crate::TRANSLATOR_VERSION, env!("VICTORY_SHADER_SOURCE_HASH")));
     }
@@ -221,7 +228,8 @@ pub fn marker() -> String {
     let [wave, limit, raw, rdna] = e::host_settings();
     let t = char::from(9);
     format!(
-        "engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}{t}port_cbv={}{t}fp16_rtz={}{t}e5={}{t}rt_fast_miss={}{t}switches={}",
+        "engine=container{t}runtime={}{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}{t}port_cbv={}{t}fp16_rtz={}{t}e5={}{t}rt_fast_miss={}{t}switches={}",
+        crate::RUNTIME_ID,
         crate::TRANSLATOR_VERSION,
         env!("VICTORY_SHADER_SOURCE_HASH"),
         e::slot_remap() as u8,
@@ -296,9 +304,19 @@ mod tests {
         let toggled = base.replace("\trt_fast_miss=0\t", "\trt_fast_miss=1\t");
         let parsed_on = parse_marker(&toggled).expect("marker with rt_fast_miss=1 parses even without env var");
         assert!(parsed_on.rt_fast_miss);
-        // Older markers without rt_fast_miss default to false.
+        // Older markers without rt_fast_miss default to false (still must match this fork's runtime).
         let legacy = base.replace("\trt_fast_miss=0", "").replace("\trt_fast_miss=1", "");
-        assert!(!parse_marker(&legacy).expect("legacy marker parses").rt_fast_miss);
+        assert!(!parse_marker(&legacy).expect("marker without rt_fast_miss parses").rt_fast_miss);
+    }
+
+    #[test]
+    fn parse_marker_rejects_legacy_or_foreign_victory_runtime() {
+        let base = marker();
+        assert!(base.contains(&format!("\truntime={}\t", crate::RUNTIME_ID)));
+        let no_runtime = base.replace(&format!("\truntime={}", crate::RUNTIME_ID), "");
+        assert!(parse_marker(&no_runtime).is_err(), "legacy cache without runtime stamp must be rejected");
+        let other_runtime = base.replace(&format!("runtime={}", crate::RUNTIME_ID), "runtime=legacy-victory");
+        assert!(parse_marker(&other_runtime).is_err(), "foreign runtime cache must be rejected");
     }
 
     #[test]

@@ -1,10 +1,11 @@
 <#
 .SYNOPSIS
-Warms pipeline states / driver shader cache from recorded *.pipelines.tsv lists using victory-native --prebuild.
+Warms pipeline states / driver shader cache from recorded *.pipelines.tsv lists using victory-native-amd --prebuild.
 
 .DESCRIPTION
-Runs `target\<Profile>\victory-native.exe --prebuild <ListsDir>` (matching the executable basename
-used at runtime so AMD's exe-keyed driver shader cache stays warm for live runs) with profile parity.
+Runs `target\<Profile>\victory-native-amd.exe --prebuild <ListsDir>` (matching the exclusive executable
+basename used at runtime so AMD's exe-keyed driver shader cache stays warm and isolated from legacy
+victory-native.exe installs) with profile parity.
 
 Phase 1 runs parallel prebuild across CPU cores (skipping any program hashes already recorded in
 -DriverFaultsFile). If the driver compiler crashes or times out in Phase 1 (unless -NoFallback),
@@ -74,7 +75,8 @@ if ($foundLists.Count -eq 0 -and -not (Test-Path -PathType Leaf $ListsDir)) {
     return
 }
 if ([string]::IsNullOrWhiteSpace($DriverFaultsFile)) {
-    $DriverFaultsFile = Join-Path $CacheDir "driver-faults.txt"
+    $scopedPipeDir = Get-VictoryScopedPipelineDir -CacheDir $CacheDir -EngineCacheDir $EngineCacheDir
+    $DriverFaultsFile = Join-Path $scopedPipeDir "driver-faults.txt"
 }
 
 $skipFile = [System.IO.Path]::ChangeExtension($DriverFaultsFile, ".skip")
@@ -96,9 +98,9 @@ function Write-SkipFile {
 Push-Location $RepoRoot
 try {
     if (-not $NoBuild) {
-        $cargoArgs = @("build", "--profile", $Profile, "-p", "app", "--bin", "victory-native")
+        $cargoArgs = @("build", "--profile", $Profile, "-p", "app", "--bin", $script:VictoryRunnerBin)
         if ($Offline) { $cargoArgs += "--offline" }
-        Write-Host "Building victory-native ($Profile)..."
+        Write-Host "Building $($script:VictoryRunnerBin) ($Profile)..."
         $prevEap = $ErrorActionPreference
         try {
             $ErrorActionPreference = "Continue"
@@ -109,7 +111,7 @@ try {
         }
     }
 
-    $exe = Join-Path $RepoRoot "target\$Profile\victory-native.exe"
+    $exe = Join-Path $RepoRoot "target\$Profile\$($script:VictoryRunnerBin).exe"
     if (-not (Test-Path $exe)) { throw "Missing $exe" }
 
     if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_AGILITY_SDK)) {

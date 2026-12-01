@@ -510,3 +510,27 @@ fn warm_marker_clears_stale_warm_list_on_shader_cache_change() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn scoped_pipeline_dir_isolates_per_shader_cache_marker() {
+    let s_empty = cache_scope("");
+    assert_eq!(s_empty, "amd-unmarked");
+    let m1 = "engine=container\truntime=native-runtime-amd\txlate=2\tsource=aaa\tslot_remap=1";
+    let m2 = "engine=container\truntime=native-runtime-amd\txlate=2\tsource=bbb\tslot_remap=1";
+    let s1 = cache_scope(m1);
+    let s2 = cache_scope(m2);
+    assert!(s1.starts_with("amd-") && s1.len() == 20);
+    assert_eq!(s1, cache_scope(&format!("{m1}\r\n")));
+    assert_ne!(s1, s2);
+
+    let root = std::env::temp_dir().join(format!("pipelib-scope-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let cache = root.join("cache");
+    let eng = root.join("engine-cache");
+    std::fs::create_dir_all(eng.join("shader")).unwrap();
+    std::fs::write(eng.join("shader\\index.tsv"), format!("{m1}\n")).unwrap();
+    let d1 = scoped_dir(&cache, &eng, true);
+    assert_eq!(d1, cache.join("pipelines").join(&s1));
+    assert_ne!(d1, cache.join("pipelines"));
+    let _ = std::fs::remove_dir_all(&root);
+}

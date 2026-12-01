@@ -1,6 +1,6 @@
 //! Lightweight native Win32 progress popups and missed-step alerts (`user32` + `gdi32` only).
 //!
-//! Used by `victory-setup`, `shader-tool`, `xlate`, `gfx::prebuild`, and `victory-native` startup
+//! Used by `victory-setup-amd`, `shader-tool`, `xlate`, `gfx::prebuild`, and `victory-native-amd` startup
 //! so long-running preparation steps ("Please wait — preparing shaders", "Please wait — building
 //! pipelines") give clear visual feedback without adding any launcher or third-party GUI crates.
 //!

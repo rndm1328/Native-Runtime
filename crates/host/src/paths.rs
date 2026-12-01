@@ -1,21 +1,29 @@
-//! Where things outside the tree live. Nothing game-derived is ever in this repository
-//! (PLAN rule 3): patch sites, hashes, addresses and constant tables carried over as data
-//! are files under the sites folder, loaded at run time.
+//! Where things outside the tree live. Nothing game-derived is ever in this repository:
+//! patch sites, hashes, addresses and constant tables carried over as data are files under the
+//! sites folder, loaded at run time.
 //!
-//! Lookup order for every path variable (`VICTORY_GAME`, `VICTORY_SITES`, `VICTORY_CACHE`,
-//! `VICTORY_ENGINE_CACHE`, `VICTORY_LOGS`, `VICTORY_STORAGE`, `VICTORY_MODS`, `VICTORY_EXE`):
-//!   1. Explicit process environment variable (`$env:VICTORY_*`).
-//!   2. Local git-ignored `.victory-paths.json` written by `scripts/setup.ps1` (searched in the
-//!      current working directory and up to 3 ancestor directories of the running executable).
-//!   3. Fallback default under `PROJECT`.
+//! To prevent cross-pollination from any legacy Victory / upstream Native-Runtime installation on
+//! the same PC, path lookup follows strict per-app isolation precedence:
+//!   1. App-exclusive environment variable `VICTORY_AMD_<KEY>` (e.g. `VICTORY_AMD_ENGINE_CACHE`).
+//!   2. Local git-ignored `.victory-paths.json` written by `scripts/setup.ps1` (beats any global
+//!      legacy `VICTORY_*` environment variables unless `VICTORY_USE_ENV=1` is set).
+//!   3. Legacy `VICTORY_<KEY>` environment variable (used when `.victory-paths.json` is absent,
+//!      under `cfg!(test)`, or when `VICTORY_USE_ENV=1`).
+//!   4. Isolated app-local default under `<repo>\.victory-work\<subdir>` (never reads any legacy
+//!      external Victory path).
 
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const PROJECT: &str = r"C:\Claude\Victory 30FPS Playable";
 pub const LOCAL_CONFIG_NAME: &str = ".victory-paths.json";
+pub const LOCAL_WORK_DIR_NAME: &str = ".victory-work";
+
+/// Maps a standard `VICTORY_<SUFFIX>` key to this fork's exclusive `VICTORY_AMD_<SUFFIX>` key.
+pub fn amd_env_name(var: &str) -> Option<String> {
+    var.strip_prefix("VICTORY_").map(|suffix| format!("VICTORY_AMD_{suffix}"))
+}
 
 /// Parses a flat JSON object of `"KEY": "VALUE"` string pairs (handling standard escapes like `\\`).
 fn parse_flat_json(text: &str) -> HashMap<String, String> {
@@ -83,6 +91,23 @@ fn parse_flat_json(text: &str) -> HashMap<String, String> {
     map
 }
 
+fn find_repo_root() -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        let mut cur: Option<&Path> = exe.parent();
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                if dir.join(LOCAL_CONFIG_NAME).is_file() || dir.join("Cargo.toml").is_file() {
+                    return Some(dir.to_path_buf());
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    env::current_dir().ok()
+}
+
 fn find_local_config() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
@@ -95,7 +120,7 @@ fn find_local_config() -> Option<PathBuf> {
     }
     if let Ok(exe) = env::current_exe() {
         let mut cur: Option<&Path> = exe.parent();
-        for _ in 0..4 {
+        for _ in 0..5 {
             if let Some(dir) = cur {
                 let p = dir.join(LOCAL_CONFIG_NAME);
                 if p.is_file() {
@@ -124,70 +149,100 @@ fn local_config() -> &'static (Option<PathBuf>, HashMap<String, String>) {
     })
 }
 
+/// Isolated default work directory for this checkout (`<repo>\.victory-work`).
+pub fn default_work_root() -> PathBuf {
+    if let Some(cfg) = local_config_path().and_then(Path::parent) {
+        return cfg.join(LOCAL_WORK_DIR_NAME);
+    }
+    find_repo_root()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(LOCAL_WORK_DIR_NAME)
+}
+
 /// Path to the active `.victory-paths.json` file if one was discovered.
 pub fn local_config_path() -> Option<&'static Path> {
     local_config().0.as_deref()
 }
 
-fn lookup(var: &str) -> Option<PathBuf> {
-    if let Some(v) = env::var_os(var) {
-        if !v.is_empty() {
-            return Some(PathBuf::from(v));
-        }
+fn non_empty_env(name: &str) -> Option<PathBuf> {
+    env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Pure precedence helper (tested directly without mutating global env):
+/// `VICTORY_AMD_*` > (if `use_env`: legacy `VICTORY_*` > config; else: config > legacy `VICTORY_*`).
+fn resolve_with(
+    amd_env: Option<PathBuf>,
+    config_val: Option<&str>,
+    legacy_env: Option<PathBuf>,
+    use_env: bool,
+) -> Option<PathBuf> {
+    if amd_env.is_some() {
+        return amd_env;
     }
-    local_config().1.get(var).map(PathBuf::from)
+    let cfg = config_val.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+    if use_env {
+        legacy_env.or(cfg)
+    } else {
+        cfg.or(legacy_env)
+    }
 }
 
-fn from_env(var: &str, default: &str) -> PathBuf {
-    lookup(var).unwrap_or_else(|| PathBuf::from(PROJECT).join(default))
+fn lookup(var: &str) -> Option<PathBuf> {
+    let amd = amd_env_name(var).and_then(|k| non_empty_env(&k));
+    let cfg = local_config().1.get(var).map(String::as_str);
+    let legacy = non_empty_env(var);
+    let use_env = env::var("VICTORY_USE_ENV").as_deref() == Ok("1");
+    resolve_with(amd, cfg, legacy, use_env)
 }
 
-/// Returns `true` when `var` is configured via environment variable or `.victory-paths.json`.
+fn from_env(var: &str, default_subdir: &str) -> PathBuf {
+    lookup(var).unwrap_or_else(|| default_work_root().join(default_subdir))
+}
+
+/// Returns `true` when `var` is configured via `VICTORY_AMD_*`, `.victory-paths.json`, or `VICTORY_*`.
 pub fn is_configured(var: &str) -> bool {
     lookup(var).is_some()
 }
 
-/// The owner's dump: the exe, its DLLs and packs. `VICTORY_GAME` overrides.
+/// The owner's dump: the exe, its DLLs and packs. `VICTORY_AMD_GAME` / `.victory-paths.json` / `VICTORY_GAME`.
 pub fn game_dir() -> PathBuf {
-    from_env("VICTORY_GAME", "My Xbox Build (Extracted)")
+    from_env("VICTORY_GAME", "game")
 }
 
-/// The game's exe. `VICTORY_EXE` overrides (the tests map an exe of their own).
+/// The game's exe. `VICTORY_AMD_EXE` / `.victory-paths.json` / `VICTORY_EXE` overrides.
 pub fn exe() -> PathBuf {
     lookup("VICTORY_EXE").unwrap_or_else(|| game_dir().join("game_scarlett_master.exe"))
 }
 
 /// Game-derived data our code loads at run time: one file per crate, named
-/// `<crate>.<what>.txt` or `.bin`. `VICTORY_SITES` overrides.
+/// `<crate>.<what>.txt` or `.bin`.
 pub fn sites_dir() -> PathBuf {
-    from_env("VICTORY_SITES", r"scratch\port\sites")
+    from_env("VICTORY_SITES", "sites")
 }
 
-/// Run logs and scorecards. `VICTORY_LOGS` overrides.
+/// Run logs and scorecards.
 pub fn logs_dir() -> PathBuf {
-    from_env("VICTORY_LOGS", r"logs\native")
+    from_env("VICTORY_LOGS", "logs")
 }
 
 /// Storage the game writes as its own: the console's persistent local storage and saves.
-/// `VICTORY_STORAGE` overrides.
 pub fn storage_dir() -> PathBuf {
-    from_env("VICTORY_STORAGE", r"run\native-storage")
+    from_env("VICTORY_STORAGE", "storage")
 }
 
-/// The owner's changes to the game for PC: `mods\shaders\<key>.dxil` / `.hlsl` replace a
-/// converted program (shader::overrides). `VICTORY_MODS` overrides.
+/// Exclusive shader override folder for this fork (`<mods>\shaders\<key>.dxil` / `.hlsl`).
 pub fn mods_dir() -> PathBuf {
     from_env("VICTORY_MODS", "mods")
 }
 
-/// Disk caches (converted shaders, pipeline library). `VICTORY_CACHE` overrides.
+/// Disk caches (extracted shader store, scoped pipeline libraries).
 pub fn cache_dir() -> PathBuf {
-    from_env("VICTORY_CACHE", r"run\native-cache")
+    from_env("VICTORY_CACHE", "cache")
 }
 
-/// Engine shader cache root (`VICTORY_ENGINE_CACHE`, or `native-cache-x` beside `cache_dir()`).
+/// Exclusive engine shader cache root (`VICTORY_AMD_ENGINE_CACHE` / `.victory-paths.json` / `VICTORY_ENGINE_CACHE`).
 pub fn engine_cache_dir() -> PathBuf {
-    lookup("VICTORY_ENGINE_CACHE").unwrap_or_else(|| cache_dir().with_file_name("native-cache-x"))
+    lookup("VICTORY_ENGINE_CACHE").unwrap_or_else(|| default_work_root().join("engine-cache"))
 }
 
 #[cfg(test)]
@@ -201,5 +256,29 @@ mod tests {
         assert_eq!(map.get("VICTORY_GAME").map(String::as_str), Some(r"D:\Games\My Dump"));
         assert_eq!(map.get("VICTORY_SITES").map(String::as_str), Some(r"E:\work\sites"));
         assert!(!map.contains_key("EMPTY"));
+    }
+
+    #[test]
+    fn isolation_precedence_blocks_legacy_global_env_when_local_config_exists() {
+        assert_eq!(amd_env_name("VICTORY_ENGINE_CACHE").as_deref(), Some("VICTORY_AMD_ENGINE_CACHE"));
+        // .victory-paths.json beats legacy VICTORY_* by default so legacy Victory apps cannot cross-pollinate.
+        assert_eq!(
+            resolve_with(None, Some(r"E:\amd\engine-cache"), Some(PathBuf::from(r"C:\legacy\cache")), false),
+            Some(PathBuf::from(r"E:\amd\engine-cache"))
+        );
+        // VICTORY_AMD_* overrides .victory-paths.json.
+        assert_eq!(
+            resolve_with(Some(PathBuf::from(r"F:\override")), Some(r"E:\amd\engine-cache"), Some(PathBuf::from(r"C:\legacy\cache")), false),
+            Some(PathBuf::from(r"F:\override"))
+        );
+        // Explicit VICTORY_USE_ENV=1 lets legacy VICTORY_* override .victory-paths.json.
+        assert_eq!(
+            resolve_with(None, Some(r"E:\amd\engine-cache"), Some(PathBuf::from(r"C:\legacy\cache")), true),
+            Some(PathBuf::from(r"C:\legacy\cache"))
+        );
+        // Default work root never points to any hardcoded external legacy directory.
+        let root = default_work_root();
+        assert!(root.ends_with(LOCAL_WORK_DIR_NAME));
+        assert!(!root.to_string_lossy().contains("Victory 30FPS Playable"));
     }
 }

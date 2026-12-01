@@ -9,13 +9,23 @@ on Direct3D 12. This fork targets AMD GPUs on Windows 11. The public line this w
 **It holds no game files.** You need your own copy of the title, from your own console, on your own disk. This
 project is not affiliated with or endorsed by the title's developer or publisher.
 
+> **IMPORTANT — Fresh installation mandatory (incompatible with previous Victory projects):**
+> Shaders, `shader.pack` files, `mods\shaders` overrides, and pipeline caches (`library-*.bin`, `warm-bound.tsv`,
+> `driver-faults.txt`) from any previous or other Victory / Native-Runtime project are **not compatible** with
+> `Native-Runtime-AMD`. A fresh installation via `.\scripts\setup.ps1` into its own isolated workspace is **mandatory
+> before first run**. To prevent cross-pollination automatically, this fork uses dedicated executable names
+> (`victory-native-amd.exe` for an exclusive AMD `DxcCache` and Adrenalin profile), fork-stamped shader caches
+> (`runtime=native-runtime-amd` + `VXAMDPK` pack footer), shader-cache-scoped pipeline folders, and local
+> `.victory-paths.json` isolation that ignores legacy global `VICTORY_*` environment variables.
+
 ## Quick Start
 
 For the complete step-by-step guide and troubleshooting checklist, see **[SETUP.md](SETUP.md)**.
 
 ```powershell
-# 1. One-time guided setup (saves paths to .victory-paths.json, generates VICTORY_SITES,
-#    builds the offline shader cache, and compiles victory-native.exe):
+# 1. One-time fresh setup (creates an exclusive workspace in .victory-work\, saves paths to
+#    .victory-paths.json, generates VICTORY_SITES, builds a fresh shader cache, and compiles
+#    victory-native-amd.exe):
 .\scripts\setup.ps1 -GameDir "D:\path\to\your\game-dump"
 
 # 2. Check anytime whether any setup step is missing or stale:
@@ -92,7 +102,7 @@ before the descriptor-path rework.
 | `crates/shader` | shader store reading, the lifter to HLSL, the shader cache, DXC loading |
 | `crates/xlate` | the shader conversion engine (console shader containers to DXIL, edition 2024), the `xlate` tool |
 | `crates/rt` | ray-tracing structures on the PC's hardware, including the title's packed geometry forms |
-| `crates/app` | the runner (`victory-native`), the clean-room site/table generator (`victory-setup`), and the standalone pipeline prebuild tool (`victory-prebuild`) |
+| `crates/app` | the runner (`victory-native-amd`), the clean-room site/table generator (`victory-setup-amd`), and the standalone pipeline prebuild tool (`victory-prebuild-amd`) |
 | `scripts/` | PowerShell helpers for `VICTORY_SITES` generation, Agility SDK staging, shader cache builds, pipeline prebuilds, and runs |
 | `tools/pix` | PIX capture inspection and comparison tooling |
 
@@ -112,7 +122,7 @@ cargo build --profile release -p app    # performance runs
 cargo build --profile diag -p app       # release with debug symbols, debug assertions, and overflow checks
 ```
 
-Both write `victory-native.exe`, `victory-setup.exe`, and `victory-prebuild.exe` under `target\<profile>\`.
+Both write `victory-native-amd.exe`, `victory-setup-amd.exe`, and `victory-prebuild-amd.exe` under `target\<profile>\`.
 
 ### DirectX 12 Agility SDK (required on Windows 10, optional on Windows 11)
 
@@ -172,9 +182,10 @@ before the next boot:
 .\scripts\prebuild.ps1 -ListsDir "$env:VICTORY_LOGS" -Profile release
 ```
 
-On AMD GPUs the script prebuilds through `victory-native --prebuild`, not `victory-prebuild`: the driver's shader
-cache is keyed by executable name. Shaders that crash or hang the driver's compiler are recorded in
-`<VICTORY_CACHE>\driver-faults.txt` and skipped from then on.
+On AMD GPUs the script prebuilds through `victory-native-amd --prebuild`, not `victory-prebuild-amd`: the driver's shader
+cache is keyed by executable name, so using `victory-native-amd.exe` keeps AMD's `DxcCache` and Adrenalin profiles
+strictly isolated from upstream `victory-native.exe`. Shaders that crash or hang the driver's compiler are recorded in
+`<VICTORY_CACHE>\pipelines\<scope>\driver-faults.txt` (scoped per shader cache) and skipped from then on.
 
 ## Running
 
@@ -212,8 +223,10 @@ under `VICTORY_SITES` directly from your own title dump:
 .\scripts\run.ps1 -Name first_test -Profile release -Output 1440
 ```
 
-The script checks paths, free commit, the shader cache, and Agility DLLs, then launches with the recommended
-settings below, all set by default. Set them by hand when invoking `victory-native.exe` directly.
+The script checks paths, free commit, the exclusive `native-runtime-amd` shader cache, and Agility DLLs, then launches
+`victory-native-amd.exe` with the recommended settings below, all set by default (including `VICTORY_SHADER_OVERRIDES=0`
+so stray legacy overrides cannot inject incompatible DXIL; pass `-AllowShaderOverrides` to opt in). Set them by hand when
+invoking `victory-native-amd.exe` directly.
 
 | Switch | Purpose |
 |---|---|

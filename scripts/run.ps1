@@ -1,11 +1,11 @@
-<#
+﻿<#
 .SYNOPSIS
-Clean-room launcher for victory-native with preflight checks and AMD-tested defaults.
+Clean-room launcher for victory-native-amd with preflight checks and AMD-tested defaults.
 
 .DESCRIPTION
-Validates external paths, free system commit memory (>= 24 GB recommended), engine shader cache,
-and optional Agility SDK DLL staging; builds `victory-native` (unless -NoBuild); optionally warms
-recorded pipelines via scripts\prebuild.ps1; and launches the runner.
+Validates external paths, free system commit memory (>= 24 GB recommended), exclusive engine shader cache
+(`runtime=native-runtime-amd`), and optional Agility SDK DLL staging; builds `victory-native-amd` (unless
+-NoBuild); optionally warms recorded pipelines via scripts\prebuild.ps1; and launches the runner.
 
 .EXAMPLE
 .\scripts\run.ps1 -Name test1 -Profile diag
@@ -36,6 +36,7 @@ param(
     [string[]]$GameArgs = @(),
     [hashtable]$ExtraEnv = @{},
 
+    [switch]$AllowShaderOverrides,
     [switch]$NoBuild,
     [switch]$NoPopups,
     [switch]$Offline,
@@ -84,6 +85,14 @@ $engineIndex = Join-Path $env:VICTORY_ENGINE_CACHE "shader\index.tsv"
 if (-not (Test-Path $engineIndex)) {
     throw "Engine shader cache not found at $engineIndex. Run .\scripts\build-cache.ps1 -RtFastMiss (or .\scripts\setup.ps1) first."
 }
+$engineMarker = [string](Get-Content -Path $engineIndex -TotalCount 1 -ErrorAction SilentlyContinue)
+if (-not ($engineMarker -match ("(^|\t)runtime=" + [regex]::Escape($script:VictoryRuntimeId) + "(\t|$)"))) {
+    throw "Incompatible shader cache at $engineIndex (missing runtime=$($script:VictoryRuntimeId)). Shaders from previous Victory projects are not compatible — rebuild a fresh cache with .\scripts\build-cache.ps1 -RtFastMiss (or .\scripts\setup.ps1 -ForceCache)."
+}
+$enginePack = Join-Path $env:VICTORY_ENGINE_CACHE "shader\shader.pack"
+if ((Test-Path $enginePack) -and -not (Test-VictoryPackFooter -PackPath $enginePack)) {
+    throw "Incompatible legacy shader.pack at $enginePack (expected VXAMDPK footer). Rebuild a fresh cache with .\scripts\build-cache.ps1 -RtFastMiss."
+}
 
 if (-not $SkipCommitCheck) {
     $os = Get-CimInstance Win32_OperatingSystem
@@ -100,9 +109,9 @@ New-Item -ItemType Directory -Force -Path $env:VICTORY_STORAGE | Out-Null
 Push-Location $RepoRoot
 try {
     if (-not $NoBuild) {
-        $cargoArgs = @("build", "--profile", $Profile, "-p", "app", "--bin", "victory-native")
+        $cargoArgs = @("build", "--profile", $Profile, "-p", "app", "--bin", $script:VictoryRunnerBin)
         if ($Offline) { $cargoArgs += "--offline" }
-        Write-Host "Building victory-native ($Profile)..."
+        Write-Host "Building $($script:VictoryRunnerBin) ($Profile)..."
         $prevEap = $ErrorActionPreference
         try {
             $ErrorActionPreference = "Continue"
@@ -113,7 +122,7 @@ try {
         }
     }
 
-    $exe = Join-Path $RepoRoot "target\$Profile\victory-native.exe"
+    $exe = Join-Path $RepoRoot "target\$Profile\$($script:VictoryRunnerBin).exe"
     if (-not (Test-Path $exe)) { throw "Missing $exe" }
 
     if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_AGILITY_SDK)) {
@@ -123,16 +132,16 @@ try {
         }
     }
 
+    $scopedPipeDir = Get-VictoryScopedPipelineDir -CacheDir $env:VICTORY_CACHE -EngineCacheDir $env:VICTORY_ENGINE_CACHE
     if ([string]::IsNullOrWhiteSpace($DriverFaultsFile)) {
-        $DriverFaultsFile = Join-Path $env:VICTORY_CACHE "driver-faults.txt"
+        $DriverFaultsFile = Join-Path $scopedPipeDir "driver-faults.txt"
     }
 
     if ([string]::IsNullOrWhiteSpace($PrebuildDir)) {
-        $pipeDir = Join-Path $env:VICTORY_CACHE "pipelines"
-        $hasWarm = (Test-Path (Join-Path $pipeDir "warm.marker")) -or (Test-Path (Join-Path $pipeDir "prebuild-made.txt"))
+        $hasWarm = (Test-Path (Join-Path $scopedPipeDir "warm-marker.txt")) -or (Test-Path (Join-Path $scopedPipeDir "prebuild-made.txt"))
         $tsvCount = @(Get-ChildItem -Path $env:VICTORY_LOGS -Filter "*.pipelines.tsv" -ErrorAction SilentlyContinue).Count
         if (-not $hasWarm -and $tsvCount -gt 0) {
-            Write-Host "Tip: found $tsvCount recorded *.pipelines.tsv list(s) with no warm pipeline cache yet. Run .\scripts\prebuild.ps1 -Profile $Profile to reduce shader stutter." -ForegroundColor Cyan
+            Write-Host "Tip: found $tsvCount recorded *.pipelines.tsv list(s) with no warm pipeline cache yet for this shader cache. Run .\scripts\prebuild.ps1 -Profile $Profile to reduce shader stutter." -ForegroundColor Cyan
         }
     } else {
         $pbArgs = @{
@@ -148,6 +157,7 @@ try {
     $envMap = @{
         "VICTORY_RUN" = $Name
         "VICTORY_SHADERS" = "engine"
+        "VICTORY_SHADER_OVERRIDES" = $(if ($AllowShaderOverrides) { "1" } else { "0" })
         "VICTORY_MISSING_PROGRAMS" = "skip"
         "VICTORY_STREAM_CONVERTER" = "0"
         "VICTORY_MEM_POOL_IN_PC" = $(if ($MemPoolInPc) { "1" } else { "0" })

@@ -304,9 +304,15 @@ pub(crate) mod d3d_ledger {
 
 static REAL_DEVICE: OnceLock<ID3D12Device> = OnceLock::new();
 
-/// Expected `(xlate_version, source_hash)` for an up-to-date offline engine shader cache.
-pub fn engine_cache_expected() -> (u32, &'static str) {
-    (xlate::TRANSLATOR_VERSION, xlate::SHADER_SOURCE_HASH)
+/// Expected `(runtime_id, xlate_version, source_hash)` for an exclusive, up-to-date engine shader cache.
+pub fn engine_cache_expected() -> (&'static str, u32, &'static str) {
+    (xlate::RUNTIME_ID, xlate::TRANSLATOR_VERSION, xlate::SHADER_SOURCE_HASH)
+}
+
+/// Deterministic scoped subdirectory name (`amd-<16hex>`) under `<cache>\pipelines\` for a given
+/// `index.tsv` line-1 marker so pipelines and `driver-faults.txt` stay isolated per shader cache.
+pub fn pipeline_cache_scope(marker: &str) -> String {
+    pipelib::cache_scope(marker)
 }
 
 /// The pipeline prebuild (`victory-prebuild`): every description in `lists` built into this

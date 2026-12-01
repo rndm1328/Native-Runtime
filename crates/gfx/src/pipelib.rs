@@ -84,12 +84,59 @@ fn files_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PIPELINE_CACHE").as_deref() != Ok("off"))
 }
 
+/// Deterministic 64-bit scope folder name (`amd-<16hex>`) for an engine shader cache marker
+/// (line 1 of `index.tsv`). Keeps pipeline libraries, warm lists, root/program blobs, and
+/// `driver-faults.txt` strictly isolated per shader cache and immune to legacy flat `pipelines\`.
+pub(crate) fn cache_scope(marker: &str) -> String {
+    let trimmed = marker.trim();
+    if trimmed.is_empty() {
+        return "amd-unmarked".to_string();
+    }
+    let mut h0: u64 = 0x811c_9dc5;
+    let mut h1: u64 = 0x9e37_79b9;
+    for &b in trimmed.as_bytes() {
+        h0 = ((h0 ^ u64::from(b)) * 0x0100_0193) & 0xFFFF_FFFF;
+        h1 = ((h1 ^ u64::from(b ^ 0x5A)) * 0x0100_0193) & 0xFFFF_FFFF;
+    }
+    format!("amd-{h0:08x}{h1:08x}")
+}
+
+/// Resolves the shader-cache-scoped pipeline directory `<cache_root>\pipelines\amd-<16hex>`.
+pub(crate) fn scoped_dir(cache_root: &Path, engine_cache_root: &Path, engine_on: bool) -> PathBuf {
+    let index = if engine_on {
+        engine_cache_root.join("shader").join("index.tsv")
+    } else {
+        cache_root.join("shader").join("index.tsv")
+    };
+    let marker = std::fs::read_to_string(index)
+        .ok()
+        .and_then(|t| t.lines().next().map(str::to_string))
+        .unwrap_or_default();
+    let scope = if engine_on {
+        cache_scope(&marker)
+    } else {
+        format!("lifter-{}", cache_scope(&marker))
+    };
+    cache_root.join("pipelines").join(scope)
+}
+
 fn dir() -> PathBuf {
     #[cfg(test)]
     if let Some(d) = TEST_DIR.lock().unwrap().clone() {
         return d;
     }
-    host::paths::cache_dir().join("pipelines")
+    static SCOPED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    SCOPED
+        .get_or_init(|| {
+            let d = scoped_dir(
+                &host::paths::cache_dir(),
+                &host::paths::engine_cache_dir(),
+                crate::engine::on(),
+            );
+            host::log!("gfx: pipeline cache directory: {}", d.display());
+            d
+        })
+        .clone()
 }
 #[cfg(test)]
 static TEST_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -469,8 +516,8 @@ fn bypass_library(dev: &ID3D12Device, h: &[u8; 64]) -> bool {
     bypass_library_for(override_val.as_deref(), vendor, driver_managed)
 }
 
-// 3: streams stored with their padding zeroed (a library of 2 holds leftovers that refuse loads).
-const MAGIC: &[u8; 8] = b"VICTPLB3";
+// 4 (VAMDPB04): fork-exclusive magic so legacy Victory library-*.bin files can never cross-load.
+const MAGIC: &[u8; 8] = b"VAMDPB04";
 
 /// This machine's header: magic, adapter vendor, device, subsystem, revision, driver version.
 fn header(dev: &ID3D12Device) -> [u8; 64] {

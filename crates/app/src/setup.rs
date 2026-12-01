@@ -23,15 +23,15 @@ use std::time::Instant;
 
 fn usage() {
     println!(
-        "Usage: victory-setup [OPTIONS]\n\
+        "Usage: victory-setup-amd [OPTIONS]\n\
          \n\
          Generates all required VICTORY_SITES files locally from your own title dump.\n\
          \n\
          Options:\n\
            --check, --doctor Check all setup steps and exit 0 if ready (makes no changes)\n\
-           --game <dir>      Title dump folder (defaults to VICTORY_GAME or .victory-paths.json)\n\
+           --game <dir>      Title dump folder (defaults to .victory-paths.json / VICTORY_AMD_GAME / VICTORY_GAME)\n\
            --exe <path>      Title executable path (defaults to VICTORY_EXE or <game>\\game_scarlett_master.exe)\n\
-           --sites <dir>     Output sites folder (defaults to VICTORY_SITES or .victory-paths.json)\n\
+           --sites <dir>     Output sites folder (defaults to .victory-paths.json / VICTORY_AMD_SITES / VICTORY_SITES)\n\
            --force           Regenerate stream.bcpack.bin even if it already exists\n\
            --no-bcpack       Skip generating stream.bcpack.bin\n\
            --no-popup        Disable GUI progress popups (also VICTORY_NO_POPUPS=1)\n\

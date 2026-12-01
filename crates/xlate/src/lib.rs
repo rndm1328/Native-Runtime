@@ -57,6 +57,10 @@ pub(crate) mod win32;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
+/// Exclusive runtime identifier stamped into every engine shader cache (`index.tsv`)
+/// built by this fork so caches from legacy/other Victory projects are never cross-loaded.
+pub const RUNTIME_ID: &str = "native-runtime-amd";
+
 pub const TRANSLATOR_VERSION: u32 = 2;
 
 /// Content hash of the translator source tree baked at compile time (`xlate/build.rs`).

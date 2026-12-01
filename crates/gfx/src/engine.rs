@@ -42,35 +42,45 @@ thread_local! {
 
 pub(crate) fn on() -> bool {
     #[cfg(test)]
-    if TEST_ENGINE.get() {
-        return true;
-    }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_SHADERS").as_deref() {
-        Ok("engine") => true,
-        Ok("auto") => {
-            host::log!("gfx: VICTORY_SHADERS=auto runs as engine: the choice is per run (engine.rs says why)");
-            true
+    {
+        if TEST_ENGINE.get() {
+            return true;
         }
-        _ => false,
-    })
+        return matches!(std::env::var("VICTORY_SHADERS").as_deref(), Ok("engine" | "auto"));
+    }
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| match std::env::var("VICTORY_SHADERS").as_deref() {
+            Ok("lifter") => false,
+            Ok("auto") => {
+                host::log!("gfx: VICTORY_SHADERS=auto runs as engine: the choice is per run (engine.rs says why)");
+                true
+            }
+            _ => true,
+        })
+    }
 }
 
-/// The engine cache's shader folder: `VICTORY_ENGINE_CACHE`, or `native-cache-x` beside the
-/// lifter's cache. Its index must say `engine=container` and `slot_remap=1` (gfx binds the slot
-/// table the remap reads) in its first line.
+/// The engine cache's shader folder (`host::paths::engine_cache_dir()\shader`).
+/// Its `index.tsv` line 1 MUST carry `engine=container`, `slot_remap=1`,
+/// `runtime=native-runtime-amd`, and the matching `xlate=<version>` so caches from legacy/other
+/// Victory projects can never cross-pollinate this fork.
 pub(crate) fn dir() -> std::path::PathBuf {
     static D: OnceLock<std::path::PathBuf> = OnceLock::new();
     D.get_or_init(|| {
         let d = host::paths::engine_cache_dir().join("shader");
         let first = std::fs::read_to_string(d.join("index.tsv")).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default();
         let has = |w: &str| first.split('\t').any(|x| x == w);
-        if !cfg!(test) && !(has("engine=container") && has("slot_remap=1")) {
+        let req_runtime = format!("runtime={}", xlate::RUNTIME_ID);
+        let req_ver = format!("xlate={}", xlate::TRANSLATOR_VERSION);
+        if !cfg!(test) && !(has("engine=container") && has("slot_remap=1") && has(&req_runtime) && has(&req_ver)) {
             host::log!(
-                "gfx: the engine cache's index ({}) first line is {first:?} (set VICTORY_ENGINE_CACHE and build with scripts/build-cache.ps1 or `xlate build`)",
-                d.display()
+                "gfx: incompatible or legacy engine shader cache at {} (first line {:?}; requires engine=container, {req_runtime}, {req_ver}, slot_remap=1). Shaders from previous Victory projects are incompatible — rebuild with .\\scripts\\build-cache.ps1 -RtFastMiss",
+                d.display(),
+                first
             );
-            host::stop!("gfx: the engine cache is not an engine=container, slot_remap=1 cache (used as it is)", ());
+            host::stop!("gfx: incompatible or legacy engine shader cache (rebuild with scripts/build-cache.ps1)");
         }
         d
     })
@@ -381,9 +391,8 @@ pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
         _ if pair_forms_only(&key) => Err(format!("mesh program {key} has pair or packed forms only (index: {})", result(&key).unwrap_or_default())),
         _ => {
             ENGINE_MISSING.hit();
-            // Its bytes for the next offline build (lane D): run/native-extra/containers/<digest>.dxbc,
-            // outside the repository (game bytes).
-            let d = host::paths::cache_dir().with_file_name("native-extra").join("containers");
+            // Its bytes for the next offline build, kept strictly inside this fork's exclusive engine cache root.
+            let d = host::paths::engine_cache_dir().join("extra-containers");
             let written = std::fs::create_dir_all(&d).is_ok() && std::fs::write(d.join(format!("{key}.dxbc")), container).is_ok();
             host::log!("gfx: container {key} ({} bytes, profile {profile:?}, pipeline {}) has no engine program; its bytes written for the offline build: {written}", container.len(), crate::programs::last_number());
             Err(format!("no engine program for container {key}"))

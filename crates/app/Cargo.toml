@@ -6,15 +6,15 @@ rust-version.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "victory-native"
+name = "victory-native-amd"
 path = "src/main.rs"
 
 [[bin]]
-name = "victory-prebuild"
+name = "victory-prebuild-amd"
 path = "src/prebuild.rs"
 
 [[bin]]
-name = "victory-setup"
+name = "victory-setup-amd"
 path = "src/setup.rs"
 
 [dependencies]

@@ -22,8 +22,9 @@ instructions; treat them as historical leads to verify against the actual execut
 - **Profile**: `diag` = release + debug symbols + debug assertions + overflow checks. Use `--profile diag` for builds
   and tests (use `--profile release` / `run-nodiag.bat` for clean performance measurements).
 - **Build**: `cargo build --profile diag -p app` (add `--offline` when dependencies are cached). Produces
-  `victory-native` (the runner; also accepts `--prebuild`), `victory-setup` (clean-room `VICTORY_SITES` generator),
-  and `victory-prebuild` (builds recorded `<run>.pipelines.tsv` into the pipeline library cache).
+  `victory-native-amd` (the runner; also accepts `--prebuild` and `--check`, unique basename isolates AMD `DxcCache`),
+  `victory-setup-amd` (clean-room `VICTORY_SITES` generator & `--check`), and `victory-prebuild-amd` (standalone
+  pipeline prebuild).
 - **DirectX 12 Agility SDK**: set `VICTORY_AGILITY_SDK=<version>` (e.g. `620` for package `1.620.x`) at build time.
   Optional on Windows 11 (pins a known `D3D12Core.dll`), required on Windows 10 (for enhanced barriers).
   `crates/host/build.rs` emits `D3D12SDKVersion` and `D3D12SDKPath` (`.\D3D12\`), and each binary / device-creating
@@ -63,15 +64,15 @@ instructions; treat them as historical leads to verify against the actual execut
   - `xlate`: shader conversion engine (console shader containers to DXIL; used by `gfx` and `rt`)
   - `rt`: ray-tracing acceleration structures and pipelines
   - `stream`: DirectStorage, texture formats/swizzle, Bink video, streaming window
-  - `app`: `victory-native` and `victory-prebuild` binaries
+  - `app`: `victory-native-amd`, `victory-setup-amd`, and `victory-prebuild-amd` binaries
   - `tools/pix`: PIX capture reader and comparison helpers
-- **Outside the tree (`crates/host/src/paths.rs`)**: paths can be configured once via `.\scripts\setup.ps1 -GameDir <path>`
-  (which writes git-ignored `.victory-paths.json`) or overridden by environment variable:
-  `VICTORY_GAME` / `VICTORY_EXE` (the owner's dump), `VICTORY_SITES` (runtime-loaded game-derived patch sites and
-  tables, `<crate>.<what>.txt` or `.bin`), `VICTORY_LOGS`, `VICTORY_CACHE`, `VICTORY_ENGINE_CACHE`, `VICTORY_STORAGE`,
-  `VICTORY_MODS`, plus `VICTORY_AGILITY_SDK` at build time and `VICTORY_NO_POPUPS=1` to disable GUI progress popups.
-  Run `.\scripts\setup.ps1 -CheckOnly` (or `victory-native --check`) to verify all setup steps. Slower fallback or
-  diagnostic paths should remain explicit opt-in switches, never the default.
+- **Outside the tree (`crates/host/src/paths.rs`)**: paths are configured once via `.\scripts\setup.ps1 -GameDir <path>`
+  (writing git-ignored `.victory-paths.json` pointing to an exclusive `.victory-work\` workspace, which takes precedence
+  over legacy global `VICTORY_*` env vars to prevent cross-pollination from other Victory installs; override with
+  `VICTORY_AMD_*` or opt into legacy env vars via `VICTORY_USE_ENV=1`). Shaders and pipelines from previous Victory
+  projects are incompatible (`runtime=native-runtime-amd` cache stamp, `VXAMDPK` pack footer, `VAMDPB04` scoped pipeline
+  libraries under `pipelines\amd-<hash>\`). Run `.\scripts\setup.ps1 -CheckOnly` (or `victory-native-amd --check`) to
+  verify all setup steps. Slower fallback or diagnostic paths should remain explicit opt-in switches, never the default.
 
 ## Rules that shape every change
 

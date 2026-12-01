@@ -1,4 +1,4 @@
-//! Shared CLI helper for `victory-native --prebuild` and `victory-prebuild`.
+//! Shared CLI helper for `victory-native-amd --prebuild` and `victory-prebuild-amd`.
 
 pub(crate) fn run(program: &str, args: impl Iterator<Item = std::ffi::OsString>) -> ! {
     let mut lists = Vec::new();

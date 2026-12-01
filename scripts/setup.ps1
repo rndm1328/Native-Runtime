@@ -1,16 +1,21 @@
 ﻿<#
 .SYNOPSIS
-One-command guided setup and status checker for Native-Runtime-AMD.
+One-command fresh setup and status checker for Native-Runtime-AMD (exclusive workspace).
 
 .DESCRIPTION
-Makes first-time setup and status checking unambiguous for both humans and automated agents:
-  1. Persists your paths in a local git-ignored `.victory-paths.json` (explicit `$env:VICTORY_*`
-     variables always take precedence). You only need to provide `-GameDir` once.
+Shaders, shader.pack files, overrides, and pipeline caches from previous/other Victory projects
+are NOT compatible with this fork. This script sets up an exclusive, isolated workspace so there
+is zero cross-pollination with any existing Victory installation:
+  1. Persists dedicated paths under `<repo>\.victory-work\` (or `-WorkDir`) in git-ignored
+     `.victory-paths.json` (which takes precedence over any legacy global `VICTORY_*` env vars).
+     You only need to provide `-GameDir` once.
   2. Checks prerequisites (Rust/Cargo, Windows SDK DXC/DXIL, OS version, free commit memory).
   3. On Windows 10 (or when `VICTORY_AGILITY_SDK` is set), stages the DirectX 12 Agility SDK.
   4. Generates all 6 required `VICTORY_SITES` files via `scripts\setup-sites.ps1` (if missing).
-  5. Extracts and translates the offline shader cache via `scripts\build-cache.ps1` (if missing or stale).
-  6. Builds `victory-native.exe` and runs `victory-native.exe --check` to verify every step.
+  5. Builds `victory-native-amd.exe` and `victory-setup-amd.exe` (unique basename isolates AMD's
+     `DxcCache` and Adrenalin profiles from upstream `victory-native.exe`).
+  6. Extracts and translates a fresh, fork-stamped offline shader cache via `scripts\build-cache.ps1`
+     if missing or incompatible.
 
 Progress popups ("Please wait — preparing runtime sites", "Please wait — preparing shaders")
 appear automatically during long steps unless `-NoPopups` or `$env:VICTORY_NO_POPUPS="1"` is set.
@@ -22,7 +27,7 @@ appear automatically during long steps unless `-NoPopups` or `$env:VICTORY_NO_PO
 .\scripts\setup.ps1 -CheckOnly
 
 .EXAMPLE
-.\scripts\setup.ps1 -GameDir "D:\dump" -WorkDir "D:\victory-work" -Profile release -NoPopups
+.\scripts\setup.ps1 -GameDir "D:\dump" -WorkDir "D:\victory-amd-work" -Profile release -NoPopups
 #>
 [CmdletBinding()]
 param(
@@ -60,20 +65,20 @@ if ($NoPopups) {
 }
 
 try {
-    # Load any existing .victory-paths.json without overriding explicit env vars.
+    # Load any existing .victory-paths.json (takes precedence over legacy global VICTORY_* vars).
     $loadedCfg = Import-VictoryPaths -RepoRoot $RepoRoot
 
     if ($CheckOnly) {
         $st = Get-VictoryStatus -RepoRoot $RepoRoot -Profile $Profile
         Show-VictoryStatus -Status $st
         if ($st.SetupBuilt) {
-            # Verify this victory-setup binary supports --check before invoking it.
+            # Verify this victory-setup-amd binary supports --check before invoking it.
             $prevEap = $ErrorActionPreference
             try {
                 $ErrorActionPreference = "Continue"
                 $helpOut = (& $st.SetupExe --help 2>&1) -join "`n"
                 if ($helpOut -match '--check') {
-                    Write-Host "--- Deep check via victory-setup --check ---" -ForegroundColor Cyan
+                    Write-Host "--- Deep check via victory-setup-amd --check ---" -ForegroundColor Cyan
                     & $st.SetupExe --check --no-popup
                     $checkRc = $LASTEXITCODE
                     exit $checkRc
@@ -90,7 +95,7 @@ try {
         exit 1
     }
 
-    # Resolve GameDir (CLI parameter > env var / .victory-paths.json).
+    # Resolve GameDir (CLI param > VICTORY_AMD_GAME / .victory-paths.json / VICTORY_GAME).
     if ([string]::IsNullOrWhiteSpace($GameDir)) {
         $GameDir = $env:VICTORY_GAME
     }
@@ -102,37 +107,43 @@ try {
     }
     $GameDir = (Resolve-Path $GameDir).Path
 
-    # Default work root for sites, caches, logs, and storage when individual VICTORY_* vars are unset.
+    # Always pin sites, caches, logs, storage, and mods to an exclusive workspace under -WorkDir
+    # (never inherit pre-existing legacy global VICTORY_* cache/mods folders from other Victory apps).
     if ([string]::IsNullOrWhiteSpace($WorkDir)) {
         $WorkDir = Join-Path $RepoRoot ".victory-work"
+    }
+    $WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
+
+    function Resolve-ExclusiveDir([string]$AmdEnvName, [string]$Subdir) {
+        $v = [Environment]::GetEnvironmentVariable($AmdEnvName)
+        if (-not [string]::IsNullOrWhiteSpace($v)) { return $v }
+        return (Join-Path $WorkDir $Subdir)
     }
 
     $paths = @{
         "VICTORY_GAME"         = $GameDir
-        "VICTORY_SITES"        = $(if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_SITES)) { $env:VICTORY_SITES } else { Join-Path $WorkDir "sites" })
-        "VICTORY_CACHE"        = $(if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_CACHE)) { $env:VICTORY_CACHE } else { Join-Path $WorkDir "cache" })
-        "VICTORY_ENGINE_CACHE" = $(if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_ENGINE_CACHE)) { $env:VICTORY_ENGINE_CACHE } else { Join-Path $WorkDir "engine-cache" })
-        "VICTORY_LOGS"         = $(if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_LOGS)) { $env:VICTORY_LOGS } else { Join-Path $WorkDir "logs" })
-        "VICTORY_STORAGE"      = $(if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_STORAGE)) { $env:VICTORY_STORAGE } else { Join-Path $WorkDir "storage" })
+        "VICTORY_SITES"        = Resolve-ExclusiveDir "VICTORY_AMD_SITES" "sites"
+        "VICTORY_CACHE"        = Resolve-ExclusiveDir "VICTORY_AMD_CACHE" "cache"
+        "VICTORY_ENGINE_CACHE" = Resolve-ExclusiveDir "VICTORY_AMD_ENGINE_CACHE" "engine-cache"
+        "VICTORY_LOGS"         = Resolve-ExclusiveDir "VICTORY_AMD_LOGS" "logs"
+        "VICTORY_STORAGE"      = Resolve-ExclusiveDir "VICTORY_AMD_STORAGE" "storage"
+        "VICTORY_MODS"         = Resolve-ExclusiveDir "VICTORY_AMD_MODS" "mods"
     }
     if (-not [string]::IsNullOrWhiteSpace($ExePath)) {
         $paths["VICTORY_EXE"] = $ExePath
-    } elseif (-not [string]::IsNullOrWhiteSpace($env:VICTORY_EXE)) {
-        $paths["VICTORY_EXE"] = $env:VICTORY_EXE
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_MODS)) {
-        $paths["VICTORY_MODS"] = $env:VICTORY_MODS
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:VICTORY_AMD_EXE)) {
+        $paths["VICTORY_EXE"] = $env:VICTORY_AMD_EXE
     }
 
     foreach ($k in $paths.Keys) {
         [Environment]::SetEnvironmentVariable($k, $paths[$k], "Process")
     }
-    foreach ($dirKey in @("VICTORY_SITES", "VICTORY_CACHE", "VICTORY_ENGINE_CACHE", "VICTORY_LOGS", "VICTORY_STORAGE")) {
+    foreach ($dirKey in @("VICTORY_SITES", "VICTORY_CACHE", "VICTORY_ENGINE_CACHE", "VICTORY_LOGS", "VICTORY_STORAGE", "VICTORY_MODS")) {
         New-Item -ItemType Directory -Force -Path $paths[$dirKey] | Out-Null
     }
 
     $savedCfg = Save-VictoryPaths -RepoRoot $RepoRoot -Paths $paths
-    Write-Host "Saved local paths -> $savedCfg" -ForegroundColor Cyan
+    Write-Host "Saved exclusive workspace paths -> $savedCfg" -ForegroundColor Cyan
 
     $st = Get-VictoryStatus -RepoRoot $RepoRoot -Profile $Profile
     Show-VictoryStatus -Status $st
@@ -171,8 +182,8 @@ try {
         Write-Host "[Step 1/3] VICTORY_SITES already complete (use -ForceSites to regenerate)." -ForegroundColor Green
     }
 
-    # Step C: Build victory-native and victory-setup so we can check if the engine cache is stale.
-    Write-Host "[Step 2/3] Building victory-native and victory-setup ($Profile)..." -ForegroundColor White
+    # Step C: Build victory-native-amd and victory-setup-amd so we can verify cache compatibility.
+    Write-Host "[Step 2/3] Building victory-native-amd and victory-setup-amd ($Profile)..." -ForegroundColor White
     Push-Location $RepoRoot
     try {
         $cargoArgs = @("build", "--profile", $Profile, "-p", "app")
@@ -189,8 +200,8 @@ try {
         Pop-Location
     }
 
-    # Detect stale or missing engine shader cache using victory-setup --check (never launches the title).
-    $setupExe = Join-Path $RepoRoot "target\$Profile\victory-setup.exe"
+    # Detect missing, legacy/incompatible, or stale engine shader cache using victory-setup-amd --check.
+    $setupExe = Join-Path $RepoRoot "target\$Profile\$($script:VictorySetupBin).exe"
     $checkOut = ""
     $prevEap = $ErrorActionPreference
     try {
@@ -202,15 +213,15 @@ try {
     $cacheStale = $checkOut -match '\[STALE\]'
     $cacheMissing = (-not $st.EngineOk) -or (-not $st.ExtractOk) -or ($checkOut -match '\[MISSING\]\s+Step 4:')
 
-    # Step D: Build offline shader cache (unless -SkipCache).
+    # Step D: Build fresh exclusive offline shader cache (unless -SkipCache).
     if ($SkipCache) {
         Write-Host "[Step 3/3] Skipped offline shader cache (-SkipCache)." -ForegroundColor Yellow
     } elseif ($ForceCache -or $cacheMissing) {
         if (-not $st.DxcOk) {
             throw "Windows SDK dxcompiler.dll / dxil.dll not found. Install the Windows 10/11 SDK (or set VICTORY_DXC / VICTORY_DXIL) and re-run .\scripts\setup.ps1."
         }
-        $reason = if ($ForceCache) { "-ForceCache" } else { "cache not built yet" }
-        Write-Host "[Step 3/3] Building offline shader cache ($reason — please wait, this takes a few minutes)..." -ForegroundColor White
+        $reason = if ($ForceCache) { "-ForceCache" } elseif ($st.EngineLegacy -or $st.EnginePackBad) { "replacing incompatible legacy Victory cache" } else { "cache not built yet" }
+        Write-Host "[Step 3/3] Building fresh exclusive shader cache ($reason — please wait, this takes a few minutes)..." -ForegroundColor White
         $cacheArgs = @{
             Profile        = $Profile
             GameDir        = $paths["VICTORY_GAME"]
@@ -228,7 +239,7 @@ try {
     } elseif ($cacheStale) {
         Write-Host "[Step 3/3] Existing offline shader cache was built from an older crates/xlate revision (pass -ForceCache or run .\scripts\build-cache.ps1 -RtFastMiss to rebuild)." -ForegroundColor Yellow
     } else {
-        Write-Host "[Step 3/3] Offline shader cache already up to date (use -ForceCache to rebuild)." -ForegroundColor Green
+        Write-Host "[Step 3/3] Exclusive offline shader cache already up to date (use -ForceCache to rebuild)." -ForegroundColor Green
     }
 
     Write-Host ""

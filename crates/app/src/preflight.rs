@@ -1,11 +1,15 @@
-//! Clean-room setup preflight checker shared by `victory-setup --check` and `victory-native`.
+//! Clean-room setup preflight checker shared by `victory-setup-amd --check` and `victory-native-amd`.
 //!
-//! Verifies every prerequisite file and cache step in order and produces unambiguous
-//! `[OK]` / `[MISSING]` / `[STALE]` / `[OPTIONAL]` diagnostics with exact one-line fix commands
-//! so both human users and automated agents can immediately see whether any setup step was missed.
+//! Verifies every prerequisite file and cache step in order, enforces fork-exclusive shader and
+//! pipeline cache isolation (rejecting incompatible caches from previous/other Victory projects),
+//! and produces unambiguous `[OK]` / `[MISSING]` / `[STALE]` / `[OPTIONAL]` diagnostics with exact
+//! one-line fix commands.
 
 use std::fmt::Write as _;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+const PACK_FOOTER_AMD: &[u8; 8] = b"VXAMDPK\0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -57,7 +61,7 @@ impl Report {
     /// Formats a plain-text checklist easy for both humans and basic LLM models to parse.
     pub fn format_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "Native-Runtime setup check ({})", self.config_source);
+        let _ = writeln!(out, "Native-Runtime-AMD setup check ({})", self.config_source);
         for c in &self.checks {
             let _ = writeln!(out, "  {} {} — {}", c.status.tag(), c.step, c.detail);
             if let Some(fix) = &c.fix {
@@ -73,7 +77,7 @@ impl Report {
                     self.stale_count()
                 );
             } else {
-                let _ = writeln!(out, "Result: READY TO RUN (.\\scripts\\run.ps1)");
+                let _ = writeln!(out, "Result: READY TO RUN (.\\scripts\\run.ps1 -Profile release)");
             }
         } else {
             let _ = writeln!(
@@ -83,7 +87,7 @@ impl Report {
             );
             let _ = writeln!(
                 out,
-                "One-command setup: .\\scripts\\setup.ps1 -GameDir \"<path to your game dump>\""
+                "One-command fresh setup: .\\scripts\\setup.ps1 -GameDir \"<path to your game dump>\""
             );
         }
         out
@@ -92,7 +96,7 @@ impl Report {
     /// Concise message suitable for a Win32 alert popup naming only missed steps and fixes.
     #[allow(dead_code)]
     pub fn format_alert(&self) -> String {
-        let mut out = String::from("One or more required setup steps have not been completed:\n\n");
+        let mut out = String::from("One or more required setup steps have not been completed (shaders/pipelines from previous Victory projects are not compatible):\n\n");
         for c in &self.checks {
             if c.status == Status::Missing {
                 let _ = writeln!(out, "- {}: {}", c.step, c.detail);
@@ -115,6 +119,18 @@ pub const REQUIRED_SITES: &[&str] = &[
     "stream.bcpack.bin",
 ];
 
+fn pack_has_amd_footer(path: &Path) -> Result<bool, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let len = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    if len < 16 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::Start(len - 8)).map_err(|e| e.to_string())?;
+    let mut tail = [0u8; 8];
+    f.read_exact(&mut tail).map_err(|e| e.to_string())?;
+    Ok(&tail == PACK_FOOTER_AMD)
+}
+
 /// Inspects the current environment / `.victory-paths.json` setup state.
 pub fn inspect() -> Report {
     let config_source = if let Some(p) = host::paths::local_config_path() {
@@ -122,7 +138,7 @@ pub fn inspect() -> Report {
     } else if host::paths::is_configured("VICTORY_GAME") || host::paths::is_configured("VICTORY_SITES") {
         "environment variables".to_string()
     } else {
-        "default paths (run .\\scripts\\setup.ps1 -GameDir \"<path>\" to configure)".to_string()
+        "default isolated workspace (run .\\scripts\\setup.ps1 -GameDir \"<path>\" to configure)".to_string()
     };
 
     let exe_dir = std::env::current_exe()
@@ -153,7 +169,7 @@ pub fn inspect_paths(
     logs_dir: &Path,
     exe_dir: Option<&Path>,
     agility_version: Option<u32>,
-    expected_engine: (u32, &str),
+    expected_engine: (&str, u32, &str),
     config_source: String,
 ) -> Report {
     let mut checks = Vec::new();
@@ -271,15 +287,22 @@ pub fn inspect_paths(
         });
     }
 
-    // Step 4: Offline engine shader cache (VICTORY_ENGINE_CACHE)
+    // Step 4: Fork-exclusive offline engine shader cache (VICTORY_ENGINE_CACHE)
     let engine_shader = engine_cache_dir.join("shader");
     let engine_index = engine_shader.join("index.tsv");
     let engine_pack = engine_shader.join("shader.pack");
+    let mut active_engine_marker = String::new();
+    let (exp_runtime, exp_ver, exp_src) = expected_engine;
     match std::fs::read_to_string(&engine_index) {
         Ok(text) => {
-            let first = text.lines().next().unwrap_or("");
+            let first = text.lines().next().unwrap_or("").trim();
+            active_engine_marker = first.to_string();
             let has = |tok: &str| first.split('\t').any(|x| x == tok);
             let field = |prefix: &str| first.split('\t').find_map(|x| x.strip_prefix(prefix));
+            let got_runtime = field("runtime=");
+            let got_ver = field("xlate=").and_then(|v| v.parse::<u32>().ok());
+            let got_src = field("source=");
+
             if !(has("engine=container") && has("slot_remap=1")) {
                 checks.push(Check {
                     step: "Step 4: Engine shader cache (VICTORY_ENGINE_CACHE)",
@@ -290,18 +313,44 @@ pub fn inspect_paths(
                     ),
                     fix: Some(r".\scripts\build-cache.ps1 -RtFastMiss".into()),
                 });
+            } else if got_runtime != Some(exp_runtime) {
+                checks.push(Check {
+                    step: "Step 4: Engine shader cache (VICTORY_ENGINE_CACHE)",
+                    status: Status::Missing,
+                    detail: format!(
+                        "incompatible shader cache from a previous/other Victory project (runtime={:?}, expected {exp_runtime}); fresh cache mandatory",
+                        got_runtime
+                    ),
+                    fix: Some(r".\scripts\build-cache.ps1 -RtFastMiss (or .\scripts\setup.ps1 -ForceCache)".into()),
+                });
+            } else if got_ver != Some(exp_ver) {
+                checks.push(Check {
+                    step: "Step 4: Engine shader cache (VICTORY_ENGINE_CACHE)",
+                    status: Status::Missing,
+                    detail: format!(
+                        "incompatible translator version (xlate={}, expected {exp_ver}); fresh cache mandatory",
+                        got_ver.map_or("?".into(), |v| v.to_string())
+                    ),
+                    fix: Some(r".\scripts\build-cache.ps1 -RtFastMiss".into()),
+                });
+            } else if engine_pack.is_file() && !pack_has_amd_footer(&engine_pack).unwrap_or(false) {
+                checks.push(Check {
+                    step: "Step 4: Engine shader cache (VICTORY_ENGINE_CACHE)",
+                    status: Status::Missing,
+                    detail: format!(
+                        "{} uses a legacy or foreign shader.pack format (expected VXAMDPK footer); fresh cache mandatory",
+                        engine_pack.display()
+                    ),
+                    fix: Some(r".\scripts\build-cache.ps1 -RtFastMiss".into()),
+                });
             } else {
-                let got_ver = field("xlate=").and_then(|v| v.parse::<u32>().ok());
-                let got_src = field("source=");
-                let (exp_ver, exp_src) = expected_engine;
                 let packed_note = if engine_pack.is_file() { "shader.pack present" } else { "unpacked loose files" };
-                if got_ver != Some(exp_ver) || got_src != Some(exp_src) {
+                if got_src != Some(exp_src) {
                     checks.push(Check {
                         step: "Step 4: Engine shader cache (VICTORY_ENGINE_CACHE)",
                         status: Status::Stale,
                         detail: format!(
-                            "cache marker (xlate={}, source={}) differs from current translator (xlate={exp_ver}, source={exp_src}); {packed_note}",
-                            got_ver.map_or("?".into(), |v| v.to_string()),
+                            "built from an older crates/xlate revision (source={}); current is {exp_src} ({packed_note})",
                             got_src.unwrap_or("?"),
                         ),
                         fix: Some(r".\scripts\build-cache.ps1 -RtFastMiss".into()),
@@ -310,7 +359,7 @@ pub fn inspect_paths(
                     checks.push(Check {
                         step: "Step 4: Engine shader cache (VICTORY_ENGINE_CACHE)",
                         status: Status::Ok,
-                        detail: format!("up to date (xlate={exp_ver}, {packed_note}) in {}", engine_shader.display()),
+                        detail: format!("exclusive cache up to date (runtime={exp_runtime}, xlate={exp_ver}, {packed_note}) in {}", engine_shader.display()),
                         fix: None,
                     });
                 }
@@ -355,7 +404,7 @@ pub fn inspect_paths(
         });
     }
 
-    // Step 6: Optional pipeline prebuild status
+    // Step 6: Scoped pipeline prebuild cache (<VICTORY_CACHE>\pipelines\amd-<16hex>)
     let tsv_count = std::fs::read_dir(logs_dir)
         .ok()
         .map(|rd| {
@@ -364,8 +413,9 @@ pub fn inspect_paths(
                 .count()
         })
         .unwrap_or(0);
-    let pipe_dir = cache_dir.join("pipelines");
-    let has_warm = pipe_dir.join("warm.marker").is_file()
+    let scope = gfx::pipeline_cache_scope(&active_engine_marker);
+    let pipe_dir = cache_dir.join("pipelines").join(&scope);
+    let has_warm = pipe_dir.join("warm-marker.txt").is_file()
         || pipe_dir.join("prebuild-made.txt").is_file()
         || std::fs::read_dir(&pipe_dir)
             .ok()
@@ -380,21 +430,21 @@ pub fn inspect_paths(
         checks.push(Check {
             step: "Step 6: Pipeline prebuild cache",
             status: Status::Ok,
-            detail: format!("warm cache present in {} ({tsv_count} recorded list(s))", pipe_dir.display()),
+            detail: format!("scoped cache present in {} ({tsv_count} recorded list(s))", pipe_dir.display()),
             fix: None,
         });
     } else if tsv_count > 0 {
         checks.push(Check {
             step: "Step 6: Pipeline prebuild cache",
             status: Status::Optional,
-            detail: format!("{tsv_count} recorded *.pipelines.tsv list(s) found; prebuilding reduces stutter"),
+            detail: format!("{tsv_count} recorded *.pipelines.tsv list(s) found for scope {scope}; prebuilding reduces stutter"),
             fix: Some(r".\scripts\prebuild.ps1".into()),
         });
     } else {
         checks.push(Check {
             step: "Step 6: Pipeline prebuild cache",
             status: Status::Optional,
-            detail: "none yet (after your first run records *.pipelines.tsv, run .\\scripts\\prebuild.ps1)".into(),
+            detail: format!("none yet for scope {scope} (after your first run records *.pipelines.tsv, run .\\scripts\\prebuild.ps1)"),
             fix: None,
         });
     }
@@ -402,7 +452,7 @@ pub fn inspect_paths(
     Report { config_source, checks }
 }
 
-/// Returns `true` when `victory-native` should run the startup preflight check (skipped for
+/// Returns `true` when `victory-native-amd` should run the startup preflight check (skipped for
 /// dry-run tests, explicit `VICTORY_SKIP_PREFLIGHT=1`, or test executables outside `VICTORY_GAME`).
 #[allow(dead_code)]
 pub fn should_check_on_launch() -> bool {
@@ -432,6 +482,12 @@ mod tests {
         p
     }
 
+    fn write_dummy_pack(path: &Path, footer: &[u8; 8]) {
+        let mut buf = vec![0u8; 16];
+        buf[8..16].copy_from_slice(footer);
+        std::fs::write(path, buf).unwrap();
+    }
+
     #[test]
     fn missing_directories_report_exact_steps_and_fixes() {
         let root = temp_root("missing");
@@ -444,11 +500,11 @@ mod tests {
             &root.join("logs"),
             Some(&root),
             Some(620),
-            (2, "abc123"),
+            ("native-runtime-amd", 2, "abc123"),
             "test".into(),
         );
         assert!(!rep.ready());
-        assert_eq!(rep.missing_count(), 4); // game, sites, engine cache, agility dll
+        assert_eq!(rep.missing_count(), 4);
         let text = rep.format_text();
         assert!(text.contains("[MISSING]"));
         assert!(text.contains("setup.ps1"));
@@ -457,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_layout_passes_and_detects_stale_cache() {
+    fn complete_layout_passes_and_rejects_legacy_victory_caches() {
         let root = temp_root("complete");
         let game = root.join("game");
         let sites = root.join("sites");
@@ -482,26 +538,44 @@ mod tests {
         }
         std::fs::write(cache.join("shader\\index.tsv"), b"key\n").unwrap();
         std::fs::write(cache.join("shader\\containers\\a.dxbc"), b"DXBC").unwrap();
+
+        // 1. Valid exclusive cache with runtime=native-runtime-amd + VXAMDPK footer.
+        let marker = "engine=container\truntime=native-runtime-amd\txlate=2\tsource=deadbeef\tslot_remap=1";
+        std::fs::write(engine.join("shader\\index.tsv"), format!("{marker}\n")).unwrap();
+        write_dummy_pack(&engine.join("shader\\shader.pack"), PACK_FOOTER_AMD);
+
+        let ok = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), "test".into());
+        assert!(ok.ready());
+        assert_eq!(ok.stale_count(), 0);
+        assert!(ok.format_text().contains("READY TO RUN"));
+
+        // 2. Older source hash -> READY WITH WARNINGS ([STALE]).
+        let stale = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "newsource"), "test".into());
+        assert!(stale.ready());
+        assert_eq!(stale.stale_count(), 1);
+        assert!(stale.format_text().contains("[STALE]"));
+
+        // 3. Legacy Victory cache missing runtime=native-runtime-amd -> HARD REJECTED ([MISSING]).
         std::fs::write(
             engine.join("shader\\index.tsv"),
             "engine=container\txlate=2\tsource=deadbeef\tslot_remap=1\n",
         )
         .unwrap();
-        std::fs::write(engine.join("shader\\shader.pack"), b"PACK").unwrap();
+        let legacy = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), "test".into());
+        assert!(!legacy.ready());
+        assert!(legacy.format_text().contains("incompatible shader cache"));
 
-        let ok = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, (2, "deadbeef"), "test".into());
-        assert!(ok.ready());
-        assert_eq!(ok.stale_count(), 0);
-        assert!(ok.format_text().contains("READY TO RUN"));
+        // 4. Legacy VXPKEND\0 shader.pack footer -> HARD REJECTED ([MISSING]).
+        std::fs::write(engine.join("shader\\index.tsv"), format!("{marker}\n")).unwrap();
+        write_dummy_pack(&engine.join("shader\\shader.pack"), b"VXPKEND\0");
+        let bad_pack = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), "test".into());
+        assert!(!bad_pack.ready());
+        assert!(bad_pack.format_text().contains("VXAMDPK"));
 
-        let stale = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, (2, "newsource"), "test".into());
-        assert!(stale.ready());
-        assert_eq!(stale.stale_count(), 1);
-        assert!(stale.format_text().contains("[STALE]"));
-
-        // Corrupt stream.bcpack.bin size should flag Step 2 as missing.
+        // 5. Corrupt stream.bcpack.bin size -> HARD REJECTED ([MISSING]).
+        write_dummy_pack(&engine.join("shader\\shader.pack"), PACK_FOOTER_AMD);
         std::fs::write(sites.join("stream.bcpack.bin"), b"short").unwrap();
-        let bad = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, (2, "deadbeef"), "test".into());
+        let bad = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), "test".into());
         assert!(!bad.ready());
         assert!(bad.format_alert().contains("stream.bcpack.bin"));
 

@@ -400,9 +400,16 @@ fn pack(dir: &std::path::Path) -> Result<String, String> {
 
 /// Returns the number of programs not converted (misses.tsv).
 fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
-    let popup = host::progress::Popup::open("Please wait — preparing shaders", "Loading shader containers from shaders.rpf...");
+    let popup = host::progress::Popup::open("Please wait — preparing shaders", "Cleaning stale cache files and loading containers...");
     let t0 = std::time::Instant::now();
     let out = std::path::PathBuf::from(out);
+    // Remove any stale shader.pack, translated subdirs, or lists so legacy/orphaned files can never mix in.
+    for stale_file in ["shader.pack", "index.tsv", "rectgs.tsv", "quadmask.tsv", "threadcount.tsv", "meshpairs.tsv", "misses.tsv"] {
+        let _ = std::fs::remove_file(out.join(stale_file));
+    }
+    for stale_dir in ["dxil", "meshpairs", "rectgs"] {
+        let _ = std::fs::remove_dir_all(out.join(stale_dir));
+    }
     let dxil_dir = out.join("dxil");
     std::fs::create_dir_all(&dxil_dir).map_err(|e| e.to_string())?;
     let list = containers(rpf, false)?;

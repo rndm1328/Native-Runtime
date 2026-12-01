@@ -86,13 +86,13 @@ function Invoke-Native {
 Push-Location $RepoRoot
 try {
     if (-not $NoBuild) {
-        $cargoArgs = @("build", "--profile", $Profile, "-p", "app", "--bin", "victory-setup")
+        $cargoArgs = @("build", "--profile", $Profile, "-p", "app", "--bin", $script:VictorySetupBin)
         if ($Offline) { $cargoArgs += "--offline" }
-        Write-Host "Building victory-setup ($Profile)..."
+        Write-Host "Building $($script:VictorySetupBin) ($Profile)..."
         Invoke-Native -FilePath "cargo" -Arguments $cargoArgs -ErrorMessage "cargo build failed"
     }
 
-    $setupBin = Join-Path $RepoRoot "target\$Profile\victory-setup.exe"
+    $setupBin = Join-Path $RepoRoot "target\$Profile\$($script:VictorySetupBin).exe"
     if (-not (Test-Path $setupBin)) {
         throw "Missing $setupBin"
     }
