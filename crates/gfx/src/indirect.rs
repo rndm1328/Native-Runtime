@@ -81,6 +81,7 @@ fn signature(obj: *mut c_void) -> Option<(Shape, u32)> {
 /// offset, count buffer and offset), all game objects of ours.
 pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void, max: u32, args: *mut c_void, args_off: u64, count: *mut c_void, count_off: u64) {
     let _ours = crate::ours_at(114, "indirect_execute");
+    crate::sched::before_work(this);
     crate::tally(crate::INDIRECT);
     CALLS.hit();
     crate::cursor_unmoved(this);

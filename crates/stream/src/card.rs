@@ -415,6 +415,20 @@ impl Known {
             v.push(k);
         }
     }
+    /// Replace any prior cached descriptions at `va` with `[d]` under a single write lock.
+    fn replace(&self, va: u64, d: &D3D12_RESOURCE_DESC1) {
+        let mut g = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let k = desc_key(d);
+        match g.get_mut(&va) {
+            Some(v) => {
+                v.clear();
+                v.push(k);
+            }
+            None => {
+                g.insert(va, vec![k]);
+            }
+        }
+    }
     fn forget(&self, va: u64) {
         self.0.write().unwrap_or_else(|e| e.into_inner()).remove(&va);
     }
@@ -798,6 +812,10 @@ struct UnmapQueue {
     tile_buf: Vec<crate::submit::Op>,
     waited_sync: u64,
     waited_tex: u64,
+    /// Deferred cross-queue watermarks accumulated while `tile_buf` batches NULL unmaps;
+    /// re-checked and emitted once right before draining `tile_buf` in `flush_unmap_signal`.
+    pending_sync: u64,
+    pending_tex: u64,
 }
 
 pub struct D3dCard {
@@ -847,6 +865,9 @@ pub struct D3dCard {
     placed_heaps: Vec<Option<ID3D12Heap>>,
     placed_fits_cache: HashMap<(i32, ReservedKey), Option<u64>>,
     placed_ok: bool,
+    /// Cached console texture layout shapes (`layout::Shape::of`) by shape key so churning
+    /// streamed textures avoid recomputing mip tables and allocating `Vec<Level>` under `wire_lock`.
+    shape_cache: HashMap<(i32, u64, u32, u16, u16, u32, u32, u32), Option<(&'static Pattern, std::sync::Arc<[Level]>, usize, u32, crate::ledger::Proof)>>,
     /// This card's own share of MAPPED_FRAMES, NOT_BINK and MAPPED_WRITES (the counters are the
     /// process's; tests read these beside other tests' cards).
     mapped_seen: [u64; 3],
@@ -1399,12 +1420,12 @@ pub struct Job {
 enum What {
     /// `heap`: a tile heap the worker made without the lock when the levels need more tiles than
     /// were free at the plan (added at the finish, before the levels get memory).
-    Levels { va: u64, subs: Vec<u32>, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: Vec<Level>, heap: Option<(ID3D12Heap, u64)> },
+    Levels { va: u64, subs: Vec<u32>, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: std::sync::Arc<[Level]>, heap: Option<(ID3D12Heap, u64)> },
     Buffer { gpu: u64, dst: ID3D12Resource },
     /// Bytes of a window tile, copied into the window buffer at the tile's place.
     Page { tile: u32, gen: u64, lo: u64 },
     /// Every subresource of a mapped texture from its console bytes (a Bink decode).
-    Whole { va: u64, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: Vec<Level>, subs: Vec<u32>, slice: usize },
+    Whole { va: u64, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: std::sync::Arc<[Level]>, subs: Vec<u32>, slice: usize },
     /// One subresource's linear rows (an XG copy): no console layout on the way.
     Rows { va: u64, sub: u32, res: ID3D12Resource, bytes: usize },
 }
@@ -2026,7 +2047,7 @@ struct Tex {
     game: (u64, u32, i32, u16),
     len: u64,
     pattern: &'static Pattern,
-    levels: Vec<Level>,
+    levels: std::sync::Arc<[Level]>,
     reserved: bool,
     tiling: Vec<D3D12_SUBRESOURCE_TILING>,
     packed: D3D12_PACKED_MIP_INFO,
@@ -2381,12 +2402,14 @@ impl D3dCard {
                 tile_buf: Vec::new(),
                 waited_sync: 0,
                 waited_tex: 0,
+                pending_sync: 0,
+                pending_tex: 0,
             })
         } else {
             None
         };
 
-        Ok(D3dCard { sub, tex, unmap, tile_buf: Vec::new(), sync_waited_tex: 0, sync_waited_unmap: 0, sync_gpu_waited_tex: 0, sync_gpu_waited_unmap: 0, staging_last_over1: None, staging_idle_grace: std::time::Duration::from_secs(10), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, reserved_seen: HashMap::new(), open: None, batched: 0, open_wait: false, open_class: 0, open_tiles: 0, open_since: None, open_res: Vec::new(), open_win_tiles: Vec::new(), open_unknown: false, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), compact_buf: None, last_compact: None, last_empty_compact: None, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_fits_cache: HashMap::new(), small_ok: small_on(), placed_tiles: Runs::new(TILE_CHUNK), placed_heaps: Vec::new(), placed_fits_cache: HashMap::new(), placed_ok: placed_on(), mapped_seen: [0; 3], stale_jobs: 0, #[cfg(test)] heaps_inline: std::sync::atomic::AtomicU64::new(0), retire_small: VecDeque::new(), retire_placed: VecDeque::new(), known: Known::default(), dropper: Dropper::new() })
+        Ok(D3dCard { sub, tex, unmap, tile_buf: Vec::new(), sync_waited_tex: 0, sync_waited_unmap: 0, sync_gpu_waited_tex: 0, sync_gpu_waited_unmap: 0, staging_last_over1: None, staging_idle_grace: std::time::Duration::from_secs(10), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, reserved_seen: HashMap::new(), open: None, batched: 0, open_wait: false, open_class: 0, open_tiles: 0, open_since: None, open_res: Vec::new(), open_win_tiles: Vec::new(), open_unknown: false, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), compact_buf: None, last_compact: None, last_empty_compact: None, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_fits_cache: HashMap::new(), small_ok: small_on(), placed_tiles: Runs::new(TILE_CHUNK), placed_heaps: Vec::new(), placed_fits_cache: HashMap::new(), placed_ok: placed_on(), shape_cache: HashMap::new(), mapped_seen: [0; 3], stale_jobs: 0, #[cfg(test)] heaps_inline: std::sync::atomic::AtomicU64::new(0), retire_small: VecDeque::new(), retire_placed: VecDeque::new(), known: Known::default(), dropper: Dropper::new() })
     }
 
     /// Backpressure pacer for the live background texture copy queue, if enabled.
@@ -2469,49 +2492,34 @@ impl D3dCard {
 
     /// Ensure `q_unmap` (or `q_sync` if `q_unmap` is disabled) does not call `UpdateTileMappings`
     /// on `res` until prior work at `(sync_val, tex_val)` on other queues has completed.
-    fn ensure_unmap_after(&mut self, res: &ID3D12Resource, sync_val: u64, tex_val: u64) {
+    ///
+    /// With `q_unmap` active, cross-queue watermarks are deferred onto `(pending_sync, pending_tex)`
+    /// and checked once when `flush_unmap_signal` drains `u.tile_buf` as a single batch: this avoids
+    /// prematurely splitting open `q_sync`/`q_tex` copy batches, avoids shattering `q_unmap` batches
+    /// with per-texture `Op::WaitComplete`, and lets `prune_superseded` drop subresource NULLs
+    /// followed by a whole-resource drop in the same batch.
+    fn ensure_unmap_after(&mut self, res: &ID3D12Resource, mut sync_val: u64, mut tex_val: u64) {
         if self.unmap.is_none() {
             self.flush_if_open_res(res);
             self.ensure_sync_after(res, tex_val, 0);
             return;
         }
-        // Flush `q_sync` if `sync_val` is still open in `self.open`.
-        if sync_val > 0 && self.open.as_ref().is_some_and(|s| s.value == sync_val) {
-            let _ = self.flush_sync();
-        } else {
-            self.flush_if_open_res(res);
-        }
-        // Flush `q_tex` if `tex_val` is still open in `tex.open`.
-        if tex_val > 0 && self.tex.as_ref().is_some_and(|t| t.open.as_ref().is_some_and(|s| s.value == tex_val)) {
-            let _ = self.flush_tex();
-        } else {
-            self.flush_if_open_tex_res(res);
-        }
-        let u = self.unmap.as_mut().unwrap();
-        if sync_val > u.waited_sync {
-            if unsafe { self.fence.GetCompletedValue() } >= sync_val {
-                u.waited_sync = sync_val;
-            } else {
-                if !u.tile_buf.is_empty() {
-                    u.sub.push_many(u.tile_buf.drain(..));
-                }
-                u.sub.push(crate::submit::Op::WaitComplete { fence: self.fence.clone(), value: sync_val });
-                u.waited_sync = sync_val;
+        let raw = res.as_raw() as usize;
+        if let Some(s) = self.open.as_ref() {
+            if self.open_unknown || self.open_res.contains(&raw) {
+                sync_val = sync_val.max(s.value);
             }
         }
         if let Some(t) = self.tex.as_ref() {
-            if tex_val > u.waited_tex {
-                if unsafe { t.fence.GetCompletedValue() } >= tex_val {
-                    u.waited_tex = tex_val;
-                } else {
-                    if !u.tile_buf.is_empty() {
-                        u.sub.push_many(u.tile_buf.drain(..));
-                    }
-                    u.sub.push(crate::submit::Op::WaitComplete { fence: t.fence.clone(), value: tex_val });
-                    u.waited_tex = tex_val;
+            if let Some(s) = t.open.as_ref() {
+                if t.open_unknown || t.open_res.contains(&raw) {
+                    tex_val = tex_val.max(s.value);
                 }
             }
         }
+        let u = self.unmap.as_mut().unwrap();
+        u.pending_sync = u.pending_sync.max(sync_val);
+        u.pending_tex = u.pending_tex.max(tex_val);
     }
 
     /// Ensure `q_tex` does not write or tile-map `res` until prior work at `(sync_val, unmap_val)`
@@ -2791,15 +2799,18 @@ impl D3dCard {
     /// Returns the `unmap_fence` value that will cover this unmap (`0` when `q_unmap` is disabled).
     #[inline]
     fn push_unmap_tile(&mut self, op: crate::submit::Op) -> u64 {
-        if let Some(u) = self.unmap.as_mut() {
-            u.tile_buf.push(op);
-            u.dirty = true;
-            UNMAP_DIRTY.store(true, std::sync::atomic::Ordering::Release);
-            u.value + 1
-        } else {
+        let Some(u) = self.unmap.as_mut() else {
             self.push_tile(op);
-            0
+            return 0;
+        };
+        u.tile_buf.push(op);
+        u.dirty = true;
+        UNMAP_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+        let ret = u.value + 1;
+        if u.tile_buf.len() >= 1024 {
+            self.flush_unmap_signal();
         }
+        ret
     }
 
     fn flush_sync_tiles(&mut self) {
@@ -2808,19 +2819,15 @@ impl D3dCard {
         }
     }
 
-    /// Hand all buffered tile ops across active queues to their submitters atomically.
-    /// Keeps `q_tex` tile ops buffered while a `q_tex` copy batch is open so the submitter sees
-    /// every tile op of the batch together right before `Op::Run`.
+    /// Hand buffered tile ops on `q_sync` (and idle `q_tex`) to their submitters atomically.
+    /// Keeps `q_tex` tile ops buffered while a `q_tex` copy batch is open, and keeps `q_unmap`
+    /// NULL unmaps buffered until `flush_unmap_signal()` so subresource/whole NULLs coalesce
+    /// into one batch behind a single cross-queue fence check.
     pub fn flush_tiles(&mut self) {
         self.flush_sync_tiles();
         if let Some(t) = self.tex.as_mut() {
             if t.open.is_none() && !t.tile_buf.is_empty() {
                 t.sub.push_many(t.tile_buf.drain(..));
-            }
-        }
-        if let Some(u) = self.unmap.as_mut() {
-            if !u.tile_buf.is_empty() {
-                u.sub.push_many(u.tile_buf.drain(..));
             }
         }
     }
@@ -2904,12 +2911,49 @@ impl D3dCard {
         Ok(())
     }
 
-    /// Flush buffered NULL unmaps on `q_unmap` and emit one coalesced `Op::Signal` if dirty.
+    /// Flush buffered NULL unmaps on `q_unmap` behind one coalesced cross-queue fence check
+    /// and emit one coalesced `Op::Signal` if dirty.
     pub fn flush_unmap_signal(&mut self) {
-        let Some(u) = self.unmap.as_mut() else {
+        let Some((ps, pt, any_work)) = self.unmap.as_ref().map(|u| (u.pending_sync, u.pending_tex, !u.tile_buf.is_empty() || u.dirty)) else {
             UNMAP_DIRTY.store(false, std::sync::atomic::Ordering::Release);
             return;
         };
+        if !any_work {
+            if let Some(u) = self.unmap.as_mut() {
+                u.pending_sync = 0;
+                u.pending_tex = 0;
+            }
+            UNMAP_DIRTY.store(false, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        if ps > 0 && self.open.as_ref().is_some_and(|s| s.value <= ps) {
+            let _ = self.flush_sync();
+        }
+        if pt > 0 && self.tex.as_ref().is_some_and(|t| t.open.as_ref().is_some_and(|s| s.value <= pt)) {
+            let _ = self.flush_tex();
+        }
+        let tex_fence = self.tex.as_ref().map(|t| t.fence.clone());
+        let u = self.unmap.as_mut().unwrap();
+        if ps > u.waited_sync {
+            if unsafe { self.fence.GetCompletedValue() } >= ps {
+                u.waited_sync = ps;
+            } else {
+                u.sub.push(crate::submit::Op::WaitComplete { fence: self.fence.clone(), value: ps });
+                u.waited_sync = ps;
+            }
+        }
+        u.pending_sync = 0;
+        if let Some(tf) = tex_fence {
+            if pt > u.waited_tex {
+                if unsafe { tf.GetCompletedValue() } >= pt {
+                    u.waited_tex = pt;
+                } else {
+                    u.sub.push(crate::submit::Op::WaitComplete { fence: tf, value: pt });
+                    u.waited_tex = pt;
+                }
+            }
+        }
+        u.pending_tex = 0;
         if !u.tile_buf.is_empty() {
             u.sub.push_many(u.tile_buf.drain(..));
         }
@@ -3903,7 +3947,7 @@ impl D3dCard {
                 job_len: total,
                 fps,
                 rows,
-                what: What::Whole { va, res, desc: pdesc, pattern: shape.pattern, levels: shape.levels, subs, slice: shape.slice },
+                what: What::Whole { va, res, desc: pdesc, pattern: shape.pattern, levels: shape.levels.into(), subs, slice: shape.slice },
                 cpu,
                 cpu_len: len,
                 label: "Bink plane",
@@ -4191,6 +4235,32 @@ impl D3dCard {
         }
     }
 
+    fn note_known_replace_if_homed(&self, va: u64, d: &D3D12_RESOURCE_DESC1, res: &ID3D12Resource) {
+        self.known.replace(va, d);
+        if !mem::has_texture_home(va, res) {
+            self.known.forget(va);
+        }
+    }
+
+    /// Cached `layout::Shape::of` lookup so repeated streamed texture shapes avoid recomputing
+    /// mip layouts and allocating `Vec<Level>` under `wire_lock`.
+    fn cached_shape(&mut self, dim: i32, w: u64, h: u32, arrays: u16, mips: u16, fmt: u32, layout: u32, samples: u32) -> Option<(&'static Pattern, std::sync::Arc<[Level]>, usize, u32, crate::ledger::Proof)> {
+        let key = (dim, w, h, arrays, mips, fmt, layout, samples);
+        if let Some(hit) = self.shape_cache.get(&key) {
+            return hit.clone();
+        }
+        let val = layout::Shape::of(dim, w, h, arrays, mips, fmt, layout, samples).map(|s| {
+            s.reading_files();
+            let p = proof(&s);
+            let levels: std::sync::Arc<[Level]> = s.levels.into();
+            (s.pattern, levels, s.slice, s.arrays, p)
+        });
+        if self.shape_cache.len() < 4096 {
+            self.shape_cache.insert(key, val.clone());
+        }
+        val
+    }
+
     /// Return any unconsumed off-lock `Premade` (releasing its reserved `small_tiles` /
     /// `placed_tiles` run and dropping the unused `ID3D12Resource`).
     fn return_premade(&mut self, premade: Option<Premade>) {
@@ -4329,10 +4399,8 @@ impl D3dCard {
             }
             l => l,
         };
-        let read = layout::Shape::of(d.Dimension.0, d.Width, d.Height, arrays, mips as u16, d.Format.0 as u32, layout, d.SampleDesc.Count).map(|s| {
-            s.reading_files();
-            let p = proof(&s);
-            (s.pattern, (s.levels, s.slice), s.arrays, p)
+        let read = self.cached_shape(d.Dimension.0, d.Width, d.Height, arrays, mips as u16, d.Format.0 as u32, layout, d.SampleDesc.Count).map(|(pattern, levels, slice, slices, p)| {
+            (pattern, (levels, slice), slices, p)
         });
         let desc = card_desc(d);
         debug_assert_eq!((desc.DepthOrArraySize, desc.MipLevels as u32), (arrays, mips));
@@ -4459,7 +4527,7 @@ impl D3dCard {
             TEX_WHOLE.hit();
         }
         let (mips, subs) = (levels.len() as u32, levels.len() as u32 * slices);
-        let (mut tiling, mut packed, mut n) = (vec![D3D12_SUBRESOURCE_TILING::default(); subs as usize], D3D12_PACKED_MIP_INFO::default(), subs);
+        let (mut tiling, mut packed, mut n) = (if reserved { vec![D3D12_SUBRESOURCE_TILING::default(); subs as usize] } else { Vec::new() }, D3D12_PACKED_MIP_INFO::default(), subs);
         let t0 = std::time::Instant::now();
         if reserved {
             unsafe { self.device.GetResourceTiling(&res, None, Some(&mut packed), None, Some(&mut n), 0, tiling.as_mut_ptr()) };
@@ -4496,10 +4564,9 @@ impl D3dCard {
         let ids = ranges.iter().map(|r| r.2).collect();
         note_fill(va, MADE_POOL, len);
         crate::ledger::made(va, crate::ledger::Route::Streamed, desc_tuple(d), len, proven);
-        self.known.forget(va);
         let homed_res = res.clone();
         self.textures.insert(va, Tex { res, desc, game, len, pattern, levels, reserved, tiling, packed, heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: None, ranges: ids, small: small_run, placed: placed_run, last_sync_val: 0, last_tex_val: 0, last_unmap_val: 0 });
-        self.note_known_if_homed(va, d, &homed_res);
+        self.note_known_replace_if_homed(va, d, &homed_res);
         ranges
     }
 
@@ -5728,7 +5795,7 @@ impl D3dCard {
         crate::ledger::made(va, crate::ledger::Route::ProcessorWritten, desc_tuple(d), len, proof(&shape));
         note_fill(va, MADE_WRITTEN, len);
         self.known.forget(va);
-        self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels, reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va), ranges: Vec::new(), small: None, placed: None, last_sync_val: 0, last_tex_val: 0, last_unmap_val: 0 });
+        self.textures.insert(va, Tex { res: res.clone(), desc, game: (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1)), len, pattern: shape.pattern, levels: shape.levels.into(), reserved: false, tiling: Vec::new(), packed: D3D12_PACKED_MIP_INFO::default(), heaps: HashMap::new(), packed_heap: None, packed_by: HashSet::new(), source: Some(va), ranges: Vec::new(), small: None, placed: None, last_sync_val: 0, last_tex_val: 0, last_unmap_val: 0 });
         let all: Vec<u32> = (0..shape.mips * shape.arrays).collect();
         if !self.convert_source(va, &all) {
             return false;
@@ -5775,7 +5842,7 @@ impl D3dCard {
                     host::stub!("stream: a mapped texture whose layout or format is not read (not converted)");
                     return None;
                 };
-                (res.clone(), pdesc, shape.pattern, shape.levels, shape.slice * shape.arrays as usize, cpu, false)
+                (res.clone(), pdesc, shape.pattern, shape.levels.into(), shape.slice * shape.arrays as usize, cpu, false)
             }
         };
         // Readable or not is asked where the bytes are read, outside the wire lock
@@ -8072,6 +8139,7 @@ mod fill_tests {
         let dev = crate::testdev::warp();
         let mut card = D3dCard::new(dev.clone(), |_, _| {}).unwrap();
         card.small_ok = false;
+        card.placed_ok = false;
 
         // 1. Off-lock dropper: send a resource and drain; pending returns to 0 and counter advances.
         let drops_before = COM_DROPS_QUEUED.get();
@@ -8195,6 +8263,7 @@ mod fill_tests {
             SEEN_WAITS.lock().unwrap().clear();
             let mut card = D3dCard::new(dev, record_wait).unwrap();
             card.small_ok = false;
+            card.placed_ok = false;
             assert!(card.tex.is_some(), "[{label}] q_tex enabled by default");
             assert!(card.unmap.is_some(), "[{label}] q_unmap enabled by default");
             let sync_ptr = card.fence.as_raw() as usize;
@@ -8329,6 +8398,7 @@ mod fill_tests {
         let dev = crate::testdev::warp();
         let mut card = D3dCard::new(dev.clone(), |_, _| {}).unwrap();
         card.small_ok = false;
+        card.placed_ok = false;
 
         let td = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -8584,6 +8654,7 @@ mod fill_tests {
         let dev = crate::testdev::warp();
         let mut card = D3dCard::new(dev.clone(), |_, _| {}).unwrap();
         card.small_ok = false;
+        card.placed_ok = false;
         let td = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: 512,
@@ -8889,6 +8960,7 @@ mod fill_tests {
 
         // 2) `tile_heap_needed_for` catches post-plan tile exhaustion before `finish(job)`.
         card.small_ok = false;
+        card.placed_ok = false;
         let h_tile = make_heap(&dev, TILE_CHUNK, TEXTURE_TILES).unwrap();
         card.add_heap(h_tile, TILE_CHUNK, false);
         let td = D3D12_RESOURCE_DESC1 {
@@ -9136,6 +9208,71 @@ mod fill_tests {
         // Dropping the placed 2D texture retires its placed run cleanly without any UpdateTileMappings.
         card.drop_texture(va_small_2d);
         assert_eq!(card.retire_placed.len(), 1);
+        mem::clear_home(0, 0);
+    }
+
+    /// Deferred `q_unmap` buffering must:
+    /// 1) Keep NULL unmaps buffered across `flush_tiles()` without prematurely flushing an open `q_tex` batch.
+    /// 2) Let `flush_unmap_signal()` flush any open `q_tex` batch, wait once, and hand subresource + whole NULLs
+    ///    together so `prune_superseded` collapses them cleanly.
+    /// 3) Flush `q_unmap` on-demand when a texture is re-streamed before the periodic unmap timer fires.
+    #[test]
+    fn deferred_unmap_batches_across_flush_tiles_and_orders_cross_queue_reuse() {
+        use crate::card::tests::{wait_idle, WINDOW_TESTS};
+        let _one = WINDOW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = crate::testdev::warp();
+        let mut card = D3dCard::new(dev, |_, _| {}).unwrap();
+        let mut ids = 0u64;
+
+        // Large 2D reserved texture (> 4-tile cap): 1024x1024 RGBA8, 2 mips.
+        let va = 0x7300_0000_0000u64;
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 2,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        let ranges = card.texture(va, &desc, &mut |_, _| { ids += 1; ids });
+        assert!(card.textures[&va].reserved, "1024x1024 RGBA8 stays reserved");
+        assert!(ranges.len() >= 2, "two distinct mip ranges");
+
+        // Stream both mip 0 and mip 1 on q_tex and leave q_tex's batch open.
+        let (gpu0, len0, rid0) = ranges[0];
+        let payload0 = vec![0x5Au8; len0 as usize];
+        card.send(rid0, gpu0, &payload0);
+        let (gpu1, len1, rid1) = ranges[1];
+        let payload1 = vec![0xA5u8; len1 as usize];
+        card.send(rid1, gpu1, &payload1);
+        for (r, g, l, tk) in card.take_queued() {
+            let mut j = card.begin(r, g, l, tk).expect("begin job");
+            j.fill(if r == rid0 { &payload0 } else { &payload1 });
+            card.finish(j);
+        }
+        assert!(card.tex.as_ref().unwrap().open.is_some(), "q_tex batch stays open");
+
+        // Free mip 0: must NOT prematurely flush q_tex's open batch and must keep op in u.tile_buf across flush_tiles().
+        card.free(rid0);
+        assert!(card.tex.as_ref().unwrap().open.is_some(), "free_levels did not prematurely split open q_tex batch");
+        card.flush_tiles();
+        assert_eq!(card.unmap.as_ref().unwrap().tile_buf.len(), 1, "flush_tiles preserved buffered q_unmap op");
+        assert!(card.unmap.as_ref().unwrap().pending_tex >= 1, "deferred q_tex watermark recorded");
+
+        // Drop texture while mip 1 is still mapped: whole-resource NULL joins the same u.tile_buf batch!
+        card.drop_texture(va);
+        assert_eq!(card.unmap.as_ref().unwrap().tile_buf.len(), 2, "subresource NULL + whole NULL buffered together");
+
+        // Flushing unmap signal flushes q_tex, orders cross-queue completion, and drains both ops in one batch.
+        card.flush_unmap_signal();
+        assert!(card.unmap.as_ref().unwrap().tile_buf.is_empty());
+        assert_eq!(card.unmap.as_ref().unwrap().pending_tex, 0);
+        assert!(card.tex.as_ref().unwrap().open.is_none(), "flush_unmap_signal flushed dependent open q_tex batch");
+
+        wait_idle(&mut card);
         mem::clear_home(0, 0);
     }
 }

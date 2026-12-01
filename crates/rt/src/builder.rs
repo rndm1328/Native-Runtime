@@ -1036,25 +1036,31 @@ unsafe fn stride32(d: &mut D3D12_RAYTRACING_GEOMETRY_DESC) -> bool {
     false
 }
 
-/// `len` bytes of the game's memory at game address `at`, as the processor reads them (a
-/// streaming-pool address through the pool's processor window). None when they cannot be read.
-unsafe fn read_game(at: u64, len: usize) -> Option<Vec<u8>> {
+/// Copy `dst.len()` bytes of the game's memory at game address `at` into `dst` (translating a
+/// streaming-pool address through the pool's processor window). False when they cannot be read.
+unsafe fn read_game_into(at: u64, dst: &mut [u8]) -> bool {
     use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows::Win32::System::Threading::GetCurrentProcess;
+    if dst.is_empty() {
+        return true;
+    }
     let cpu = match mem::pool_windows() {
         Some(w) if at >= w.gpu as u64 && at - (w.gpu as u64) < w.window as u64 => w.cpu as u64 + (at - w.gpu as u64),
         _ => at,
     };
-    let mut data = vec![0u8; len];
-    if len == 0 {
-        return Some(data);
-    }
     let t = std::time::Instant::now();
     let mut got = 0usize;
     // SAFETY: a copy by the kernel into our own buffer; an unreadable source fails the call.
-    let ok = ReadProcessMemory(GetCurrentProcess(), cpu as *const _, data.as_mut_ptr() as *mut _, len, Some(&mut got)).is_ok() && got == len;
+    let ok = ReadProcessMemory(GetCurrentProcess(), cpu as *const _, dst.as_mut_ptr() as *mut _, dst.len(), Some(&mut got)).is_ok() && got == dst.len();
     host::frames::add_rt_read_us(t.elapsed().as_micros() as u64);
-    ok.then_some(data)
+    ok
+}
+
+/// `len` bytes of the game's memory at game address `at`, as the processor reads them (a
+/// streaming-pool address through the pool's processor window). None when they cannot be read.
+unsafe fn read_game(at: u64, len: usize) -> Option<Vec<u8>> {
+    let mut data = vec![0u8; len];
+    read_game_into(at, &mut data).then_some(data)
 }
 
 static UNPACKED_INDEX: host::Counter = host::Counter::new("rt: geometries whose cluster stream (index format R16_TYPELESS) was unpacked into 16-bit indices for the card");
@@ -1073,10 +1079,12 @@ static UNPACKED_BYTES: host::Counter = host::Counter::new("rt: bytes of unpacked
 struct Unpacked {
     /// (the slab, bytes carved).
     chunk: Option<(std::sync::Arc<UploadSlab>, u64)>,
-    /// What the live slab holds: (kind, game address, counts, a hash of the packed bytes) to
-    /// `(card address, max vertex index)` (`max vertex index` is populated for cluster index
-    /// streams so refit hits skip CPU index unpacking completely).
-    seen: std::collections::HashMap<(u8, u64, u64, u64), (u64, u32)>,
+    /// What the live slab holds: `(kind, game address, counts)` -> `(src_len, hash128, card_va,
+    /// max_vertex_index)`. Storing `src_len` lets refit hits verify an entire cluster index stream
+    /// in a single `ReadProcessMemory` into `scratch` with zero heap allocations.
+    seen: std::collections::HashMap<(u8, u64, u64), (usize, (u64, u64), u64, u32)>,
+    /// Reusable read buffer for `ReadProcessMemory` verification and unpacking (zero per-refit allocs).
+    scratch: Vec<u8>,
 }
 
 const UNPACKED_CHUNK: u64 = 16 << 20;
@@ -1089,26 +1097,45 @@ struct Unpack<'a> {
     retired_uploads: &'a mut Vec<std::sync::Arc<UploadSlab>>,
 }
 
-fn hash_of(parts: &[&[u8]]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    parts.iter().for_each(|p| p.hash(&mut h));
-    h.finish()
+/// Fast 128-bit word-at-a-time content digest for RT geometry refit cache validation.
+#[inline]
+fn hash128(data: &[u8]) -> (u64, u64) {
+    const M1: u64 = 0x9E37_79B9_7F4A_7C15;
+    const M2: u64 = 0xBF58_476D_1CE4_E5B9;
+    const M3: u64 = 0x94D0_49BB_1331_11EB;
+    let mut h1 = (data.len() as u64).wrapping_mul(M1) ^ 0xA076_1D64_78BD_642F;
+    let mut h2 = (data.len() as u64).wrapping_mul(M2) ^ 0xE703_7ED1_A0B4_28DB;
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h1 = (h1 ^ w).wrapping_mul(M1);
+        h1 ^= h1 >> 31;
+        h2 = (h2.rotate_left(17) ^ w.wrapping_mul(M3)).wrapping_mul(M2);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        let w = u64::from_le_bytes(tail);
+        h1 = (h1 ^ w).wrapping_mul(M1);
+        h2 = (h2.rotate_left(17) ^ w.wrapping_mul(M3)).wrapping_mul(M2);
+    }
+    h1 ^= h1 >> 30;
+    h1 = h1.wrapping_mul(M2);
+    h1 ^= h1 >> 27;
+    h1 = h1.wrapping_mul(M3);
+    h1 ^= h1 >> 31;
+    h2 ^= h2 >> 30;
+    h2 = h2.wrapping_mul(M3);
+    h2 ^= h2 >> 27;
+    h2 = h2.wrapping_mul(M1);
+    h2 ^= h2 >> 31;
+    (h1, h2)
 }
 
 impl Unpack<'_> {
-    fn seen(&self, key: &(u8, u64, u64, u64)) -> Option<(u64, u32)> {
-        let hit = self.store.seen.get(key).copied();
-        if hit.is_some() {
-            UNPACKED_AGAIN.hit();
-        }
-        hit
-    }
-
-    /// `bytes` on the card (16-byte aligned), remembered under `key` with optional `meta` (max
-    /// vertex index for cluster index streams).
-    unsafe fn put(&mut self, key: (u8, u64, u64, u64), bytes: &[u8], meta: u32) -> Option<u64> {
-        let need = (bytes.len() as u64).max(16).next_multiple_of(16);
+    /// Ensure active slab has room for `need` bytes, rolling slabs via `UploadPool` if needed.
+    unsafe fn ensure_slab(&mut self, need: u64) -> Option<()> {
         if self.store.chunk.as_ref().map_or(true, |(s, used)| s.size - *used < need) {
             let size = need.max(UNPACKED_CHUNK);
             let slab = self.pool.take(self.dev, size)?;
@@ -1117,13 +1144,36 @@ impl Unpack<'_> {
             }
             self.store.seen.clear();
         }
+        Some(())
+    }
+
+    /// `bytes` on the card (16-byte aligned), remembered under `key` with `(src_len, digest, meta)`.
+    unsafe fn put(&mut self, key: (u8, u64, u64), src_len: usize, digest: (u64, u64), bytes: &[u8], meta: u32) -> Option<u64> {
+        let need = (bytes.len() as u64).max(16).next_multiple_of(16);
+        self.ensure_slab(need)?;
         let (slab, used) = self.store.chunk.as_mut().unwrap();
         let at = *used;
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), slab.ptr.add(at as usize), bytes.len());
         *used += need;
         UNPACKED_BYTES.add(bytes.len() as u64);
         let va = slab.va + at;
-        self.store.seen.insert(key, (va, meta));
+        self.store.seen.insert(key, (src_len, digest, va, meta));
+        Some(va)
+    }
+
+    /// Copy `self.store.scratch` onto the card without aliasing `&mut self.store`.
+    unsafe fn put_scratch(&mut self, key: (u8, u64, u64), digest: (u64, u64)) -> Option<u64> {
+        let len = self.store.scratch.len();
+        let need = (len as u64).max(16).next_multiple_of(16);
+        self.ensure_slab(need)?;
+        let Unpacked { chunk, seen, scratch } = &mut *self.store;
+        let (slab, used) = chunk.as_mut().unwrap();
+        let at = *used;
+        std::ptr::copy_nonoverlapping(scratch.as_ptr(), slab.ptr.add(at as usize), len);
+        *used += need;
+        UNPACKED_BYTES.add(len as u64);
+        let va = slab.va + at;
+        seen.insert(key, (len, digest, va, 0));
         Some(va)
     }
 
@@ -1131,15 +1181,32 @@ impl Unpack<'_> {
     /// (`triangles` of them), and the largest vertex they name. None: not readable, or not a
     /// stream holding that many triangles.
     unsafe fn indices(&mut self, at: u64, triangles: u32, turned: bool) -> Option<(u64, u32)> {
-        let (_, _, pool_at) = crate::packed::stream_head(&read_game(at, 12)?)?;
-        let mut stream = read_game(at, pool_at)?;
-        let entries = crate::packed::pool_entries(&stream, triangles as usize)?;
-        stream.extend(read_game(at + pool_at as u64, 2 * entries)?);
-        let key = (turned as u8, at, u64::from(triangles), hash_of(&[&stream]));
-        if let Some((va, top)) = self.seen(&key) {
-            return Some((va, top));
+        let key = (turned as u8, at, u64::from(triangles));
+        // Refit fast path: verify the known stream length in one ReadProcessMemory into scratch.
+        if let Some(&(expected_len, cached_hash, va, top)) = self.store.seen.get(&key) {
+            self.store.scratch.resize(expected_len, 0);
+            if read_game_into(at, &mut self.store.scratch) && hash128(&self.store.scratch) == cached_hash {
+                UNPACKED_AGAIN.hit();
+                return Some((va, top));
+            }
         }
-        let (ix, wrong) = crate::packed::indices(&stream, triangles as usize, turned)?;
+        let mut head = [0u8; 12];
+        if !read_game_into(at, &mut head) {
+            return None;
+        }
+        let (_, _, pool_at) = crate::packed::stream_head(&head)?;
+        self.store.scratch.resize(pool_at, 0);
+        if !read_game_into(at, &mut self.store.scratch) {
+            return None;
+        }
+        let entries = crate::packed::pool_entries(&self.store.scratch, triangles as usize)?;
+        let total_len = pool_at.checked_add(entries.checked_mul(2)?)?;
+        self.store.scratch.resize(total_len, 0);
+        if !read_game_into(at + pool_at as u64, &mut self.store.scratch[pool_at..]) {
+            return None;
+        }
+        let digest = hash128(&self.store.scratch);
+        let (ix, wrong) = crate::packed::indices(&self.store.scratch, triangles as usize, turned)?;
         let top = ix.iter().copied().max().map_or(0, u32::from);
         let n = u64::from(wrong.cluster + wrong.pool);
         if n != 0 {
@@ -1149,7 +1216,7 @@ impl Unpack<'_> {
             }
         }
         UNPACKED_INDEX.hit();
-        Some((self.put(key, bytes(&ix), top)?, top))
+        Some((self.put(key, total_len, digest, bytes(&ix), top)?, top))
     }
 
     /// The card address of a copy of the `len` bytes at game address `at`, as the processor holds
@@ -1159,27 +1226,50 @@ impl Unpack<'_> {
         if len > 64 << 20 {
             return None;
         }
-        let data = read_game(at, len as usize)?;
-        let key = (3, at, len, hash_of(&[&data]));
-        if let Some((va, _)) = self.seen(&key) {
-            return Some(va);
+        let n = len as usize;
+        self.store.scratch.resize(n, 0);
+        if !read_game_into(at, &mut self.store.scratch) {
+            return None;
+        }
+        let digest = hash128(&self.store.scratch);
+        let key = (3, at, len);
+        if let Some(&(clen, chash, va, _)) = self.store.seen.get(&key) {
+            if clen == n && chash == digest {
+                UNPACKED_AGAIN.hit();
+                return Some(va);
+            }
         }
         PLAIN_SENT.hit();
-        self.put(key, &data, 0)
+        self.put_scratch(key, digest)
     }
 
     /// The card address of three floats a vertex for the `count` quantized vertices `stride`
     /// bytes apart at game address `at` (their header lies just before them). None: not readable.
     unsafe fn positions(&mut self, at: u64, stride: u64, count: u32) -> Option<u64> {
-        let header = read_game(at.checked_sub(crate::packed::HEADER as u64)?, crate::packed::HEADER)?;
-        let data = read_game(at, if count == 0 { 0 } else { (count as usize - 1) * stride as usize + 8 })?;
-        let key = (2, at, u64::from(count) << 32 | stride, hash_of(&[&header, &data]));
-        if let Some((va, _)) = self.seen(&key) {
-            return Some(va);
+        let hdr_at = at.checked_sub(crate::packed::HEADER as u64)?;
+        let data_len = if count == 0 { 0 } else { (count as usize - 1).checked_mul(stride as usize)?.checked_add(8)? };
+        let total_len = crate::packed::HEADER.checked_add(data_len)?;
+        self.store.scratch.resize(total_len, 0);
+        // Header lies immediately before the vertex data: read both in one ReadProcessMemory.
+        if !read_game_into(hdr_at, &mut self.store.scratch) {
+            return None;
         }
-        let p = crate::packed::positions(&header, &data, stride as usize, count as usize)?;
+        let digest = hash128(&self.store.scratch);
+        let key = (2, at, u64::from(count) << 32 | stride);
+        if let Some(&(clen, chash, va, _)) = self.store.seen.get(&key) {
+            if clen == total_len && chash == digest {
+                UNPACKED_AGAIN.hit();
+                return Some(va);
+            }
+        }
+        let p = crate::packed::positions(
+            &self.store.scratch[..crate::packed::HEADER],
+            &self.store.scratch[crate::packed::HEADER..],
+            stride as usize,
+            count as usize,
+        )?;
         UNPACKED_VERTEX.hit();
-        self.put(key, bytes(&p), 0)
+        self.put(key, total_len, digest, bytes(&p), 0)
     }
 }
 
@@ -2816,6 +2906,21 @@ mod index_tests {
             let b2 = rb_pool.take(&dev, 256).unwrap();
             assert_eq!(b2.ptr, ptr1, "ReadbackPool must reuse recycled block");
             assert_eq!(b2.read_misses(), 0, "reused ReadbackBlock must be zeroed");
+
+            // Unpack cache: single-read positions & plain hit on unchanged bytes and detect in-place mutation.
+            let mut store = super::Unpacked::default();
+            let mut retired_u = Vec::new();
+            let mut unpack = super::Unpack { dev: &dev, pool: &pool, store: &mut store, retired_uploads: &mut retired_u };
+            let mut raw_buf = [0x11u8; 64];
+            let raw_va = raw_buf.as_mut_ptr() as u64;
+            let p1 = unpack.plain(raw_va, 64).expect("first plain upload");
+            let p2 = unpack.plain(raw_va, 64).expect("cached plain refit");
+            assert_eq!(p1, p2, "unchanged plain buffer hits Unpacked cache");
+            std::ptr::write_volatile(&mut raw_buf[31], raw_buf[31] ^ 0xFF);
+            let p3 = unpack.plain(raw_va, 64).expect("mutated plain upload");
+            assert_ne!(p3, p1, "in-place mutation must invalidate Unpacked cache entry");
+            std::hint::black_box(&raw_buf);
+            assert_ne!(super::hash128(&[0u8; 17]), super::hash128(&[0u8; 18]), "hash128 distinguishes lengths");
         }
     }
 }

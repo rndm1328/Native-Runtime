@@ -666,12 +666,30 @@ pub(crate) fn on_worker(f: Box<dyn FnOnce() + Send>) {
 /// per-worker in-flight staging while amortizing `wire_lock!(task)` up to 32x during bursts).
 pub(crate) const TEX_DEQUEUE_MAX: usize = 32;
 /// Maximum queued urgent window-page copies an urgent worker coalesces per dequeue.
-pub(crate) const URGENT_DEQUEUE_MAX: usize = 16;
+pub(crate) const URGENT_DEQUEUE_MAX: usize = 32;
+/// Minimum burst size a single worker absorbs before splitting across sibling workers (avoids
+/// waking 4 workers to fight over `wire_lock` for 1-page / 1-send batches when off-lock work is
+/// ~3-5 us per item while contended lock waits cost ~100-200 us).
+pub(crate) const COALESCE_MIN_CHUNK: usize = 8;
 
 /// Adaptive dequeue batch size: keeps full worker parallelism on small bursts (`1` each when
 /// `queued <= workers`) and coalesces up to `max_batch` items per worker turn when a backlog forms.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn dequeue_batch_size(queued: usize, workers: usize, max_batch: usize) -> usize {
     queued.div_ceil(workers.max(1)).clamp(1, max_batch.max(1))
+}
+
+/// Lock-amortizing dequeue batch size: absorbs small bursts up to `min_chunk` on one worker so
+/// sibling workers don't stampede `wire_lock` with 1-2 item batches, then scales evenly across
+/// `workers` up to `max_batch` once a larger backlog forms.
+pub(crate) fn coalesce_batch_size(queued: usize, min_chunk: usize, workers: usize, max_batch: usize) -> usize {
+    let min_c = min_chunk.max(1);
+    let max_b = max_batch.max(min_c);
+    if queued <= min_c {
+        queued.max(1)
+    } else {
+        queued.div_ceil(workers.max(1)).clamp(min_c, max_b)
+    }
 }
 
 static TEX_BATCHES_RUN: host::Counter = host::Counter::new("stream: texture conversion batches run on tex-conv workers");
@@ -729,7 +747,7 @@ fn tex_workers() -> &'static TexWorkers {
                             loop {
                                 match q.pop_front() {
                                     Some(TexItem::Send(first)) => {
-                                        let take = dequeue_batch_size(q.len() + 1, t.n, TEX_DEQUEUE_MAX);
+                                        let take = coalesce_batch_size(q.len() + 1, COALESCE_MIN_CHUNK, t.n, TEX_DEQUEUE_MAX);
                                         let mut out = Vec::with_capacity(take);
                                         out.push(first);
                                         while out.len() < take && matches!(q.front(), Some(TexItem::Send(_))) {
@@ -808,7 +826,7 @@ fn urgent_workers() -> &'static UrgentWorkers {
                             loop {
                                 match q.pop_front() {
                                     Some(UrgentItem::Page(ctx, first, enqueued)) => {
-                                        let take = dequeue_batch_size(q.len() + 1, u.n, URGENT_DEQUEUE_MAX);
+                                        let take = coalesce_batch_size(q.len() + 1, COALESCE_MIN_CHUNK, u.n, URGENT_DEQUEUE_MAX);
                                         let mut batch = Vec::with_capacity(take);
                                         batch.push(first);
                                         while batch.len() < take

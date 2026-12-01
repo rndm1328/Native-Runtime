@@ -13,6 +13,7 @@
 //!   off-thread two-scan mark-and-sweep GC (`gfx-twin-gc`).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
@@ -98,16 +99,16 @@ pub(crate) struct FlatSnapshot {
     pub(crate) facts: [u32; FACT_WORDS],
     pub(crate) va: u64,
     pub(crate) twin_id: u32,
-    pub(crate) pending: bool,
+    pub(crate) pending_id: u32,
 }
 
 /// One 64-byte cache-line-aligned seqlock record per handle in an ordinary CPU-only heap.
 ///
 /// Every payload field is stored as an atomic so concurrent optimistic readers and writers have
 /// zero Rust/C++20 data-race UB while compiling to plain loads/stores on x86-64. Writers serialize
-/// on `ver`'s low bit (odd = write in progress; even = consistent). `pending` lives in its own
-/// word, managed exclusively under `(OVER, KEPT)` locks in `pending.rs`, so `copy_descriptor` and
-/// `set_twin` never contend or CAS with pending transitions.
+/// on `ver`'s low bit (odd = write in progress; even = consistent). `pending` stores the 32-bit
+/// interned `pending_id` (`0` = none) in its own word so pending transitions never contend with
+/// seqlock metadata writes.
 #[repr(C, align(64))]
 pub(crate) struct FlatRecord {
     ver: AtomicU32,
@@ -164,8 +165,8 @@ impl FlatRecord {
             let facts = std::array::from_fn(|i| self.facts[i].load(Relaxed));
             std::sync::atomic::fence(Acquire);
             if self.ver.load(Relaxed) == v0 {
-                let pending = self.pending.load(Acquire) != 0;
-                return FlatSnapshot { rem, facts, va, twin_id, pending };
+                let pending_id = self.pending.load(Acquire);
+                return FlatSnapshot { rem, facts, va, twin_id, pending_id };
             }
             std::hint::spin_loop();
         }
@@ -183,10 +184,10 @@ impl FlatRecord {
         self.twin_id.load(Relaxed)
     }
 
-    /// Single-word atomic read of `pending` (independent of seqlock).
+    /// Single-word atomic read of `pending_id` (`0` = none; independent of seqlock).
     #[inline]
-    pub(crate) fn read_pending(&self) -> bool {
-        self.pending.load(Acquire) != 0
+    pub(crate) fn read_pending_id(&self) -> u32 {
+        self.pending.load(Acquire)
     }
 
     /// Write side metadata + `twin_id` coherently under seqlock without touching `pending`.
@@ -233,10 +234,12 @@ impl FlatRecord {
         self.unlock_write(v);
     }
 
-    /// Set or clear `pending` directly (plain Release store; managed under `(OVER, KEPT)` locks).
+    /// Set or clear `pending_id` directly (plain Release store).
     #[inline]
-    pub(crate) fn set_pending(&self, on: bool) {
-        self.pending.store(on as u32, Release);
+    pub(crate) fn set_pending_id(&self, pid: u32) {
+        if self.pending.load(Relaxed) != pid {
+            self.pending.store(pid, Release);
+        }
     }
 }
 
@@ -353,8 +356,61 @@ static TWIN_CHUNKS: [AtomicPtr<[TwinSlot; CHUNK_SIZE]>; MAX_CHUNKS] =
 type TwinKey = (usize, u64, u32, u32, bool);
 
 #[derive(Default)]
+struct TwinFxHasher(u64);
+impl Hasher for TwinFxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+const TWIN_DEDUP_SHARDS: usize = 64;
+type TwinDedupMap = HashMap<TwinKey, u32, BuildHasherDefault<TwinFxHasher>>;
+
+#[repr(align(64))]
+struct TwinDedupShard(Mutex<Option<TwinDedupMap>>);
+impl TwinDedupShard {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+/// 64-way sharded dedup lookup in front of `TWIN_OWNER`: dedup hits across recording threads take
+/// only one shard mutex with zero global `TWIN_OWNER` contention and zero COM AddRef/Release.
+/// Canonical lock order whenever both are held: `TWIN_DEDUP[shard]` BEFORE `TWIN_OWNER`.
+static TWIN_DEDUP: [TwinDedupShard; TWIN_DEDUP_SHARDS] = [const { TwinDedupShard::new() }; TWIN_DEDUP_SHARDS];
+
+#[inline]
+fn twin_dedup_shard(key: &TwinKey) -> usize {
+    let mut h = TwinFxHasher::default();
+    key.hash(&mut h);
+    (h.finish() as usize) & (TWIN_DEDUP_SHARDS - 1)
+}
+
+#[derive(Default)]
 struct TwinOwner {
-    dedup: HashMap<TwinKey, u32>,
     /// Per slot: `(gen, key, resource, unmarked_since)` where `unmarked_since == 0` while live/marked,
     /// or the first GC scan present where the slot was unreachable (`!marked && used < scan_start`).
     owned: Vec<Option<(u32, TwinKey, ID3D12Resource, u64)>>,
@@ -414,52 +470,62 @@ fn ensure_twin_slot(idx: usize) -> Option<&'static TwinSlot> {
     Some(unsafe { &(*ptr)[idx % CHUNK_SIZE] })
 }
 
-/// Intern `t` into the twin table, returning its generation-tagged `twin_id` (non-zero).
-/// Called only at view creation (`set_twin`), never on descriptor copies.
-pub(crate) fn intern_twin(t: TwinSrc) -> u32 {
-    let res_raw = Interface::as_raw(&t.res) as usize;
-    let key: TwinKey = (res_raw, t.first, t.n, t.rem, t.uav);
+/// Intern `(res, first, n, rem, uav)` into the twin table, returning its generation-tagged
+/// `twin_id` (non-zero). Dedup hits take only 1 of 64 shards and perform zero COM AddRef/Release;
+/// `res` is cloned only on a miss.
+pub(crate) fn intern_twin_borrowed(res: &ID3D12Resource, first: u64, n: u32, rem: u32, uav: bool) -> u32 {
+    let res_raw = Interface::as_raw(res) as usize;
+    let key: TwinKey = (res_raw, first, n, rem, uav);
     let now = super::presents_now();
-    let mut g = TWIN_OWNER.lock().unwrap_or_else(|e| e.into_inner());
-    let o = g.get_or_insert_with(TwinOwner::default);
-    if let Some(&id) = o.dedup.get(&key) {
+    let shard = twin_dedup_shard(&key);
+    let mut dg = TWIN_DEDUP[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+    let dm = dg.get_or_insert_with(Default::default);
+    if let Some(&id) = dm.get(&key) {
         if let Some((idx, _)) = unpack_twin_id(id) {
             if let Some(slot) = twin_slot(idx) {
                 if slot.used.load(Relaxed) != now {
-                    slot.used.store(now, Relaxed);
+                    slot.used.store(now, Release);
                 }
-            }
-            if let Some(Some(entry)) = o.owned.get_mut(idx) {
-                entry.3 = 0;
             }
         }
         return id;
     }
-    let (idx, gen) = match o.free.pop() {
-        Some(pair) => pair,
-        None => {
-            let idx = o.owned.len() as u32;
-            if idx as usize >= MAX_CHUNKS * CHUNK_SIZE || idx >= TWIN_IDX_MASK {
-                return host::stop!(
-                    "gfx: interned raw-twin table full (1,048,575 live twins; twin omitted)",
-                    0
-                );
+    let id = {
+        let mut g = TWIN_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+        let o = g.get_or_insert_with(TwinOwner::default);
+        let (idx, gen) = match o.free.pop() {
+            Some(pair) => pair,
+            None => {
+                let idx = o.owned.len() as u32;
+                if idx as usize >= MAX_CHUNKS * CHUNK_SIZE || idx >= TWIN_IDX_MASK {
+                    return host::stop!(
+                        "gfx: interned raw-twin table full (1,048,575 live twins; twin omitted)",
+                        0
+                    );
+                }
+                o.owned.push(None);
+                TWIN_OWNED_LEN.store(o.owned.len(), Release);
+                (idx, 1u32)
             }
-            o.owned.push(None);
-            TWIN_OWNED_LEN.store(o.owned.len(), Release);
-            (idx, 1u32)
-        }
+        };
+        let Some(slot) = ensure_twin_slot(idx as usize) else {
+            return 0;
+        };
+        let id = pack_twin_id(idx, gen);
+        slot.write(gen, TwinData { res_raw, first, n, rem, uav }, now);
+        o.owned[idx as usize] = Some((gen, key, res.clone(), 0));
+        o.live += 1;
+        TWIN_INTERN_LIVE.store(o.live, Relaxed);
+        id
     };
-    let Some(slot) = ensure_twin_slot(idx as usize) else {
-        return 0;
-    };
-    let id = pack_twin_id(idx, gen);
-    slot.write(gen, TwinData { res_raw, first: t.first, n: t.n, rem: t.rem, uav: t.uav }, now);
-    o.owned[idx as usize] = Some((gen, key, t.res, 0));
-    o.dedup.insert(key, id);
-    o.live += 1;
-    TWIN_INTERN_LIVE.store(o.live, Relaxed);
+    dm.insert(key, id);
     id
+}
+
+/// Intern `t` into the twin table, returning its generation-tagged `twin_id` (non-zero).
+/// Called only at view creation (`set_twin`), never on descriptor copies.
+pub(crate) fn intern_twin(t: TwinSrc) -> u32 {
+    intern_twin_borrowed(&t.res, t.first, t.n, t.rem, t.uav)
 }
 
 /// Lock-free lookup of an interned `TwinSrc` by its 30-bit `twin_id`.
@@ -565,6 +631,7 @@ fn run_twin_gc_pass(now: u64, do_mark: bool) {
     }
 
     let mut to_drop: Vec<ID3D12Resource> = Vec::new();
+    let mut candidates: Vec<(usize, u32, TwinKey, u64)> = Vec::new();
     {
         let mut g = TWIN_OWNER.lock().unwrap_or_else(|e| e.into_inner());
         let Some(o) = g.as_mut() else { return };
@@ -579,12 +646,12 @@ fn run_twin_gc_pass(now: u64, do_mark: bool) {
                 i += 1;
             }
         }
-        // Stage 2: two-scan mark-and-sweep retirement for unreachable entries.
+        // Stage 2a: collect retirement candidates (release `TWIN_OWNER` before acquiring any
+        // `TWIN_DEDUP[shard]` so canonical lock order `TWIN_DEDUP[shard] -> TWIN_OWNER` holds).
         if do_mark && cap > 0 {
             let limit = cap.min(o.owned.len());
             for idx in 0..limit {
                 let is_marked = (marked[idx >> 6] & (1u64 << (idx & 63))) != 0;
-                let mut retire = false;
                 if let Some(entry) = o.owned[idx].as_mut() {
                     let used = twin_slot(idx).map_or(0, |s| s.used.load(Acquire));
                     if is_marked || used >= scan_start {
@@ -592,26 +659,64 @@ fn run_twin_gc_pass(now: u64, do_mark: bool) {
                     } else if entry.3 == 0 {
                         entry.3 = scan_start;
                     } else if scan_start >= entry.3.saturating_add(32) && used < entry.3 {
-                        retire = true;
+                        candidates.push((idx, entry.0, entry.1, entry.3));
                     } else if used >= entry.3 {
                         entry.3 = 0;
                     }
                 }
-                if retire {
-                    if let Some((gen, key, res, _)) = o.owned[idx].take() {
-                        o.dedup.remove(&key);
-                        if let Some(slot) = twin_slot(idx) {
-                            slot.clear();
-                        }
-                        let next_gen = if gen >= TWIN_GEN_MAX { 1 } else { gen + 1 };
-                        o.deferred_drop.push((scan_start, idx as u32, next_gen, res));
-                        o.live = o.live.saturating_sub(1);
-                    }
-                }
             }
         }
-        TWIN_INTERN_LIVE.store(o.live, Relaxed);
         TWIN_DEFERRED_COUNT.store(o.deferred_drop.len(), Relaxed);
+    }
+    // Stage 2b: retire candidates grouped by dedup shard, holding `TWIN_DEDUP[shard] -> TWIN_OWNER`
+    // and re-checking `used < since` after unpublishing from `TWIN_DEDUP` so a concurrent hit
+    // on `intern_twin_borrowed` is never retired out from under its caller.
+    if !candidates.is_empty() {
+        let mut by_shard: [Vec<(usize, u32, TwinKey, u64)>; TWIN_DEDUP_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for c in candidates {
+            by_shard[twin_dedup_shard(&c.2)].push(c);
+        }
+        for (shard, batch) in by_shard.into_iter().enumerate() {
+            if batch.is_empty() {
+                continue;
+            }
+            let mut dg = TWIN_DEDUP[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = TWIN_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(o) = g.as_mut() else { continue };
+            for (idx, gen, key, since) in batch {
+                let expected_id = pack_twin_id(idx as u32, gen);
+                let still_unused = twin_slot(idx).map_or(0, |s| s.used.load(Acquire)) < since;
+                if !still_unused {
+                    if let Some(Some(entry)) = o.owned.get_mut(idx) {
+                        if entry.0 == gen {
+                            entry.3 = 0;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(dm) = dg.as_mut() {
+                    if dm.get(&key).copied() == Some(expected_id) {
+                        dm.remove(&key);
+                    }
+                }
+                if let Some(Some(entry)) = o.owned.get(idx) {
+                    if entry.0 != gen {
+                        continue;
+                    }
+                }
+                if let Some((g_cur, _, res, _)) = o.owned[idx].take() {
+                    if let Some(slot) = twin_slot(idx) {
+                        slot.clear();
+                    }
+                    let next_gen = if g_cur >= TWIN_GEN_MAX { 1 } else { g_cur + 1 };
+                    o.deferred_drop.push((scan_start, idx as u32, next_gen, res));
+                    o.live = o.live.saturating_sub(1);
+                }
+            }
+            TWIN_INTERN_LIVE.store(o.live, Relaxed);
+            TWIN_DEFERRED_COUNT.store(o.deferred_drop.len(), Relaxed);
+        }
     }
     crate::viewcache::drop_evicted_resources(to_drop);
 }

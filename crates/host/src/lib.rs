@@ -92,6 +92,11 @@ thread_local! {
     static COUNTER_SHARD: usize = NEXT_COUNTER_SHARD.fetch_add(1, Ordering::Relaxed) & (COUNTER_SHARDS - 1);
 }
 
+#[inline]
+pub(crate) fn current_counter_shard() -> usize {
+    COUNTER_SHARD.with(|&i| i)
+}
+
 /// A named count that shows in the scorecard once it has fired.
 /// The first `COUNTER_EXACT_PREFIX` (64) hits update `first` atomically so `== 1` (for `stub!` /
 /// `stop!`) and `<= 48` (for log rate-limiters) return exact cross-thread counts; once `first`
@@ -122,6 +127,9 @@ impl Counter {
     #[inline]
     pub fn add(&'static self, by: u64) -> u64 {
         let base = self.first.load(Ordering::Relaxed);
+        if by == 0 {
+            return base;
+        }
         if base >= COUNTER_EXACT_PREFIX {
             let s = COUNTER_SHARD.with(|&i| i);
             let prev = self.shards[s].0.fetch_add(by, Ordering::Relaxed);

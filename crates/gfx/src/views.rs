@@ -116,12 +116,16 @@ pub(crate) struct Views {
     /// which lap of the game's ring a table entry's view is from (the contract's unwritten line).
     when: Box<[AtomicU32]>,
     /// Per game slot (I1): interned 30-bit generation-tagged `twin_id` (`0`: none). Stored in its
-    /// own array (separate from `slot_pending`) so descriptor copies update it with plain
+    /// own array (separate from `slot_pending_id`) so descriptor copies update it with plain
     /// non-locked stores instead of `LOCK CMPXCHG`.
     slot_twin: Box<[AtomicU32]>,
-    /// Per game slot (I1): 1-bit pending bitmap (~155 KiB, L2-resident; managed exclusively under
-    /// `(OVER, KEPT)` locks in `pending.rs`). Read-only on 99.99% of copies.
-    slot_pending: Box<[std::sync::atomic::AtomicU64]>,
+    /// Per game slot: interned 32-bit `pending_id` (`0`: none; `pending.rs`). Descriptor copies
+    /// propagate it with a single atomic load/store (zero global locks).
+    slot_pending_id: Box<[AtomicU32]>,
+    /// Diag-only flat owner table per game slot: `(owner, dim + 1)` (`0` dim = unset). Replaces
+    /// 278M+ `OWNERS` shard mutex locks on `copy_record` / view creation in diag builds.
+    #[cfg(debug_assertions)]
+    slot_owners: Box<[(std::sync::atomic::AtomicUsize, AtomicU32)]>,
     /// (lane I2) Host slots below the ring given back (a twin whose slot's view needs none now),
     /// each with the present it was given back at: taken again only `SPARE_AFTER` presents later,
     /// when no list in flight can still read it (X-715: the game reuses a ring chunk once the
@@ -197,7 +201,9 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         twin_shadow_tid: OnceLock::new(),
         when: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         slot_twin: (0..slots).map(|_| AtomicU32::new(0)).collect(),
-        slot_pending: (0..slots.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        slot_pending_id: (0..slots).map(|_| AtomicU32::new(0)).collect(),
+        #[cfg(debug_assertions)]
+        slot_owners: (0..slots).map(|_| (std::sync::atomic::AtomicUsize::new(0), AtomicU32::new(0))).collect(),
         spare: Default::default(),
     };
     if VIEWS.set(v).is_err() {
@@ -550,19 +556,14 @@ impl Views {
         &self.slot_twin
     }
     #[inline]
-    fn is_slot_pending(&self, s: usize) -> bool {
-        (self.slot_pending[s / 64].load(Acquire) & (1u64 << (s % 64))) != 0
+    fn slot_pending_id(&self, s: usize) -> u32 {
+        self.slot_pending_id[s].load(Acquire)
     }
     #[inline]
-    fn set_slot_pending(&self, s: usize, on: bool) {
-        let w = &self.slot_pending[s / 64];
-        let bit = 1u64 << (s % 64);
-        if on {
-            if (w.load(Relaxed) & bit) == 0 {
-                w.fetch_or(bit, Release);
-            }
-        } else if (w.load(Relaxed) & bit) != 0 {
-            w.fetch_and(!bit, Release);
+    fn set_slot_pending_id(&self, s: usize, pid: u32) {
+        let slot = &self.slot_pending_id[s];
+        if slot.load(Relaxed) != pid {
+            slot.store(pid, Release);
         }
     }
     fn was_written(&self, h: u32) -> bool {
@@ -641,11 +642,27 @@ impl Views {
             crate::descdiag::record_sampled_ticks(crate::descdiag::Part::PublishNoTwin, pub_dt);
         }
     }
+    /// Whether a transient ring slot should retain its attached twin host slot instead of
+    /// returning it to `self.spare`: true only on wide host heaps (`>= 2M` slots, e.g. RDNA's
+    /// 2^21 heap) while free headroom below the ring comfortably exceeds `host_ring + 65,536`.
+    /// Narrow 1M heaps (e.g. WARP / 1M hardware) and persistent slots always return twins to
+    /// `self.spare` with the 3-present quarantine.
+    #[inline]
+    fn retain_ring_twin(&self, is_ring: bool) -> bool {
+        if !is_ring || truth::on() || self.twins.len() < 2_000_000 {
+            return false;
+        }
+        let ring_len = self.host_ring.get().copied().unwrap_or(0) as u32;
+        self.ring_base().saturating_sub(self.next.load(Relaxed)) > ring_len.saturating_add(65_536)
+    }
     #[inline]
     fn release_twin_slot(&self, hs: u32, is_ring: bool) {
         if !is_ring {
             let next_seq = (self.twin_mirror_state[hs as usize].load(Relaxed) >> 30).wrapping_add(1);
             self.twin_mirror_state[hs as usize].store(next_seq << 30, SeqCst);
+        }
+        if self.retain_ring_twin(is_ring) {
+            return;
         }
         if self.twins[hs as usize].load(Relaxed) != 0 {
             if let Some(th) = self.twins[hs as usize].swap(0, AcqRel).checked_sub(1) {
@@ -1076,45 +1093,42 @@ pub(crate) fn gauge_twins() {
     host::meter::gauge("gfx: raw twin sources live in twin map", n as f64);
 }
 
-/// Set or clear the pending bit of `game` (view table bitmap or CPU-only heap `FlatRecord`).
-/// Called exclusively under `(OVER, KEPT)` locks in `pending.rs`.
+/// Set or clear the 32-bit interned `pending_id` of `game` (view table or CPU-only heap).
+/// Returns `true` if `game` lives in the view table or an ordinary heap, `false` for fallback.
 #[inline]
-pub(crate) fn flat_set_pending(game: usize, on: bool) {
-    if flat::mode() == flat::FlatMode::Off {
-        return;
-    }
+pub(crate) fn flat_set_pending_id(game: usize, pid: u32) -> bool {
     if let Some(v) = get() {
         if let Some(s) = v.slot_of(game) {
-            v.set_slot_pending(s, on);
-            return;
+            v.set_slot_pending_id(s, pid);
+            return true;
         }
     }
     if let Some(rec) = crate::heap_flat_record(game) {
-        rec.set_pending(on);
+        rec.set_pending_id(pid);
+        return true;
     }
+    false
+}
+
+/// Read the 32-bit interned `pending_id` of `game`, or `None` if outside table and ordinary heaps.
+#[inline]
+pub(crate) fn flat_get_pending_id(game: usize) -> Option<u32> {
+    if let Some(v) = get() {
+        if let Some(s) = v.slot_of(game) {
+            return Some(v.slot_pending_id(s));
+        }
+    }
+    crate::heap_flat_record(game).map(|rec| rec.read_pending_id())
 }
 
 #[inline]
-pub(crate) fn flat_is_pending(game: usize) -> bool {
-    if flat::mode() == flat::FlatMode::Off {
-        return false;
-    }
+fn flat_get_state(game: usize) -> Option<(u32, u32)> {
     if let Some(v) = get() {
         if let Some(s) = v.slot_of(game) {
-            return v.is_slot_pending(s);
+            return Some((v.slot_twin[s].load(Acquire), v.slot_pending_id(s)));
         }
     }
-    crate::heap_flat_record(game).is_some_and(|rec| rec.read_pending())
-}
-
-#[inline]
-fn flat_get_state(game: usize) -> Option<(u32, bool)> {
-    if let Some(v) = get() {
-        if let Some(s) = v.slot_of(game) {
-            return Some((v.slot_twin[s].load(Acquire), v.is_slot_pending(s)));
-        }
-    }
-    crate::heap_flat_record(game).map(|rec| (rec.read_twin_id(), rec.read_pending()))
+    crate::heap_flat_record(game).map(|rec| (rec.read_twin_id(), rec.read_pending_id()))
 }
 
 #[inline]
@@ -1192,9 +1206,8 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
         flat::FlatMode::On => {
             if t.is_none() {
                 match flat_get_state(game) {
-                    Some((tid, pending)) => {
-                        if pending {
-                            // Clears pending bit atomically under (OVER, KEPT) locks.
+                    Some((tid, pid)) => {
+                        if pid != 0 {
                             crate::pending::forget(game);
                         }
                         let t_o3 = crate::descdiag::forget_view_begin();
@@ -1231,16 +1244,15 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
         }
         flat::FlatMode::Shadow => {
             if t.is_none() {
-                if let Some((_, pending)) = flat_get_state(game) {
-                    if !pending && crate::pending::is_tracked(game) {
-                        if flat_is_pending(game) {
+                if let Some((_, pid)) = flat_get_state(game) {
+                    if pid == 0 && crate::pending::is_tracked(game) {
+                        if flat_get_pending_id(game).unwrap_or(0) != 0 {
                             flat::SHADOW_PENDING_RACES.hit();
                         } else {
-                            flat::note_mismatch("set_twin:pending", game, || "flat pending=false while pending tracks handle".into());
+                            flat::note_mismatch("set_twin:pending", game, || "flat pending=0 while pending tracks handle".into());
                         }
                     }
                 }
-                // Clears pending bit atomically under (OVER, KEPT) locks.
                 crate::pending::forget(game);
                 let t_o3 = crate::descdiag::forget_view_begin();
                 crate::o3::forget_view(game);
@@ -1288,15 +1300,75 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
     }
 }
 
+/// Borrowed fast path for `raw_twin`: avoids COM AddRef/Release on dedup hits in `FlatMode::On`.
+#[inline]
+pub(crate) fn set_twin_borrowed(game: usize, res: &ID3D12Resource, first: u64, n: u32, rem: u32, uav: bool) {
+    if !crate::engine::raw_twins() {
+        return;
+    }
+    if flat::mode() == flat::FlatMode::On {
+        if flat_get_twin_id(game).is_some() {
+            let tid = flat::intern_twin_borrowed(res, first, n, rem, uav);
+            let _ = flat_set_twin_id(game, tid);
+            return;
+        }
+    }
+    set_twin(game, Some(TwinSrc { res: res.clone(), first, n, rem, uav }));
+}
+
+/// Fused view-metadata write for `dev_view_at` / `dev_create_cbv` in `FlatMode::On`: resolves
+/// `game` once (view table or CPU-only heap) and writes `(rem, facts, va, twin_id)` in a single
+/// `FlatRecord::write_copy` (1 seqlock CAS instead of 4-7) while preserving `pending` and `o3`.
+#[inline]
+pub(crate) fn write_view_meta_fused(
+    game: usize,
+    rem: u32,
+    facts: [u32; FACT_WORDS],
+    va: u64,
+    twin_id: u32,
+) -> bool {
+    if flat::mode() != flat::FlatMode::On {
+        return false;
+    }
+    let eng = crate::engine::on();
+    if let Some(v) = get() {
+        if let Some(s) = v.slot_of(game) {
+            let hs = v.host_slot(s);
+            if let Some(r) = REMAINDERS.get() {
+                r.write_rem(hs as usize, rem);
+                crate::engine::slot_facts(s, &facts);
+                r.write_facts(hs as usize, facts);
+            } else {
+                crate::engine::slot_facts(s, &facts);
+            }
+            if eng {
+                crate::engine::slot_address(s, va);
+            }
+            if crate::engine::raw_twins() {
+                let slot = &v.slot_twin[s];
+                let tid = twin_id & flat::TWIN_ID_MASK;
+                if slot.load(Relaxed) != tid {
+                    slot.store(tid, Release);
+                }
+            }
+            return true;
+        }
+    }
+    if let Some(rec) = crate::heap_flat_record(game) {
+        rec.write_copy(rem, facts, if eng { va } else { 0 }, twin_id);
+        return true;
+    }
+    false
+}
+
 /// A descriptor copy from game handle `src` to `dst` carries the twin's source with it.
 pub(crate) fn carry_twin(dst: usize, src: usize) {
     match flat::mode() {
         flat::FlatMode::On => {
-            if let (Some((src_tid, src_pend)), Some((dst_tid, dst_pend))) = (flat_get_state(src), flat_get_state(dst)) {
+            if let (Some((src_tid, src_pid)), Some((dst_tid, dst_pid))) = (flat_get_state(src), flat_get_state(dst)) {
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
-                if src_pend || dst_pend {
-                    // pending::carry updates pending bit on dst atomically under (OVER, KEPT) locks.
-                    let _ = crate::pending::carry(dst, src);
+                if src_pid != dst_pid {
+                    let _ = flat_set_pending_id(dst, src_pid);
                 }
                 if dst_tid != src_tid {
                     if src_tid != 0 {
@@ -1318,8 +1390,8 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
             let ds = flat_get_state(dst);
             let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
             if let (Some((_, sp)), Some((_, dp))) = (ss, ds) {
-                if !(sp || dp) && (crate::pending::is_tracked(src) || crate::pending::is_tracked(dst)) {
-                    if flat_is_pending(src) || flat_is_pending(dst) {
+                if sp == 0 && dp == 0 && (crate::pending::is_tracked(src) || crate::pending::is_tracked(dst)) {
+                    if flat_get_pending_id(src).unwrap_or(0) != 0 || flat_get_pending_id(dst).unwrap_or(0) != 0 {
                         flat::SHADOW_PENDING_RACES.hit();
                     } else {
                         flat::note_mismatch("carry_twin:pending", dst, || {
@@ -1328,7 +1400,6 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
                     }
                 }
             }
-            // pending::carry updates pending bit on dst atomically under (OVER, KEPT) locks.
             let _ = crate::pending::carry(dst, src);
             crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
@@ -1913,32 +1984,30 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
     let rems = REMAINDERS.get();
     let eng = crate::engine::on();
     if flat::mode() == flat::FlatMode::On {
-        // I1 fused single-pass flat copy: zero SIDE locks, zero TWIN_SRC locks, zero COM AddRef,
-        // zero LOCK CMPXCHG (separate L2-resident pending bitmap + plain-store slot_twin), and
-        // publishes before writing WC upload-heap tables (REMAINDERS/slot_facts/slot_address) so
+        // I1 fused single-pass flat copy: zero SIDE locks, zero TWIN_SRC locks, zero pending
+        // locks (plain-store 32-bit `slot_pending_id`), zero COM AddRef, zero LOCK CMPXCHG on
+        // ring destinations, and publishes before writing WC upload-heap tables so
         // publish_no_twin never stalls on write-combining fill buffers.
-        let (src_rem, src_facts, src_va, src_tid, src_pend) = match (src_res, src_heap) {
+        let (src_rem, src_facts, src_va, src_tid, src_pid) = match (src_res, src_heap) {
             (Some((ss, shs)), _) => (
                 rems.map_or(0, |r| r.read_rem(shs as usize)),
                 rems.map_or([0; FACT_WORDS], |r| r.read_facts(shs as usize)),
                 if eng { crate::engine::slot_address_of(ss) } else { 0 },
                 v.slot_twin[ss].load(Acquire),
-                v.is_slot_pending(ss),
+                v.slot_pending_id(ss),
             ),
             (None, Some((_, src_rec))) => {
                 let t_sr = crate::descdiag::copy_sub_begin(crate::descdiag::Part::SideRead);
                 let snap = src_rec.read();
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::SideRead, t_sr);
-                (snap.rem, snap.facts, snap.va, snap.twin_id, snap.pending)
+                (snap.rem, snap.facts, snap.va, snap.twin_id, snap.pending_id)
             }
             (None, None) => unreachable!(),
         };
         match (dst_res, dst_heap) {
             (Some((ds, dhs)), _) => {
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
-                if src_pend || v.is_slot_pending(ds) {
-                    let _ = crate::pending::carry(dst, src);
-                }
+                v.set_slot_pending_id(ds, src_pid);
                 let slot = &v.slot_twin[ds];
                 if slot.load(Relaxed) != src_tid {
                     slot.store(src_tid, Release);
@@ -1967,9 +2036,7 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
             }
             (None, Some((_, dst_rec))) => {
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
-                if src_pend || dst_rec.read_pending() {
-                    let _ = crate::pending::carry(dst, src);
-                }
+                dst_rec.set_pending_id(src_pid);
                 if src_tid != 0 {
                     flat::touch_twin(src_tid);
                 }
@@ -2079,7 +2146,11 @@ struct Remainders {
 impl Remainders {
     #[inline]
     fn write_rem(&self, h: usize, rem: u32) {
-        self.rem_shadow[h].store(rem, Relaxed);
+        let s = &self.rem_shadow[h];
+        if s.load(Relaxed) == rem {
+            return;
+        }
+        s.store(rem, Relaxed);
         unsafe { *(self.ptr as *mut u32).add(h) = rem };
     }
     #[inline]
@@ -2403,59 +2474,120 @@ pub(crate) fn copy_remainder(dst: usize, src: usize) {
 // The object a view at a game handle was made over (a game resource, or a real resource | 1 for a
 // view at an address), carried by copies: what the first draws of each pipeline log.
 // With it, the view's Direct3D 12 view dimension (0 a constant buffer), for the contract check.
-// Sharded across 256 cache-line-aligned HandleMap shards so multi-threaded diag recording never
-// serializes on a single global mutex across 100M+ descriptor copies.
+// Stored flat per slot on `Views::slot_owners` and `HeapEntry::owners` (lock-free, zero HashMap)
+// with sharded fallback only for handles outside both.
+#[cfg(debug_assertions)]
 static OWNERS: [Shard<(usize, u32)>; SHARDS] = [const { Shard::new() }; SHARDS];
 
+#[cfg(debug_assertions)]
+#[inline]
+fn owner_slot(game: usize) -> Option<&'static (std::sync::atomic::AtomicUsize, AtomicU32)> {
+    if let Some(v) = get() {
+        if let Some(s) = v.slot_of(game) {
+            return Some(&v.slot_owners[s]);
+        }
+    }
+    crate::heap_owner_slot(game)
+}
+
+#[cfg(debug_assertions)]
 #[inline]
 fn owner_shard(game: usize) -> std::sync::MutexGuard<'static, HandleMap<(usize, u32)>> {
     OWNERS[shard_of(game)].0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Diag: the view at game handle `game` was made over `owner`, of view dimension `dim`.
+#[inline]
 pub(crate) fn set_owner(game: usize, owner: usize, dim: u32) {
-    if cfg!(debug_assertions) {
+    #[cfg(debug_assertions)]
+    {
+        if let Some(slot) = owner_slot(game) {
+            slot.0.store(owner, Relaxed);
+            slot.1.store(dim.wrapping_add(1), Release);
+            return;
+        }
         owner_shard(game).insert(game, (owner, dim));
     }
+    #[cfg(not(debug_assertions))]
+    let _ = (game, owner, dim);
 }
 /// Diag: the view dimension of the view at game handle `game` (None: unknown).
+#[inline]
 pub(crate) fn dim(game: usize) -> Option<u32> {
-    if !cfg!(debug_assertions) {
-        return None;
+    #[cfg(debug_assertions)]
+    {
+        if let Some(slot) = owner_slot(game) {
+            let enc = slot.1.load(Acquire);
+            return (enc != 0).then(|| enc.wrapping_sub(1));
+        }
+        return owner_shard(game).get(&game).map(|e| e.1);
     }
-    owner_shard(game).get(&game).map(|e| e.1)
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = game;
+        None
+    }
 }
 /// Whether gfx put a view in the host slot behind game handle `game` (None: not in the table).
 pub(crate) fn written(game: usize) -> Option<bool> {
     let v = get()?;
     v.slot_at(game).map(|h| v.was_written(h))
 }
+#[inline]
 fn carry_owner(dst: usize, src: usize) {
-    if cfg!(debug_assertions) {
-        let s_idx = shard_of(src);
-        let d_idx = shard_of(dst);
-        if s_idx == d_idx {
-            let mut g = OWNERS[s_idx].0.lock().unwrap_or_else(|e| e.into_inner());
-            match g.get(&src).copied() {
-                Some(o) => { g.insert(dst, o); }
-                None => { g.remove(&dst); }
+    #[cfg(debug_assertions)]
+    {
+        if let (Some(s_slot), Some(d_slot)) = (owner_slot(src), owner_slot(dst)) {
+            let enc = s_slot.1.load(Acquire);
+            if enc != 0 {
+                d_slot.0.store(s_slot.0.load(Relaxed), Relaxed);
+                d_slot.1.store(enc, Release);
+            } else if d_slot.1.load(Relaxed) != 0 {
+                d_slot.1.store(0, Release);
             }
-        } else {
-            let entry = OWNERS[s_idx].0.lock().unwrap_or_else(|e| e.into_inner()).get(&src).copied();
-            let mut dg = OWNERS[d_idx].0.lock().unwrap_or_else(|e| e.into_inner());
+            return;
+        }
+        let entry = match owner_slot(src) {
+            Some(s_slot) => {
+                let enc = s_slot.1.load(Acquire);
+                (enc != 0).then(|| (s_slot.0.load(Relaxed), enc.wrapping_sub(1)))
+            }
+            None => owner_shard(src).get(&src).copied(),
+        };
+        if let Some(d_slot) = owner_slot(dst) {
             match entry {
-                Some(o) => { dg.insert(dst, o); }
-                None => { dg.remove(&dst); }
+                Some((o, d)) => {
+                    d_slot.0.store(o, Relaxed);
+                    d_slot.1.store(d.wrapping_add(1), Release);
+                }
+                None => d_slot.1.store(0, Release),
             }
+            return;
+        }
+        let mut dg = owner_shard(dst);
+        match entry {
+            Some(o) => { dg.insert(dst, o); }
+            None => { dg.remove(&dst); }
         }
     }
+    #[cfg(not(debug_assertions))]
+    let _ = (dst, src);
 }
 /// Diag: what the view at game handle `game` was made over (0: unknown).
+#[inline]
 pub(crate) fn owner(game: usize) -> usize {
-    if !cfg!(debug_assertions) {
-        return 0;
+    #[cfg(debug_assertions)]
+    {
+        if let Some(slot) = owner_slot(game) {
+            return if slot.1.load(Acquire) != 0 { slot.0.load(Relaxed) } else { 0 };
+        }
+        return owner_shard(game).get(&game).map(|e| e.0).unwrap_or(0);
     }
-    owner_shard(game).get(&game).map(|e| e.0).unwrap_or(0)
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = game;
+        0
+    }
 }
 
 #[cfg(test)]

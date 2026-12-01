@@ -396,7 +396,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(pending::noted(table + 16 * 32), "a copy of it: noted too");
     let replaced0 = pending::REPLACED.get();
     mem::clear_home(tex_va, 0x10000);
-    assert_eq!(pending::REPLACED.get(), replaced0 + 2, "the home at the address changed: both views");
+    assert_eq!(pending::REPLACED.get(), replaced0 + 1, "the home at the address changed: address epoch invalidated");
     assert!(pending::kept(ring + 6 * 32) && pending::kept(table + 16 * 32) && !pending::noted(ring + 6 * 32));
     let (null1, remade1) = (NULL_TEXTURE_VIEWS.get(), pending::REMADE.get());
     assert!(remake_pending(table + 16 * 32, now + 2), "no texture there now: made again, null");
@@ -2881,7 +2881,7 @@ fn buffer_views_in_the_programs_form() {
     let mut dev: P = std::ptr::null_mut();
     assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
     let dev12 = device().unwrap();
-    let (_, ring, _) = view_table(dev);
+    let (table, ring, _) = view_table(dev);
     let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 16, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
@@ -2919,11 +2919,14 @@ fn buffer_views_in_the_programs_form() {
     // particle bounds' form, run6); 8: typed (a twin), then structured over it (the twin given back).
     let u28 = D3D12_UNORDERED_ACCESS_VIEW_DESC { Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 1, NumElements: 16, StructureByteStride: 28, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_NONE } }, ..u };
     call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), b, std::ptr::null_mut(), &u28, at(7));
+    // Persistent slot: typed (a twin), then structured over it (the twin given back to `spare`
+    // and quarantined for three presents before reuse).
+    let persist = |k: usize| table + 32 * (20_000 + k);
     let given = views::TWINS_GIVEN_BACK.get();
-    make(&srv(DXGI_FORMAT_R32_UINT, 8, 4, 0, none), at(8));
-    let typed_twin = engine::slot_entries(views::get().unwrap().game_slot(at(8)).unwrap()).unwrap().1;
-    make(&srv(DXGI_FORMAT_UNKNOWN, 3, 10, 16, none), at(8));
-    assert_eq!(views::TWINS_GIVEN_BACK.get(), given + 1, "a typed view's twin given back when a structured view replaces it");
+    make(&srv(DXGI_FORMAT_R32_UINT, 8, 4, 0, none), persist(0));
+    let typed_twin = engine::slot_entries(views::get().unwrap().game_slot(persist(0)).unwrap()).unwrap().1;
+    make(&srv(DXGI_FORMAT_UNKNOWN, 3, 10, 16, none), persist(0));
+    assert_eq!(views::TWINS_GIVEN_BACK.get(), given + 1, "a persistent typed view's twin given back when a structured view replaces it");
     // The given-back slot is taken again only three presents later (lists in flight read it).
     let taken = views::SPARES_TAKEN.get();
     make(&srv(DXGI_FORMAT_R32_UINT, 8, 4, 0, none), at(9));
@@ -2932,6 +2935,23 @@ fn buffer_views_in_the_programs_form() {
     make(&srv(DXGI_FORMAT_R32_UINT, 8, 4, 0, none), at(10));
     assert_eq!(views::SPARES_TAKEN.get(), taken + 1, "taken three presents later");
     assert_eq!(engine::slot_entries(views::get().unwrap().game_slot(at(10)).unwrap()).unwrap().1, typed_twin, "the given-back twin slot");
+    // Ring slot `at(8)` on a wide (>=2M) host heap: retains its attached twin slot across
+    // structured/texture overwrites (avoiding `spare` mutex churn) while routing raw reads to `hs`,
+    // and reuses the same twin slot when a typed view next lands on `at(8)`.
+    make(&srv(DXGI_FORMAT_R32_UINT, 8, 4, 0, none), at(8));
+    let ring_twin = engine::slot_entries(views::get().unwrap().game_slot(at(8)).unwrap()).unwrap().1;
+    let given_ring = views::TWINS_GIVEN_BACK.get();
+    make(&srv(DXGI_FORMAT_UNKNOWN, 3, 10, 16, none), at(8));
+    if views::host_slots() >= 2_000_000 {
+        assert_eq!(views::TWINS_GIVEN_BACK.get(), given_ring, "wide host heap retains ring twin slot without spare churn");
+        let after_struct = engine::slot_entries(views::get().unwrap().game_slot(at(8)).unwrap()).unwrap();
+        assert_eq!(after_struct.0, after_struct.1, "structured ring view routes raw reads to its own host slot");
+        let taken_ring = views::SPARES_TAKEN.get();
+        make(&srv(DXGI_FORMAT_R32_UINT, 8, 4, 0, none), at(8));
+        assert_eq!(views::SPARES_TAKEN.get(), taken_ring, "reusing retained ring twin does not touch spare");
+        assert_eq!(engine::slot_entries(views::get().unwrap().game_slot(at(8)).unwrap()).unwrap().1, ring_twin, "ring slot reused its retained twin host slot");
+        make(&srv(DXGI_FORMAT_UNKNOWN, 3, 10, 16, none), at(8));
+    }
     // 11: a typed unordered view of 32-bit words from byte 20 (4 bytes past a 16-byte line): a
     // counter cleared by typed stores through the slot's own view and added to through its raw
     // twin, as the clear passes and the passes that count do (runs 6, 8, 9).
@@ -5961,4 +5981,92 @@ fn drain_releases_com_objects_off_thread_and_runs_card_marks_inline() {
     assert_eq!(refs_in_then.load(Acquire), before + 1, "objs must be released before `then` executes");
     assert_eq!(refs(&r), before, "all temporary refs must be released after flush_dropper");
     let _ = dev;
+}
+
+#[test]
+fn empty_list_cuts_are_avoided_for_leading_waits_and_trailing_writes() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+
+    let mut alloc: P = std::ptr::null_mut();
+    assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, 0, &NO_IID, &mut alloc).is_ok());
+    let mut list: P = std::ptr::null_mut();
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 2, 1, 0], alloc, std::ptr::null_mut(), &NO_IID, &mut list).is_ok());
+
+    let close = |l: P| assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+    let open = |l: P, a: P| assert!(call!(l, 10, fn(P, P) -> HRESULT, a, std::ptr::null_mut()).is_ok());
+    let wait74 = |l: P, cell: &AtomicU64, v: u64| call!(l, 74, fn(usize, u32, u64, u32), cell.as_ptr() as usize, 7, v, 0);
+    let write72 = |l: P, cell: &AtomicU64, v: u64| call!(l, 72, fn(usize, u64, u32, u32), cell.as_ptr() as usize, v, 0x800, 0);
+
+    let (c1, c2, c3, c4) = (
+        Box::new(AtomicU64::new(0)),
+        Box::new(AtomicU64::new(0)),
+        Box::new(AtomicU64::new(0)),
+        Box::new(AtomicU64::new(0)),
+    );
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 256,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let buf = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc, D3D12_RESOURCE_STATE_COMMON);
+    let uav_barrier = |l: P| {
+        let b = [D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as usize, buf as usize, 0, 0];
+        call!(l, 26, fn(u32, *const [usize; 4]) -> u64, 1, &b as *const _);
+    };
+
+    // Case 1: leading waits + work + trailing writes => 0 cuts, 1 PC list.
+    close(list);
+    open(list, alloc);
+    let cuts0 = sched::CUTS.get();
+    let skip0 = sched::CUTS_SKIPPED.get();
+    wait74(list, &c1, 1);
+    wait74(list, &c2, 2);
+    uav_barrier(list);
+    write72(list, &c3, 3);
+    write72(list, &c4, 4);
+    close(list);
+    assert_eq!(sched::CUTS.get(), cuts0, "leading waits and trailing writes must not cut");
+    assert_eq!(sched::parts(list).len(), 1, "single PC list carries both pre-waits and post-writes");
+    assert!(sched::CUTS_SKIPPED.get() >= skip0 + 4, "skipped cuts accounted");
+
+    // Case 2: work -> write -> wait -> work => exactly 1 cut (no empty list between write and wait).
+    open(list, alloc);
+    let cuts1 = sched::CUTS.get();
+    uav_barrier(list);
+    write72(list, &c3, 5);
+    wait74(list, &c1, 6);
+    uav_barrier(list);
+    close(list);
+    assert_eq!(sched::CUTS.get(), cuts1 + 1, "write followed by wait cuts once, not twice");
+    assert_eq!(sched::parts(list).len(), 2, "exactly two PC lists: work+write then wait+work");
+
+    // Case 3: work -> write -> work => deferred cut fires before second work (1 cut, 2 parts).
+    open(list, alloc);
+    let cuts2 = sched::CUTS.get();
+    uav_barrier(list);
+    write72(list, &c3, 7);
+    uav_barrier(list);
+    close(list);
+    assert_eq!(sched::CUTS.get(), cuts2 + 1, "work after pending write triggers deferred cut");
+    assert_eq!(sched::parts(list).len(), 2);
+
+    // Reset + release `list` so it does not remain in `OPEN_LISTS` holding references for other tests.
+    open(list, alloc);
+    close(list);
+    let _ = call!(list, 2, fn() -> u32,);
+    let _ = call!(buf, 2, fn() -> u32,);
+    let _ = call!(alloc, 2, fn() -> u32,);
+    let _ = call!(dev, 2, fn() -> u32,);
 }

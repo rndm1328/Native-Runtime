@@ -17,14 +17,19 @@ static VIEWED: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 static STALE: host::Counter = host::Counter::new("mem: pages of the write-only placeholder area unmapped or remapped after a view was made at their address (an upper bound: a view still live there reads the old page)");
 
 /// A view at a GPU address over `[va, va+len)`: its pages in placeholder regions are noted.
+#[inline]
 pub fn viewed(va: u64, len: u64) {
     let (va, len) = (va as usize, len.max(1) as usize);
-    // The write-only placeholder area only (row G's region): the streaming windows remap their
-    // pages all the time by design, and stream follows those maps itself.
-    // ponytail: a global lock and a region lookup per view made at an address; drop once a run shows 0.
-    if !crate::region_at(va).is_some_and(|r| r.what == "write-only placeholder area") {
+    // The write-only placeholder area only (row G's region): lock-free bounds check skips the
+    // REGIONS_CACHE read lock and mutex on >99% of buffer views.
+    if !crate::in_write_only_placeholder(va) {
         return;
     }
+    viewed_slow(va, len);
+}
+
+#[cold]
+fn viewed_slow(va: usize, len: usize) {
     let mut g = VIEWED.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.get_or_insert_with(HashSet::new);
     let mut p = va / PAGE * PAGE;

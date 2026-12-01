@@ -117,6 +117,7 @@ unsafe fn real_location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> Option<D3D12_T
 /// with one trailing word.
 pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX, _zero: u32) {
     let _ours = crate::ours_at(115, "list_copy_texture_region_85");
+    crate::sched::before_work(this);
     COPIES.hit();
     unsafe {
         let (d, s) = (real_location(dst), real_location(src));
@@ -159,6 +160,7 @@ pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, ds
     if crate::resources_unlike(real_of(dst), real_of(src)) {
         return;
     }
+    crate::sched::before_work(this);
     crate::note_whole_buffer_copy(dst);
     crate::note_shared_area_barrier(real_of(dst) as usize);
     unsafe {

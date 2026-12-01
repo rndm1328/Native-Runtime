@@ -5,7 +5,7 @@
 //! the run's other files at exit, a stop, a crash and a stall, with one SUMMARY line in the log.
 //! A leaf lock: nothing is called under it, and the writer only tries it.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// How a texture gets its bytes.
@@ -73,13 +73,14 @@ struct Row {
     released: bool,
 }
 
-static ROWS: Mutex<BTreeMap<u64, Row>> = Mutex::new(BTreeMap::new());
+static ROWS: Mutex<Option<HashMap<u64, Row>>> = Mutex::new(None);
 
 /// A texture at `va` described: what route it takes, its description, its console bytes and its
 /// layout's proof. Called again for the same address (made again), the row is renewed.
 pub(crate) fn made(va: u64, route: Route, desc: (i32, u64, u32, u16, u16, i32, i32), expected: u64, proof: Proof) {
     let mut g = ROWS.lock().unwrap();
-    let r = g.entry(va).or_insert(Row { route, desc, proof, made: 0, expected, arrived: 0, on_card: 0, fills: [0; 5], note: None, released: false });
+    let m = g.get_or_insert_with(HashMap::new);
+    let r = m.entry(va).or_insert(Row { route, desc, proof, made: 0, expected, arrived: 0, on_card: 0, fills: [0; 5], note: None, released: false });
     (r.route, r.desc, r.proof, r.expected, r.released) = (route, desc, proof, expected, false);
     if !matches!(route, Route::CardWritten | Route::Unbound) || r.made == 0 {
         r.made += 1;
@@ -91,28 +92,29 @@ pub(crate) fn made(va: u64, route: Route, desc: (i32, u64, u32, u16, u16, i32, i
 /// texture: no bytes).
 pub(crate) fn arrived(va: u64, kind: usize, bytes: u64) {
     let mut g = ROWS.lock().unwrap();
-    let r = g.entry(va).or_insert_with(|| Row { route: if kind == 3 { Route::ProcessorWritten } else { Route::Streamed }, desc: (0, 0, 0, 0, 0, 0, 0), proof: Proof::None, made: 0, expected: 0, arrived: 0, on_card: 0, fills: [0; 5], note: None, released: false });
+    let m = g.get_or_insert_with(HashMap::new);
+    let r = m.entry(va).or_insert_with(|| Row { route: if kind == 3 { Route::ProcessorWritten } else { Route::Streamed }, desc: (0, 0, 0, 0, 0, 0, 0), proof: Proof::None, made: 0, expected: 0, arrived: 0, on_card: 0, fills: [0; 5], note: None, released: false });
     r.fills[kind] += 1;
     r.arrived += bytes;
 }
 
 /// A streamed range of the texture at `va` came onto the card (`len` > 0) or left it.
 pub(crate) fn held(va: u64, len: i64) {
-    if let Some(r) = ROWS.lock().unwrap().get_mut(&va) {
+    if let Some(r) = ROWS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&va)) {
         r.on_card = r.on_card.saturating_add_signed(len);
     }
 }
 
 /// A problem with the texture at `va`, named (the last one is kept).
 pub(crate) fn note(va: u64, what: &'static str) {
-    if let Some(r) = ROWS.lock().unwrap().get_mut(&va) {
+    if let Some(r) = ROWS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&va)) {
         r.note = Some(what);
     }
 }
 
 /// The card texture at `va` was let go (its address reused or released).
 pub(crate) fn released(va: u64) {
-    if let Some(r) = ROWS.lock().unwrap().get_mut(&va) {
+    if let Some(r) = ROWS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&va)) {
         r.released = true;
         r.on_card = 0;
     }
@@ -137,7 +139,7 @@ fn state(r: &Row) -> &'static str {
 
 /// The counts the summary line gives: made, filled, empty, layout unproven, card-written,
 /// unbound, copied but never viewed.
-fn counts(rows: &BTreeMap<u64, Row>) -> [usize; 7] {
+fn counts(rows: &HashMap<u64, Row>) -> [usize; 7] {
     let mut c = [0; 7];
     for r in rows.values() {
         let s = state(r);
@@ -163,34 +165,40 @@ pub fn write() {
         return;
     };
     let mut text = String::from("address\troute\tstate\tdim\twidth\theight\tdepth_or_slices\tlevels\tformat\tlayout\tswizzle_mode\tlayout_proof\tbytes_expected\tbytes_arrived\tbytes_on_card_at_end\tstreamed_fills\txg_row_fills\tmap_fills\txg_copies_before_texture\tview_conversions\tmade\treleased\tnote\n");
-    for (va, r) in g.iter() {
-        let (dim, w, h, d, mips, fmt, layout) = r.desc;
-        let proof = match r.proof {
-            Proof::Verified => "verified",
-            Proof::VerifiedAs2D => "verified as 2D (1D swizzled, inferred)",
-            Proof::SourceWord => "source's word",
-            Proof::NotRead => "not read",
-            Proof::None => "-",
-        };
-        let mode = if layout & !0xff == 0x100 { (layout & 0xff).to_string() } else { "-".into() };
-        text += &format!(
-            "{va:#x}\t{}\t{}\t{dim}\t{w}\t{h}\t{d}\t{mips}\t{fmt}\t{layout:#x}\t{mode}\t{proof}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            r.route.name(),
-            state(r),
-            r.expected,
-            r.arrived,
-            r.on_card,
-            r.fills[0],
-            r.fills[1],
-            r.fills[2],
-            r.fills[3],
-            r.fills[4],
-            r.made,
-            r.released,
-            r.note.unwrap_or("-")
-        );
-    }
-    let c = counts(&g);
+    let c = if let Some(m) = g.as_ref() {
+        let mut entries: Vec<(u64, &Row)> = m.iter().map(|(&va, r)| (va, r)).collect();
+        entries.sort_unstable_by_key(|&(va, _)| va);
+        for (va, r) in entries {
+            let (dim, w, h, d, mips, fmt, layout) = r.desc;
+            let proof = match r.proof {
+                Proof::Verified => "verified",
+                Proof::VerifiedAs2D => "verified as 2D (1D swizzled, inferred)",
+                Proof::SourceWord => "source's word",
+                Proof::NotRead => "not read",
+                Proof::None => "-",
+            };
+            let mode = if layout & !0xff == 0x100 { (layout & 0xff).to_string() } else { "-".into() };
+            text += &format!(
+                "{va:#x}\t{}\t{}\t{dim}\t{w}\t{h}\t{d}\t{mips}\t{fmt}\t{layout:#x}\t{mode}\t{proof}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                r.route.name(),
+                state(r),
+                r.expected,
+                r.arrived,
+                r.on_card,
+                r.fills[0],
+                r.fills[1],
+                r.fills[2],
+                r.fills[3],
+                r.fills[4],
+                r.made,
+                r.released,
+                r.note.unwrap_or("-")
+            );
+        }
+        counts(m)
+    } else {
+        [0; 7]
+    };
     drop(g);
     host::log!("SUMMARY textures: made {}, filled {}, empty {}, layout unproven {}; card-written {}, unbound views {}, XG-copied addresses never viewed {}", c[0], c[1], c[2], c[3], c[4], c[5], c[6]);
     let p = host::paths::logs_dir().join(format!("{}.textures.tsv", host::run_name()));
@@ -207,7 +215,7 @@ mod tests {
     #[test]
     fn states_and_counts() {
         let d = (3, 64, 64, 1, 1, 71, 0x105);
-        let mut g = BTreeMap::new();
+        let mut g = HashMap::new();
         let row = |route, proof, expected, arrived, on_card| Row { route, desc: d, proof, made: 1, expected, arrived, on_card, fills: [0; 5], note: None, released: false };
         g.insert(1, row(Route::Streamed, Proof::Verified, 100, 100, 100));
         g.insert(2, row(Route::Streamed, Proof::Verified, 100, 0, 0));
@@ -218,7 +226,7 @@ mod tests {
         let mut copied = row(Route::ProcessorWritten, Proof::None, 0, 0, 0);
         (copied.made, copied.fills[3]) = (0, 2);
         g.insert(7, copied);
-        let s: Vec<&str> = g.values().map(state).collect();
+        let s: Vec<&str> = (1..=7).map(|k| state(&g[&k])).collect();
         assert_eq!(s, ["filled", "empty (no bytes arrived)", "partial (some ranges on the card)", "empty (layout not read)", "card-written", "evicted (bytes came, then left)", "copied, never viewed"]);
         assert_eq!(counts(&g), [5, 1, 2, 2, 1, 0, 1]);
     }

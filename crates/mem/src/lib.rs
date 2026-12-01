@@ -190,6 +190,18 @@ static BYPASS_BOUNDS: [(AtomicUsize, AtomicUsize); 3] = [
     (AtomicUsize::new(0), AtomicUsize::new(0)),
 ];
 static BYPASS_OVERFLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WO_PLACEHOLDER_BOUNDS: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
+static WO_PLACEHOLDER_OVERFLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lock-free check whether `va` lies inside `"write-only placeholder area"` (`viewed.rs` hot path).
+#[inline]
+pub(crate) fn in_write_only_placeholder(va: usize) -> bool {
+    if !WO_PLACEHOLDER_OVERFLOW.load(Ordering::Acquire) {
+        let hi = WO_PLACEHOLDER_BOUNDS.1.load(Ordering::Acquire);
+        return hi != 0 && va >= WO_PLACEHOLDER_BOUNDS.0.load(Ordering::Relaxed) && va < hi;
+    }
+    region_at(va).is_some_and(|r| r.what == "write-only placeholder area")
+}
 
 #[inline]
 fn bypass_tag_for_name(what: &str) -> u8 {
@@ -318,6 +330,8 @@ fn sync_regions_cache(regions: &[Region]) {
     m.clear();
     let mut bounds = [(0usize, 0usize); 3];
     let mut overflow = false;
+    let mut wo_bounds = (0usize, 0usize);
+    let mut wo_overflow = false;
     for r in regions {
         m.push((r.base, r.size, r.home, class_index(r.what).min(31) as u8, resources::card_only(r.what)));
         let tag = bypass_tag_for_name(r.what);
@@ -327,6 +341,13 @@ fn sync_regions_cache(regions: &[Region]) {
                 *slot = (r.base, r.base.saturating_add(r.size));
             } else {
                 overflow = true;
+            }
+        }
+        if r.what == "write-only placeholder area" && r.size != 0 {
+            if wo_bounds.1 == 0 {
+                wo_bounds = (r.base, r.base.saturating_add(r.size));
+            } else {
+                wo_overflow = true;
             }
         }
     }
@@ -341,6 +362,15 @@ fn sync_regions_cache(regions: &[Region]) {
     }
     if !overflow {
         BYPASS_OVERFLOW.store(false, Ordering::Release);
+    }
+    if wo_overflow {
+        WO_PLACEHOLDER_OVERFLOW.store(true, Ordering::Release);
+    }
+    WO_PLACEHOLDER_BOUNDS.1.store(0, Ordering::Release);
+    WO_PLACEHOLDER_BOUNDS.0.store(wo_bounds.0, Ordering::Relaxed);
+    WO_PLACEHOLDER_BOUNDS.1.store(wo_bounds.1, Ordering::Release);
+    if !wo_overflow {
+        WO_PLACEHOLDER_OVERFLOW.store(false, Ordering::Release);
     }
 }
 

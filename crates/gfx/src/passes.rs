@@ -365,6 +365,7 @@ pub(crate) fn opened(list: *mut c_void) {
     ANY.store(true, Relaxed);
     let mut rec = Rec { times, pages: Vec::new(), marks: vec![Mark { pipeline: UNSET, draws: 0, dispatches: 0, indirect: 0, groups: 0 }], stamps: 0, progress: None, calls: Vec::new(), truth: Vec::new(), census: Default::default(), gates: Vec::new() };
     if times {
+        crate::sched::before_work(list);
         rec.stamp(v, r);
     }
     LISTS.lock().unwrap().get_or_insert_with(Default::default).insert(list as usize, Entry::Open(rec));

@@ -1683,6 +1683,44 @@ fn view_cache_bypass_class_tracks_single_and_overflow_regions() {
 }
 
 #[test]
+fn wo_placeholder_fast_path_tracks_single_and_overflow_regions() {
+    let _serial = crate::serial();
+    let prev: Vec<Region> = { state().regions.clone() };
+    let mk = |base: usize, size: usize, what: &'static str| Region {
+        base,
+        size,
+        ty: 0,
+        flags: 0,
+        protect: 0,
+        kind: Kind::PerFrame,
+        home: Home::Part,
+        what,
+    };
+    // Keep all live non-placeholder regions intact so parallel tests never observe missing regions.
+    let mut sample: Vec<Region> = prev.iter().filter(|r| r.what != "write-only placeholder area").cloned().collect();
+    // Use high canonical synthetic addresses outside normal test allocations.
+    let a = 0x0000_7000_4000_0000usize;
+    let b = 0x0000_7000_6000_0000usize;
+    sample.push(mk(a, 0x0800_0000, "write-only placeholder area"));
+    sync_regions_cache(&sample);
+    assert!(!WO_PLACEHOLDER_OVERFLOW.load(Ordering::Acquire), "single placeholder uses lock-free atomic bounds");
+    assert!(!in_write_only_placeholder(a - 0x1000));
+    assert!(in_write_only_placeholder(a));
+    assert!(in_write_only_placeholder(a + 0x07ff_fff0));
+    assert!(!in_write_only_placeholder(a + 0x0800_0000));
+
+    let mut dup = sample;
+    dup.push(mk(b, 0x0400_0000, "write-only placeholder area"));
+    sync_regions_cache(&dup);
+    assert!(WO_PLACEHOLDER_OVERFLOW.load(Ordering::Acquire), "multiple placeholders enable cache fallback");
+    assert!(in_write_only_placeholder(a + 0x1234));
+    assert!(in_write_only_placeholder(b + 0x1234));
+    assert!(!in_write_only_placeholder(a - 0x1000));
+
+    sync_regions_cache(&prev);
+}
+
+#[test]
 fn map_gpu_page_ops_batches_maps_unmaps_and_preserves_order() {
     let _serial = crate::serial();
     let a = va(8 * PAGE, 0x2040_2000, 0x21, 0x04);

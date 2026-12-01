@@ -46,7 +46,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -138,9 +138,10 @@ fn planes(f: DXGI_FORMAT) -> u32 {
 static SUBMITTED: Mutex<Option<HashMap<usize, (Shape, Vec<u32>)>>> = Mutex::new(None);
 
 /// Per PC list: the textures it touched, per subresource (first expected, last left). A first of
-/// UNDEF is a discard (any layout).
-#[allow(clippy::type_complexity)]
-static LISTS: Mutex<Option<HashMap<usize, Vec<(usize, Vec<(Option<u32>, Option<u32>)>)>>>> = Mutex::new(None);
+/// UNDEF is a discard (any layout). Stored behind `Arc` so `fixup()` and `executed()` share it
+/// without deep-cloning per-texture subresource vectors on every submit.
+type ListRec = Vec<(usize, Vec<(Option<u32>, Option<u32>)>)>;
+static LISTS: Mutex<Option<HashMap<usize, Arc<ListRec>>>> = Mutex::new(None);
 
 fn entry<'a>(m: &'a mut HashMap<usize, (Shape, Vec<u32>)>, real: usize, made: u32) -> &'a mut (Shape, Vec<u32>) {
     m.entry(real).or_insert_with(|| {
@@ -212,7 +213,7 @@ pub(crate) fn note(pc: *mut c_void, real: *mut c_void, made: u32, sub: [u64; 3],
     };
     let idx = shape.range(sub);
     let mut g = LISTS.lock().unwrap();
-    let list = g.get_or_insert_with(Default::default).entry(pc as usize).or_default();
+    let list = Arc::make_mut(g.get_or_insert_with(Default::default).entry(pc as usize).or_default());
     let k = match list.iter().position(|t| t.0 == real as usize) {
         Some(k) => k,
         None => {
@@ -337,24 +338,55 @@ static QUEUES: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
 const MANY: usize = usize::MAX;
 const NONE_YET: usize = 0;
 
-/// Subresources a held batch touched: its queue and the stamp after which the layer has surely
-/// checked it.
+/// Fence identifier inside `QFENCES`: `(queue_raw, is_mid)`.
+/// `is_mid == false` reuses the queue's own end-of-submit fence (zero extra `queue.Signal` on
+/// final batches); `is_mid == true` is a dedicated mid-submission fence signaled only when
+/// `sched::run` flushes a non-final sub-batch (e.g. before a mid-submission wait/write).
+type FenceKey = (usize, bool);
+
+/// Subresources a held batch touched: `(FenceKey, fence_value)` referencing `QFENCES` (avoids
+/// per-subresource `ID3D12Fence` COM `AddRef`/`Release` traffic in `executed()` and `fixup()`).
 #[allow(clippy::type_complexity)]
-static DEFERRED: Mutex<Option<HashMap<(usize, usize), Vec<(usize, ID3D12Fence, u64)>>>> = Mutex::new(None);
+static DEFERRED: Mutex<Option<HashMap<(usize, usize), Vec<(FenceKey, u64)>>>> = Mutex::new(None);
+
+/// Snapshot completed fence values for every entry in `QFENCES` once per `fixup()`/`own_move()`.
+fn qfences_completed() -> ([(FenceKey, u64); 32], usize) {
+    let mut out = [((0usize, false), 0u64); 32];
+    let mut n = 0usize;
+    if let Some(m) = QFENCES.lock().unwrap().as_ref() {
+        for (&fk, (f, _)) in m.iter() {
+            if n < out.len() {
+                out[n] = (fk, unsafe { f.GetCompletedValue() });
+                n += 1;
+            }
+        }
+    }
+    (out, n)
+}
+
+#[inline]
+fn done_for(snap: &[(FenceKey, u64)], fk: FenceKey) -> u64 {
+    for &(k, v) in snap {
+        if k == fk {
+            return v;
+        }
+    }
+    u64::MAX
+}
 
 /// Whether subresource `i` of `real` has a touch out of order by a queue other than `queue` not
-/// yet done, using caller-held `DEFERRED` map and per-`fixup` cached fence completion values.
+/// yet done, using caller-held `DEFERRED` map and a per-`fixup` queue-fence completion snapshot.
 fn out_of_order_in(
-    de: &mut Option<HashMap<(usize, usize), Vec<(usize, ID3D12Fence, u64)>>>,
+    de: &mut Option<HashMap<(usize, usize), Vec<(FenceKey, u64)>>>,
     real: usize,
     i: usize,
     queue: usize,
-    fence_done: &mut impl FnMut(&ID3D12Fence) -> u64,
+    snap: &[(FenceKey, u64)],
 ) -> bool {
     let Some(m) = de.as_mut() else { return false };
     let Some(v) = m.get_mut(&(real, i)) else { return false };
-    v.retain(|(_, f, x)| fence_done(f) < *x);
-    let other = v.iter().any(|(q, ..)| *q != queue);
+    v.retain(|&(fk, x)| done_for(snap, fk) < x);
+    let other = v.iter().any(|&(fk, _)| fk.0 != queue);
     if v.is_empty() {
         m.remove(&(real, i));
     }
@@ -424,29 +456,19 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
     let mut across: Vec<(usize, usize, u32, u32)> = Vec::new();
     // Subresources to mark not sure, and those a list in order makes sure again.
     let (mut unsure, mut sure): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
-    let mut completed_cache: [(usize, u64); 8] = [(0, 0); 8];
-    let mut completed_len = 0usize;
-    let mut fence_done = |f: &ID3D12Fence| -> u64 {
-        let ptr = f.as_raw() as usize;
-        for &(p, v) in &completed_cache[..completed_len] {
-            if p == ptr {
-                return v;
-            }
-        }
-        let v = unsafe { f.GetCompletedValue() };
-        if completed_len < completed_cache.len() {
-            completed_cache[completed_len] = (ptr, v);
-            completed_len += 1;
-        }
-        v
-    };
     {
         let mut g = SUBMITTED.lock().unwrap();
         let mut de_g = DEFERRED.lock().unwrap();
+        let (snap_buf, snap_len) = if de_g.as_ref().is_some_and(|m| !m.is_empty()) {
+            qfences_completed()
+        } else {
+            ([((0usize, false), 0u64); 32], 0)
+        };
+        let snap = &snap_buf[..snap_len];
         let mut ns_g = NOT_SURE.lock().unwrap();
         let mut q_g = QUEUES.lock().unwrap();
         let m = g.get_or_insert_with(Default::default);
-        for (real, subs) in &rec {
+        for (real, subs) in rec.iter() {
             if !m.contains_key(real) {
                 // Risk (lane S, round 3f): no creation path told the model of it.
                 NOT_MADE.hit();
@@ -457,7 +479,7 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
                     continue;
                 }
                 let Some(have) = t.1.get_mut(i) else { continue };
-                let other = out_of_order_in(&mut de_g, *real, i, qk, &mut fence_done);
+                let other = out_of_order_in(&mut de_g, *real, i, qk, snap);
                 let doubt = ns_g.as_ref().is_some_and(|s| s.contains(&(*real, i)));
                 // Only this queue has touched it (and so no other queue's touch is pending and it
                 // is not in doubt): its place among this queue's lists is all the layer needs.
@@ -514,8 +536,7 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
         }
     }
     let held = held || !across.is_empty();
-    let touched: Vec<(usize, Vec<usize>)> = rec.iter().map(|t| (t.0, t.1.iter().enumerate().filter(|s| s.1.1.is_some()).map(|s| s.0).collect())).collect();
-    let touched = Touched { list: touched, held };
+    let touched = Touched { rec, held };
     let wait = if across.is_empty() { None } else { self::across(&across) };
     if moves.is_empty() {
         return Some(Fix { list: None, wait, touched });
@@ -539,9 +560,9 @@ pub(crate) struct Fix {
     touched: Touched,
 }
 
-/// The subresources a list touched, and whether its queue was held.
+/// The subresources a list touched (shared `Arc<ListRec>`), and whether its queue was held.
 struct Touched {
-    list: Vec<(usize, Vec<usize>)>,
+    rec: Arc<ListRec>,
     held: bool,
 }
 
@@ -583,14 +604,15 @@ fn send(list: &ID3D12GraphicsCommandList7, moves: impl Iterator<Item = (usize, u
 }
 
 /// Per queue: the textures the batch being made touches; per texture, the fence value after the
-/// last batch that touched it; per queue, the layouts' own fence and its last value.
+/// last batch that touched it; per `(queue, is_mid)`, the fence and last mid-batch value.
 static PENDING: Mutex<Option<HashMap<usize, Vec<Touched>>>> = Mutex::new(None);
-static STAMPS: Mutex<Option<HashMap<usize, (ID3D12Fence, u64)>>> = Mutex::new(None);
-static QFENCES: Mutex<Option<HashMap<usize, (ID3D12Fence, u64)>>> = Mutex::new(None);
+static STAMPS: Mutex<Option<HashMap<usize, (FenceKey, u64)>>> = Mutex::new(None);
+static QFENCES: Mutex<Option<HashMap<FenceKey, (ID3D12Fence, u64)>>> = Mutex::new(None);
 
-/// After each ExecuteCommandLists of `sched::run` on `queue`: a signal of the layouts' fence for
-/// that queue, stamped on the textures its lists touched.
-pub(crate) fn executed(queue: &ID3D12CommandQueue) {
+/// After each ExecuteCommandLists of `sched::run` on `queue`: stamp the textures its lists
+/// touched with `reused` (the queue's own end-of-submit fence on a final sub-batch, avoiding a
+/// redundant `queue.Signal` driver call) or with a mid-submission layouts fence signaled now.
+pub(crate) fn executed(queue: &ID3D12CommandQueue, reused: Option<(&ID3D12Fence, u64)>) {
     if !on() {
         return;
     }
@@ -598,29 +620,50 @@ pub(crate) fn executed(queue: &ID3D12CommandQueue) {
     if touched.is_empty() {
         return;
     }
-    let mut g = QFENCES.lock().unwrap();
-    let m = g.get_or_insert_with(Default::default);
     let k = queue.as_raw() as usize;
-    if !m.contains_key(&k) {
-        let Some(f) = crate::device().and_then(|d| unsafe { d.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()) else { return };
-        m.insert(k, (f, 0));
-    }
-    let (f, v) = m.get_mut(&k).unwrap();
-    *v += 1;
-    if unsafe { queue.Signal(&*f, *v) }.is_err() {
-        return;
-    }
+    let (fk, val) = if let Some((qf, qv)) = reused {
+        let fk = (k, false);
+        let mut g = QFENCES.lock().unwrap();
+        let m = g.get_or_insert_with(Default::default);
+        m.entry(fk).or_insert_with(|| (qf.clone(), 0));
+        (fk, qv)
+    } else {
+        let fk = (k, true);
+        let mut g = QFENCES.lock().unwrap();
+        let m = g.get_or_insert_with(Default::default);
+        if !m.contains_key(&fk) {
+            let Some(f) = crate::device().and_then(|d| unsafe { d.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()) else { return };
+            m.insert(fk, (f, 0));
+        }
+        let (f, v) = m.get_mut(&fk).unwrap();
+        *v += 1;
+        if unsafe { queue.Signal(&*f, *v) }.is_err() {
+            return;
+        }
+        (fk, *v)
+    };
+    let any_held = touched.iter().any(|t| t.held);
     let mut st = STAMPS.lock().unwrap();
     let st = st.get_or_insert_with(Default::default);
-    let mut de = DEFERRED.lock().unwrap();
-    let de = de.get_or_insert_with(Default::default);
-    for t in touched {
-        for (real, subs) in t.list {
-            st.insert(real, (f.clone(), *v));
-            if t.held {
-                for i in subs {
-                    de.entry((real, i)).or_default().push((k, f.clone(), *v));
+    if any_held {
+        let mut de = DEFERRED.lock().unwrap();
+        let de = de.get_or_insert_with(Default::default);
+        for t in touched {
+            for &(real, ref subs) in t.rec.iter() {
+                st.insert(real, (fk, val));
+                if t.held {
+                    for (i, (_, last)) in subs.iter().enumerate() {
+                        if last.is_some() {
+                            de.entry((real, i)).or_default().push((fk, val));
+                        }
+                    }
                 }
+            }
+        }
+    } else {
+        for t in touched {
+            for &(real, _) in t.rec.iter() {
+                st.insert(real, (fk, val));
             }
         }
     }
@@ -644,12 +687,22 @@ fn across(moves: &[(usize, usize, u32, u32)]) -> Option<(ID3D12Fence, u64)> {
         *g = Some((q, f, 0));
     }
     let (q, f, v) = g.as_mut().unwrap();
-    let mut waits: Vec<(ID3D12Fence, u64)> = Vec::new();
+    let mut wait_keys: Vec<(FenceKey, u64)> = Vec::new();
     if let Some(st) = STAMPS.lock().unwrap().as_ref() {
         for (real, ..) in moves {
-            if let Some((sf, sv)) = st.get(real) {
-                if !waits.iter().any(|(w, x)| w.as_raw() == sf.as_raw() && x >= sv) {
-                    waits.push((sf.clone(), *sv));
+            if let Some(&(fk, sv)) = st.get(real) {
+                if !wait_keys.iter().any(|&(k, x)| k == fk && x >= sv) {
+                    wait_keys.push((fk, sv));
+                }
+            }
+        }
+    }
+    let mut waits: Vec<(ID3D12Fence, u64)> = Vec::new();
+    if !wait_keys.is_empty() {
+        if let Some(qf) = QFENCES.lock().unwrap().as_ref() {
+            for (fk, sv) in wait_keys {
+                if let Some((sf, _)) = qf.get(&fk) {
+                    waits.push((sf.clone(), sv));
                 }
             }
         }
@@ -732,7 +785,16 @@ pub fn own_move(list: &ID3D12GraphicsCommandList7, res: &ID3D12Resource, sub: Op
                 own.insert((s, vec![made; s.count()]))
             }
         };
-        let pending = DEFERRED.lock().unwrap().as_ref().is_some_and(|d| d.iter().any(|((r, _), v)| *r == real && v.iter().any(|(_, f, x)| unsafe { f.GetCompletedValue() } < *x)));
+        let pending = {
+            let de_g = DEFERRED.lock().unwrap();
+            if de_g.as_ref().is_some_and(|d| !d.is_empty()) {
+                let (snap_buf, snap_len) = qfences_completed();
+                let snap = &snap_buf[..snap_len];
+                de_g.as_ref().is_some_and(|d| d.iter().any(|((r, _), v)| *r == real && v.iter().any(|&(fk, x)| done_for(snap, fk) < x)))
+            } else {
+                false
+            }
+        };
         if pending || NOT_SURE.lock().unwrap().as_ref().is_some_and(|s| s.iter().any(|t| t.0 == real)) {
             if OWN_UNSURE.hit() <= 8 {
                 host::log!("gfx layouts: an own move of texture {real:#x} whose layout the model cannot tell (from its layout in the processor's order)");

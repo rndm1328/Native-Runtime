@@ -6,7 +6,8 @@
 //! around time spent inside our own functions, `wait_ours(ms)` for a wait we created (one
 //! the console would not have). Nothing is guessed: a row with no reports says so.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -233,14 +234,20 @@ pub fn boot(what: &str) {
 /// <n>: name=total; ...` every 5 s and at the first present, so each phase of a run can be read
 /// back (pipelines asked, bytes streamed, resources made) without a clock in the counters.
 pub(crate) fn totals() {
-    static LAST: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+    static LAST: Mutex<Option<HashMap<&'static str, u64>>> = Mutex::new(None);
     let now = crate::counters();
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let changed: Vec<String> = now.iter().filter(|c| !last.contains(c)).map(|(n, v)| format!("{n}={v}")).collect();
+    let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let last = g.get_or_insert_with(HashMap::new);
+    let mut changed = Vec::new();
+    for &(n, v) in &now {
+        if last.get(n).copied() != Some(v) {
+            changed.push(format!("{n}={v}"));
+            last.insert(n, v);
+        }
+    }
     if !changed.is_empty() {
         crate::log!("totals: {:.1} s, present {}: {}", since_launch(), presents(), changed.join("; "));
     }
-    *last = now;
 }
 
 /// One present the player sees.
@@ -261,28 +268,190 @@ pub fn present() {
     crate::stills::after_present(PRESENTS.fetch_add(1, Ordering::Relaxed) + 1);
 }
 
-/// Named counts: (name, total, this second's, left out).
-static COUNTS: Mutex<Vec<(&'static str, u64, u64, bool)>> = Mutex::new(Vec::new());
+/// Sharded, lock-free-increment named meter counters. Hot callers (`mem::card_reads`, `gfx` view
+/// and barrier hooks, `stream` wire-lock telemetry) hit `meter::count` tens of millions of times
+/// across all worker threads; open-addressed pointer hashing + 16 cache-line-aligned shards keep
+/// the hot path completely lock-free, allocation-free, and free of cross-core cache-line bouncing.
+const METER_SLOTS: usize = 256;
+const METER_HASH_CAP: usize = 1024;
+const METER_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct MeterShard {
+    total: AtomicU64,
+    sec: AtomicU64,
+}
+
+impl MeterShard {
+    const fn new() -> Self {
+        Self { total: AtomicU64::new(0), sec: AtomicU64::new(0) }
+    }
+}
+
+struct MeterSlot {
+    shards: [MeterShard; METER_SHARDS],
+}
+
+impl MeterSlot {
+    const fn new() -> Self {
+        Self { shards: [const { MeterShard::new() }; METER_SHARDS] }
+    }
+    #[inline]
+    fn add(&self, n: u64) {
+        let s = &self.shards[crate::current_counter_shard()];
+        s.total.fetch_add(n, Ordering::Relaxed);
+        s.sec.fetch_add(n, Ordering::Relaxed);
+    }
+    fn total(&self) -> u64 {
+        let mut sum = 0u64;
+        for s in &self.shards {
+            sum += s.total.load(Ordering::Relaxed);
+        }
+        sum
+    }
+    fn take_sec(&self) -> u64 {
+        let mut sum = 0u64;
+        for s in &self.shards {
+            sum += s.sec.swap(0, Ordering::Relaxed);
+        }
+        sum
+    }
+}
+
+struct MeterHashEntry {
+    ptr: AtomicUsize,
+    len: AtomicUsize,
+    slot: AtomicUsize,
+}
+
+impl MeterHashEntry {
+    const fn new() -> Self {
+        Self { ptr: AtomicUsize::new(0), len: AtomicUsize::new(0), slot: AtomicUsize::new(0) }
+    }
+}
+
+static METER_SLOTS_DATA: [MeterSlot; METER_SLOTS] = [const { MeterSlot::new() }; METER_SLOTS];
+static METER_HASH: [MeterHashEntry; METER_HASH_CAP] = [const { MeterHashEntry::new() }; METER_HASH_CAP];
+static METER_META: Mutex<Vec<(&'static str, bool)>> = Mutex::new(Vec::new());
+/// Fallback for distinct names beyond `METER_SLOTS` (256): never hit in practice.
+static METER_OVERFLOW: Mutex<Vec<(&'static str, u64, u64, bool)>> = Mutex::new(Vec::new());
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
-/// A named count for this frame (`n` more of `name`): totalled on the per-second line and in
-/// the scorecard. `left_out` marks work the console does that this frame did not (a draw or
-/// dispatch skipped): any of it fails the completeness row (PLAN 17.1).
-pub fn count(name: &'static str, n: u64, left_out: bool) {
-    if n == 0 {
-        return;
-    }
-    let mut c = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-    match c.iter_mut().find(|x| x.0 == name) {
-        Some(x) => {
-            x.1 += n;
-            x.2 += n;
+#[inline]
+fn meter_hash_idx(ptr: usize, len: usize) -> usize {
+    let h = (ptr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (len as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    ((h >> 54) as usize) & (METER_HASH_CAP - 1)
+}
+
+#[cold]
+fn count_register_and_add(name: &'static str, n: u64, left_out: bool) {
+    let (ptr, len) = (name.as_ptr() as usize, name.len());
+    let slot_opt = {
+        let mut meta = METER_META.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = if let Some(idx) = meta.iter().position(|x| x.0 == name) {
+            if left_out && !meta[idx].1 {
+                meta[idx].1 = true;
+            }
+            Some(idx)
+        } else if meta.len() < METER_SLOTS {
+            let idx = meta.len();
+            meta.push((name, left_out));
+            Some(idx)
+        } else {
+            None
+        };
+        if let Some(idx) = slot {
+            // Publish `(ptr, len) -> idx` into the lock-free lookup table (if room remains).
+            let start = meter_hash_idx(ptr, len);
+            for step in 0..METER_HASH_CAP {
+                let e = &METER_HASH[(start + step) & (METER_HASH_CAP - 1)];
+                let p = e.ptr.load(Ordering::Relaxed);
+                if p == ptr && e.len.load(Ordering::Relaxed) == len {
+                    break;
+                }
+                if p == 0 {
+                    e.len.store(len, Ordering::Relaxed);
+                    e.slot.store(idx, Ordering::Relaxed);
+                    e.ptr.store(ptr, Ordering::Release);
+                    break;
+                }
+            }
         }
-        None => c.push((name, n, n, left_out)),
+        slot
+    };
+    if let Some(idx) = slot_opt {
+        METER_SLOTS_DATA[idx].add(n);
+    } else {
+        let mut ov = METER_OVERFLOW.lock().unwrap_or_else(|e| e.into_inner());
+        match ov.iter_mut().find(|x| x.0 == name) {
+            Some(x) => {
+                x.1 += n;
+                x.2 += n;
+                x.3 |= left_out;
+            }
+            None => ov.push((name, n, n, left_out)),
+        }
     }
     if left_out {
         LEFT_OUT.fetch_add(n, Ordering::Relaxed);
     }
+}
+
+/// A named count for this frame (`n` more of `name`): totalled on the per-second line and in
+/// the scorecard. `left_out` marks work the console does that this frame did not (a draw or
+/// dispatch skipped): any of it fails the completeness row (PLAN 17.1).
+#[inline]
+pub fn count(name: &'static str, n: u64, left_out: bool) {
+    if n == 0 {
+        return;
+    }
+    let (ptr, len) = (name.as_ptr() as usize, name.len());
+    let start = meter_hash_idx(ptr, len);
+    for step in 0..METER_HASH_CAP {
+        let e = &METER_HASH[(start + step) & (METER_HASH_CAP - 1)];
+        let p = e.ptr.load(Ordering::Acquire);
+        if p == ptr && e.len.load(Ordering::Relaxed) == len {
+            let idx = e.slot.load(Ordering::Relaxed);
+            METER_SLOTS_DATA[idx].add(n);
+            if left_out {
+                LEFT_OUT.fetch_add(n, Ordering::Relaxed);
+            }
+            return;
+        }
+        if p == 0 {
+            break;
+        }
+    }
+    count_register_and_add(name, n, left_out);
+}
+
+fn take_sec_counts() -> Vec<String> {
+    let meta: Vec<&'static str> = METER_META.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| x.0).collect();
+    let mut out = Vec::new();
+    for (idx, name) in meta.into_iter().enumerate() {
+        let s = METER_SLOTS_DATA[idx].take_sec();
+        if s > 0 {
+            out.push(format!("{name} {s}"));
+        }
+    }
+    for x in METER_OVERFLOW.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+        if x.2 > 0 {
+            out.push(format!("{} {}", x.0, std::mem::take(&mut x.2)));
+        }
+    }
+    out
+}
+
+fn snapshot_named_counts() -> Vec<(&'static str, u64, bool)> {
+    let meta: Vec<(&'static str, bool)> = METER_META.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut out = Vec::with_capacity(meta.len());
+    for (idx, (name, left_out)) in meta.into_iter().enumerate() {
+        out.push((name, METER_SLOTS_DATA[idx].total(), left_out));
+    }
+    for x in METER_OVERFLOW.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        out.push((x.0, x.1, x.3));
+    }
+    out
 }
 
 /// Named levels: (name, latest, maximum).
@@ -407,7 +576,7 @@ pub(crate) fn start() {
                 let Some(m) = g.as_mut() else { return };
                 let new = &m.frames[m.line_from..];
                 let now = process_ms();
-                let counts: Vec<String> = COUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|x| x.2 > 0).map(|x| format!("{} {}", x.0, std::mem::take(&mut x.2))).collect();
+                let counts = take_sec_counts();
                 let counts = if counts.is_empty() { String::new() } else { format!(", counts [{}]", counts.join(", ")) };
                 let sleeps = crate::timer::line();
                 let gauges: Vec<String> = GAUGES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| format!("{} {:.0}", x.0, x.1)).collect();
@@ -496,7 +665,7 @@ pub(crate) fn scorecard() {
     let share = |l| fs.iter().filter(|f| f.label() == l).count() as f64 / fs.len().max(1) as f64;
     let ours: Vec<(String, f64)> = (0..7).map(|i| (LAYERS[i].to_string(), fs.iter().map(|f| f.ours[i]).sum::<f64>() / fs.len().max(1) as f64)).collect();
     let (first, second, settled) = settled(&fs);
-    let named: Vec<(&'static str, u64, bool)> = COUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| (x.0, x.1, x.3)).collect();
+    let named: Vec<(&'static str, u64, bool)> = snapshot_named_counts();
     let left_frames = fs.iter().filter(|f| f.left_out > 0).count();
     let left_total: u64 = named.iter().filter(|x| x.2).map(|x| x.1).sum();
     let sl = crate::timer::totals();
@@ -671,5 +840,57 @@ mod tests {
         assert!(world_secs().is_some_and(|s| s >= 0.0));
         note_world_present(99, 1800);
         assert_eq!(first_world_present(), Some(42), "subsequent world presents do not overwrite the first");
+    }
+
+    #[test]
+    fn counter_add_zero_does_not_register_duplicates() {
+        static ZERO_TEST: crate::Counter = crate::Counter::new("host test: counter add zero dedup");
+        for _ in 0..32 {
+            assert_eq!(ZERO_TEST.add(0), 0);
+        }
+        let n0 = crate::counters().iter().filter(|(name, _)| *name == ZERO_TEST.name).count();
+        assert_eq!(n0, 0, "add(0) must never push into COUNTERS");
+        assert_eq!(ZERO_TEST.add(3), 3);
+        assert_eq!(ZERO_TEST.add(0), 3);
+        let matches: Vec<u64> = crate::counters()
+            .into_iter()
+            .filter_map(|(name, v)| (name == ZERO_TEST.name).then_some(v))
+            .collect();
+        assert_eq!(matches, vec![3], "counter registered exactly once");
+    }
+
+    #[test]
+    fn sharded_meter_count_dedups_pointers_and_accumulates_concurrently() {
+        let name_a: &'static str = "host test: sharded meter count";
+        let name_b: &'static str = Box::leak(String::from("host test: sharded meter count").into_boxed_str());
+        assert_ne!(name_a.as_ptr(), name_b.as_ptr());
+
+        count(name_a, 0, false);
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for _ in 0..500 {
+                        count(if t % 2 == 0 { name_a } else { name_b }, 3, false);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let snap = snapshot_named_counts();
+        let found: Vec<_> = snap.iter().filter(|x| x.0 == name_a).collect();
+        assert_eq!(found.len(), 1, "distinct pointers with equal text must share one slot");
+        assert_eq!(found[0].1, 4 * 500 * 3);
+        let drained = take_sec_counts();
+        assert!(
+            drained.iter().any(|s| s == "host test: sharded meter count 6000"),
+            "per-second drain sums all shards: {drained:?}"
+        );
+        let drained2 = take_sec_counts();
+        assert!(
+            !drained2.iter().any(|s| s.starts_with(name_a)),
+            "second drain sees zero after reset"
+        );
     }
 }

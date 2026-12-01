@@ -34,7 +34,10 @@ static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 enum Caller {
     /// A game thread (`on_pool`, `on_gpu_use`, `before_submits`, `xg_rows`, `texture_diag`).
     Game,
-    /// A background stream thread (`arrived_at`, `arrived_pages`, `convert_pages`, `flusher`, `maintainer`, `converter`).
+    /// Latency-critical window-page copy workers (`convert_pages`) that game threads may wait on
+    /// in `settle_window_copies` — exempt from `TASK_GATE` and `GAME_WAITING`.
+    Urgent,
+    /// A background stream thread (`arrived_at`, `arrived_pages`, `flusher`, `maintainer`, `converter`).
     Bg,
     /// A background texture conversion task (`convert_batch`, `TexPacer` flush) serialized through `TASK_GATE`.
     Task,
@@ -53,6 +56,10 @@ macro_rules! wire_lock {
     (bg) => {{
         static STAT: SiteStat = SiteStat::new(concat!(file!(), ":", line!()));
         WireGuard::take(&STAT, Caller::Bg)
+    }};
+    (urgent) => {{
+        static STAT: SiteStat = SiteStat::new(concat!(file!(), ":", line!()));
+        WireGuard::take(&STAT, Caller::Urgent)
     }};
     // A stream conversion task's take: through the tasks' gate first (`TASK_GATE`).
     (task) => {{
@@ -440,7 +447,7 @@ impl WireGuard {
                 std::thread::yield_now();
             }
         }
-        if caller != Caller::Game && GAME_WAITING.load(Acquire) > 0 {
+        if matches!(caller, Caller::Task | Caller::Bg) && GAME_WAITING.load(Acquire) > 0 {
             waited_any = true;
             WAITING.fetch_add(1, Relaxed);
             let mut gg = GAME_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -581,7 +588,7 @@ impl Drop for WireGuard {
                     }
                 }
             }
-            Caller::Bg => {
+            Caller::Bg | Caller::Urgent => {
                 host::meter::count("stream: wire lock waited by other takers (the game's threads, arrivals, the converter), microseconds", waited_us, false);
                 host::meter::count("stream: wire lock waited by background stream threads, microseconds", waited_us, false);
                 host::frames::add_wire_bg_wait_us(waited_us);
@@ -624,6 +631,18 @@ fn dequeue_batch_size_keeps_parallelism_on_small_bursts_and_coalesces_backlogs()
     assert_eq!(dequeue_batch_size(64, 4, TEX_DEQUEUE_MAX), 16);
     assert_eq!(dequeue_batch_size(200, 4, TEX_DEQUEUE_MAX), TEX_DEQUEUE_MAX);
     assert_eq!(dequeue_batch_size(1, 0, TEX_DEQUEUE_MAX), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn coalesce_batch_size_absorbs_small_bursts_and_scales_across_workers() {
+    use crate::dstorage::{coalesce_batch_size, COALESCE_MIN_CHUNK, TEX_DEQUEUE_MAX};
+    assert_eq!(coalesce_batch_size(1, COALESCE_MIN_CHUNK, 4, TEX_DEQUEUE_MAX), 1);
+    assert_eq!(coalesce_batch_size(4, COALESCE_MIN_CHUNK, 4, TEX_DEQUEUE_MAX), 4);
+    assert_eq!(coalesce_batch_size(8, COALESCE_MIN_CHUNK, 4, TEX_DEQUEUE_MAX), 8);
+    assert_eq!(coalesce_batch_size(12, COALESCE_MIN_CHUNK, 4, TEX_DEQUEUE_MAX), 8);
+    assert_eq!(coalesce_batch_size(40, COALESCE_MIN_CHUNK, 4, TEX_DEQUEUE_MAX), 10);
+    assert_eq!(coalesce_batch_size(200, COALESCE_MIN_CHUNK, 4, TEX_DEQUEUE_MAX), TEX_DEQUEUE_MAX);
 }
 
 /// The watcher: a hold past 2 s with others waiting is logged once, with its site and thread.
@@ -1504,6 +1523,13 @@ fn on_gpu_use(u: gfx::GpuUse) {
             work.dispatch();
         }
         gfx::GpuUse::Texture { va, desc } => {
+            // A view at address 0 has no texture (unbound on the console too); record it without
+            // acquiring `wire_lock`.
+            if va == 0 {
+                AT_ZERO.hit();
+                crate::ledger::made(0, crate::ledger::Route::Unbound, crate::card::desc_tuple(&desc), 0, crate::ledger::Proof::None);
+                return;
+            }
             // A description the card has already answered "the texture is there" for, the texture
             // unchanged since: nothing to do, and no lock taken (card.rs `Known`).
             if known_on() && KNOWN.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.has(va, &desc)) {
@@ -1771,7 +1797,7 @@ pub(crate) fn convert_pages(ctx: crate::card::PagePlanCtx, batch: Vec<(u32, u64,
     host::meter::count("stream: microseconds in convert_pages mem page lookup (outside the wire lock)", lookup_us, false);
     host::meter::count("stream: microseconds in convert_pages memcpy to staging (outside the wire lock)", copy_us, false);
     if !ready.is_empty() {
-        let mut g = wire_lock!(bg);
+        let mut g = wire_lock!(urgent);
         if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
             for (idx, job) in ready {
                 if c.finish_page(job) {

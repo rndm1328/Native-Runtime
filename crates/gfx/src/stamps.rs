@@ -17,10 +17,19 @@ struct Slot {
     end: ID3D12GraphicsCommandList,
     /// The queue's fence value this slot's submission signals (0: free).
     value: u64,
-    /// What was submitted (the queue and its lists), for the slow-submission line.
-    what: String,
+    /// The game queue object pointer (for lazy formatting only on slow/hung submissions).
+    queue: usize,
     /// Its game lists (their objects), whose call traces a stall report writes (trace.rs).
     lists: Vec<usize>,
+}
+
+fn describe(queue: usize, lists: &[usize]) -> String {
+    let names: Vec<String> = lists
+        .iter()
+        .take(40)
+        .map(|&l| crate::object_name(crate::real_of(l as *mut std::ffi::c_void)))
+        .collect();
+    format!("queue {queue:#x}, {} lists {names:x?}", lists.len())
 }
 
 pub(crate) struct Stamps {
@@ -74,7 +83,7 @@ impl Stamps {
                 l.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, q + 1);
                 l.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, q, 2, &rb, 8 * q as u64);
             })?;
-            slots.push(Slot { begin, end, _alloc: alloc, value: 0, what: String::new(), lists: Vec::new() });
+            slots.push(Slot { begin, end, _alloc: alloc, value: 0, queue: 0, lists: Vec::new() });
         }
         let ms = 1e3 / unsafe { q.GetTimestampFrequency() }? as f64;
         Ok(Some(Stamps { _heap: heap, _readback: rb, times: times as *const u64, ms, slots, open: None }))
@@ -88,7 +97,7 @@ impl Stamps {
                 let ms = t1.saturating_sub(t0) as f64 * self.ms;
                 host::meter::card(ms, false);
                 if ms > 200.0 {
-                    host::log!("gfx: a submission took {ms:.0} ms on the card: value {}, {}", s.value, s.what);
+                    host::log!("gfx: a submission took {ms:.0} ms on the card: value {}, {}", s.value, describe(s.queue, &s.lists));
                 }
                 TIMED.hit();
                 s.value = 0;
@@ -110,15 +119,21 @@ impl Stamps {
     /// The timed submissions the card has not finished: (the value each signals, what it is, its
     /// game lists).
     pub(crate) fn in_flight(&self, completed: u64) -> Vec<(u64, String, Vec<usize>)> {
-        self.slots.iter().filter(|s| s.value != 0 && s.value > completed).map(|s| (s.value, s.what.clone(), s.lists.clone())).collect()
+        self.slots
+            .iter()
+            .filter(|s| s.value != 0 && s.value > completed)
+            .map(|s| (s.value, describe(s.queue, &s.lists), s.lists.clone()))
+            .collect()
     }
 
     /// The submission `bracket` timed signals `value`.
-    pub(crate) fn submitted(&mut self, value: u64, what: String, lists: Vec<usize>) {
+    pub(crate) fn submitted(&mut self, value: u64, queue: usize, lists: &[*mut std::ffi::c_void]) {
         if let Some(i) = self.open.take() {
-            self.slots[i].value = value;
-            self.slots[i].what = what;
-            self.slots[i].lists = lists;
+            let s = &mut self.slots[i];
+            s.value = value;
+            s.queue = queue;
+            s.lists.clear();
+            s.lists.extend(lists.iter().map(|&l| l as usize));
         }
     }
 }

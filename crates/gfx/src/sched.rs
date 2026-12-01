@@ -44,6 +44,7 @@ use crate::{List, Obj};
 
 static CELLS_MADE: host::Counter = host::Counter::new("gfx: cells the card waits on or writes (list slots 74, 72), each with a PC fence");
 pub(crate) static CUTS: host::Counter = host::Counter::new("gfx: lists cut at a wait or a value write (the part before goes to the queue first)");
+pub(crate) static CUTS_SKIPPED: host::Counter = host::Counter::new("gfx: empty list cuts avoided (leading/back-to-back waits and trailing/back-to-back value writes)");
 static QUEUE_WAITS: host::Counter = host::Counter::new("gfx: queue waits on a cell's fence (list slot 74 not yet true at submit)");
 static PASSED: host::Counter = host::Counter::new("gfx: memory waits already true at submit (no queue wait)");
 static CELL_SIGNALS: host::Counter = host::Counter::new("gfx: cell fences signalled by a queue after the work before a value write (list slot 72, flags 0)");
@@ -207,7 +208,20 @@ fn recording(ty: D3D12_COMMAND_LIST_TYPE, alloc: usize, pipeline: *mut c_void) -
     let p = unsafe { ID3D12PipelineState::from_raw_borrowed(&pipeline) };
     let pooled = {
         let mut pool = POOL.lock().unwrap();
-        pool.iter().position(|&(t, l)| t == ty.0 && done(l)).map(|i| pool.swap_remove(i).1)
+        if pool.is_empty() {
+            None
+        } else {
+            let last = LAST_RUN.lock().unwrap();
+            let map = last.as_ref();
+            pool.iter()
+                .position(|&(t, l)| {
+                    t == ty.0
+                        && map
+                            .and_then(|m| m.get(&l))
+                            .is_none_or(|(f, v)| unsafe { f.GetCompletedValue() } >= *v)
+                })
+                .map(|i| pool.swap_remove(i).1)
+        }
     };
     if let Some(l) = pooled {
         let raw = l as *mut c_void;
@@ -238,11 +252,57 @@ fn recording(ty: D3D12_COMMAND_LIST_TYPE, alloc: usize, pipeline: *mut c_void) -
     }
 }
 
+/// Per-list scheduling state stored in `ListPre::sched_state` (lock-free fast path).
+/// - `SCHED_CLEAN` (0): no GPU work and no pending `writes` on the current PC list.
+/// - `SCHED_DIRTY` (1): GPU work has been recorded on the current PC list, no pending `writes`.
+/// - `SCHED_PENDING_WRITE` (2): value write(s) queued to signal after the current PC list; a
+///   subsequent GPU work command or memory wait must cut the list first so the signal fires before
+///   it. If the list closes with no further work, no trailing empty PC list is created.
+const SCHED_CLEAN: u8 = 0;
+const SCHED_DIRTY: u8 = 1;
+const SCHED_PENDING_WRITE: u8 = 2;
+
+/// Called before recording any GPU work onto game list `l`: transitions `CLEAN -> DIRTY` without
+/// locking, or performs a deferred cut when `PENDING_WRITE` is set so the preceding value write(s)
+/// signal before this command runs.
+#[inline(always)]
+pub(crate) fn before_work(l: *mut c_void) {
+    let p = crate::pre_list(l);
+    let st = p.sched_state.load(Relaxed);
+    if st == SCHED_DIRTY {
+        return;
+    }
+    if st == SCHED_CLEAN {
+        p.sched_state.store(SCHED_DIRTY, Relaxed);
+        return;
+    }
+    before_work_cut(l);
+}
+
+#[cold]
+#[inline(never)]
+fn before_work_cut(l: *mut c_void) {
+    unsafe {
+        let _ = cut(l);
+    }
+    crate::pre_list(l).sched_state.store(SCHED_DIRTY, Relaxed);
+}
+
+/// Called from `list_close`: accounts for a trailing `write` that closed without needing a cut.
+pub(crate) fn close(l: *mut c_void) {
+    let p = crate::pre_list(l);
+    if p.sched_state.load(Relaxed) == SCHED_PENDING_WRITE {
+        CUTS_SKIPPED.hit();
+    }
+}
+
 /// The game list `l` was made or reset on `alloc`: a new recording. Its earlier PC lists go to
 /// the pool; a PC list whose last run has not ended is swapped for one that has, so the new
 /// recording never waits for the card (Direct3D lets a list reset while it runs, not run twice).
 pub(crate) unsafe fn reset(l: *mut c_void, alloc: *mut c_void) {
-    let mut s = crate::pre_list(l).sched.lock().unwrap();
+    let p = crate::pre_list(l);
+    p.sched_state.store(SCHED_CLEAN, Relaxed);
+    let mut s = p.sched.lock().unwrap();
     for g in s.segs.drain(..) {
         give_back(g.list);
     }
@@ -276,24 +336,47 @@ fn set_real(l: *mut c_void, x: usize) {
 }
 
 /// List slot 74 at its place in the list: the part recorded so far is cut off, the wait stands
-/// before the rest.
+/// before the rest. When the current PC list has neither recorded GPU work nor pending writes yet
+/// (`SCHED_CLEAN`), the wait attaches directly without cutting an empty PC list.
 pub(crate) unsafe fn wait(l: *mut c_void, at: usize, value: u64) {
+    let p = crate::pre_list(l);
+    if p.sched_state.load(Relaxed) == SCHED_CLEAN {
+        p.sched.lock().unwrap().waits.push((at, value));
+        crate::passes::gate(l, at, value, true); // lane I2 (diag): the gate's cell
+        CUTS_SKIPPED.hit();
+        return;
+    }
     if unsafe { cut(l) } {
-        crate::pre_list(l).sched.lock().unwrap().waits.push((at, value));
+        p.sched.lock().unwrap().waits.push((at, value));
         crate::passes::gate(l, at, value, true); // lane I2 (diag): the gate's cell
     }
 }
 
 /// List slot 72 (flags 0) at its place: the value is the cell's after the work before it.
+/// Defers cutting the PC list until later GPU work or a wait arrives, eliminating empty trailing
+/// PC lists and redundant state replays when a list ends on a pass-completion write.
 pub(crate) unsafe fn write(l: *mut c_void, at: usize, value: u64) {
-    crate::pre_list(l).sched.lock().unwrap().writes.push((at, value));
-    if unsafe { cut(l) } {
-        crate::passes::gate(l, at, value, false); // lane I2 (diag): the gate's cell
+    let p = crate::pre_list(l);
+    let open = {
+        let mut s = p.sched.lock().unwrap();
+        s.writes.push((at, value));
+        s.open_queries
+    };
+    if open > 0 {
+        host::log!("gfx: a wait or value write inside {open} open queries on list {l:p}");
+        host::stop!("gfx: a cut inside an open query (the query would end on another PC list; not cut)", return);
+    }
+    if crate::passes::times_on() {
+        if unsafe { cut(l) } {
+            crate::passes::gate(l, at, value, false); // lane I2 (diag): the gate's cell
+        }
+        return;
+    }
+    if p.sched_state.swap(SCHED_PENDING_WRITE, Relaxed) == SCHED_PENDING_WRITE {
+        CUTS_SKIPPED.hit();
     }
 }
 
-// ponytail: every wait and write cuts, also right after another cut (an empty PC list between a
-// write and a wait); a count of work since the last cut would save that list.
 /// End the game list's PC list here and record on a new one with the same state.
 unsafe fn cut(l: *mut c_void) -> bool {
     let p = crate::pre_list(l);
@@ -341,6 +424,7 @@ unsafe fn cut(l: *mut c_void) -> bool {
         s.segs.push(Seg { waits, list: r as usize, writes });
         s.keep.calls.clone()
     };
+    p.sched_state.store(SCHED_CLEAN, Relaxed);
     // The PC list's own state again: our heaps, then the game's calls in their order; the
     // engine's binds and fade form are set again at the next draw.
     p.fade_on.store(false, Relaxed);
@@ -422,9 +506,9 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
     // Texture layouts (layouts.rs): a fix-up list before a list whose first barriers expect a
     // texture elsewhere than the lists submitted before it left it.
     let (ty, done) = if on { (unsafe { queue.GetDesc() }.Type, crate::pre_queue(q).fence.get().map(|f| (f, crate::pre_queue(q).signalled.load(Relaxed) + 1))) } else { (D3D12_COMMAND_LIST_TYPE(0), None) };
-    let flush = |batch: &mut Vec<*mut c_void>, left: &mut Vec<usize>, layout_ticks: &mut u64, exec_ticks: &mut u64| {
+    let flush = |batch: &mut Vec<*mut c_void>, left: &mut Vec<usize>, layout_ticks: &mut u64, exec_ticks: &mut u64, is_final: bool| {
         if run && !batch.is_empty() {
-            let (ex, lay) = unsafe { execute(q, queue, batch) };
+            let (ex, lay) = unsafe { execute(q, queue, batch, is_final) };
             *exec_ticks = exec_ticks.saturating_add(ex);
             *layout_ticks = layout_ticks.saturating_add(lay);
         }
@@ -433,14 +517,14 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
     };
     for p in parts {
         if !p.waits.is_empty() {
-            flush(&mut batch, &mut left, &mut layout_ticks, &mut exec_ticks);
+            flush(&mut batch, &mut left, &mut layout_ticks, &mut exec_ticks, false);
             for &(at, value) in &p.waits {
                 wait_cell(q, queue, at, value);
             }
         }
         if carry && !crate::states::joins(p.list, &mut left) {
             if run && !batch.is_empty() {
-                let (ex, lay) = unsafe { execute(q, queue, &batch) };
+                let (ex, lay) = unsafe { execute(q, queue, &batch, false) };
                 exec_ticks = exec_ticks.saturating_add(ex);
                 layout_ticks = layout_ticks.saturating_add(lay);
             }
@@ -459,7 +543,7 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
                 // Moves this queue's type cannot make, on gfx's direct queue: the lists before
                 // go first, the rest wait for the moves.
                 if !batch.is_empty() {
-                    let (ex, lay) = unsafe { execute(q, queue, &batch) };
+                    let (ex, lay) = unsafe { execute(q, queue, &batch, false) };
                     exec_ticks = exec_ticks.saturating_add(ex);
                     layout_ticks = layout_ticks.saturating_add(lay);
                 }
@@ -477,14 +561,14 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
         }
         batch.push(p.list);
         if !p.writes.is_empty() {
-            flush(&mut batch, &mut left, &mut layout_ticks, &mut exec_ticks);
+            flush(&mut batch, &mut left, &mut layout_ticks, &mut exec_ticks, false);
             for &(at, value) in &p.writes {
                 signal_cell(q, queue, at, value);
             }
         }
     }
     batch.extend(end);
-    flush(&mut batch, &mut left, &mut layout_ticks, &mut exec_ticks);
+    flush(&mut batch, &mut left, &mut layout_ticks, &mut exec_ticks, true);
     (layout_ticks, exec_ticks)
 }
 
@@ -492,7 +576,7 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
 /// waits or writes. Lane S's state check before ExecuteCommandLists and lane I2's card instrument
 /// at submit go here (the instrument at done: `ran`).
 /// Returns `(exec_ticks, layout_executed_ticks)` in QPC ticks.
-unsafe fn execute(_q: *mut c_void, queue: &ID3D12CommandQueue, lists: &[*mut c_void]) -> (u64, u64) {
+unsafe fn execute(q: *mut c_void, queue: &ID3D12CommandQueue, lists: &[*mut c_void], is_final: bool) -> (u64, u64) {
     if host::is_closing() {
         return (0, 0);
     }
@@ -505,9 +589,15 @@ unsafe fn execute(_q: *mut c_void, queue: &ID3D12CommandQueue, lists: &[*mut c_v
     let te0 = host::frames::qpc();
     unsafe { (Interface::vtable(queue).ExecuteCommandLists)(queue.as_raw(), lists.len() as u32, lists.as_ptr()) };
     let te1 = host::frames::qpc();
-    crate::layouts::executed(queue);
+    let reused = if is_final {
+        let pq = crate::pre_queue(q);
+        pq.fence.get().map(|f| (f, pq.signalled.load(Relaxed) + 1))
+    } else {
+        None
+    };
+    crate::layouts::executed(queue, reused);
     let te2 = host::frames::qpc();
-    crate::rangewatch::executed(queue, crate::pre_queue(_q).signalled.load(Relaxed) + 1, lists); // lane I2 (diag)
+    crate::rangewatch::executed(queue, crate::pre_queue(q).signalled.load(Relaxed) + 1, lists); // lane I2 (diag)
     (te1.saturating_sub(te0), te2.saturating_sub(te1))
 }
 
@@ -534,7 +624,7 @@ unsafe fn execute_alone(queue: &ID3D12CommandQueue, lists: &[*mut c_void]) {
         *one = dev.and_then(|d| unsafe { d.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()).map(|f| F(f, 0));
     }
     unsafe { (Interface::vtable(queue).ExecuteCommandLists)(queue.as_raw(), lists.len() as u32, lists.as_ptr()) };
-    crate::layouts::executed(queue);
+    crate::layouts::executed(queue, None);
     let Some(f) = one.as_mut() else { return };
     f.1 += 1;
     if unsafe { queue.Signal(&f.0, f.1) }.is_err() {
@@ -842,12 +932,14 @@ fn brackets(ty: i32) -> bool {
     ty != D3D12_QUERY_TYPE_TIMESTAMP.0
 }
 unsafe extern "system" fn k28(l: P, heap: P, ty: i32, i: u32) {
+    before_work(l);
     if brackets(ty) {
         crate::pre_list(l).sched.lock().unwrap().open_queries += 1;
     }
     unsafe { orig::<unsafe extern "system" fn(P, P, i32, u32)>(28)(l, heap, ty, i) }
 }
 unsafe extern "system" fn k29(l: P, heap: P, ty: i32, i: u32) {
+    before_work(l);
     if brackets(ty) {
         let mut s = crate::pre_list(l).sched.lock().unwrap();
         s.open_queries = (s.open_queries - 1).max(0);

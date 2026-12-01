@@ -2428,11 +2428,16 @@ fn addresses() -> &'static [std::sync::atomic::AtomicU64] {
 }
 
 /// A game slot's buffer view now starts at title address `va` (0: not a buffer view).
+#[inline]
 pub(crate) fn slot_address(game: usize, va: u64) {
     if game >= ENTRIES || !on() {
         return;
     }
-    addresses()[game].store(va, std::sync::atomic::Ordering::Relaxed);
+    let slot = &addresses()[game];
+    if slot.load(std::sync::atomic::Ordering::Relaxed) == va {
+        return;
+    }
+    slot.store(va, std::sync::atomic::Ordering::Relaxed);
     if let Some(t) = slot_table() {
         unsafe { *((t.1 + ENTRIES * 4) as *mut u64).add(game) = va };
     }

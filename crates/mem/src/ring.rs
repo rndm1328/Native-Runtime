@@ -172,7 +172,7 @@ pub fn ring_home(va: usize) -> Option<crate::GpuHome> {
     }
     let b = &r.blocks[c.block];
     let offset = (c.off + va - base) as u64;
-    Some(crate::GpuHome { resource: b.res.clone(), offset, gpu: b.gpu + offset, contiguous: (base + c.len - va) as u64, pc: 0 })
+    Some(crate::GpuHome { resource: b.res.clone(), offset, gpu: b.gpu + offset, contiguous: (base + c.len - va) as u64, pc: 0, used_marked_bytes: 0 })
 }
 
 /// The GPU address the card reads game address `va` of a handed-out chunk at.
