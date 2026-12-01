@@ -35,11 +35,14 @@ param(
     [string]$OwnershipO3 = "b,c",
 
     [string]$EngineCacheDir = "",
+    [string]$FsrDll = "",
     [string]$PrebuildDir = "",
     [string]$DriverFaultsFile = "",
     [string[]]$GameArgs = @(),
     [hashtable]$ExtraEnv = @{},
 
+    [switch]$Fsr,
+    [switch]$GameRenderScale,
     [switch]$AllowShaderOverrides,
     [switch]$NoBuild,
     [switch]$NoPopups,
@@ -121,6 +124,25 @@ if ($nativeRt) {
     if ($isFastMiss -or -not $hasNativeRt) {
         throw "Shader cache at $engineIndex was not built for hardware ray tracing (marker: $engineMarker). Build the RT cache with: $cacheFix (or pass -RtOff:`$true to run without RT)."
     }
+}
+
+$resolvedFsrDll = $null
+if (-not [string]::IsNullOrWhiteSpace($FsrDll)) {
+    $resolvedFsrDll = $FsrDll
+} elseif ($Fsr) {
+    if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_FSR_DLL)) {
+        $resolvedFsrDll = $env:VICTORY_FSR_DLL
+    } else {
+        $defaultFsr = Join-Path $RepoRoot ".victory-work\fidelityfx\amd_fidelityfx_loader_dx12.dll"
+        if (Test-Path $defaultFsr) {
+            $resolvedFsrDll = $defaultFsr
+        } else {
+            throw "-Fsr requested, but PC FidelityFX loader DLL was not found at $defaultFsr. Stage amd_fidelityfx_loader_dx12.dll (+ sibling amd_fidelityfx_upscaler_dx12.dll) there or pass -FsrDll `"<path>`"."
+        }
+    }
+}
+if (-not [string]::IsNullOrWhiteSpace($resolvedFsrDll) -and -not (Test-Path $resolvedFsrDll)) {
+    throw "FSR loader DLL does not exist: $resolvedFsrDll"
 }
 
 $gpuMismatch = Test-VictoryCacheGpuMatch -Marker $engineMarker -Gpu $gpu
@@ -209,6 +231,8 @@ try {
         "VICTORY_AMD_ENGINE_CACHE" = $activeEngineCache
         "VICTORY_SOUND" = $(if ($Sound) { "1" } else { "0" })
         "VICTORY_OUTPUT" = "$Output"
+        "VICTORY_OUTPUT_RENDER" = $(if ($GameRenderScale) { "game" } else { $null })
+        "VICTORY_FSR_DLL" = $resolvedFsrDll
         "VICTORY_OWNERSHIP_TRIM_CARD_RESULTS" = $(if ($TrimCardResults) { "1" } else { "0" })
     }
     if (-not [string]::IsNullOrWhiteSpace($OwnershipO3)) {
@@ -236,7 +260,8 @@ try {
 
     try {
         $rtLabel = if ($nativeRt) { "native" } else { "off" }
-        Write-Host "Launching $exe (run=$Name, profile=$Profile, output=${Output}p, rt=$rtLabel, cache=$activeEngineCache)..."
+        $fsrLabel = if (-not [string]::IsNullOrWhiteSpace($resolvedFsrDll)) { "pc" } else { "shipped" }
+        Write-Host "Launching $exe (run=$Name, profile=$Profile, output=${Output}p, rt=$rtLabel, fsr=$fsrLabel, cache=$activeEngineCache)..."
         $startParams = @{
             FilePath = $exe
             NoNewWindow = $true

@@ -37,6 +37,7 @@ mod places;
 mod writewatch;
 mod present;
 mod output; // lane I1 r3l: VICTORY_OUTPUT
+mod fsr; // opt-in PC FidelityFX SDK 2.x (FSR 4.x) upscaler bridge
 mod pix; // diag: VICTORY_PIX_CAPTURE
 mod card;
 mod engine;
@@ -80,6 +81,7 @@ mod trace;
 
 /// The console-only imports this crate answers, for the binder in `host`.
 pub fn exports() -> host::Exports {
+    fsr::wrap();
     EXPORTS
 }
 
@@ -1357,7 +1359,7 @@ pub(crate) fn real_of(p: *mut c_void) -> *mut c_void {
 unsafe fn typed<'a, T: Interface>(p: *mut c_void) -> &'a T {
     unsafe { T::from_raw_borrowed(&(*(p as *const Obj)).real).unwrap() }
 }
-fn kind_of(p: *mut c_void) -> Option<Kind> {
+pub(crate) fn kind_of(p: *mut c_void) -> Option<Kind> {
     (!p.is_null()).then(|| unsafe { (*(p as *const Obj)).kind })
 }
 
@@ -2767,7 +2769,7 @@ static SAMPLERS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Direct3D 12 binds tables only from the heaps set on the list: the host view heap and the
 /// game's shader-visible sampler heap, set at each list's start (the console has no such call).
-fn set_heaps(list: *mut c_void) {
+pub(crate) fn set_heaps(list: *mut c_void) {
     let mut heaps: Vec<*mut c_void> = Vec::new();
     if let Some(v) = views::get() {
         heaps.push(v.host.as_raw());
@@ -5184,6 +5186,7 @@ pub(crate) unsafe extern "system" fn hang_trap() {
 /// kept, the first 64 logged with the pipeline's game key.
 fn waited(p: *mut c_void, t: std::time::Duration, queued: bool) {
     let us = t.as_micros() as u64;
+    host::frames::add_pso_wait_us(us);
     // Each adds only the whole milliseconds its own wait carried the totals over.
     let before = WAIT_US.fetch_add(us, Relaxed);
     WAIT_MS.add((before + us) / 1000 - before / 1000);
@@ -6858,7 +6861,7 @@ fn map_regions(regions: Vec<(u64, Vec<[u32; 3]>)>) {
 /// A list holds releases and card marks from its first recorded call (or a reset or creation
 /// with a pipeline: the PC list references it) until its submission (or, one that runs again,
 /// its reset) or its release.
-fn holding(list: *mut c_void) {
+pub(crate) fn holding(list: *mut c_void) {
     let mut open = OPEN_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     let p = pre(list);
     if !p.holder.load(Relaxed) {
@@ -9060,7 +9063,7 @@ static PARKED_IN_LAYOUT: host::Counter = host::Counter::new("gfx: texture barrie
 /// The access a texture layout allows by itself (enhanced barriers: each layout's compatible
 /// access), for a barrier side the console gives no access: sent with this and SYNC_ALL, so a
 /// later use in the same ExecuteCommandLists is not refused (1417), the layout as given.
-fn layout_access(l: u32) -> Option<D3D12_BARRIER_ACCESS> {
+pub(crate) fn layout_access(l: u32) -> Option<D3D12_BARRIER_ACCESS> {
     let l = D3D12_BARRIER_LAYOUT(l as i32);
     Some(match l {
         D3D12_BARRIER_LAYOUT_COMMON | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON => D3D12_BARRIER_ACCESS_COMMON,
