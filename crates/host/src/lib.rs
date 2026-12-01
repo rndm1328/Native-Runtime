@@ -79,11 +79,7 @@ pub fn write_log(args: fmt::Arguments) {
     }
 }
 
-/// One cache-line-padded shard of a `Counter` so hot counters hit across many render threads
-/// (such as descriptor copies) never bounce a single cache line between cores.
-#[repr(align(64))]
-struct CounterShard(AtomicU64);
-
+/// Shards the meter's named counts are spread over by thread (`current_counter_shard`).
 const COUNTER_SHARDS: usize = 16;
 const COUNTER_EXACT_PREFIX: u64 = 64;
 
@@ -97,27 +93,74 @@ pub(crate) fn current_counter_shard() -> usize {
     COUNTER_SHARD.with(|&i| i)
 }
 
+/// Counters that get a cell in every thread's cells; a counter past these counts in its `spill`.
+const COUNTER_CELLS: usize = 4096;
+/// Threads' cell sets `Counter::get` can sum (a set is used again by a later thread once its
+/// thread has ended, so this is the most threads alive at once); a thread past these spills.
+const COUNTER_CELL_SETS: usize = 1024;
+
+/// One thread's counts, a cell a counter: written by that thread alone (a plain load and store),
+/// read by any thread. Never freed: a thread's counts outlive it.
+struct ThreadCells([AtomicU64; COUNTER_CELLS]);
+
+static CELL_SETS: [std::sync::atomic::AtomicPtr<ThreadCells>; COUNTER_CELL_SETS] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; COUNTER_CELL_SETS];
+static CELL_SETS_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Cell sets whose thread has ended, for the next new thread (their counts stay in them).
+static CELL_SETS_FREE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The calling thread's cells (null: none could be given), handed on when the thread ends.
+struct MyCells(*const ThreadCells);
+impl Drop for MyCells {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            if let Ok(mut free) = CELL_SETS_FREE.lock() {
+                free.push(self.0 as usize);
+            }
+        }
+    }
+}
+fn take_cells() -> MyCells {
+    if let Some(p) = CELL_SETS_FREE.lock().ok().and_then(|mut f| f.pop()) {
+        return MyCells(p as *const ThreadCells);
+    }
+    let at = CELL_SETS_LEN.fetch_add(1, Ordering::Relaxed);
+    if at >= COUNTER_CELL_SETS {
+        CELL_SETS_LEN.store(COUNTER_CELL_SETS, Ordering::Relaxed);
+        return MyCells(std::ptr::null());
+    }
+    // SAFETY: all-zero bytes are a valid `ThreadCells`; the set is leaked and so lives for ever.
+    let p = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::new::<ThreadCells>()) } as *mut ThreadCells;
+    CELL_SETS[at].store(p, Ordering::Release);
+    MyCells(p)
+}
+thread_local! {
+    static MY_CELLS: MyCells = take_cells();
+}
+
 /// A named count that shows in the scorecard once it has fired.
 /// The first `COUNTER_EXACT_PREFIX` (64) hits update `first` atomically so `== 1` (for `stub!` /
 /// `stop!`) and `<= 48` (for log rate-limiters) return exact cross-thread counts; once `first`
-/// reaches 64 it becomes read-only (Shared MESI state) and all subsequent hits update only the
-/// calling thread's private cache-line shard with zero cross-core bouncing.
+/// reaches 64 it is only read, and every later hit is a plain add to the calling thread's own cell
+/// for this counter: no locked instruction. A locked add costs more than its own cycles on the
+/// hot paths: it makes the processor flush its part-filled write-combining buffers, and the hits
+/// sit between gfx's stores to card-visible memory (the descriptor heap, the upload tables), so
+/// each one turned a line's worth of combined stores into several bus writes (three quarters of
+/// an inlined descriptor copy's time, by `descriptor_path_profile_on_the_card`).
 #[repr(align(64))]
 pub struct Counter {
     pub name: &'static str,
     first: AtomicU64,
-    shards: [CounterShard; COUNTER_SHARDS],
+    /// Its cell's index + 1 in every thread's cells (0: not given yet; over `COUNTER_CELLS`: none).
+    id: std::sync::atomic::AtomicU32,
+    /// Hits with no cell to take them (a counter or thread past the limits, a thread ending).
+    spill: AtomicU64,
 }
 
 static COUNTERS: Mutex<Vec<&'static Counter>> = Mutex::new(Vec::new());
 
 impl Counter {
     pub const fn new(name: &'static str) -> Self {
-        Self {
-            name,
-            first: AtomicU64::new(0),
-            shards: [const { CounterShard(AtomicU64::new(0)) }; COUNTER_SHARDS],
-        }
+        Self { name, first: AtomicU64::new(0), id: std::sync::atomic::AtomicU32::new(0), spill: AtomicU64::new(0) }
     }
     /// Count one. Returns an exact count for the first 64 hits (and a value > 64 thereafter).
     #[inline]
@@ -131,22 +174,78 @@ impl Counter {
             return base;
         }
         if base >= COUNTER_EXACT_PREFIX {
-            let s = COUNTER_SHARD.with(|&i| i);
-            let prev = self.shards[s].0.fetch_add(by, Ordering::Relaxed);
+            let id = self.id.load(Ordering::Relaxed) as usize;
+            if id.wrapping_sub(1) < COUNTER_CELLS {
+                let prev = MY_CELLS.try_with(|c| {
+                    // SAFETY: a set is never freed; this thread is its only writer.
+                    let cell = unsafe { c.0.as_ref() }.map(|cells| &cells.0[id - 1])?;
+                    let prev = cell.load(Ordering::Relaxed);
+                    cell.store(prev.wrapping_add(by), Ordering::Relaxed);
+                    Some(prev)
+                });
+                if let Ok(Some(prev)) = prev {
+                    return base.saturating_add(prev).saturating_add(by);
+                }
+            }
+            let prev = self.spill.fetch_add(by, Ordering::Relaxed);
             return base.saturating_add(prev).saturating_add(by);
         }
         let before = self.first.fetch_add(by, Ordering::Relaxed);
         if before == 0 {
-            COUNTERS.lock().unwrap().push(self);
+            let mut all = COUNTERS.lock().unwrap();
+            all.push(self);
+            self.id.store(all.len().min(COUNTER_CELLS + 1) as u32, Ordering::Relaxed);
         }
         before + by
     }
     pub fn get(&self) -> u64 {
-        let mut total = self.first.load(Ordering::Relaxed);
-        for s in &self.shards {
-            total += s.0.load(Ordering::Relaxed);
+        let mut total = self.first.load(Ordering::Relaxed).wrapping_add(self.spill.load(Ordering::Relaxed));
+        let id = self.id.load(Ordering::Relaxed) as usize;
+        if id.wrapping_sub(1) < COUNTER_CELLS {
+            for set in &CELL_SETS[..CELL_SETS_LEN.load(Ordering::Relaxed).min(COUNTER_CELL_SETS)] {
+                // SAFETY: a published set is never freed.
+                if let Some(cells) = unsafe { set.load(Ordering::Acquire).as_ref() } {
+                    total = total.wrapping_add(cells.0[id - 1].load(Ordering::Relaxed));
+                }
+            }
         }
         total
+    }
+}
+
+#[cfg(test)]
+mod counter_tests {
+    use super::*;
+
+    /// Hits past the exact prefix are plain adds to each thread's own cell: the sum over threads is
+    /// exact, threads that ended keep their counts, and a later thread takes an ended thread's cells.
+    #[test]
+    fn hits_from_many_threads_sum_exactly_and_outlive_their_threads() {
+        static C: Counter = Counter::new("host test: counter cells");
+        for k in 1..=COUNTER_EXACT_PREFIX {
+            assert_eq!(C.hit(), k, "the first hits are exact");
+        }
+        assert!(C.hit() > COUNTER_EXACT_PREFIX);
+        const THREADS: u64 = 12;
+        const HITS: u64 = 200_000;
+        for round in 1..=2u64 {
+            let hs: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    std::thread::spawn(|| {
+                        for _ in 0..HITS {
+                            C.hit();
+                        }
+                        C.add(5);
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap();
+            }
+            assert_eq!(C.get(), COUNTER_EXACT_PREFIX + 1 + round * THREADS * (HITS + 5), "round {round}");
+        }
+        assert_eq!(C.add(0), COUNTER_EXACT_PREFIX, "adding nothing returns the prefix and counts nothing");
+        assert!(CELL_SETS_LEN.load(Ordering::Relaxed) <= COUNTER_CELL_SETS);
     }
 }
 
