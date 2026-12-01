@@ -1215,3 +1215,117 @@ fn concurrent_lists_and_out_of_order_submit_stay_clean() {
     drop(game);
     g.submit();
 }
+
+/// Regression for D3D12 error 1158: updating a compacted updatable BLAS (in-place or out-of-place)
+/// or updating a TLAS whose instance count grew past its initial slot must reserve at least the
+/// driver's `ResultDataMaxSizeInBytes`, preserve game-space neighbor spans on relocation, and pass
+/// the D3D12 debug layer with zero errors.
+#[test]
+fn updates_reserve_driver_prebuild_size_on_compacted_and_growing_structures() {
+    const BLAS_SRC: u64 = DEST + 0x500_0000;
+    const BLAS_COMP: u64 = DEST + 0x520_0000;
+    const BLAS_OUT: u64 = DEST + 0x540_0000;
+    const TLAS_CHECK: u64 = DEST + 0x560_0000;
+    const TLAS_GROW: u64 = DEST + 0x580_0000;
+
+    let _l = LOCK.lock().unwrap();
+    let mut g = Gpu::new();
+    let game = Game::new(&g);
+
+    // Build a multi-triangle BLAS with ALLOW_UPDATE | ALLOW_COMPACTION so compaction shrinks it
+    // noticeably below ResultDataMaxSizeInBytes.
+    let mut verts: Vec<[f32; 3]> = Vec::new();
+    let mut idx: Vec<u32> = Vec::new();
+    for k in 0..128u32 {
+        let z = 4.0 + (k as f32) * 0.01;
+        let b = k * 3;
+        verts.extend([[-1.0, -1.0, z], [1.0, -1.0, z], [0.0, 1.0, z]]);
+        idx.extend([b, b + 1, b + 2]);
+    }
+    let mesh = Mesh { v: verts, i: Some(idx) };
+    let (gd, vp) = geometry(&mut g, &mesh);
+    let vb_va = unsafe { gd.Anonymous.Triangles.VertexBuffer.StartAddress };
+    let gd_arr = [gd];
+
+    let allow_both = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0
+        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0;
+    let (post_va, post_ptr) = g.game_buffer(&[], 256);
+    let post = [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+        DestBuffer: post_va,
+        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+    }];
+    game.build(&g, &[batched(BLAS_SRC, 0, blas_inputs(&gd_arr, allow_both), &post)]);
+    g.submit();
+    let compacted = unsafe { (post_ptr as *const u64).read_volatile() };
+    assert!(compacted > 0, "compacted size must be written");
+
+    // Compact BLAS_SRC -> BLAS_COMP, then place a neighbor immediately after BLAS_COMP + compacted
+    // (aligned to 256) in game address space to confirm in-place relocation preserves `span`.
+    let neighbor_key = BLAS_COMP + ((compacted + 255) & !255);
+    let nb_mesh = quad(1.0);
+    let (nb_g, _) = geometry(&mut g, &nb_mesh);
+    let nb_arr = [nb_g];
+    game.copy(&g, BLAS_COMP, BLAS_SRC);
+    game.build(&g, &[batched(neighbor_key, 0, blas_inputs(&nb_arr, 0), &[])]);
+    g.submit();
+    assert!(rt::structure(BLAS_COMP).is_some() && rt::structure(neighbor_key).is_some());
+
+    // Shift vertices slightly, then refit BLAS_COMP both OUT-OF-PLACE (into BLAS_OUT) and IN-PLACE
+    // (into BLAS_COMP). Both must reserve >= ResultDataMaxSizeInBytes without D3D12 error 1158,
+    // and the in-place relocation must not evict `neighbor_key`.
+    let mut moved = mesh.v.clone();
+    for v in &mut moved {
+        v[2] += 1.0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes(&moved).as_ptr(), vp, bytes(&moved).len());
+    }
+    let upd_flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0
+        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
+    game.build(&g, &[batched(BLAS_OUT, BLAS_COMP, blas_inputs(&gd_arr, upd_flags), &[])]);
+    g.submit();
+    assert!(rt::structure(BLAS_OUT).is_some(), "out-of-place update from compacted source succeeded");
+
+    game.build(&g, &[batched(BLAS_COMP, BLAS_COMP, blas_inputs(&gd_arr, upd_flags), &[])]);
+    g.submit();
+    assert!(rt::structure(BLAS_COMP).is_some(), "in-place update of compacted BLAS succeeded");
+    assert!(rt::structure(neighbor_key).is_some(), "in-place relocation must preserve span and not evict neighbor");
+
+    // Build a TLAS referencing the refit BLAS_COMP + BLAS_OUT to verify both are valid for tracing.
+    let inst = [instance_desc(BLAS_COMP, [0., 0., 0.], 0), instance_desc(BLAS_OUT, [2.5, 0., 0.], 1), instance_desc(NOWHERE, [0., 0., 1.], 2)];
+    let inst_va = g.game_buffer(&bytes(&inst), 0).0;
+    game.build(&g, &[batched(TLAS_CHECK, 0, tlas_inputs(inst_va, inst.len() as u32), &[])]);
+    g.submit();
+    let moved_mesh = Mesh { v: moved, i: mesh.i };
+    let q = Query::new(&mut g, &rays(), QUERY);
+    let want = reference(&[&moved_mesh], &[(0, [0., 0., 0.]), (0, [2.5, 0., 0.])], &rays());
+    agree(&q.run(&mut g, TLAS_CHECK), &want, &[vb_va, vb_va]);
+
+    // Growing TLAS test: build an updatable TLAS with 2 instances (gets the 2 MiB floor), then
+    // update it in-place with enough instances to exceed 2 MiB so the driver's ResultDataMaxSizeInBytes
+    // forces slot relocation instead of writing past the initial 2 MiB slot.
+    let small_inst = [instance_desc(BLAS_COMP, [0., 0., 0.], 0), instance_desc(BLAS_OUT, [2.5, 0., 0.], 1)];
+    let small_va = g.game_buffer(&bytes(&small_inst), 0).0;
+    let mut small_in = tlas_inputs(small_va, small_inst.len() as u32);
+    small_in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+    game.build(&g, &[batched(TLAS_GROW, 0, small_in, &[])]);
+    g.submit();
+
+    let big_n: u32 = 24_000;
+    let big_inst: Vec<D3D12_RAYTRACING_INSTANCE_DESC> = (0..big_n).map(|i| instance_desc(BLAS_COMP, [(i % 64) as f32 * 0.1, (i / 64) as f32 * 0.1, 0.], i)).collect();
+    let big_va = g.game_buffer(&bytes(&big_inst), 0).0;
+    let mut big_in = tlas_inputs(big_va, big_n);
+    big_in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    let va_before = rt::structure(TLAS_GROW).unwrap();
+    game.build(&g, &[batched(TLAS_GROW, TLAS_GROW, big_in, &[])]);
+    g.submit();
+    let va_after = rt::structure(TLAS_GROW).unwrap();
+    let mut pre = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    unsafe { g.dev.GetRaytracingAccelerationStructurePrebuildInfo(&big_in, &mut pre) };
+    if pre.ResultDataMaxSizeInBytes > (2 << 20) {
+        assert_ne!(va_before, va_after, "growing TLAS past 2 MiB must relocate to a larger slot");
+    }
+
+    drop(game);
+    g.submit();
+}

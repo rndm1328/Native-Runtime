@@ -40,6 +40,7 @@ static REGISTRY: host::Counter = host::Counter::new("rt: native ray-tracing regi
 static BUILDS: host::Counter = host::Counter::new("rt: builds");
 static REFITS: host::Counter = host::Counter::new("rt: refits");
 static REFIT_REBUILT: host::Counter = host::Counter::new("rt: refit made a full build (source missing or not updatable)");
+static REFIT_RELOCATED: host::Counter = host::Counter::new("rt: update promoted to full build in a larger slot (driver ResultDataMaxSizeInBytes exceeded source slot size)");
 static FLAGS_DROPPED: host::Counter = host::Counter::new("rt: build flags outside Direct3D 12 dropped");
 static STREAMS: host::Counter = host::Counter::new("rt: build-quality hint records with no Direct3D 12 counterpart ignored");
 static POST_DEST_MISSING: host::Counter = host::Counter::new("rt: postbuild destination has no home");
@@ -1638,9 +1639,9 @@ impl Builder {
             }
         }
         self.lost.remove(&key);
-        // Pre-size top-level structures so instance-count growth rarely relocates `s.va`
-        // while an earlier command list is still recording against the registry.
-        let size = align(if tlas { size.max(2 << 20) } else { size });
+        // Pre-size top-level structures with growth headroom so instance-count growth rarely
+        // relocates `s.va` while an earlier command list is still recording against the registry.
+        let size = align(if tlas { size.saturating_add(size >> 2).max(2 << 20) } else { size });
         let (chunk, off, va, _) = self.pool[short as usize].alloc(&self.dev, size, &mut self.retired)?;
         self.map.insert(key, Structure { chunk, off, short, va, size, span, tlas, updatable: false, geom: (0, 0), instance_table: None, compacted: None, image: None, view: None });
         self.keys_changed();
@@ -1771,10 +1772,14 @@ impl Builder {
 
         let src_key = d.desc.SourceAccelerationStructureData;
         let mut src_va = 0;
+        let mut src_size = 0;
         let mut span = span;
         if flags & PERFORM_UPDATE != 0 {
             match self.map.get(&src_key) {
-                Some(s) if s.updatable && s.tlas == tlas => src_va = s.va,
+                Some(s) if s.updatable && s.tlas == tlas => {
+                    src_va = s.va;
+                    src_size = s.size;
+                }
                 _ => {
                     REFIT_REBUILT.hit();
                     flags &= !PERFORM_UPDATE;
@@ -1785,16 +1790,34 @@ impl Builder {
                 }
             }
         }
-        let update = flags & PERFORM_UPDATE != 0;
         inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags);
         let mut info = Default::default();
         self.dev.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
-        let size = if update && src_key != key { self.map[&src_key].size } else { info.ResultDataMaxSizeInBytes };
+        // Always reserve at least what the driver reports for this build (`ResultDataMaxSizeInBytes`).
+        // A compacted copy, rehydrated source, or growing top-level structure can have a recorded
+        // slot smaller than `ResultDataMaxSizeInBytes`; sizing an out-of-place update from `src.size`
+        // alone or blindly reusing an undersized in-place slot writes past the slot (D3D12 error 1158).
+        // Promote undersized updates to a full build into a properly sized slot (preserving the
+        // destination's game-address span on in-place relocation so game neighbors are never evicted).
+        if flags & PERFORM_UPDATE != 0 && src_size < info.ResultDataMaxSizeInBytes.max(ALIGN) {
+            REFIT_RELOCATED.hit();
+            flags &= !PERFORM_UPDATE;
+            src_va = 0;
+            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags);
+            info = Default::default();
+            self.dev.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+            if src_key == key {
+                span = span.or(self.map.get(&key).map(|s| s.span));
+            }
+        }
+        let update = flags & PERFORM_UPDATE != 0;
+        let required = info.ResultDataMaxSizeInBytes.max(ALIGN);
+        let size = if update && src_key != key { required.max(src_size) } else { required };
         let scratch = if update { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
         // What the game was told for its own inputs (it sized its allocation from that).
         let span = span.unwrap_or_else(|| {
             let told = if game_flags == flags {
-                size
+                info.ResultDataMaxSizeInBytes
             } else {
                 let mut g = inputs;
                 g.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(game_flags & !PERFORM_UPDATE);
@@ -1807,9 +1830,20 @@ impl Builder {
 
         let n = inputs.NumDescs;
         let dev = self.dev.clone();
-        let s = if update && src_key == key { self.map.get_mut(&key).unwrap() } else { self.place(key, size, span, tlas, want_compact)? };
+        let reuse_in_place = update && src_key == key && self.map.get(&key).is_some_and(|s| s.size >= size);
+        let s = if reuse_in_place { self.map.get_mut(&key).unwrap() } else { self.place(key, size, span, tlas, want_compact)? };
         s.updatable = flags & ALLOW_UPDATE != 0;
-        let va = s.va;
+        let (va, slot_size, slot_short, slot_chunk, slot_off, old_geom) = (s.va, s.size, s.short, s.chunk, s.off, s.geom);
+        debug_assert!(
+            slot_size >= info.ResultDataMaxSizeInBytes,
+            "rt: destination slot ({slot_size:#x}) smaller than driver ResultDataMaxSizeInBytes ({:#x})",
+            info.ResultDataMaxSizeInBytes
+        );
+        debug_assert!(
+            self.pool[slot_short as usize].chunks[slot_chunk].as_ref().is_some_and(|c| slot_off + info.ResultDataMaxSizeInBytes <= c.size),
+            "rt: destination build range [{slot_off:#x}, {:#x}) exceeds pool chunk",
+            slot_off + info.ResultDataMaxSizeInBytes
+        );
         let mut patch = None;
         if tlas {
             if let Some(src) = patch_src {
@@ -1824,7 +1858,7 @@ impl Builder {
                 patch = Some((src, n, tva));
             }
         } else {
-            let old = s.geom;
+            let old = old_geom;
             let geom = if old.1 >= n {
                 old
             } else {
