@@ -13,7 +13,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::core::{Interface, BOOL, GUID, HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -1467,6 +1467,11 @@ struct Held {
     objs: Vec<windows::core::IUnknown>,
     then: Option<Box<dyn FnOnce() + Send>>,
 }
+// SAFETY: `objs` holds free-threaded D3D12 COM references and `then` is `Send`; neither field is
+// mutated or invoked through `&Held` — only `Drop` (`&mut self` after the last `Arc` drops)
+// releases `objs` and executes `then` once on a single thread.
+unsafe impl Send for Held {}
+unsafe impl Sync for Held {}
 
 /// Deferred releases let go, and card marks passed: set beside `HELD` and the marks made, they
 /// show whether held memory comes back (a list that recorded and is never submitted holds every
@@ -1568,6 +1573,98 @@ pub fn release_after_recorded_then<T: Into<windows::core::IUnknown>>(items: Vec<
     release_later(items.into_iter().map(Into::into).collect(), Some(then));
 }
 
+/// Background COM release worker so `IUnknown::Release()` (`D3DKMTDestroyAllocation2`) never runs
+/// under `QUEUES` / `waiting` locks or on the game's render-submit thread.
+struct HeldDropper {
+    queue: Mutex<HeldDropQueue>,
+    cv: Condvar,
+}
+
+struct HeldDropQueue {
+    items: Vec<Arc<Held>>,
+    in_flight: usize,
+}
+
+static HELD_DROPPER: OnceLock<Arc<HeldDropper>> = OnceLock::new();
+
+fn held_dropper() -> &'static Arc<HeldDropper> {
+    HELD_DROPPER.get_or_init(|| {
+        let d = Arc::new(HeldDropper {
+            queue: Mutex::new(HeldDropQueue { items: Vec::new(), in_flight: 0 }),
+            cv: Condvar::new(),
+        });
+        let worker = Arc::clone(&d);
+        let _ = std::thread::Builder::new().name("gfx-dropper".into()).spawn(move || {
+            loop {
+                let batch = {
+                    let mut g = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    while g.items.is_empty() {
+                        g = worker.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let batch = std::mem::take(&mut g.items);
+                    g.in_flight += batch.len();
+                    batch
+                };
+                let n = batch.len();
+                drop(batch);
+                let mut g = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+                g.in_flight -= n;
+                if g.items.is_empty() && g.in_flight == 0 {
+                    worker.cv.notify_all();
+                }
+            }
+        });
+        d
+    })
+}
+
+impl HeldDropper {
+    fn push_one(&self, h: Arc<Held>) {
+        let mut g = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        g.items.push(h);
+        self.cv.notify_one();
+    }
+
+    fn push_batch(&self, batch: Vec<Arc<Held>>) {
+        let mut g = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        g.items.extend(batch);
+        self.cv.notify_one();
+    }
+
+    #[cfg(test)]
+    fn flush(&self) {
+        let mut g = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while !g.items.is_empty() || g.in_flight > 0 {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn flush_dropper() {
+    if let Some(d) = HELD_DROPPER.get() {
+        d.flush();
+    }
+}
+
+/// Drop fence-completed `Held` entries outside all `gfx` locks: pure callbacks (`objs.is_empty()`,
+/// such as `CardMark`) run inline with zero latency, while COM resource releases are handed to the
+/// background `gfx-dropper` thread in one batch.
+fn drop_held_batch(items: Vec<Arc<Held>>) {
+    if items.is_empty() {
+        return;
+    }
+    let mut offload: Vec<Arc<Held>> = Vec::new();
+    for h in items {
+        if !h.objs.is_empty() {
+            offload.push(h);
+        }
+    }
+    if !offload.is_empty() {
+        held_dropper().push_batch(offload);
+    }
+}
+
 fn release_later(objs: Vec<windows::core::IUnknown>, then: Option<Box<dyn FnOnce() + Send>>) {
     HELD.add(objs.len() as u64);
     let h = Arc::new(Held { objs, then });
@@ -1581,19 +1678,38 @@ fn release_later(objs: Vec<windows::core::IUnknown>, then: Option<Box<dyn FnOnce
             p.waiting.lock().unwrap().push((last, h.clone()));
         }
     }
+    if !h.objs.is_empty() {
+        held_dropper().push_one(h);
+    }
 }
 
 /// Let go of what every queue has finished with.
+///
+/// Only extracts completed `Arc<Held>` handles under `QUEUES` and per-queue `waiting` locks;
+/// never drops COM objects while holding any lock (avoids blocking `wait_before_next_submits` and
+/// the game's render-submit thread during `IUnknown::Release`).
 fn drain() {
     deliver_all();
-    for &q in QUEUES.lock().unwrap().iter() {
-        let p = pre_queue(q as *mut c_void);
-        let mut waiting = p.waiting.lock().unwrap();
-        if !waiting.is_empty() {
-            let done = unsafe { p.fence.get().unwrap().GetCompletedValue() };
-            waiting.retain(|(v, _)| *v > done);
+    let mut ready: Vec<Arc<Held>> = Vec::new();
+    {
+        let qs = QUEUES.lock().unwrap();
+        for &q in qs.iter() {
+            let p = pre_queue(q as *mut c_void);
+            let mut waiting = p.waiting.lock().unwrap();
+            if !waiting.is_empty() {
+                let done = unsafe { p.fence.get().unwrap().GetCompletedValue() };
+                let mut i = 0;
+                while i < waiting.len() {
+                    if waiting[i].0 <= done {
+                        ready.push(waiting.swap_remove(i).1);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
         }
     }
+    drop_held_batch(ready);
 }
 
 /// A use of a GPU address in the streaming window, told to `stream` before the address's home
@@ -2085,9 +2201,11 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             QUEUES.lock().unwrap().retain(|&q| q != this as usize);
         }
         // A list leaves the holders before its state goes (release_later walks them); what it
-        // held goes with its state: it is never submitted now.
+        // held is dropped off-thread so COM releases do not stall the caller.
         if k == Kind::List {
             not_holding(this);
+            let discarded = std::mem::take(&mut *pre_list(this).held.lock().unwrap());
+            drop_held_batch(discarded);
         }
         if k == Kind::Resource {
             let at = pre_resource(this).at.load(Relaxed);
@@ -5651,9 +5769,11 @@ static STAMPS_DELIVERED: host::Counter = host::Counter::new("gfx: timestamps cop
 /// nothing of ours writes there after the game could see the work done, and no signal is held.
 /// The copies out are returned, to be made outside the queue list's lock (a read-back goes
 /// through stream, which may call back into gfx).
+/// Pop completed copy-outs and timestamp pages from one queue without running `Map`/`Unmap` under
+/// `QUEUES.lock()`.
 #[must_use]
-fn deliver_stamps(q: &QueuePre) -> Vec<CopyOut> {
-    let Some(fence) = q.fence.get() else { return Vec::new() };
+fn take_ready_stamps(q: &QueuePre) -> (Vec<CopyOut>, Vec<(u64, StampPage)>) {
+    let Some(fence) = q.fence.get() else { return (Vec::new(), Vec::new()) };
     let done = unsafe { fence.GetCompletedValue() };
     let outs: Vec<CopyOut> = {
         let mut c = q.copy_outs.lock().unwrap();
@@ -5667,31 +5787,13 @@ fn deliver_stamps(q: &QueuePre) -> Vec<CopyOut> {
     };
     let mut pages = q.stamp_pages.lock().unwrap();
     if pages.is_empty() {
-        return outs;
+        return (outs, Vec::new());
     }
     let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut *pages).into_iter().partition(|(value, _)| *value <= done);
     *pages = waiting;
     drop(pages);
-    for (_, s) in ready {
-        let mut p = std::ptr::null_mut();
-        let n = s.outs.len();
-        if unsafe { s.back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: n * 8 }), Some(&mut p)) }.is_ok() {
-            for (i, &at) in s.outs.iter().enumerate().filter(|x| *x.1 != 0) {
-                unsafe { std::ptr::write_unaligned(at as *mut u64, std::ptr::read((p as *const u64).add(i))) };
-            }
-            unsafe { s.back.Unmap(0, Some(&D3D12_RANGE::default())) };
-            STAMPS_DELIVERED.add(n as u64);
-        }
-        static ND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        for &(at, value) in &s.values {
-            if first(&ND, 600) {
-                host::log!("gfx: value {value} written to {at:#x} (its submission is done: the queue's fence is at {done})");
-            }
-            unsafe { std::ptr::write_unaligned(at as *mut u64, value) };
-        }
-        s.put();
-    }
-    outs
+    let ready_done = ready.into_iter().map(|(_, s)| (done, s)).collect();
+    (outs, ready_done)
 }
 
 /// Copies out of a texture's home, made: the texture's card bytes read back into the game's
@@ -5705,9 +5807,46 @@ fn copy_out(outs: Vec<CopyOut>) {
     }
 }
 
+/// Serializes timestamp writes across concurrent `deliver_all()` callers so no fence-completion
+/// check returns before popped timestamps have been copied into game memory, without holding
+/// `QUEUES.lock()` across readback `Map`/`Unmap`.
+static DELIVER_LOCK: Mutex<()> = Mutex::new(());
+
 /// Every queue's finished timestamps and values delivered now (a gate may be waiting on one).
 fn deliver_all() {
-    let outs: Vec<CopyOut> = QUEUES.lock().unwrap().iter().flat_map(|&q| deliver_stamps(pre_queue(q as *mut c_void))).collect();
+    let outs = {
+        let _deliver = DELIVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut outs: Vec<CopyOut> = Vec::new();
+        let mut ready_pages: Vec<(u64, StampPage)> = Vec::new();
+        {
+            let qs = QUEUES.lock().unwrap();
+            for &q in qs.iter() {
+                let (o, p) = take_ready_stamps(pre_queue(q as *mut c_void));
+                outs.extend(o);
+                ready_pages.extend(p);
+            }
+        }
+        for (done, s) in ready_pages {
+            let mut p = std::ptr::null_mut();
+            let n = s.outs.len();
+            if unsafe { s.back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: n * 8 }), Some(&mut p)) }.is_ok() {
+                for (i, &at) in s.outs.iter().enumerate().filter(|x| *x.1 != 0) {
+                    unsafe { std::ptr::write_unaligned(at as *mut u64, std::ptr::read((p as *const u64).add(i))) };
+                }
+                unsafe { s.back.Unmap(0, Some(&D3D12_RANGE::default())) };
+                STAMPS_DELIVERED.add(n as u64);
+            }
+            static ND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            for &(at, value) in &s.values {
+                if first(&ND, 600) {
+                    host::log!("gfx: value {value} written to {at:#x} (its submission is done: the queue's fence is at {done})");
+                }
+                unsafe { std::ptr::write_unaligned(at as *mut u64, value) };
+            }
+            s.put();
+        }
+        outs
+    };
     copy_out(outs);
 }
 
@@ -7247,7 +7386,8 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     p.submitted_once.store(false, Relaxed);
     // A reset ends the last recording: submitted (its holds and copies out went to the queue)
     // or discarded.
-    p.held.lock().unwrap().clear();
+    let discarded = std::mem::take(&mut *p.held.lock().unwrap());
+    drop_held_batch(discarded);
     p.copy_outs.lock().unwrap().clear();
     p.compute_root.store(std::ptr::null_mut(), Relaxed);
     first_bind(pipeline);

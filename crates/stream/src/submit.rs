@@ -916,6 +916,7 @@ fn mapping_kind(flag: D3D12_TILE_RANGE_FLAGS, whole: bool) -> usize {
 
 /// One UpdateTileMappings call of `kind` (`mapping_kind`) counted: its time and its tiles.
 fn count_mapping(kind: usize, us: u64, tiles: u64) {
+    host::frames::add_utm_us(us, tiles);
     host::meter::count(MAPPING_CALLS[kind], 1, false);
     host::meter::count(MAPPING_US[kind], us, false);
     if tiles > 0 {

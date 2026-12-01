@@ -362,7 +362,12 @@ fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64) -> 
     };
     // Quiescent frame boundary (outside PRESENTER lock): run any due O3c pool promotion or
     // opt-in live demotion self-test (`VICTORY_OWNERSHIP_TEST_DEMOTE=1`).
+    let t_o3 = std::time::Instant::now();
     crate::o3::on_present_boundary();
+    let o3_us = t_o3.elapsed().as_micros() as u64;
+    if o3_us >= 10 {
+        host::frames::note_present_timing_us(k, 0, 0, o3_us);
+    }
     hr
 }
 
@@ -371,10 +376,13 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         crate::frames::watch(k);
         let slot = (pr.next % BUFFERS as u64) as usize;
         let (alloc, list, done_at) = &pr.ring[slot];
+        let mut fence_us = 0u64;
         if pr.fence.GetCompletedValue() < *done_at {
+            let t_f = std::time::Instant::now();
             pr.fence.SetEventOnCompletion(*done_at, pr.event)?;
             let _wait = host::meter::waiting();
             WaitForSingleObject(pr.event, INFINITE);
+            fence_us = t_f.elapsed().as_micros() as u64;
         }
         let back: ID3D12Resource = pr.swap.GetBuffer(pr.swap.GetCurrentBackBufferIndex())?;
         alloc.Reset()?;
@@ -458,10 +466,13 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
             pr.swap.SetSourceSize(shown.0, shown.1)?;
             pr.shown = shown;
         }
+        let t_dxgi = std::time::Instant::now();
         let hr = {
             let _wait = host::meter::waiting();
             pr.swap.Present(1, DXGI_PRESENT(0))
         };
+        let dxgi_us = t_dxgi.elapsed().as_micros() as u64;
+        host::frames::note_present_timing_us(k, fence_us, dxgi_us, 0);
         crate::frames::shown(k, &pr.swap);
         crate::tallies_to_meter();
         host::meter::present();

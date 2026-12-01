@@ -707,6 +707,9 @@ fn the_game_start_runs_through_our_tables_on_warp() {
         call!(queue, 35, fn(u32, *const P, u64, u32), 1, lists.as_ptr(), token, 3);
         assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, frame).is_ok());
         // Held through frame 1's submission; released at the next submission after it finished.
+        if frame > 1 {
+            flush_dropper();
+        }
         assert_eq!(refs(&retired), if frame == 1 { before + 1 } else { before });
         let mut t2 = 0u64;
         assert!(call!(dev, 80, fn(u32, u32, P, u32, *mut u64) -> HRESULT, 2, INFINITE, std::ptr::null_mut(), 0, &mut t2).is_ok());
@@ -4551,6 +4554,7 @@ fn a_release_waits_only_for_lists_that_recorded() {
     };
     let before = refs(&r);
     release_after_recorded(vec![r.clone()]);
+    flush_dropper();
     assert_eq!(refs(&r), before, "let go at once: no list has recorded");
     assert!(card_mark().passed(), "a card mark passes at once");
     assert!(lists.iter().all(|&l| pre_list(l).held.lock().unwrap().is_empty()), "nothing pushed into an idle list");
@@ -4579,8 +4583,10 @@ fn a_release_waits_only_for_lists_that_recorded() {
         drain();
     };
     ran();
+    // Pure callbacks (CardMark) pass synchronously inline during drain() before the dropper runs.
+    assert!(mark.passed(), "the mark passed inline once the list ran");
+    flush_dropper();
     assert_eq!(refs(&r), before, "let go once the list ran");
-    assert!(mark.passed(), "the mark passed once the list ran");
 
     // r3i (gate6q): the game runs a closed list again without a reset. Known only at its second
     // submission; from there it holds until its reset, what it held going with each run.
@@ -4593,8 +4599,9 @@ fn a_release_waits_only_for_lists_that_recorded() {
     assert!(!mark.passed());
     call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
     ran();
+    assert!(mark.passed(), "the mark passed inline once the list ran again");
+    flush_dropper();
     assert_eq!(refs(&r), before, "let go once the list ran again");
-    assert!(mark.passed(), "the mark passed once the list ran again");
 
     // Slot 139 (a reset with console flags 0) goes through the thunk, then resets: not holding.
     assert!(call!(allocs[7], 8, fn() -> HRESULT,).is_ok());
@@ -4602,8 +4609,10 @@ fn a_release_waits_only_for_lists_that_recorded() {
     release_after_recorded(vec![r.clone()]);
     assert!(call!(l, 139, fn(P, P, u32) -> HRESULT, allocs[7], std::ptr::null_mut(), 0).is_ok());
     assert_eq!(holders(), 0, "a reset list holds nothing until it records");
+    flush_dropper();
     assert_eq!(refs(&r), before, "a release held for the next run is let go at the reset (its runs done)");
     release_after_recorded(vec![r.clone()]);
+    flush_dropper();
     assert_eq!(refs(&r), before, "and the next release is let go at once");
     // A list submitted once of another kind (lists[8]: recorded, submitted, never run again or
     // reset, as the game's pool leaves them): it holds nothing after its run.
@@ -4613,6 +4622,7 @@ fn a_release_waits_only_for_lists_that_recorded() {
     call!(queue, 35, fn(u32, *const P, u64, u32), 1, &once, 0, 0);
     ran();
     release_after_recorded(vec![r.clone()]);
+    flush_dropper();
     assert_eq!(refs(&r), before, "a list submitted once and left unreset holds nothing");
     call!(l, 20, fn(u32), 4);
     assert_eq!(holders(), 1, "its first recorded call makes it a holder");
@@ -5709,4 +5719,62 @@ fn pre_layout_is_compact_and_cleans_object_names_on_release() {
         std::mem::size_of::<QueuePre>(),
         std::mem::size_of::<RootSigPre>(),
     );
+}
+
+#[test]
+fn drain_releases_com_objects_off_thread_and_runs_card_marks_inline() {
+    use_warp();
+    let _g = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let r: ID3D12Fence = unsafe { device().unwrap().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let refs = |x: &ID3D12Fence| unsafe {
+        let v = &*(x.as_raw() as *const *const ID3D12Fence_Vtbl).read();
+        (v.base__.base__.base__.base__.AddRef)(x.as_raw());
+        (v.base__.base__.base__.base__.Release)(x.as_raw())
+    };
+    let caller = std::thread::current().id();
+
+    // Pure callback (`objs.is_empty()`) runs inline on the calling thread.
+    let inline_tid = Arc::new(Mutex::new(None));
+    let inline_tid_c = Arc::clone(&inline_tid);
+    drop_held_batch(vec![Arc::new(Held {
+        objs: Vec::new(),
+        then: Some(Box::new(move || {
+            *inline_tid_c.lock().unwrap() = Some(std::thread::current().id());
+        })),
+    })]);
+    assert_eq!(*inline_tid.lock().unwrap(), Some(caller), "empty-objs Held must drop inline on caller thread");
+
+    // Non-empty COM release runs off-thread on gfx-dropper, and `then` runs strictly after `objs` drop.
+    let before = refs(&r);
+    let drop_tid = Arc::new(Mutex::new(None));
+    let drop_tid_c = Arc::clone(&drop_tid);
+    let refs_in_then = Arc::new(AtomicU32::new(u32::MAX));
+    let refs_in_then_c = Arc::clone(&refs_in_then);
+    let r_probe = r.clone();
+    let extra = r.clone();
+    assert_eq!(refs(&r), before + 2);
+    drop_held_batch(vec![Arc::new(Held {
+        objs: vec![extra.into()],
+        then: Some(Box::new(move || {
+            *drop_tid_c.lock().unwrap() = Some(std::thread::current().id());
+            let cur = unsafe {
+                let v = &*(r_probe.as_raw() as *const *const ID3D12Fence_Vtbl).read();
+                (v.base__.base__.base__.base__.AddRef)(r_probe.as_raw());
+                (v.base__.base__.base__.base__.Release)(r_probe.as_raw())
+            };
+            refs_in_then_c.store(cur, Release);
+        })),
+    })]);
+    flush_dropper();
+    let tid = drop_tid.lock().unwrap().expect("gfx-dropper must execute then callback");
+    assert_ne!(tid, caller, "COM object Held must drop on gfx-dropper, not caller thread");
+    // Inside `then`, `extra` is already released while `r_probe` and `r` are still alive (`before + 1`).
+    assert_eq!(refs_in_then.load(Acquire), before + 1, "objs must be released before `then` executes");
+    assert_eq!(refs(&r), before, "all temporary refs must be released after flush_dropper");
+    let _ = dev;
 }

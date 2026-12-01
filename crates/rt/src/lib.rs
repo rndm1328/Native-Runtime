@@ -69,7 +69,13 @@ fn with<R>(f: impl FnOnce(&mut Builder) -> R) -> Option<R> {
     if b.is_null() {
         return host::stop!("rt: builder used before it was made", None);
     }
-    Some(f(&mut unsafe { &*b }.lock().unwrap_or_else(|e| e.into_inner())))
+    let t = std::time::Instant::now();
+    let mut g = unsafe { &*b }.lock().unwrap_or_else(|e| e.into_inner());
+    let wait_us = t.elapsed().as_micros() as u64;
+    if wait_us > 0 {
+        host::frames::add_rt_lock_wait_us(wait_us);
+    }
+    Some(f(&mut g))
 }
 
 /// Our structure's GPU address for a game destination address.
@@ -125,18 +131,26 @@ unsafe fn this_builder<'a>(this: *mut c_void) -> Option<std::sync::MutexGuard<'a
     if b.is_null() {
         return host::stop!("rt: builder used before it was made", None);
     }
-    Some((*b).lock().unwrap_or_else(|e| e.into_inner()))
+    let t = std::time::Instant::now();
+    let g = (*b).lock().unwrap_or_else(|e| e.into_inner());
+    let wait_us = t.elapsed().as_micros() as u64;
+    if wait_us > 0 {
+        host::frames::add_rt_lock_wait_us(wait_us);
+    }
+    Some(g)
 }
 
 unsafe extern "system" fn build_batched(this: *mut c_void, game_list: *mut c_void, count: u32, descs: *const BatchedDesc2) {
     if count == 0 || descs.is_null() {
         return;
     }
+    let t = std::time::Instant::now();
     let Some(l) = list(game_list) else { return };
     if at::build(this, &l, std::slice::from_raw_parts(descs, count as usize), &mem_home) {
         gfx::restore_compute(game_list);
     }
     release(this);
+    host::frames::add_rt_call_us(t.elapsed().as_micros() as u64);
 }
 
 /// Buffers no longer ours go to gfx, which releases (or recycles) them once the card is past
@@ -155,6 +169,7 @@ unsafe extern "system" fn prebuild(this: *mut c_void, inputs: *const D3D12_BUILD
     if out.is_null() {
         return host::stop!("rt: prebuild sizes asked for with nowhere to put them", ());
     }
+    let t = std::time::Instant::now();
     let zero = Default::default();
     let i = if inputs.is_null() { &zero } else { &*inputs };
     *out = match this_builder(this) {
@@ -162,20 +177,24 @@ unsafe extern "system" fn prebuild(this: *mut c_void, inputs: *const D3D12_BUILD
         // No builder: sizes that make valid allocations (nothing is built in them).
         None => D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO { ResultDataMaxSizeInBytes: 256, ScratchDataSizeInBytes: 256, UpdateScratchDataSizeInBytes: 256 },
     };
+    host::frames::add_rt_call_us(t.elapsed().as_micros() as u64);
 }
 
 unsafe extern "system" fn copy(this: *mut c_void, game_list: *mut c_void, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
+    let t = std::time::Instant::now();
     let Some(l) = list(game_list) else { return };
     if at::copy(this, &l, dest, src, mode) {
         gfx::restore_compute(game_list);
     }
     release(this);
+    host::frames::add_rt_call_us(t.elapsed().as_micros() as u64);
 }
 
 unsafe extern "system" fn rehydrate(this: *mut c_void, game_list: *mut c_void, count: u32, descs: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, blobs: *const u64) -> HRESULT {
     if count == 0 || descs.is_null() {
         return HRESULT(0);
     }
+    let t = std::time::Instant::now();
     // The game goes on only on S_OK: a skipped call answers it (its structures read empty).
     let Some(l) = list(game_list) else { return HRESULT(0) };
     let (hr, changed) = at::rehydrate(this, &l, std::slice::from_raw_parts(descs, count as usize), blobs, &mem_home);
@@ -183,6 +202,7 @@ unsafe extern "system" fn rehydrate(this: *mut c_void, game_list: *mut c_void, c
         gfx::restore_compute(game_list);
     }
     release(this);
+    host::frames::add_rt_call_us(t.elapsed().as_micros() as u64);
     hr
 }
 

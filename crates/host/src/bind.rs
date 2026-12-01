@@ -555,7 +555,9 @@ fn proc_address(h: usize, name: &str) -> usize {
 // ---------------------------------------------------------------------------------------
 // Patch sites: `<crate>.patches.txt` files in the sites folder (other files there are each
 // crate's own data), one site a line:
-//   name  rva  length  fnv1a64-of-the-original-bytes  [replacement]   # ledger id
+//   name  rva  length  fnv1a64-of-the-original-bytes  [if-env VAR] [replacement]   # ledger id
+// An optional `if-env VAR` prefix makes the patch opt-in: the site is still hash-checked, and
+// its replacement is applied only when environment variable `VAR` is set and non-empty.
 // The replacement is hex bytes of the same length; or `jmp` (an absolute jump, length 14 or
 // more, to the export a crate hands over as dll "site", name = the site's name); or
 // `call-hook` on a 5-byte `call rel32`: the call goes to a stub of ours that calls the
@@ -631,7 +633,19 @@ fn check_sites(img: &Image, sites: Vec<Site>) -> Vec<Site> {
 fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
     let mut n = 0;
     for s in sites {
-        let Some(with) = s.with.first() else { continue };
+        let mut with_slice = s.with.as_slice();
+        if with_slice.first().map(String::as_str) == Some("if-env") {
+            let Some(var) = with_slice.get(1) else {
+                crate::go_on(&format!("host: site {} ({}): if-env needs an environment variable name", s.name, s.file));
+                continue;
+            };
+            if !std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+                continue;
+            }
+            with_slice = &with_slice[2..];
+            crate::log!("host: site {} enabled ({var} set)", s.name);
+        }
+        let Some(with) = with_slice.first() else { continue };
         let made = (|| -> Result<Vec<u8>, String> {
         let site_export = |name: &str| -> Result<usize, String> {
             match h.ours.get(&("site.dll".to_string(), name.to_string())) {
@@ -652,7 +666,7 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
         };
         let bytes: Vec<u8> = if with == "call-hook" {
             // call-hook [export ...]: the hooks run in order after the original.
-            let names: Vec<&str> = if s.with.len() > 1 { s.with[1..].iter().map(|x| x.as_str()).collect() } else { vec![s.name.as_str()] };
+            let names: Vec<&str> = if with_slice.len() > 1 { with_slice[1..].iter().map(|x| x.as_str()).collect() } else { vec![s.name.as_str()] };
             if s.len != 5 || rd::<u8>(at) != 0xe8 {
                 return Err(format!("host: site {} is not a 5-byte call", s.name));
             }
@@ -671,7 +685,7 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
             // inline-call export reg...: code with no call in it is replaced by a call to the
             // export with up to four of the site's registers as arguments; everything else
             // (all registers, flags, the extended state) is kept.
-            let (Some(name), regs) = (s.with.get(1), &s.with[2.min(s.with.len())..]) else {
+            let (Some(name), regs) = (with_slice.get(1), &with_slice[2.min(with_slice.len())..]) else {
                 return Err(format!("host: site {}: inline-call needs an export name", s.name))
             };
             // The extended state must fit the 4 KiB the stub keeps for it.
@@ -1772,6 +1786,41 @@ mod tests {
     fn names_are_normalised() {
         assert_eq!(norm(r"C:\x\XMem.DLL"), "xmem.dll");
         assert_eq!(norm("kernel32"), "kernel32.dll");
+    }
+
+    #[test]
+    fn if_env_site_patches_only_when_var_is_non_empty() {
+        const VAR: &str = "VICTORY_TEST_IF_ENV_PATCH_SITE";
+        const SITE_RVA: usize = 0x100;
+        let orig = [0x84u8, 0xc0, 0xb8, 0x06, 0x00, 0x00, 0x00, 0x0f, 0x45, 0xc1];
+        let mut buf = vec![0u8; 0x120];
+        let buf_len = buf.len() as u32;
+        buf[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40 + 24 + 56..0x40 + 24 + 60].copy_from_slice(&buf_len.to_le_bytes());
+        buf[SITE_RVA..SITE_RVA + orig.len()].copy_from_slice(&orig);
+        let img = Image::at(buf.as_mut_ptr() as usize);
+        let h = Host { census: false, ours: HashMap::new(), mods: Vec::new(), pending: Vec::new(), tail: None, windows: HashMap::new(), pseudo: HashMap::new(), made: HashMap::new() };
+        let site = Site {
+            name: "test_opt".into(),
+            rva: SITE_RVA,
+            len: orig.len(),
+            hash: fnv(&orig),
+            with: vec!["if-env".into(), VAR.into(), "89c89090909090909090".into()],
+            file: "test".into(),
+        };
+
+        std::env::remove_var(VAR);
+        assert_eq!(apply_sites(&h, &img, std::slice::from_ref(&site)), 0);
+        assert_eq!(&buf[SITE_RVA..SITE_RVA + orig.len()], &orig, "unset env var must leave bytes untouched");
+
+        std::env::set_var(VAR, "");
+        assert_eq!(apply_sites(&h, &img, std::slice::from_ref(&site)), 0);
+        assert_eq!(&buf[SITE_RVA..SITE_RVA + orig.len()], &orig, "empty env var must leave bytes untouched");
+
+        std::env::set_var(VAR, "1");
+        assert_eq!(apply_sites(&h, &img, std::slice::from_ref(&site)), 1);
+        assert_eq!(&buf[SITE_RVA..SITE_RVA + orig.len()], &[0x89, 0xc8, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]);
+        std::env::remove_var(VAR);
     }
 
     #[test]

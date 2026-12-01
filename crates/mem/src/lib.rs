@@ -490,6 +490,7 @@ impl Drop for StateGuard {
         // Release `STATE` first so meter/table locks never nest inside `STATE`.
         unsafe { std::mem::ManuallyDrop::drop(&mut self.guard) };
         let waited_ns = self.waited_ns;
+        host::frames::add_mem_lock_us(held_ns / 1000, waited_ns / 1000);
         host::meter::count("mem: state lock waited, microseconds", waited_ns / 1000, false);
         host::meter::count("mem: state lock held, microseconds", held_ns / 1000, false);
         let long = u64::from(waited_ns >= 1_000_000);

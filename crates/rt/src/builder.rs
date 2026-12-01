@@ -266,8 +266,8 @@ struct ScratchPool {
 }
 
 impl ScratchPool {
-    const MAX_BYTES: u64 = 128 << 20;
-    const MAX_BUFS: usize = 48;
+    const MAX_BYTES: u64 = 192 << 20;
+    const MAX_BUFS: usize = 256;
 
     fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self { free: std::sync::Mutex::new((Vec::new(), 0)) })
@@ -301,23 +301,208 @@ impl ScratchPool {
     }
 }
 
+/// Persistently-mapped upload-heap slab returned to [`UploadPool`] once the last `Arc<UploadSlab>`
+/// drops (strictly after every CPU holder and GPU command list referencing it has completed).
+struct SendUpload {
+    buf: ID3D12Resource,
+    ptr: *mut u8,
+    va: u64,
+    size: u64,
+}
+unsafe impl Send for SendUpload {}
+
+struct UploadPool {
+    free: std::sync::Mutex<(Vec<SendUpload>, u64)>,
+}
+
+impl UploadPool {
+    const MAX_BYTES: u64 = 128 << 20;
+    const MAX_SLABS: usize = 64;
+
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { free: std::sync::Mutex::new((Vec::new(), 0)) })
+    }
+
+    unsafe fn take(self: &std::sync::Arc<Self>, dev: &ID3D12Device5, need: u64) -> Option<std::sync::Arc<UploadSlab>> {
+        let need = align(need).max(256);
+        let ceiling = need.saturating_mul(4).max(4 << 20);
+        {
+            let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((idx, _)) = g.0.iter().enumerate().filter(|(_, s)| s.size >= need && s.size <= ceiling).min_by_key(|(_, s)| s.size) {
+                let s = g.0.swap_remove(idx);
+                g.1 -= s.size;
+                return Some(std::sync::Arc::new(UploadSlab {
+                    buf: Some(s.buf),
+                    ptr: s.ptr,
+                    va: s.va,
+                    size: s.size,
+                    pool: std::sync::Arc::clone(self),
+                }));
+            }
+        }
+        let alloc = if need <= 4 << 20 { 4 << 20 } else { need.next_multiple_of(4 << 20) };
+        let buf = buffer(dev, &heap(D3D12_HEAP_TYPE_UPLOAD), alloc, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let mut ptr = std::ptr::null_mut();
+        if buf.Map(0, None, Some(&mut ptr)).is_err() || ptr.is_null() {
+            return host::stop!("rt: a pooled upload slab could not be mapped", None);
+        }
+        let va = buf.GetGPUVirtualAddress();
+        Some(std::sync::Arc::new(UploadSlab {
+            buf: Some(buf),
+            ptr: ptr as *mut u8,
+            va,
+            size: alloc,
+            pool: std::sync::Arc::clone(self),
+        }))
+    }
+
+    fn give_back(&self, s: SendUpload) {
+        let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0.len() < Self::MAX_SLABS && g.1.saturating_add(s.size) <= Self::MAX_BYTES {
+            g.1 += s.size;
+            g.0.push(s);
+        }
+    }
+}
+
+struct UploadSlab {
+    buf: Option<ID3D12Resource>,
+    ptr: *mut u8,
+    va: u64,
+    size: u64,
+    pool: std::sync::Arc<UploadPool>,
+}
+unsafe impl Send for UploadSlab {}
+unsafe impl Sync for UploadSlab {}
+
+impl Drop for UploadSlab {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            self.pool.give_back(SendUpload { buf, ptr: self.ptr, va: self.va, size: self.size });
+        }
+    }
+}
+
+/// Bump-allocating sub-allocator over [`UploadSlab`]s for read-only per-build/per-table upload
+/// data (`flush_rows`, `snapshot`, `flush_registry`, and transient `write_images` fixed bytes).
+/// Bytes carved from a slab are never overwritten until the slab's last `Arc` drops after every
+/// referencing GPU fence completes.
+struct UploadArena {
+    cur: Option<(std::sync::Arc<UploadSlab>, u64)>,
+    slab_min: u64,
+}
+
+impl UploadArena {
+    fn new(slab_min: u64) -> Self {
+        Self { cur: None, slab_min }
+    }
+
+    unsafe fn alloc(
+        &mut self,
+        dev: &ID3D12Device5,
+        pool: &std::sync::Arc<UploadPool>,
+        data: &[u8],
+        retired: &mut Vec<std::sync::Arc<UploadSlab>>,
+    ) -> Option<(std::sync::Arc<UploadSlab>, u64)> {
+        let need = (data.len() as u64).max(16).next_multiple_of(16);
+        if self.cur.as_ref().is_none_or(|(s, used)| s.size - *used < need) {
+            let slab = pool.take(dev, need.max(self.slab_min))?;
+            if let Some((old, _)) = self.cur.replace((slab, 0)) {
+                retired.push(old);
+            }
+        }
+        let (slab, used) = self.cur.as_mut().unwrap();
+        let off = *used;
+        if !data.is_empty() {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), slab.ptr.add(off as usize), data.len());
+        }
+        *used += need;
+        Some((std::sync::Arc::clone(slab), slab.va + off))
+    }
+}
+
+struct SendReadback {
+    buf: ID3D12Resource,
+    ptr: *mut u8,
+    size: u64,
+}
+unsafe impl Send for SendReadback {}
+
+/// Pool of persistently-mapped read-back buffers returned when the last `Arc<ReadbackBlock>` drops.
+struct ReadbackPool {
+    free: std::sync::Mutex<(Vec<SendReadback>, u64)>,
+}
+
+impl ReadbackPool {
+    const MAX_BYTES: u64 = 16 << 20;
+    const MAX_BUFS: usize = 64;
+
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { free: std::sync::Mutex::new((Vec::new(), 0)) })
+    }
+
+    unsafe fn take(self: &std::sync::Arc<Self>, dev: &ID3D12Device5, need: u64) -> Option<std::sync::Arc<ReadbackBlock>> {
+        let need = align(need).max(256);
+        let ceiling = need.saturating_mul(4).max(4096);
+        {
+            let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((idx, _)) = g.0.iter().enumerate().filter(|(_, b)| b.size >= need && b.size <= ceiling).min_by_key(|(_, b)| b.size) {
+                let b = g.0.swap_remove(idx);
+                g.1 -= b.size;
+                std::ptr::write_bytes(b.ptr, 0, need as usize);
+                return Some(std::sync::Arc::new(ReadbackBlock {
+                    buf: Some(b.buf),
+                    ptr: b.ptr,
+                    size: b.size,
+                    pool: std::sync::Arc::clone(self),
+                }));
+            }
+        }
+        let alloc = need.next_power_of_two().max(4096);
+        let m = mapped(dev, &heap(D3D12_HEAP_TYPE_READBACK), alloc, false, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        Some(std::sync::Arc::new(ReadbackBlock {
+            buf: Some(m.buf),
+            ptr: m.ptr,
+            size: alloc,
+            pool: std::sync::Arc::clone(self),
+        }))
+    }
+
+    fn give_back(&self, b: SendReadback) {
+        let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0.len() < Self::MAX_BUFS && g.1.saturating_add(b.size) <= Self::MAX_BYTES {
+            g.1 += b.size;
+            g.0.push(b);
+        }
+    }
+}
+
 /// Per-call read-back buffer holding slot 0 (instance misses u32) and slots `1..` (u64 compacted
 /// sizes). Each `build_spans` call that writes postbuild/miss data owns its own pair of GPU and
 /// read-back buffers so concurrent queues never race on shared state transitions or copies.
 struct ReadbackBlock {
-    _buf: ID3D12Resource,
-    ptr: *const u64,
+    buf: Option<ID3D12Resource>,
+    ptr: *mut u8,
+    size: u64,
+    pool: std::sync::Arc<ReadbackPool>,
 }
 unsafe impl Send for ReadbackBlock {}
 unsafe impl Sync for ReadbackBlock {}
 
+impl Drop for ReadbackBlock {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            self.pool.give_back(SendReadback { buf, ptr: self.ptr, size: self.size });
+        }
+    }
+}
+
 impl ReadbackBlock {
-    unsafe fn new(dev: &ID3D12Device5, bytes: u64) -> Option<std::sync::Arc<Self>> {
-        let m = mapped(dev, &heap(D3D12_HEAP_TYPE_READBACK), bytes, false, D3D12_RESOURCE_STATE_COPY_DEST)?;
-        Some(std::sync::Arc::new(Self { _buf: m.buf, ptr: m.ptr as *const u64 }))
+    fn buf(&self) -> &ID3D12Resource {
+        self.buf.as_ref().expect("ReadbackBlock live")
     }
     unsafe fn read_u64(&self, slot: u32) -> u64 {
-        std::ptr::read_volatile(self.ptr.add(slot as usize))
+        std::ptr::read_volatile((self.ptr as *const u64).add(slot as usize))
     }
     unsafe fn read_misses(&self) -> u32 {
         std::ptr::read_volatile(self.ptr as *const u32)
@@ -328,22 +513,27 @@ pub struct Builder {
     dev: ID3D12Device5,
     map: BTreeMap<u64, Structure>,
     scratch_pool: std::sync::Arc<ScratchPool>,
+    upload_pool: std::sync::Arc<UploadPool>,
+    upload_arena: UploadArena,
+    readback_pool: std::sync::Arc<ReadbackPool>,
     retired_uav: Vec<SendBuf>,
+    retired_uploads: Vec<std::sync::Arc<UploadSlab>>,
+    retired_readbacks: Vec<std::sync::Arc<ReadbackBlock>>,
     retired: Vec<ID3D12Resource>,
     /// Per-call miss read-backs awaiting GPU completion (`rt::release` hands them to
     /// `gfx::release_after_recorded_then`; standalone tests harvest them on the next call).
     pending_misses: Vec<std::sync::Arc<ReadbackBlock>>,
     /// The per-geometry table: the processor's rows (free ranges reused), and the card's version,
-    /// an upload-heap buffer (`GENERIC_READ`, immediately visible to every queue) replaced whole
-    /// when a row changes.
+    /// sub-allocated from a persistently-mapped upload slab (`GENERIC_READ`, immediately visible
+    /// to every queue) and replaced on change.
     rows: Vec<GeometryEntry>,
     rows_free: Vec<(u32, u32)>,
     rows_changed: bool,
-    geo: ID3D12Resource,
-    /// The key snapshot the instance pass reads, in an upload-heap buffer (`GENERIC_READ`,
+    geo: (std::sync::Arc<UploadSlab>, u64),
+    /// The key snapshot the instance pass reads, in a pooled upload slab (`GENERIC_READ`,
     /// immediately visible to every queue regardless of command-list execution order), replaced
-    /// on change: (buffer, its address, rows).
-    keys_last: Option<(ID3D12Resource, u64, u32)>,
+    /// on change: (slab, its address, rows).
+    keys_last: Option<(std::sync::Arc<UploadSlab>, u64, u32)>,
     /// [0] structures that stay; [1] builds the game asked a compacted size of: it copies each to
     /// a compacted one and gives the memory to the next build, so they go together and their
     /// chunks empty. Both reuse freed ranges in place once the card's fence clears them.
@@ -365,9 +555,9 @@ pub struct Builder {
     /// image.hlsl's passes: copy, vertices, compacted.
     image_pso: [ID3D12PipelineState; 3],
     /// The registry ([`images`]): top levels by game address to (game slot of our view, instance
-    /// count); its card version (an upload buffer, replaced whole on change), and whether it changed.
+    /// count); its card version (in a pooled upload slab, replaced on change), and whether it changed.
     registered: BTreeMap<u64, (u32, u32)>,
-    registry: Option<ID3D12Resource>,
+    registry: Option<std::sync::Arc<UploadSlab>>,
     registry_changed: bool,
     /// Top-level image headers and trees in upload memory (`GENERIC_READ`, immediately visible to
     /// every queue), by instance count.
@@ -414,6 +604,7 @@ unsafe fn buffer(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav
         ..Default::default()
     };
     let mut r: Option<ID3D12Resource> = None;
+    host::frames::add_rt_alloc();
     if let Err(e) = dev.CreateCommittedResource(hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) {
         host::log!("rt: buffer of {size} bytes refused by the device: {e}");
         return host::stop!("rt: the device refused a buffer", None);
@@ -460,6 +651,22 @@ fn insert_free(free: &mut BTreeMap<u64, u64>, mut off: u64, mut len: u64) {
         len += nlen;
     }
     free.insert(off, len);
+}
+
+/// Find every existing key in a strictly non-overlapping interval map (`k1 + span1 <= k2`) whose
+/// range `[k, k + span_of(v))` intersects `[key, end)` in `O(log N + K)` time instead of scanning
+/// `..end`.
+fn overlapping_keys<V>(map: &BTreeMap<u64, V>, key: u64, end: u64, span_of: impl Fn(&V) -> u64) -> Vec<u64> {
+    let mut dead = Vec::new();
+    if let Some((&pk, pv)) = map.range(..key).next_back() {
+        if pk.saturating_add(span_of(pv)) > key {
+            dead.push(pk);
+        }
+    }
+    for (&k, _) in map.range(key..end) {
+        dead.push(k);
+    }
+    dead
 }
 
 struct PoolChunk {
@@ -676,6 +883,7 @@ unsafe fn uav_barrier(list: &ID3D12GraphicsCommandList4) {
 }
 
 static BUILD_NOTES: host::Counter = host::Counter::new("rt: builds handed to the card (the first 160 logged with every card address and size they name)");
+static BUILD_NOTES_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Diag: one build as the card gets it, logged for the first 160: its destination, source and
 /// scratch, and every range its geometry or instances name, by card address and length. A page
@@ -683,7 +891,10 @@ static BUILD_NOTES: host::Counter = host::Counter::new("rt: builds handed to the
 /// a range, just past one, or in none (runs ao1, rt1, ru1: the card faulted in the second batch
 /// of bottom-level builds at an address in no resource).
 unsafe fn build_note(list: &ID3D12GraphicsCommandList4, d: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, scratch: u64) {
-    if BUILD_NOTES.hit() > 160 {
+    BUILD_NOTES.hit();
+    if BUILD_NOTES_LOGGED.load(std::sync::atomic::Ordering::Relaxed) >= 160
+        || BUILD_NOTES_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 160
+    {
         return;
     }
     let i = &d.Inputs;
@@ -837,9 +1048,12 @@ unsafe fn read_game(at: u64, len: usize) -> Option<Vec<u8>> {
     if len == 0 {
         return Some(data);
     }
+    let t = std::time::Instant::now();
     let mut got = 0usize;
     // SAFETY: a copy by the kernel into our own buffer; an unreadable source fails the call.
-    (ReadProcessMemory(GetCurrentProcess(), cpu as *const _, data.as_mut_ptr() as *mut _, len, Some(&mut got)).is_ok() && got == len).then_some(data)
+    let ok = ReadProcessMemory(GetCurrentProcess(), cpu as *const _, data.as_mut_ptr() as *mut _, len, Some(&mut got)).is_ok() && got == len;
+    host::frames::add_rt_read_us(t.elapsed().as_micros() as u64);
+    ok.then_some(data)
 }
 
 static UNPACKED_INDEX: host::Counter = host::Counter::new("rt: geometries whose cluster stream (index format R16_TYPELESS) was unpacked into 16-bit indices for the card");
@@ -850,25 +1064,28 @@ static UNPACK_WRONG: host::Counter = host::Counter::new("rt: triangles of cluste
 static PLAIN_SENT: host::Counter = host::Counter::new("rt: ranges a build reads with no card buffer at their address, sent to the card from the processor's memory");
 static UNPACKED_BYTES: host::Counter = host::Counter::new("rt: bytes of unpacked geometry sent to the card");
 
-/// Geometry the processor unpacked ([`crate::packed`]), where the card reads it: upload-heap
-/// chunks carved in order and never written again once carved. A full chunk is retired (released
-/// after the card is past the lists recorded so far) with what was known to be in it.
+/// Geometry the processor unpacked ([`crate::packed`]), where the card reads it: pooled
+/// upload-heap slabs carved in order and never written again once carved. A full slab is retired
+/// (returned to [`UploadPool`] once the card is past the lists recorded so far) with what was
+/// known to be in it.
 #[derive(Default)]
 struct Unpacked {
-    /// (the chunk, its size, bytes carved).
-    chunk: Option<(Mapped, u64, u64)>,
-    /// What the live chunk holds: (kind, game address, counts, a hash of the packed bytes) to
-    /// its card address. A refit names the same bytes again every frame.
-    seen: std::collections::HashMap<(u8, u64, u64, u64), u64>,
+    /// (the slab, bytes carved).
+    chunk: Option<(std::sync::Arc<UploadSlab>, u64)>,
+    /// What the live slab holds: (kind, game address, counts, a hash of the packed bytes) to
+    /// `(card address, max vertex index)` (`max vertex index` is populated for cluster index
+    /// streams so refit hits skip CPU index unpacking completely).
+    seen: std::collections::HashMap<(u8, u64, u64, u64), (u64, u32)>,
 }
 
-const UNPACKED_CHUNK: u64 = 4 << 20;
+const UNPACKED_CHUNK: u64 = 16 << 20;
 
-/// What [`translate`] unpacks with: the store and what making a chunk needs.
+/// What [`translate`] unpacks with: the store and what taking a slab needs.
 struct Unpack<'a> {
     dev: &'a ID3D12Device5,
+    pool: &'a std::sync::Arc<UploadPool>,
     store: &'a mut Unpacked,
-    retired: &'a mut Vec<ID3D12Resource>,
+    retired_uploads: &'a mut Vec<std::sync::Arc<UploadSlab>>,
 }
 
 fn hash_of(parts: &[&[u8]]) -> u64 {
@@ -879,32 +1096,33 @@ fn hash_of(parts: &[&[u8]]) -> u64 {
 }
 
 impl Unpack<'_> {
-    fn seen(&self, key: &(u8, u64, u64, u64)) -> Option<u64> {
-        let va = self.store.seen.get(key).copied();
-        if va.is_some() {
+    fn seen(&self, key: &(u8, u64, u64, u64)) -> Option<(u64, u32)> {
+        let hit = self.store.seen.get(key).copied();
+        if hit.is_some() {
             UNPACKED_AGAIN.hit();
         }
-        va
+        hit
     }
 
-    /// `bytes` on the card (16-byte aligned), remembered under `key`.
-    unsafe fn put(&mut self, key: (u8, u64, u64, u64), bytes: &[u8]) -> Option<u64> {
+    /// `bytes` on the card (16-byte aligned), remembered under `key` with optional `meta` (max
+    /// vertex index for cluster index streams).
+    unsafe fn put(&mut self, key: (u8, u64, u64, u64), bytes: &[u8], meta: u32) -> Option<u64> {
         let need = (bytes.len() as u64).max(16).next_multiple_of(16);
-        if self.store.chunk.as_ref().map_or(true, |c| c.1 - c.2 < need) {
+        if self.store.chunk.as_ref().map_or(true, |(s, used)| s.size - *used < need) {
             let size = need.max(UNPACKED_CHUNK);
-            let m = mapped(self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), size, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-            if let Some((old, _, _)) = self.store.chunk.replace((m, size, 0)) {
-                self.retired.push(old.buf);
+            let slab = self.pool.take(self.dev, size)?;
+            if let Some((old, _)) = self.store.chunk.replace((slab, 0)) {
+                self.retired_uploads.push(old);
             }
             self.store.seen.clear();
         }
-        let c = self.store.chunk.as_mut().unwrap();
-        let at = c.2;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), c.0.ptr.add(at as usize), bytes.len());
-        c.2 += need;
+        let (slab, used) = self.store.chunk.as_mut().unwrap();
+        let at = *used;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), slab.ptr.add(at as usize), bytes.len());
+        *used += need;
         UNPACKED_BYTES.add(bytes.len() as u64);
-        let va = c.0.buf.GetGPUVirtualAddress() + at;
-        self.store.seen.insert(key, va);
+        let va = slab.va + at;
+        self.store.seen.insert(key, (va, meta));
         Some(va)
     }
 
@@ -916,12 +1134,12 @@ impl Unpack<'_> {
         let mut stream = read_game(at, pool_at)?;
         let entries = crate::packed::pool_entries(&stream, triangles as usize)?;
         stream.extend(read_game(at + pool_at as u64, 2 * entries)?);
-        let (ix, wrong) = crate::packed::indices(&stream, triangles as usize, turned)?;
-        let top = ix.iter().copied().max().map_or(0, u32::from);
         let key = (turned as u8, at, u64::from(triangles), hash_of(&[&stream]));
-        if let Some(va) = self.seen(&key) {
+        if let Some((va, top)) = self.seen(&key) {
             return Some((va, top));
         }
+        let (ix, wrong) = crate::packed::indices(&stream, triangles as usize, turned)?;
+        let top = ix.iter().copied().max().map_or(0, u32::from);
         let n = u64::from(wrong.cluster + wrong.pool);
         if n != 0 {
             UNPACK_WRONG.add(n);
@@ -930,7 +1148,7 @@ impl Unpack<'_> {
             }
         }
         UNPACKED_INDEX.hit();
-        Some((self.put(key, bytes(&ix))?, top))
+        Some((self.put(key, bytes(&ix), top)?, top))
     }
 
     /// The card address of a copy of the `len` bytes at game address `at`, as the processor holds
@@ -942,11 +1160,11 @@ impl Unpack<'_> {
         }
         let data = read_game(at, len as usize)?;
         let key = (3, at, len, hash_of(&[&data]));
-        if let Some(va) = self.seen(&key) {
+        if let Some((va, _)) = self.seen(&key) {
             return Some(va);
         }
         PLAIN_SENT.hit();
-        self.put(key, &data)
+        self.put(key, &data, 0)
     }
 
     /// The card address of three floats a vertex for the `count` quantized vertices `stride`
@@ -955,12 +1173,12 @@ impl Unpack<'_> {
         let header = read_game(at.checked_sub(crate::packed::HEADER as u64)?, crate::packed::HEADER)?;
         let data = read_game(at, if count == 0 { 0 } else { (count as usize - 1) * stride as usize + 8 })?;
         let key = (2, at, u64::from(count) << 32 | stride, hash_of(&[&header, &data]));
-        if let Some(va) = self.seen(&key) {
+        if let Some((va, _)) = self.seen(&key) {
             return Some(va);
         }
         let p = crate::packed::positions(&header, &data, stride as usize, count as usize)?;
         UNPACKED_VERTEX.hit();
-        self.put(key, bytes(&p))
+        self.put(key, bytes(&p), 0)
     }
 }
 
@@ -1182,7 +1400,10 @@ impl Builder {
             let image_pso = [a?, b?, c?];
             let empty = build_empty_sync(&dev)?;
             let zeros = mapped(&dev, &heap(D3D12_HEAP_TYPE_UPLOAD), 256, false, D3D12_RESOURCE_STATE_GENERIC_READ)?.buf;
-            let geo = mapped(&dev, &heap(D3D12_HEAP_TYPE_UPLOAD), 256, false, D3D12_RESOURCE_STATE_GENERIC_READ)?.buf;
+            let upload_pool = UploadPool::new();
+            let mut upload_arena = UploadArena::new(4 << 20);
+            let mut retired_uploads = Vec::new();
+            let geo = upload_arena.alloc(&dev, &upload_pool, &[0u8; 256], &mut retired_uploads)?;
             let mut b = Builder {
                 geo,
                 zeros,
@@ -1196,7 +1417,12 @@ impl Builder {
                 dev,
                 map: BTreeMap::new(),
                 scratch_pool: ScratchPool::new(),
+                upload_pool,
+                upload_arena,
+                readback_pool: ReadbackPool::new(),
                 retired_uav: Vec::new(),
+                retired_uploads,
+                retired_readbacks: Vec::new(),
                 retired: Vec::new(),
                 pending_misses: Vec::new(),
                 rows: Vec::new(),
@@ -1220,10 +1446,10 @@ impl Builder {
         }
     }
 
-    /// The registry's new version to the card (an upload buffer the card reads, never written
-    /// again: the old one is released after the lists recorded so far), if it changed. Header
-    /// [count, 0, 0, 0], then 64 bytes a top level sorted by game address: address (2 dwords),
-    /// the game slot of our structure's view, the instance count, the image's address (2).
+    /// The registry's new version to the card (in a pooled upload slab the card reads, never
+    /// written again: the old slab is retired after the lists recorded so far), if it changed.
+    /// Header [count, 0, 0, 0], then 64 bytes a top level sorted by game address: address (2
+    /// dwords), the game slot of our structure's view, the instance count, the image's address (2).
     unsafe fn flush_registry(&mut self) {
         if !std::mem::take(&mut self.registry_changed) {
             return;
@@ -1233,14 +1459,13 @@ impl Builder {
             w.extend([k as u32, (k >> 32) as u32, slot, n, k as u32, (k >> 32) as u32]);
             w.extend([0; 10]);
         }
-        let Some(m) = mapped(&self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), w.len() as u64 * 4, false, D3D12_RESOURCE_STATE_GENERIC_READ) else {
+        let Some((slab, va)) = self.upload_arena.alloc(&self.dev, &self.upload_pool, bytes(&w), &mut self.retired_uploads) else {
             self.registry_changed = true;
             return;
         };
-        std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, m.ptr, w.len() * 4);
-        gfx::set_rt_table(m.buf.GetGPUVirtualAddress());
-        if let Some(old) = self.registry.replace(m.buf) {
-            self.retired.push(old);
+        gfx::set_rt_table(va);
+        if let Some(old) = self.registry.replace(slab) {
+            self.retire_upload(old);
         }
         REGISTRY.hit();
     }
@@ -1318,26 +1543,37 @@ impl Builder {
     /// The per-geometry table (`GeometryEntry`), indexed by an instance's geometry base plus the
     /// committed geometry index.
     pub fn geometry_table(&self) -> u64 {
-        unsafe { self.geo.GetGPUVirtualAddress() }
+        self.geo.1
+    }
+    fn retire_upload(&mut self, slab: std::sync::Arc<UploadSlab>) {
+        if self.retired_uploads.last().is_none_or(|prev| !std::sync::Arc::ptr_eq(prev, &slab)) {
+            self.retired_uploads.push(slab);
+        }
     }
     /// Buffers no longer ours to use; release them once the card is past the lists recorded so far.
     pub fn drain_retired(&mut self) -> Vec<ID3D12Resource> {
         let mut out = std::mem::take(&mut self.retired);
         out.extend(self.retired_uav.drain(..).map(|b| b.buf));
+        self.retired_uploads.clear();
+        self.retired_readbacks.clear();
         out
     }
     /// Live runtime release: retired one-shot buffers plus an optional fence-completion callback
-    /// that recycles per-call UAV buffers back to `scratch_pool`, returns freed pool/side-image
-    /// subranges to their coalescing free lists, clears emptied side-image homes, and harvests
-    /// per-call miss counts strictly after every list and queue referencing them has finished.
+    /// that recycles per-call UAV buffers back to `scratch_pool`, returns upload slabs and read-back
+    /// blocks to `upload_pool`/`readback_pool` once their last `Arc` drops, returns freed
+    /// pool/side-image subranges to their coalescing free lists, clears emptied side-image homes,
+    /// and harvests per-call miss counts strictly after every list and queue referencing them has
+    /// finished.
     pub fn drain_for_release(&mut self) -> (Vec<ID3D12Resource>, Option<Box<dyn FnOnce() + Send>>) {
         let retired = std::mem::take(&mut self.retired);
         let uavs = std::mem::take(&mut self.retired_uav);
+        let uploads = std::mem::take(&mut self.retired_uploads);
+        let readbacks = std::mem::take(&mut self.retired_readbacks);
         let misses = std::mem::take(&mut self.pending_misses);
         let p0 = self.pool[0].take_release_work();
         let p1 = self.pool[1].take_release_work();
         let ps = self.side_images.take_release_work();
-        if uavs.is_empty() && misses.is_empty() && p0.1.is_empty() && p1.1.is_empty() && ps.1.is_empty() && ps.2.is_empty() {
+        if uavs.is_empty() && uploads.is_empty() && readbacks.is_empty() && misses.is_empty() && p0.1.is_empty() && p1.1.is_empty() && ps.1.is_empty() && ps.2.is_empty() {
             return (retired, None);
         }
         let pool = self.scratch_pool.clone();
@@ -1345,6 +1581,8 @@ impl Builder {
             for rb in misses {
                 INST_NOT_FOUND.add(unsafe { rb.read_misses() } as u64);
             }
+            drop(uploads);
+            drop(readbacks);
             pool.give_back(uavs);
             for (dst, ranges, clears) in [p0, p1, ps] {
                 if !ranges.is_empty() {
@@ -1358,36 +1596,55 @@ impl Builder {
         (retired, Some(cb))
     }
 
+    unsafe fn evict_overlapped(&mut self, k: u64, key: u64, span: u64, tlas: bool) {
+        if EVICTED.hit() <= 16 {
+            let s = &self.map[&k];
+            host::log!("rt: the structure at {k:#x} (span {:#x}, {}) is evicted by one placed at {key:#x} (span {span:#x}, {})", s.span, if s.tlas { "top level" } else { "bottom level" }, if tlas { "top level" } else { "bottom level" });
+        }
+        if self.lost.len() < 1 << 16 {
+            self.lost.insert(k, "evicted by a structure placed over its range");
+        }
+        self.drop_key(k);
+    }
+
     /// The structure keyed at `key`, with room for `size` bytes: the one already there if it fits,
     /// else a new one, after evicting every structure whose game range meets [key, key + span).
     unsafe fn place(&mut self, key: u64, size: u64, span: u64, tlas: bool, short: bool) -> Option<&mut Structure> {
+        let end = key.saturating_add(span.max(1));
         let fits = matches!(self.map.get(&key), Some(s) if s.size >= size && s.tlas == tlas);
-        if !fits {
-            let end = key + span.max(1);
-            let dead: Vec<u64> = self.map.range(..end).filter(|(k, s)| **k == key || **k + s.span > key).map(|(k, _)| *k).collect();
-            for k in dead {
-                if k != key {
-                    if EVICTED.hit() <= 16 {
-                        let s = &self.map[&k];
-                        host::log!("rt: the structure at {k:#x} (span {:#x}, {}) is evicted by one placed at {key:#x} (span {span:#x}, {})", s.span, if s.tlas { "top level" } else { "bottom level" }, if tlas { "top level" } else { "bottom level" });
-                    }
+        if fits {
+            // Preserve the strict non-overlapping interval invariant if `span` grew at `key`.
+            let old_end = key.saturating_add(self.map[&key].span.max(1));
+            if end > old_end {
+                let dead: Vec<u64> = self
+                    .map
+                    .range((std::ops::Bound::Excluded(key), std::ops::Bound::Excluded(end)))
+                    .map(|(&k, _)| k)
+                    .collect();
+                for k in dead {
+                    self.evict_overlapped(k, key, span, tlas);
                 }
-                if k != key && self.lost.len() < 1 << 16 {
-                    self.lost.insert(k, "evicted by a structure placed over its range");
-                }
+            }
+            let s = self.map.get_mut(&key).unwrap();
+            s.span = span;
+            return Some(s);
+        }
+        let dead = overlapping_keys(&self.map, key, end, |s| s.span);
+        for k in dead {
+            if k != key {
+                self.evict_overlapped(k, key, span, tlas);
+            } else {
                 self.drop_key(k);
             }
-            self.lost.remove(&key);
-            // Pre-size top-level structures so instance-count growth rarely relocates `s.va`
-            // while an earlier command list is still recording against the registry.
-            let size = align(if tlas { size.max(2 << 20) } else { size });
-            let (chunk, off, va, _) = self.pool[short as usize].alloc(&self.dev, size, &mut self.retired)?;
-            self.map.insert(key, Structure { chunk, off, short, va, size, span, tlas, updatable: false, geom: (0, 0), instance_table: None, compacted: None, image: None, view: None });
-            self.keys_changed();
         }
-        let s = self.map.get_mut(&key).unwrap();
-        s.span = span;
-        Some(s)
+        self.lost.remove(&key);
+        // Pre-size top-level structures so instance-count growth rarely relocates `s.va`
+        // while an earlier command list is still recording against the registry.
+        let size = align(if tlas { size.max(2 << 20) } else { size });
+        let (chunk, off, va, _) = self.pool[short as usize].alloc(&self.dev, size, &mut self.retired)?;
+        self.map.insert(key, Structure { chunk, off, short, va, size, span, tlas, updatable: false, geom: (0, 0), instance_table: None, compacted: None, image: None, view: None });
+        self.keys_changed();
+        Some(self.map.get_mut(&key).unwrap())
     }
 
     /// The structure at `key` gone: its pool range, table rows, compacted-size ref, side image and
@@ -1501,7 +1758,13 @@ impl Builder {
         } else {
             geoms = game_geometry(&inputs);
             let nan = self.nan.buf.GetGPUVirtualAddress();
-            entries = translate(&mut geoms, home, nan, &mut Unpack { dev: &self.dev, store: &mut self.unpacked, retired: &mut self.retired }).0;
+            entries = translate(
+                &mut geoms,
+                home,
+                nan,
+                &mut Unpack { dev: &self.dev, pool: &self.upload_pool, store: &mut self.unpacked, retired_uploads: &mut self.retired_uploads },
+            )
+            .0;
             inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             inputs.Anonymous.pGeometryDescs = geoms.as_ptr();
         }
@@ -1730,7 +1993,7 @@ impl Builder {
     /// The key snapshot no longer matches: the next instance pass makes a new one.
     fn keys_changed(&mut self) {
         if let Some((old, ..)) = self.keys_last.take() {
-            self.retired.push(old);
+            self.retire_upload(old);
         }
     }
 
@@ -1758,10 +2021,9 @@ impl Builder {
         }
     }
 
-    /// `data` in a new upload-heap buffer (`GENERIC_READ`), populated synchronously by the
-    /// processor before returning so every command list on every queue sees valid bytes
-    /// immediately regardless of submission or execution order.
-    unsafe fn upload_ro(&self, data: &[u8]) -> Option<ID3D12Resource> {
+    /// `data` in a dedicated committed upload-heap buffer (`GENERIC_READ`), used only for
+    /// long-lived cached headers (`self.headers`) so permanent headers never pin transient slabs.
+    unsafe fn upload_ro_committed(&self, data: &[u8]) -> Option<ID3D12Resource> {
         let n = data.len() as u64;
         let b = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), n, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         if n != 0 {
@@ -1778,18 +2040,18 @@ impl Builder {
     /// The geometry table's rows to the card, if any changed.
     unsafe fn flush_rows(&mut self) {
         if std::mem::take(&mut self.rows_changed) {
-            let g = self.upload_ro(bytes(&self.rows));
-            let Some(g) = g else {
+            let Some(g) = self.upload_arena.alloc(&self.dev, &self.upload_pool, bytes(&self.rows), &mut self.retired_uploads) else {
                 self.rows_changed = true;
                 return;
             };
             TABLE_VERSIONS.hit();
-            self.retired.push(std::mem::replace(&mut self.geo, g));
+            let (old, _) = std::mem::replace(&mut self.geo, g);
+            self.retire_upload(old);
         }
     }
 
     /// The sorted (game address, our address, geometry base) table of every bottom-level
-    /// structure, made once per change in read-only upload memory (`GENERIC_READ`).
+    /// structure, made once per change in a pooled read-only upload slab (`GENERIC_READ`).
     unsafe fn snapshot(&mut self) -> Option<(u64, u32)> {
         if let Some((_, va, n)) = self.keys_last {
             return Some((va, n));
@@ -1806,11 +2068,11 @@ impl Builder {
                 [*k, s.va, s.geom.0 as u64, img_sh8]
             })
             .collect();
-        let b = self.upload_ro(bytes(&rows))?;
+        let (slab, va) = self.upload_arena.alloc(&self.dev, &self.upload_pool, bytes(&rows), &mut self.retired_uploads)?;
         TABLE_VERSIONS.hit();
-        let at = (b.GetGPUVirtualAddress(), rows.len() as u32);
-        if let Some((old, ..)) = self.keys_last.replace((b, at.0, at.1)) {
-            self.retired.push(old);
+        let at = (va, rows.len() as u32);
+        if let Some((old, ..)) = self.keys_last.replace((slab, at.0, at.1)) {
+            self.retire_upload(old);
         }
         Some(at)
     }
@@ -1848,7 +2110,7 @@ impl Builder {
                 self.flush_registry();
                 return false;
             };
-            let Some(rb) = ReadbackBlock::new(&self.dev, post_bytes) else {
+            let Some(rb) = self.readback_pool.take(&self.dev, post_bytes) else {
                 self.retired_uav.push(SendBuf { buf: gpu, size: cap });
                 self.flush_registry();
                 return false;
@@ -1961,13 +2223,13 @@ impl Builder {
             // Copy this call's own postbuild/miss values to its read-back buffer; return to COMMON
             // before recycling via `retired_uav` once the card finishes.
             transition(list, &post_gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            list.CopyBufferRegion(&post_rb._buf, 0, &post_gpu, 0, post_bytes);
+            list.CopyBufferRegion(post_rb.buf(), 0, &post_gpu, 0, post_bytes);
             transition(list, &post_gpu, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
             self.retired_uav.push(SendBuf { buf: post_gpu, size: post_cap });
             if any_patch {
                 self.pending_misses.push(post_rb);
             } else {
-                self.retired.push(post_rb._buf.clone());
+                self.retired_readbacks.push(post_rb);
             }
         }
         self.flush_rows();
@@ -1986,9 +2248,8 @@ impl Builder {
                 None => None,
                 Some(Fixed::Card(va, len)) => Some((*va, *len)),
                 Some(Fixed::Bytes(f, None)) => {
-                    let Some(st) = self.upload_ro(f) else { continue };
-                    let va = st.GetGPUVirtualAddress();
-                    self.retired.push(st);
+                    let Some((slab, va)) = self.upload_arena.alloc(&self.dev, &self.upload_pool, f, &mut self.retired_uploads) else { continue };
+                    self.retire_upload(slab);
                     Some((va, f.len() as u64))
                 }
                 Some(Fixed::Bytes(f, Some(n))) => {
@@ -1997,7 +2258,7 @@ impl Builder {
                     let va = match self.headers.get(n) {
                         Some(h) => h.GetGPUVirtualAddress(),
                         None => {
-                            let Some(b) = self.upload_ro(f) else { continue };
+                            let Some(b) = self.upload_ro_committed(f) else { continue };
                             let va = b.GetGPUVirtualAddress();
                             self.headers.insert(*n, b);
                             HEADERS.hit();
@@ -2440,5 +2701,87 @@ mod index_tests {
         super::insert_free(&mut m, 0, 256);
         assert_eq!(m.len(), 1);
         assert_eq!(m.get(&0), Some(&1024));
+    }
+
+    #[test]
+    fn overlapping_keys_matches_linear_scan_and_preserves_disjoint_invariant() {
+        let mut map: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let key = (next() % 200) * 16;
+            let span = ((next() % 12) + 1) * 16;
+            let end = key + span;
+            let linear: Vec<u64> = map.range(..end).filter(|&(&k, &s)| k == key || k + s > key).map(|(&k, _)| k).collect();
+            let fast = super::overlapping_keys(&map, key, end, |&s| s);
+            assert_eq!(fast, linear, "O(log N) overlap query must match linear scan for [{key:#x}, {end:#x})");
+            for k in fast {
+                map.remove(&k);
+            }
+            map.insert(key, span);
+            // Verify strict non-overlapping invariant across every consecutive pair.
+            let mut prev_end = 0u64;
+            for (&k, &s) in &map {
+                assert!(k >= prev_end, "disjoint invariant violated: prev_end={prev_end:#x} > key={k:#x}");
+                prev_end = k + s;
+            }
+        }
+    }
+
+    #[test]
+    fn upload_pool_arena_and_readback_pool_recycle_on_last_arc_drop() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device5};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+        let dev: ID3D12Device5 = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory1().expect("CreateDXGIFactory1");
+            let adapter: IDXGIAdapter1 = f.EnumWarpAdapter().expect("EnumWarpAdapter");
+            let mut d: Option<ID3D12Device5> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d).expect("D3D12CreateDevice WARP");
+            d.unwrap()
+        };
+        unsafe {
+            // UploadPool + UploadArena: sub-allocates from 1 slab, rolls over, and recycles the
+            // first slab back into the pool as soon as its last Arc drops.
+            let pool = super::UploadPool::new();
+            let mut arena = super::UploadArena::new(4 << 20);
+            let mut retired = Vec::new();
+            let (s1, va1) = arena.alloc(&dev, &pool, &[0xAAu8; 64], &mut retired).unwrap();
+            let (s2, va2) = arena.alloc(&dev, &pool, &[0xBBu8; 64], &mut retired).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&s1, &s2), "small uploads share the active slab");
+            assert_eq!(va2, va1 + 64);
+            // Force a rollover with a >4 MiB allocation; old slab goes to `retired`.
+            let big = vec![0xCCu8; (4 << 20) + 16];
+            let (s3, _) = arena.alloc(&dev, &pool, &big, &mut retired).unwrap();
+            assert!(!std::sync::Arc::ptr_eq(&s1, &s3));
+            assert_eq!(retired.len(), 1);
+            assert!(pool.free.lock().unwrap().0.is_empty(), "slab stays live while Arcs exist");
+            let old_va = s1.va;
+            drop(s1);
+            drop(s2);
+            drop(retired);
+            assert_eq!(pool.free.lock().unwrap().0.len(), 1, "slab returns to UploadPool on last Arc drop");
+            let reused = pool.take(&dev, 4 << 20).unwrap();
+            assert_eq!(reused.va, old_va, "UploadPool must reuse recycled slab without reallocation");
+
+            // ReadbackPool: recycles block on last Arc drop and zeroes requested range on reuse.
+            let rb_pool = super::ReadbackPool::new();
+            let b1 = rb_pool.take(&dev, 256).unwrap();
+            let ptr1 = b1.ptr;
+            std::ptr::write_volatile(b1.ptr as *mut u32, 0x1234_5678);
+            let b1_clone = std::sync::Arc::clone(&b1);
+            drop(b1);
+            assert!(rb_pool.free.lock().unwrap().0.is_empty(), "ReadbackBlock stays live while cloned");
+            drop(b1_clone);
+            assert_eq!(rb_pool.free.lock().unwrap().0.len(), 1, "ReadbackBlock returns to pool on last drop");
+            let b2 = rb_pool.take(&dev, 256).unwrap();
+            assert_eq!(b2.ptr, ptr1, "ReadbackPool must reuse recycled block");
+            assert_eq!(b2.read_misses(), 0, "reused ReadbackBlock must be zeroed");
+        }
     }
 }

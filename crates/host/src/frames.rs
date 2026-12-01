@@ -251,6 +251,19 @@ static SYNC_DESC_O3_US: AtomicU64 = AtomicU64::new(0);
 static SYNC_DESC_SWEEP_US: AtomicU64 = AtomicU64::new(0);
 static SYNC_DESC_MAX_THR_US: AtomicU64 = AtomicU64::new(0);
 static SYNC_DESC_MAX_THR_TID: AtomicU64 = AtomicU64::new(0);
+// Per-frame pipeline compile wait, ray-tracing builder CPU/sync, UpdateTileMappings, and mem state lock.
+static SYNC_PSO_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_PSO_WAITS: AtomicU64 = AtomicU64::new(0);
+static SYNC_RT_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_RT_LOCK_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_RT_CALLS: AtomicU64 = AtomicU64::new(0);
+static SYNC_RT_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static SYNC_RT_READ_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_UTM_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_UTM_CALLS: AtomicU64 = AtomicU64::new(0);
+static SYNC_UTM_TILES: AtomicU64 = AtomicU64::new(0);
+static SYNC_MEM_LOCK_HELD_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_MEM_LOCK_WAIT_US: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub fn add_settle_wait_us(us: u64) {
@@ -323,6 +336,69 @@ pub fn note_desc_frame_us(copy_us: u64, make_us: u64, o3_us: u64, sweep_us: u64,
         SYNC_DESC_MAX_THR_US.store(max_thr_us, Relaxed);
         SYNC_DESC_MAX_THR_TID.store(max_thr_tid as u64, Relaxed);
     }
+}
+
+/// Record a draw/dispatch waiting for a cold pipeline compile (us).
+#[inline]
+pub fn add_pso_wait_us(us: u64) {
+    SYNC_PSO_WAITS.fetch_add(1, Relaxed);
+    if us > 0 { SYNC_PSO_WAIT_US.fetch_add(us, Relaxed); }
+}
+
+/// Record one ray-tracing builder call's wall time (us).
+#[inline]
+pub fn add_rt_call_us(us: u64) {
+    SYNC_RT_CALLS.fetch_add(1, Relaxed);
+    if us > 0 { SYNC_RT_US.fetch_add(us, Relaxed); }
+}
+
+/// Record time spent waiting on the ray-tracing builder lock (us).
+#[inline]
+pub fn add_rt_lock_wait_us(us: u64) {
+    if us > 0 { SYNC_RT_LOCK_WAIT_US.fetch_add(us, Relaxed); }
+}
+
+/// Record one committed resource allocation inside the ray-tracing builder.
+#[inline]
+pub fn add_rt_alloc() {
+    SYNC_RT_ALLOCS.fetch_add(1, Relaxed);
+}
+
+/// Record time spent reading game memory inside the ray-tracing builder (us).
+#[inline]
+pub fn add_rt_read_us(us: u64) {
+    if us > 0 { SYNC_RT_READ_US.fetch_add(us, Relaxed); }
+}
+
+/// Record one `UpdateTileMappings` call on the stream card submitter (us, tiles).
+#[inline]
+pub fn add_utm_us(us: u64, tiles: u64) {
+    SYNC_UTM_CALLS.fetch_add(1, Relaxed);
+    if us > 0 { SYNC_UTM_US.fetch_add(us, Relaxed); }
+    if tiles > 0 { SYNC_UTM_TILES.fetch_add(tiles, Relaxed); }
+}
+
+/// Record one `mem` state lock hold and wait (us).
+#[inline]
+pub fn add_mem_lock_us(held_us: u64, wait_us: u64) {
+    if held_us > 0 { SYNC_MEM_LOCK_HELD_US.fetch_add(held_us, Relaxed); }
+    if wait_us > 0 { SYNC_MEM_LOCK_WAIT_US.fetch_add(wait_us, Relaxed); }
+}
+
+/// Record blocking times inside frame `k`'s `present_now()` (ring fence wait, DXGI Present, O3 boundary).
+pub fn note_present_timing_us(k: u64, fence_us: u64, dxgi_us: u64, o3_us: u64) {
+    if k == 0 || (fence_us == 0 && dxgi_us == 0 && o3_us == 0) {
+        return;
+    }
+    let idx = k as usize - 1;
+    let mut sr = SYNC_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    if sr.len() <= idx {
+        sr.resize(idx + 1, SyncRow::default());
+    }
+    let s = &mut sr[idx];
+    s.present_fence_us = s.present_fence_us.saturating_add(fence_us);
+    s.dxgi_present_us = s.dxgi_present_us.saturating_add(dxgi_us);
+    s.o3_present_us = s.o3_present_us.saturating_add(o3_us);
 }
 
 /// Nanoseconds per QPC tick (cached once).
@@ -402,6 +478,22 @@ pub struct SyncRow {
     pub desc_sweep_us: u64,
     pub desc_max_thr_us: u64,
     pub desc_max_thr_tid: u32,
+    // S0 full-cause attribution (always-on, lock-free per-frame accumulators)
+    pub pso_wait_us: u64,
+    pub pso_waits: u32,
+    pub rt_us: u64,
+    pub rt_lock_wait_us: u64,
+    pub rt_calls: u32,
+    pub rt_allocs: u32,
+    pub rt_read_us: u64,
+    pub utm_us: u64,
+    pub utm_calls: u32,
+    pub utm_tiles: u32,
+    pub mem_lock_held_us: u64,
+    pub mem_lock_wait_us: u64,
+    pub present_fence_us: u64,
+    pub dxgi_present_us: u64,
+    pub o3_present_us: u64,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -575,6 +667,18 @@ pub fn present_called() -> u64 {
     let desc_sweep_us = SYNC_DESC_SWEEP_US.swap(0, Relaxed);
     let desc_max_thr_us = SYNC_DESC_MAX_THR_US.swap(0, Relaxed);
     let desc_max_thr_tid = SYNC_DESC_MAX_THR_TID.swap(0, Relaxed) as u32;
+    let pso_wait_us = SYNC_PSO_WAIT_US.swap(0, Relaxed);
+    let pso_waits = SYNC_PSO_WAITS.swap(0, Relaxed) as u32;
+    let rt_us = SYNC_RT_US.swap(0, Relaxed);
+    let rt_lock_wait_us = SYNC_RT_LOCK_WAIT_US.swap(0, Relaxed);
+    let rt_calls = SYNC_RT_CALLS.swap(0, Relaxed) as u32;
+    let rt_allocs = SYNC_RT_ALLOCS.swap(0, Relaxed) as u32;
+    let rt_read_us = SYNC_RT_READ_US.swap(0, Relaxed);
+    let utm_us = SYNC_UTM_US.swap(0, Relaxed);
+    let utm_calls = SYNC_UTM_CALLS.swap(0, Relaxed) as u32;
+    let utm_tiles = SYNC_UTM_TILES.swap(0, Relaxed) as u32;
+    let mem_lock_held_us = SYNC_MEM_LOCK_HELD_US.swap(0, Relaxed);
+    let mem_lock_wait_us = SYNC_MEM_LOCK_WAIT_US.swap(0, Relaxed);
     let mut r = rows();
     let k = CALLS.fetch_add(1, Relaxed) + 1;
     let i = k as usize - 1;
@@ -616,6 +720,18 @@ pub fn present_called() -> u64 {
     s.desc_sweep_us = desc_sweep_us;
     s.desc_max_thr_us = desc_max_thr_us;
     s.desc_max_thr_tid = desc_max_thr_tid;
+    s.pso_wait_us = pso_wait_us;
+    s.pso_waits = pso_waits;
+    s.rt_us = rt_us;
+    s.rt_lock_wait_us = rt_lock_wait_us;
+    s.rt_calls = rt_calls;
+    s.rt_allocs = rt_allocs;
+    s.rt_read_us = rt_read_us;
+    s.utm_us = utm_us;
+    s.utm_calls = utm_calls;
+    s.utm_tiles = utm_tiles;
+    s.mem_lock_held_us = mem_lock_held_us;
+    s.mem_lock_wait_us = mem_lock_wait_us;
     k
 }
 
@@ -989,15 +1105,49 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
         };
         summarize("slow >=40ms", &slow);
         summarize("normal <40ms", &normal);
+
+        let summarize_s0 = |label: &str, slice: &[&SlowRow]| {
+            if slice.is_empty() {
+                return;
+            }
+            let n = slice.len() as f64;
+            let sum_ms = |f: fn(&SyncRow) -> u64| slice.iter().map(|x| f(&x.sync) as f64 / 1000.0).sum::<f64>();
+            let max_ms = |f: fn(&SyncRow) -> u64| slice.iter().map(|x| f(&x.sync) as f64 / 1000.0).fold(0.0f64, f64::max);
+            let rt_sum = sum_ms(|s| s.rt_us);
+            let rt_lock = sum_ms(|s| s.rt_lock_wait_us);
+            let rt_read = sum_ms(|s| s.rt_read_us);
+            let rt_calls: u64 = slice.iter().map(|x| x.sync.rt_calls as u64).sum();
+            let rt_allocs: u64 = slice.iter().map(|x| x.sync.rt_allocs as u64).sum();
+            let pso_sum = sum_ms(|s| s.pso_wait_us);
+            let pso_n: u64 = slice.iter().map(|x| x.sync.pso_waits as u64).sum();
+            let utm_sum = sum_ms(|s| s.utm_us);
+            let utm_n: u64 = slice.iter().map(|x| x.sync.utm_calls as u64).sum();
+            let utm_t: u64 = slice.iter().map(|x| x.sync.utm_tiles as u64).sum();
+            let mem_h = sum_ms(|s| s.mem_lock_held_us);
+            let mem_w = sum_ms(|s| s.mem_lock_wait_us);
+            let pr_f = sum_ms(|s| s.present_fence_us);
+            let pr_d = sum_ms(|s| s.dxgi_present_us);
+            let pr_o3 = sum_ms(|s| s.o3_present_us);
+            crate::log!(
+                "sync: s0 ({label}, {} frames): rt={rt_sum:.1}ms(mean={:.2} max={:.2} lock={rt_lock:.1} read={rt_read:.1} calls={rt_calls} allocs={rt_allocs}) pso={pso_sum:.1}ms(n={pso_n} max={:.2}) utm={utm_sum:.1}ms(n={utm_n} tiles={utm_t} max={:.2}) mem_lock={mem_h:.1}ms(wait={mem_w:.1}) present(fence={pr_f:.1} dxgi={pr_d:.1} o3={pr_o3:.1} ms)",
+                slice.len(),
+                rt_sum / n,
+                max_ms(|s| s.rt_us),
+                max_ms(|s| s.pso_wait_us),
+                max_ms(|s| s.utm_us),
+            );
+        };
+        summarize_s0("slow >=40ms", &slow);
+        summarize_s0("normal <40ms", &normal);
     }
 
     let mut tsv = String::from(
-        "frame\tt_call_ms\td_call_ms\tap_ms\trec_ms\tiss_ms\tcard_lag_ms\tcopy_waits\tcopy_unflushed\tcopy_queued\tcopy_gpu\tcopy_max_ms\tcopy_max_q\tcopy_a_ms\tcopy_b_ms\tcopy_c_ms\tcopy_class\tsettle_ms\twire_game_ms\twire_game_max_ms\twire_bg_ms\twire_hold_max_ms\twire_hold_site\ttex_make_ms\treadback_ms\twriteback_ms\tran_before_ms\tbg_pace_ms\tsubmits\tsubmit_ms\tsubmit_max_ms\tsubmit_before_ms\tsubmit_ring_ms\tsubmit_layout_ms\tsubmit_exec_ms\tsubmit_drain_ms\tdesc_copy_ms\tdesc_make_ms\tdesc_o3_ms\tdesc_sweep_ms\tdesc_max_thr_ms\tdesc_max_thr_tid\n",
+        "frame\tt_call_ms\td_call_ms\tap_ms\trec_ms\tiss_ms\tcard_lag_ms\tcopy_waits\tcopy_unflushed\tcopy_queued\tcopy_gpu\tcopy_max_ms\tcopy_max_q\tcopy_a_ms\tcopy_b_ms\tcopy_c_ms\tcopy_class\tsettle_ms\twire_game_ms\twire_game_max_ms\twire_bg_ms\twire_hold_max_ms\twire_hold_site\ttex_make_ms\treadback_ms\twriteback_ms\tran_before_ms\tbg_pace_ms\tsubmits\tsubmit_ms\tsubmit_max_ms\tsubmit_before_ms\tsubmit_ring_ms\tsubmit_layout_ms\tsubmit_exec_ms\tsubmit_drain_ms\tdesc_copy_ms\tdesc_make_ms\tdesc_o3_ms\tdesc_sweep_ms\tdesc_max_thr_ms\tdesc_max_thr_tid\tpso_wait_ms\tpso_waits\trt_ms\trt_lock_wait_ms\trt_calls\trt_allocs\trt_read_ms\tutm_ms\tutm_calls\tutm_tiles\tmem_lock_held_ms\tmem_lock_wait_ms\tpresent_fence_ms\tdxgi_present_ms\to3_present_ms\n",
     );
     for x in &slow {
         let s = &x.sync;
         tsv.push_str(&format!(
-            "{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\n",
+            "{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\n",
             x.frame,
             x.t_call_ms,
             x.d_call_ms,
@@ -1040,6 +1190,21 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
             s.desc_sweep_us as f64 / 1000.0,
             s.desc_max_thr_us as f64 / 1000.0,
             s.desc_max_thr_tid,
+            s.pso_wait_us as f64 / 1000.0,
+            s.pso_waits,
+            s.rt_us as f64 / 1000.0,
+            s.rt_lock_wait_us as f64 / 1000.0,
+            s.rt_calls,
+            s.rt_allocs,
+            s.rt_read_us as f64 / 1000.0,
+            s.utm_us as f64 / 1000.0,
+            s.utm_calls,
+            s.utm_tiles,
+            s.mem_lock_held_us as f64 / 1000.0,
+            s.mem_lock_wait_us as f64 / 1000.0,
+            s.present_fence_us as f64 / 1000.0,
+            s.dxgi_present_us as f64 / 1000.0,
+            s.o3_present_us as f64 / 1000.0,
         ));
     }
     if let Err(e) = std::fs::write(path, tsv) {
@@ -1053,7 +1218,7 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
         for x in top {
             let s = &x.sync;
             crate::log!(
-                "  frame {:>5} t={:>7.1}ms d_call={:>6.1}ms (ap={:>5.1} rec={:>5.1} iss={:>5.1} card={:>5.1}) copy_max={:>5.1}ms[{} A={:.1} B={:.1} C={:.1} {}] wire_g={:.1}(max={:.1}) wire_bg={:.1} hold_max={:.1}[{}] tex_mk={:.1} settle={:.1} rb={:.1} wb={:.1} ran={:.1} bg_pace={:.1} sub={:.1}(n={} max={:.1} bef={:.1} rng={:.1} lay={:.1} ex={:.1} dr={:.1}) desc_thr={:.1}(cp={:.1} mk={:.1} o3={:.1} sw={:.1})",
+                "  frame {:>5} t={:>7.1}ms d_call={:>6.1}ms (ap={:>5.1} rec={:>5.1} iss={:>5.1} card={:>5.1}) copy_max={:>5.1}ms[{} A={:.1} B={:.1} C={:.1} {}] wire_g={:.1}(max={:.1}) wire_bg={:.1} hold_max={:.1}[{}] tex_mk={:.1} settle={:.1} rb={:.1} wb={:.1} ran={:.1} bg_pace={:.1} sub={:.1}(n={} max={:.1} bef={:.1} rng={:.1} lay={:.1} ex={:.1} dr={:.1}) desc_thr={:.1}(cp={:.1} mk={:.1} o3={:.1} sw={:.1}) pso={:.1}(n={}) rt={:.1}(lk={:.1} rd={:.1} n={} al={}) utm={:.1}(n={} t={}) mem={:.1}(w={:.1}) pr(f={:.1} dx={:.1} o3={:.1})",
                 x.frame,
                 x.t_call_ms,
                 x.d_call_ms,
@@ -1091,6 +1256,21 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
                 s.desc_make_us as f64 / 1000.0,
                 s.desc_o3_us as f64 / 1000.0,
                 s.desc_sweep_us as f64 / 1000.0,
+                s.pso_wait_us as f64 / 1000.0,
+                s.pso_waits,
+                s.rt_us as f64 / 1000.0,
+                s.rt_lock_wait_us as f64 / 1000.0,
+                s.rt_read_us as f64 / 1000.0,
+                s.rt_calls,
+                s.rt_allocs,
+                s.utm_us as f64 / 1000.0,
+                s.utm_calls,
+                s.utm_tiles,
+                s.mem_lock_held_us as f64 / 1000.0,
+                s.mem_lock_wait_us as f64 / 1000.0,
+                s.present_fence_us as f64 / 1000.0,
+                s.dxgi_present_us as f64 / 1000.0,
+                s.o3_present_us as f64 / 1000.0,
             );
         }
     }
@@ -1225,5 +1405,48 @@ mod tests {
         assert_eq!(sr2.desc_copy_us, 0);
         assert_eq!(sr2.desc_max_thr_us, 0);
         assert_eq!(sr2.desc_max_thr_tid, 0);
+    }
+
+    /// S0 per-frame counters (PSO wait, RT builder, UTM, mem lock, present timings) accumulate
+    /// cleanly per frame and reset on present.
+    #[test]
+    fn s0_counters_accumulate_and_reset_per_frame() {
+        let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        add_pso_wait_us(12_500);
+        add_rt_call_us(3400);
+        add_rt_lock_wait_us(250);
+        add_rt_alloc();
+        add_rt_alloc();
+        add_rt_read_us(1100);
+        add_utm_us(800, 16);
+        add_utm_us(400, 8);
+        add_mem_lock_us(900, 150);
+        let k1 = present_called();
+        note_present_timing_us(k1, 2100, 4500, 300);
+        let sr1 = sync_snapshot()[k1 as usize - 1];
+        assert_eq!(sr1.pso_wait_us, 12_500);
+        assert_eq!(sr1.pso_waits, 1);
+        assert_eq!(sr1.rt_us, 3400);
+        assert_eq!(sr1.rt_lock_wait_us, 250);
+        assert_eq!(sr1.rt_calls, 1);
+        assert_eq!(sr1.rt_allocs, 2);
+        assert_eq!(sr1.rt_read_us, 1100);
+        assert_eq!(sr1.utm_us, 1200);
+        assert_eq!(sr1.utm_calls, 2);
+        assert_eq!(sr1.utm_tiles, 24);
+        assert_eq!(sr1.mem_lock_held_us, 900);
+        assert_eq!(sr1.mem_lock_wait_us, 150);
+        assert_eq!(sr1.present_fence_us, 2100);
+        assert_eq!(sr1.dxgi_present_us, 4500);
+        assert_eq!(sr1.o3_present_us, 300);
+
+        let k2 = present_called();
+        let sr2 = sync_snapshot()[k2 as usize - 1];
+        assert_eq!(sr2.pso_wait_us, 0);
+        assert_eq!(sr2.rt_us, 0);
+        assert_eq!(sr2.rt_allocs, 0);
+        assert_eq!(sr2.utm_us, 0);
+        assert_eq!(sr2.mem_lock_held_us, 0);
+        assert_eq!(sr2.present_fence_us, 0);
     }
 }
