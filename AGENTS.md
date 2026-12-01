@@ -25,6 +25,22 @@ instructions; treat them as historical leads to verify against the actual execut
   `victory-native-amd` (the runner; also accepts `--prebuild` and `--check`, unique basename isolates AMD `DxcCache`),
   `victory-setup-amd` (clean-room `VICTORY_SITES` generator & `--check`), and `victory-prebuild-amd` (standalone
   pipeline prebuild).
+- **Mandatory fresh setup & offline shader translation (before first run)**: Shaders, `shader.pack` files,
+  `mods\shaders` overrides, and pipeline caches from any previous or other Victory / Native-Runtime project are **not
+  compatible** and are hard-rejected at startup (`runtime=native-runtime-amd` stamp in `index.tsv`, `VXAMDPK` pack
+  footer, and `VAMDPB04` scoped pipeline libraries under `pipelines\amd-<hash>\`). A fresh offline shader translation
+  (shader cache build) **must** be performed before the first run — and rebuilt whenever `crates/xlate` translation
+  logic changes:
+  - First-time / fresh setup: run `.\scripts\setup.ps1 -GameDir <path>` (creates an isolated `.victory-work\`
+    workspace, writes `.victory-paths.json`, generates all 6 `VICTORY_SITES` files via `victory-setup-amd`, extracts
+    shader containers via `shader-tool`, runs mandatory offline DXIL shader translation via `xlate build` + `xlate pack`,
+    and builds `victory-native-amd`).
+  - Rebuilding the offline shader cache alone: run `.\scripts\build-cache.ps1 -RtFastMiss` (non-AMD GPUs:
+    `-MaxWave 32 -Rdna:$false`).
+  - Verifying readiness without launching: run `.\scripts\setup.ps1 -CheckOnly` (or `victory-setup-amd --check`).
+  - Warming GPU pipelines (recommended after the first live run records `*.pipelines.tsv`): run
+    `.\scripts\prebuild.ps1` (`victory-native-amd --prebuild`) to pre-compile pipelines into the scoped cache and
+    exclusive AMD `DxcCache`.
 - **DirectX 12 Agility SDK**: set `VICTORY_AGILITY_SDK=<version>` (e.g. `620` for package `1.620.x`) at build time.
   Optional on Windows 11 (pins a known `D3D12Core.dll`), required on Windows 10 (for enhanced barriers).
   `crates/host/build.rs` emits `D3D12SDKVersion` and `D3D12SDKPath` (`.\D3D12\`), and each binary / device-creating
