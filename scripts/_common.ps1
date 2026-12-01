@@ -357,12 +357,25 @@ function Test-VictoryCacheGpuMatch {
     return ""
 }
 
-function Get-VictoryCacheRebuildHint {
-    param($Gpu = $null)
-    if ($null -ne $Gpu -and -not $Gpu.RecommendedRdna) {
-        return ".\scripts\build-cache.ps1 -MaxWave $($Gpu.RecommendedMaxWave) -Rdna:`$false -RtFastMiss"
+function Get-VictoryRtEngineCacheDir {
+    param([Parameter(Mandatory)][string]$EngineCacheDir)
+    $trimmed = $EngineCacheDir.TrimEnd('\', '/')
+    if ($trimmed -match '(?i)-rt$') {
+        return $trimmed
     }
-    return ".\scripts\build-cache.ps1 -RtFastMiss"
+    return "$trimmed-rt"
+}
+
+function Get-VictoryCacheRebuildHint {
+    param(
+        $Gpu = $null,
+        [switch]$NativeRt
+    )
+    $rtFlag = if ($NativeRt) { "-NativeRt" } else { "-RtFastMiss" }
+    if ($null -ne $Gpu -and -not $Gpu.RecommendedRdna) {
+        return ".\scripts\build-cache.ps1 -MaxWave $($Gpu.RecommendedMaxWave) -Rdna:`$false $rtFlag"
+    }
+    return ".\scripts\build-cache.ps1 $rtFlag"
 }
 
 function Get-VictoryStatus {

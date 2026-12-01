@@ -15,6 +15,9 @@ Required paths may be supplied via parameters or environment variables:
 Optional: VICTORY_DXC / VICTORY_DXIL (auto-discovers the newest Windows SDK if unset).
 
 .EXAMPLE
+.\scripts\build-cache.ps1 -NativeRt
+
+.EXAMPLE
 .\scripts\build-cache.ps1 -RtFastMiss
 
 .EXAMPLE
@@ -34,6 +37,7 @@ param(
     [ValidateSet(0, 32, 64)]
     [int]$MaxWave = 0,
     [Nullable[bool]]$Rdna = $null,
+    [switch]$NativeRt,
     [switch]$RtFastMiss,
     [switch]$NoPortCbv,
     [switch]$ForceExtract,
@@ -46,6 +50,10 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+if ($NativeRt -and $RtFastMiss) {
+    throw "Cannot specify both -NativeRt and -RtFastMiss."
+}
+
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 . (Join-Path $PSScriptRoot "_common.ps1")
 $null = Import-VictoryPaths -RepoRoot $RepoRoot
@@ -54,6 +62,9 @@ if ([string]::IsNullOrWhiteSpace($GameDir)) { $GameDir = $env:VICTORY_GAME }
 if ([string]::IsNullOrWhiteSpace($SitesDir)) { $SitesDir = $env:VICTORY_SITES }
 if ([string]::IsNullOrWhiteSpace($CacheDir)) { $CacheDir = $env:VICTORY_CACHE }
 if ([string]::IsNullOrWhiteSpace($EngineCacheDir)) { $EngineCacheDir = $env:VICTORY_ENGINE_CACHE }
+if ($NativeRt -and -not $PSBoundParameters.ContainsKey('EngineCacheDir') -and -not [string]::IsNullOrWhiteSpace($EngineCacheDir)) {
+    $EngineCacheDir = Get-VictoryRtEngineCacheDir -EngineCacheDir $EngineCacheDir
+}
 
 function Require-PathVar {
     param([string]$Value, [string]$Name, [switch]$MustExist)
@@ -125,7 +136,21 @@ function Invoke-Native {
 }
 
 $prevNoPopups = $env:VICTORY_NO_POPUPS
+$prevNativeRt = $env:VICTORY_NATIVE_RT
+$prevRtSecond = $env:VICTORY_RT_SECOND
+$prevRtFastMiss = $env:VICTORY_RT_FAST_MISS
+$prevAmdEngine = $env:VICTORY_AMD_ENGINE_CACHE
 if ($NoPopups) { $env:VICTORY_NO_POPUPS = "1" }
+$env:VICTORY_AMD_ENGINE_CACHE = $EngineCacheDir
+if ($NativeRt) {
+    $env:VICTORY_NATIVE_RT = "1"
+    $env:VICTORY_RT_SECOND = "0"
+    Remove-Item Env:\VICTORY_RT_FAST_MISS -ErrorAction SilentlyContinue
+    Write-Host "RT shader mode: native inline RayQuery (VICTORY_NATIVE_RT=1, VICTORY_RT_SECOND=0) -> $EngineCacheDir" -ForegroundColor Cyan
+} else {
+    Remove-Item Env:\VICTORY_NATIVE_RT -ErrorAction SilentlyContinue
+    Remove-Item Env:\VICTORY_RT_SECOND -ErrorAction SilentlyContinue
+}
 
 Push-Location $RepoRoot
 try {
@@ -185,5 +210,9 @@ try {
     Write-Host "Marker: $marker"
 } finally {
     if ($null -ne $prevNoPopups) { $env:VICTORY_NO_POPUPS = $prevNoPopups } else { Remove-Item Env:\VICTORY_NO_POPUPS -ErrorAction SilentlyContinue }
+    if ($null -ne $prevNativeRt) { $env:VICTORY_NATIVE_RT = $prevNativeRt } else { Remove-Item Env:\VICTORY_NATIVE_RT -ErrorAction SilentlyContinue }
+    if ($null -ne $prevRtSecond) { $env:VICTORY_RT_SECOND = $prevRtSecond } else { Remove-Item Env:\VICTORY_RT_SECOND -ErrorAction SilentlyContinue }
+    if ($null -ne $prevRtFastMiss) { $env:VICTORY_RT_FAST_MISS = $prevRtFastMiss } else { Remove-Item Env:\VICTORY_RT_FAST_MISS -ErrorAction SilentlyContinue }
+    if ($null -ne $prevAmdEngine) { $env:VICTORY_AMD_ENGINE_CACHE = $prevAmdEngine } else { Remove-Item Env:\VICTORY_AMD_ENGINE_CACHE -ErrorAction SilentlyContinue }
     Pop-Location
 }

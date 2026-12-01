@@ -11,7 +11,10 @@ Validates external paths, free system commit memory (>= 24 GB recommended), excl
 .\scripts\run.ps1 -Name test1 -Profile diag
 
 .EXAMPLE
-.\scripts\run.ps1 -Name perf1 -Profile release -Output 1440 -Seconds 150
+.\scripts\run.ps1 -Name rt_1080 -Profile release -Seconds 150
+
+.EXAMPLE
+.\scripts\run.ps1 -Name fastmiss_1440 -Profile release -Output 1440 -RtOff:`$true
 #>
 [CmdletBinding()]
 param(
@@ -21,16 +24,17 @@ param(
     [string]$Profile = "diag",
 
     [int]$Seconds = 0,
-    [int]$Output = 1440,
+    [int]$Output = 1080,
 
     [bool]$MemPoolInPc = $true,
     [bool]$AreaShared = $true,
-    [bool]$RtOff = $true,
+    [bool]$RtOff = $false,
     [bool]$Sound = $true,
     [bool]$TrimCardResults = $true,
     # Card-heap moves for buffers only the GPU uses (VICTORY_OWNERSHIP_O3). "0" turns them off.
     [string]$OwnershipO3 = "b,c",
 
+    [string]$EngineCacheDir = "",
     [string]$PrebuildDir = "",
     [string]$DriverFaultsFile = "",
     [string[]]$GameArgs = @(),
@@ -81,27 +85,47 @@ foreach ($reqSite in @("shader.pack.txt", "gfx.patches.txt", "mem.patches.txt", 
     }
 }
 
-$engineIndex = Join-Path $env:VICTORY_ENGINE_CACHE "shader\index.tsv"
-if (-not (Test-Path $engineIndex)) {
-    throw "Engine shader cache not found at $engineIndex. Run .\scripts\build-cache.ps1 -RtFastMiss (or .\scripts\setup.ps1) first."
-}
-$engineMarker = [string](Get-Content -Path $engineIndex -TotalCount 1 -ErrorAction SilentlyContinue)
-if (-not ($engineMarker -match ("(^|\t)runtime=" + [regex]::Escape($script:VictoryRuntimeId) + "(\t|$)"))) {
-    throw "Incompatible shader cache at $engineIndex (missing runtime=$($script:VictoryRuntimeId)). Shaders from previous Victory projects are not compatible — rebuild a fresh cache with .\scripts\build-cache.ps1 -RtFastMiss (or .\scripts\setup.ps1 -ForceCache)."
-}
-$enginePack = Join-Path $env:VICTORY_ENGINE_CACHE "shader\shader.pack"
-if ((Test-Path $enginePack) -and -not (Test-VictoryPackFooter -PackPath $enginePack)) {
-    throw "Incompatible legacy shader.pack at $enginePack (expected VXAMDPK footer). Rebuild a fresh cache with .\scripts\build-cache.ps1 -RtFastMiss."
+$nativeRt = (-not $RtOff)
+$activeEngineCache = if (-not [string]::IsNullOrWhiteSpace($EngineCacheDir)) {
+    $EngineCacheDir
+} elseif ($nativeRt -and [string]::IsNullOrWhiteSpace($env:VICTORY_AMD_ENGINE_CACHE)) {
+    Get-VictoryRtEngineCacheDir -EngineCacheDir $env:VICTORY_ENGINE_CACHE
+} else {
+    $env:VICTORY_ENGINE_CACHE
 }
 
 $gpu = Get-VictoryGpuTarget -RepoRoot $RepoRoot -Profile $Profile
 if (-not [string]::IsNullOrWhiteSpace($gpu.MissingFeatures)) {
     throw "Active GPU '$($gpu.Name)' is missing required Direct3D 12 feature(s): $($gpu.MissingFeatures)."
 }
+
+$cacheFix = Get-VictoryCacheRebuildHint -Gpu $gpu -NativeRt:$nativeRt
+$engineIndex = Join-Path $activeEngineCache "shader\index.tsv"
+if (-not (Test-Path $engineIndex)) {
+    if ($nativeRt) {
+        throw "Hardware RT engine shader cache not found at $engineIndex. Build it once with: $cacheFix (or pass -RtOff:`$true to use the fast-miss cache)."
+    }
+    throw "Engine shader cache not found at $engineIndex. Run $cacheFix (or .\scripts\setup.ps1) first."
+}
+$engineMarker = [string](Get-Content -Path $engineIndex -TotalCount 1 -ErrorAction SilentlyContinue)
+if (-not ($engineMarker -match ("(^|\t)runtime=" + [regex]::Escape($script:VictoryRuntimeId) + "(\t|$)"))) {
+    throw "Incompatible shader cache at $engineIndex (missing runtime=$($script:VictoryRuntimeId)). Shaders from previous Victory projects are not compatible — rebuild a fresh cache with: $cacheFix"
+}
+$enginePack = Join-Path $activeEngineCache "shader\shader.pack"
+if ((Test-Path $enginePack) -and -not (Test-VictoryPackFooter -PackPath $enginePack)) {
+    throw "Incompatible legacy shader.pack at $enginePack (expected VXAMDPK footer). Rebuild a fresh cache with: $cacheFix"
+}
+if ($nativeRt) {
+    $isFastMiss = ($engineMarker -match '(?:^|\t)rt_fast_miss=1(?:\t|$)')
+    $hasNativeRt = ($engineMarker -match '(?:^|\t)switches=[^\t]*VICTORY_NATIVE_RT=1')
+    if ($isFastMiss -or -not $hasNativeRt) {
+        throw "Shader cache at $engineIndex was not built for hardware ray tracing (marker: $engineMarker). Build the RT cache with: $cacheFix (or pass -RtOff:`$true to run without RT)."
+    }
+}
+
 $gpuMismatch = Test-VictoryCacheGpuMatch -Marker $engineMarker -Gpu $gpu
 if (-not [string]::IsNullOrWhiteSpace($gpuMismatch)) {
-    $fix = Get-VictoryCacheRebuildHint -Gpu $gpu
-    throw "Incompatible shader cache at $engineIndex ($gpuMismatch). Rebuild with: $fix"
+    throw "Incompatible shader cache at $engineIndex ($gpuMismatch). Rebuild with: $cacheFix"
 }
 if (-not $PSBoundParameters.ContainsKey('OwnershipO3') -and $gpu.LowVram) {
     $OwnershipO3 = "0"
@@ -146,7 +170,7 @@ try {
         }
     }
 
-    $scopedPipeDir = Get-VictoryScopedPipelineDir -CacheDir $env:VICTORY_CACHE -EngineCacheDir $env:VICTORY_ENGINE_CACHE
+    $scopedPipeDir = Get-VictoryScopedPipelineDir -CacheDir $env:VICTORY_CACHE -EngineCacheDir $activeEngineCache
     if ([string]::IsNullOrWhiteSpace($DriverFaultsFile)) {
         $DriverFaultsFile = Join-Path $scopedPipeDir "driver-faults.txt"
     }
@@ -155,12 +179,14 @@ try {
         $hasWarm = (Test-Path (Join-Path $scopedPipeDir "warm-marker.txt")) -or (Test-Path (Join-Path $scopedPipeDir "prebuild-made.txt"))
         $tsvCount = @(Get-ChildItem -Path $env:VICTORY_LOGS -Filter "*.pipelines.tsv" -ErrorAction SilentlyContinue).Count
         if (-not $hasWarm -and $tsvCount -gt 0) {
-            Write-Host "Tip: found $tsvCount recorded *.pipelines.tsv list(s) with no warm pipeline cache yet for this shader cache. Run .\scripts\prebuild.ps1 -Profile $Profile to reduce shader stutter." -ForegroundColor Cyan
+            $pbRt = if ($nativeRt) { " -NativeRt" } else { "" }
+            Write-Host "Tip: found $tsvCount recorded *.pipelines.tsv list(s) with no warm pipeline cache yet for this shader cache. Run .\scripts\prebuild.ps1$pbRt -Profile $Profile to reduce shader stutter." -ForegroundColor Cyan
         }
     } else {
         $pbArgs = @{
             ListsDir = $PrebuildDir
             Profile = $Profile
+            EngineCacheDir = $activeEngineCache
             DriverFaultsFile = $DriverFaultsFile
             NoBuild = $true
         }
@@ -177,6 +203,10 @@ try {
         "VICTORY_MEM_POOL_IN_PC" = $(if ($MemPoolInPc) { "1" } else { "0" })
         "VICTORY_AREA_SHARED" = $(if ($AreaShared) { "1" } else { "0" })
         "VICTORY_RT_OFF" = $(if ($RtOff) { "1" } else { "0" })
+        "VICTORY_NATIVE_RT" = $(if ($nativeRt) { "1" } else { $null })
+        "VICTORY_RT_SECOND" = $(if ($nativeRt) { "0" } else { $null })
+        "VICTORY_ENGINE_CACHE" = $activeEngineCache
+        "VICTORY_AMD_ENGINE_CACHE" = $activeEngineCache
         "VICTORY_SOUND" = $(if ($Sound) { "1" } else { "0" })
         "VICTORY_OUTPUT" = "$Output"
         "VICTORY_OWNERSHIP_TRIM_CARD_RESULTS" = $(if ($TrimCardResults) { "1" } else { "0" })
@@ -205,7 +235,8 @@ try {
     }
 
     try {
-        Write-Host "Launching $exe (run=$Name, profile=$Profile, output=$Output)..."
+        $rtLabel = if ($nativeRt) { "native" } else { "off" }
+        Write-Host "Launching $exe (run=$Name, profile=$Profile, output=${Output}p, rt=$rtLabel, cache=$activeEngineCache)..."
         $startParams = @{
             FilePath = $exe
             NoNewWindow = $true

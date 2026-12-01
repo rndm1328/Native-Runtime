@@ -36,6 +36,7 @@ param(
     [int]$MaxRounds = 60,
     [int]$Threads = 0,
 
+    [switch]$NativeRt,
     [switch]$NoBuild,
     [switch]$NoPopups,
     [switch]$Offline,
@@ -51,6 +52,9 @@ $null = Import-VictoryPaths -RepoRoot $RepoRoot
 
 if ([string]::IsNullOrWhiteSpace($CacheDir)) { $CacheDir = $env:VICTORY_CACHE }
 if ([string]::IsNullOrWhiteSpace($EngineCacheDir)) { $EngineCacheDir = $env:VICTORY_ENGINE_CACHE }
+if ($NativeRt -and -not $PSBoundParameters.ContainsKey('EngineCacheDir') -and -not [string]::IsNullOrWhiteSpace($EngineCacheDir)) {
+    $EngineCacheDir = Get-VictoryRtEngineCacheDir -EngineCacheDir $EngineCacheDir
+}
 
 if ([string]::IsNullOrWhiteSpace($CacheDir)) {
     throw 'VICTORY_CACHE is not set. Run .\scripts\setup.ps1 -GameDir "<path>" or set $env:VICTORY_CACHE.'
@@ -65,15 +69,15 @@ if (-not [string]::IsNullOrWhiteSpace($gpu.MissingFeatures)) {
 }
 $engineIndex = Join-Path $EngineCacheDir "shader\index.tsv"
 if (-not (Test-Path $engineIndex)) {
-    throw "Engine shader cache not found at $engineIndex. Run $(Get-VictoryCacheRebuildHint -Gpu $gpu) first."
+    throw "Engine shader cache not found at $engineIndex. Run $(Get-VictoryCacheRebuildHint -Gpu $gpu -NativeRt:$NativeRt) first."
 }
 $engineMarker = [string](Get-Content -Path $engineIndex -TotalCount 1 -ErrorAction SilentlyContinue)
 if (-not ($engineMarker -match ("(^|\t)runtime=" + [regex]::Escape($script:VictoryRuntimeId) + "(\t|$)"))) {
-    throw "Incompatible shader cache at $engineIndex (missing runtime=$($script:VictoryRuntimeId)). Rebuild with: $(Get-VictoryCacheRebuildHint -Gpu $gpu)"
+    throw "Incompatible shader cache at $engineIndex (missing runtime=$($script:VictoryRuntimeId)). Rebuild with: $(Get-VictoryCacheRebuildHint -Gpu $gpu -NativeRt:$NativeRt)"
 }
 $gpuMismatch = Test-VictoryCacheGpuMatch -Marker $engineMarker -Gpu $gpu
 if (-not [string]::IsNullOrWhiteSpace($gpuMismatch)) {
-    throw "Incompatible shader cache at $engineIndex ($gpuMismatch). Rebuild with: $(Get-VictoryCacheRebuildHint -Gpu $gpu)"
+    throw "Incompatible shader cache at $engineIndex ($gpuMismatch). Rebuild with: $(Get-VictoryCacheRebuildHint -Gpu $gpu -NativeRt:$NativeRt)"
 }
 if (-not $PSBoundParameters.ContainsKey('TimeoutSeconds') -and -not $gpu.IsAmd) {
     $TimeoutSeconds = 1800
@@ -150,12 +154,27 @@ try {
     $prevOnly = $env:VICTORY_PREBUILD_ONLY
     $prevThreads = $env:VICTORY_PREBUILD_THREADS
     $prevNoPopups = $env:VICTORY_NO_POPUPS
+    $prevCache = $env:VICTORY_CACHE
+    $prevAmdCache = $env:VICTORY_AMD_CACHE
+    $prevEngine = $env:VICTORY_ENGINE_CACHE
+    $prevAmdEngine = $env:VICTORY_AMD_ENGINE_CACHE
+    $prevNativeRt = $env:VICTORY_NATIVE_RT
+    $prevRtSecond = $env:VICTORY_RT_SECOND
     try {
         Remove-Item Env:\VICTORY_RUN -ErrorAction SilentlyContinue
         Remove-Item Env:\VICTORY_PREBUILD_ONLY -ErrorAction SilentlyContinue
         if ($NoPopups) { $env:VICTORY_NO_POPUPS = "1" }
         $env:VICTORY_CACHE = $CacheDir
+        $env:VICTORY_AMD_CACHE = $CacheDir
         $env:VICTORY_ENGINE_CACHE = $EngineCacheDir
+        $env:VICTORY_AMD_ENGINE_CACHE = $EngineCacheDir
+        if ($engineMarker -match '(?:^|\t)switches=[^\t]*VICTORY_NATIVE_RT=1') {
+            $env:VICTORY_NATIVE_RT = "1"
+            $env:VICTORY_RT_SECOND = "0"
+        } else {
+            Remove-Item Env:\VICTORY_NATIVE_RT -ErrorAction SilentlyContinue
+            Remove-Item Env:\VICTORY_RT_SECOND -ErrorAction SilentlyContinue
+        }
         $env:VICTORY_SHADERS = "engine"
         $env:VICTORY_MISSING_PROGRAMS = "skip"
         $env:VICTORY_PREBUILD_SKIP = $skipFile
@@ -335,6 +354,12 @@ try {
         if ($null -ne $prevOnly) { $env:VICTORY_PREBUILD_ONLY = $prevOnly } else { Remove-Item Env:\VICTORY_PREBUILD_ONLY -ErrorAction SilentlyContinue }
         if ($null -ne $prevThreads) { $env:VICTORY_PREBUILD_THREADS = $prevThreads } else { Remove-Item Env:\VICTORY_PREBUILD_THREADS -ErrorAction SilentlyContinue }
         if ($null -ne $prevNoPopups) { $env:VICTORY_NO_POPUPS = $prevNoPopups } else { Remove-Item Env:\VICTORY_NO_POPUPS -ErrorAction SilentlyContinue }
+        if ($null -ne $prevCache) { $env:VICTORY_CACHE = $prevCache } else { Remove-Item Env:\VICTORY_CACHE -ErrorAction SilentlyContinue }
+        if ($null -ne $prevAmdCache) { $env:VICTORY_AMD_CACHE = $prevAmdCache } else { Remove-Item Env:\VICTORY_AMD_CACHE -ErrorAction SilentlyContinue }
+        if ($null -ne $prevEngine) { $env:VICTORY_ENGINE_CACHE = $prevEngine } else { Remove-Item Env:\VICTORY_ENGINE_CACHE -ErrorAction SilentlyContinue }
+        if ($null -ne $prevAmdEngine) { $env:VICTORY_AMD_ENGINE_CACHE = $prevAmdEngine } else { Remove-Item Env:\VICTORY_AMD_ENGINE_CACHE -ErrorAction SilentlyContinue }
+        if ($null -ne $prevNativeRt) { $env:VICTORY_NATIVE_RT = $prevNativeRt } else { Remove-Item Env:\VICTORY_NATIVE_RT -ErrorAction SilentlyContinue }
+        if ($null -ne $prevRtSecond) { $env:VICTORY_RT_SECOND = $prevRtSecond } else { Remove-Item Env:\VICTORY_RT_SECOND -ErrorAction SilentlyContinue }
     }
 } finally {
     Pop-Location
