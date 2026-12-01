@@ -63,10 +63,6 @@ pub fn on() -> bool {
 /// the layer may take otherwise): no fix-up for them.
 static NOT_SURE: Mutex<Option<std::collections::HashSet<(usize, usize)>>> = Mutex::new(None);
 
-fn not_sure(real: usize, i: usize) -> bool {
-    NOT_SURE.lock().unwrap().as_ref().is_some_and(|s| s.contains(&(real, i)))
-}
-
 /// Tests: whether any subresource of `real` is not sure.
 #[cfg(test)]
 pub(crate) fn unsure(real: *mut c_void) -> bool {
@@ -347,12 +343,17 @@ const NONE_YET: usize = 0;
 static DEFERRED: Mutex<Option<HashMap<(usize, usize), Vec<(usize, ID3D12Fence, u64)>>>> = Mutex::new(None);
 
 /// Whether subresource `i` of `real` has a touch out of order by a queue other than `queue` not
-/// yet done.
-fn out_of_order(real: usize, i: usize, queue: usize) -> bool {
-    let mut g = DEFERRED.lock().unwrap();
-    let Some(m) = g.as_mut() else { return false };
+/// yet done, using caller-held `DEFERRED` map and per-`fixup` cached fence completion values.
+fn out_of_order_in(
+    de: &mut Option<HashMap<(usize, usize), Vec<(usize, ID3D12Fence, u64)>>>,
+    real: usize,
+    i: usize,
+    queue: usize,
+    fence_done: &mut impl FnMut(&ID3D12Fence) -> u64,
+) -> bool {
+    let Some(m) = de.as_mut() else { return false };
     let Some(v) = m.get_mut(&(real, i)) else { return false };
-    v.retain(|(_, f, x)| unsafe { f.GetCompletedValue() } < *x);
+    v.retain(|(_, f, x)| fence_done(f) < *x);
     let other = v.iter().any(|(q, ..)| *q != queue);
     if v.is_empty() {
         m.remove(&(real, i));
@@ -371,9 +372,8 @@ fn about(real: usize) -> String {
 /// Whether subresource `i` (of `n`) of texture `real` was touched before, and by queue `q` alone
 /// (so the layout the model holds is one `q`'s own earlier list left); `q`'s touch now recorded.
 /// A first touch is not: another queue's list submitted after it may be checked first.
-fn one_queue(real: usize, i: usize, q: usize, n: usize) -> bool {
-    let mut g = QUEUES.lock().unwrap();
-    let v = g.get_or_insert_with(Default::default).entry(real).or_insert_with(|| vec![NONE_YET; n]);
+fn one_queue_in(qs: &mut Option<HashMap<usize, Vec<usize>>>, real: usize, i: usize, q: usize, n: usize) -> bool {
+    let v = qs.get_or_insert_with(Default::default).entry(real).or_insert_with(|| vec![NONE_YET; n]);
     if v.len() < n {
         v.resize(n, NONE_YET);
     }
@@ -424,8 +424,27 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
     let mut across: Vec<(usize, usize, u32, u32)> = Vec::new();
     // Subresources to mark not sure, and those a list in order makes sure again.
     let (mut unsure, mut sure): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+    let mut completed_cache: [(usize, u64); 8] = [(0, 0); 8];
+    let mut completed_len = 0usize;
+    let mut fence_done = |f: &ID3D12Fence| -> u64 {
+        let ptr = f.as_raw() as usize;
+        for &(p, v) in &completed_cache[..completed_len] {
+            if p == ptr {
+                return v;
+            }
+        }
+        let v = unsafe { f.GetCompletedValue() };
+        if completed_len < completed_cache.len() {
+            completed_cache[completed_len] = (ptr, v);
+            completed_len += 1;
+        }
+        v
+    };
     {
         let mut g = SUBMITTED.lock().unwrap();
+        let mut de_g = DEFERRED.lock().unwrap();
+        let mut ns_g = NOT_SURE.lock().unwrap();
+        let mut q_g = QUEUES.lock().unwrap();
         let m = g.get_or_insert_with(Default::default);
         for (real, subs) in &rec {
             if !m.contains_key(real) {
@@ -434,13 +453,16 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
             }
             let t = entry(m, *real, D3D12_BARRIER_LAYOUT_COMMON.0 as u32);
             for (i, (first, last)) in subs.iter().enumerate() {
+                if first.is_none() && last.is_none() {
+                    continue;
+                }
                 let Some(have) = t.1.get_mut(i) else { continue };
-                let other = out_of_order(*real, i, qk);
-                let doubt = not_sure(*real, i);
+                let other = out_of_order_in(&mut de_g, *real, i, qk, &mut fence_done);
+                let doubt = ns_g.as_ref().is_some_and(|s| s.contains(&(*real, i)));
                 // Only this queue has touched it (and so no other queue's touch is pending and it
                 // is not in doubt): its place among this queue's lists is all the layer needs.
                 // A move this list's own type can make (none on gfx's move queue: another queue).
-                let alone = !off && (first.is_some() || last.is_some()) && one_queue(*real, i, qk, subs.len()) && !other && !doubt;
+                let alone = !off && one_queue_in(&mut q_g, *real, i, qk, subs.len()) && !other && !doubt;
                 if let Some(f) = *first {
                     let here = *have == UNDEF || legal(ty, *have) && legal(ty, f) && crate::layout_access(*have).is_some();
                     if f != UNDEF && f != *have && (held || other || doubt) && !(alone && here) {
@@ -479,20 +501,20 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
                 }
             }
         }
-    }
-    let touched: Vec<(usize, Vec<usize>)> = rec.iter().map(|t| (t.0, t.1.iter().enumerate().filter(|s| s.1.1.is_some()).map(|s| s.0).collect())).collect();
-    // A list behind a wait for moves counts as held (its touches out of order) too.
-    let held = held || !across.is_empty();
-    {
-        let mut g = NOT_SURE.lock().unwrap();
-        let s = g.get_or_insert_with(Default::default);
-        s.extend(unsure);
-        if !held {
-            for k in sure {
-                s.remove(&k);
+        // A list behind a wait for moves counts as held (its touches out of order) too.
+        let held_now = held || !across.is_empty();
+        if !unsure.is_empty() || (!held_now && !sure.is_empty()) {
+            let s = ns_g.get_or_insert_with(Default::default);
+            s.extend(unsure);
+            if !held_now {
+                for k in sure {
+                    s.remove(&k);
+                }
             }
         }
     }
+    let held = held || !across.is_empty();
+    let touched: Vec<(usize, Vec<usize>)> = rec.iter().map(|t| (t.0, t.1.iter().enumerate().filter(|s| s.1.1.is_some()).map(|s| s.0).collect())).collect();
     let touched = Touched { list: touched, held };
     let wait = if across.is_empty() { None } else { self::across(&across) };
     if moves.is_empty() {

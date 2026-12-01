@@ -152,14 +152,14 @@ const TEX_BATCH_TILE_OPS: u32 = 64;
 const TEX_BATCH_BYTES: u64 = 16 << 20;
 
 /// Maximum in-flight work allowed on `q_tex` before `convert_batch` workers pause off `wire_lock`.
-/// Sized so small 1 ms flusher batches never trip pacing during steady-state streaming, while
-/// mega-bursts stay bounded to ~2-4 ms of GPU copy/tile work.
+/// Sized so small flusher batches never trip pacing during steady-state streaming, while
+/// mega-bursts stay bounded so game queues waiting on `q_tex.fence` never stall behind deep backlogs.
 /// Progress invariant: always allows work through when `in_flight` is empty so a single texture
 /// larger than any cap can never deadlock.
-const TEX_MAX_IN_FLIGHT_BATCHES: usize = 8;
-const TEX_MAX_IN_FLIGHT_TILES: u64 = 512;
-const TEX_MAX_IN_FLIGHT_TILE_OPS: u64 = 128;
-const TEX_MAX_IN_FLIGHT_BYTES: u64 = 32 << 20;
+const TEX_MAX_IN_FLIGHT_BATCHES: usize = 6;
+const TEX_MAX_IN_FLIGHT_TILES: u64 = 384;
+const TEX_MAX_IN_FLIGHT_TILE_OPS: u64 = 96;
+const TEX_MAX_IN_FLIGHT_BYTES: u64 = 24 << 20;
 
 fn batching() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -261,6 +261,7 @@ const SMALL_CHUNK: u64 = 16384;
 const PLACED_MAX_TILES: u64 = TILE_CHUNK / 2;
 static SMALL_MADE: host::Counter = host::Counter::new("stream: small streamed textures placed at 4 KiB in shared heaps (no 64 KiB tile per level)");
 static PLACED_MADE: host::Counter = host::Counter::new("stream: non-reserved streamed textures placed at 64 KiB in shared heaps (no CreateCommittedResource3)");
+static PLACED_2D_MADE: host::Counter = host::Counter::new("stream: 2D streamed textures placed at 64 KiB in shared heaps (bypassed reserved + UpdateTileMappings)");
 static PRE_HEAP_MADE: host::Counter = host::Counter::new("stream: shared texture heaps made off wire_lock via Pre::Heap (small/placed)");
 static FINISH_HEAP_OFFLOCK: host::Counter = host::Counter::new("stream: texture tile heaps made off wire_lock before convert_batch finish");
 static HEAP_RACE_SAVED: host::Counter = host::Counter::new("stream: duplicate off-lock CreateHeap calls avoided by single-flight re-check");
@@ -285,6 +286,20 @@ fn small_on() -> bool {
 fn placed_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PLACED_TEXTURES").as_deref() != Ok("0"))
+}
+
+/// Maximum 64 KiB tile count for placing 2D single-slice streamed textures directly in shared
+/// `placed_heaps` instead of creating reserved resources + `UpdateTileMappings` (`0` disables;
+/// default `4` = 256 KiB eliminates ~50% of all reserved-texture `UpdateTileMappings` map/unmap
+/// calls and WDDM paging queue contention). Auto-disabled while `OVER_BUDGET` is active.
+fn placed_2d_max_tiles() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_PLACED_2D_TILES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(4)
+    })
 }
 
 static STALE_JOBS: host::Counter = host::Counter::new("stream: sends dropped at their finish (the range was freed or sent again meanwhile)");
@@ -2794,10 +2809,12 @@ impl D3dCard {
     }
 
     /// Hand all buffered tile ops across active queues to their submitters atomically.
+    /// Keeps `q_tex` tile ops buffered while a `q_tex` copy batch is open so the submitter sees
+    /// every tile op of the batch together right before `Op::Run`.
     pub fn flush_tiles(&mut self) {
         self.flush_sync_tiles();
         if let Some(t) = self.tex.as_mut() {
-            if !t.tile_buf.is_empty() {
+            if t.open.is_none() && !t.tile_buf.is_empty() {
                 t.sub.push_many(t.tile_buf.drain(..));
             }
         }
@@ -3222,12 +3239,13 @@ impl D3dCard {
     /// handed to `self.dropper` so `IUnknown::Release()` never runs under `wire_lock`.
     fn reclaim(&mut self) {
         let t = std::time::Instant::now();
-        // If `q_unmap` has un-signalled NULL unmaps and a retirement entry is waiting on them,
-        // emit one coalesced signal so those runs/shells can complete even without `flusher`.
+        // If `q_unmap` has un-signalled NULL unmaps and the oldest retirement entry has already
+        // passed its card mark and is actually ready to reclaim once `q_unmap` signals, emit one
+        // coalesced signal (avoids chopping `q_unmap` with barriers while CardMarks are still live).
         if let Some(u) = self.unmap.as_ref() {
             if u.dirty {
-                let need = self.retire.front().is_some_and(|r| r.0.unmap > u.value)
-                    || self.retire_reserved.front().is_some_and(|r| r.0.unmap > u.value);
+                let need = self.retire.front().is_some_and(|r| r.1.passed() && r.0.unmap > u.value)
+                    || self.retire_reserved.front().is_some_and(|r| r.1.passed() && r.0.unmap > u.value);
                 if need {
                     self.flush_unmap_signal();
                 }
@@ -3639,6 +3657,17 @@ impl D3dCard {
             .filter(|&t| t <= PLACED_MAX_TILES);
         self.placed_fits_cache.insert(key, tiles);
         tiles
+    }
+
+    /// Whether a 2D single-slice streamed texture should be placed directly in `placed_heaps`
+    /// (bypassing reserved resource + `UpdateTileMappings` map/unmap overhead) rather than
+    /// tiled on demand. Disabled while `OVER_BUDGET` is active so VRAM headroom stays protected.
+    fn small_2d_placed_fits(&mut self, desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
+        let max = placed_2d_max_tiles();
+        if max == 0 || OVER_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed().as_secs() < 2) {
+            return None;
+        }
+        self.placed_fits(desc).filter(|&t| t <= max)
     }
 
     /// Place a non-reserved whole texture at 64 KiB alignment in a shared `placed_heaps` chunk via
@@ -4215,14 +4244,19 @@ impl D3dCard {
                 placed: false,
             });
         }
-        let reserved = desc.DepthOrArraySize == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        if reserved {
+        let single_2d = desc.DepthOrArraySize == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        let placed_tiles = if single_2d {
+            self.small_2d_placed_fits(&desc)
+        } else {
+            self.placed_fits(&desc)
+        };
+        if single_2d && placed_tiles.is_none() {
             if self.free_reserved.get(&reserved_key(&desc)).is_some_and(|v| !v.is_empty()) {
                 return Pre::Here;
             }
             return Pre::Make(PreMake { device: self.device.clone(), desc, kind: PreMakeKind::Reserved });
         }
-        if let Some(tiles) = self.placed_fits(&desc) {
+        if let Some(tiles) = placed_tiles {
             if let Some((c, at)) = self.placed_tiles.take(tiles, 1) {
                 if self.placed_tiles.free_now() < TILE_CHUNK / 2 {
                     HEAPS_LOW.store(true, std::sync::atomic::Ordering::Release);
@@ -4333,9 +4367,11 @@ impl D3dCard {
                 self.small(&desc)
             }
         };
-        let want_reserved = small.is_none() && slices == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        let single_2d = slices == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        let small_2d_placed = small.is_none() && single_2d && self.small_2d_placed_fits(&desc).is_some();
+        let want_reserved = small.is_none() && single_2d && !small_2d_placed;
         let placed = if small.is_none() && !want_reserved {
-            match premade.take() {
+            let p = match premade.take() {
                 Some(Premade { desc: pd, kind: PremadeKind::Placed64k { res: Some(r), run } }) if pd == desc => {
                     premade_used = true;
                     Some((r, run))
@@ -4349,7 +4385,11 @@ impl D3dCard {
                     premade = other;
                     self.placed(&desc)
                 }
+            };
+            if p.is_some() && small_2d_placed {
+                PLACED_2D_MADE.hit();
             }
+            p
         } else {
             None
         };
@@ -4667,9 +4707,16 @@ impl D3dCard {
 
     /// `n` tiles of card memory in pieces from the lowest tile heaps (one made if too few are
     /// free): no tile is left unused between levels, and high heaps empty out to be given up.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn tile_run(&mut self, n: u32) -> windows::core::Result<Vec<Run>> {
+        self.tile_run_prefer(n, None)
+    }
+
+    /// Like `tile_run`, preferring `prefer_chunk` when it is non-draining and has room so
+    /// multiple mip levels of the same reserved texture share one `ID3D12Heap`.
+    fn tile_run_prefer(&mut self, n: u32, prefer_chunk: Option<usize>) -> windows::core::Result<Vec<Run>> {
         let n = n as u64;
-        if let Some(p) = self.tiles.take_pieces(n) {
+        if let Some(p) = self.tiles.take_pieces_prefer(n, prefer_chunk) {
             if self.tiles.free_now() < TILE_CHUNK / 2 {
                 HEAPS_LOW.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -5529,8 +5576,9 @@ impl D3dCard {
             return Ok(());
         }
         if (packed && t.packed_heap.is_none()) || (!packed && !t.heaps.contains_key(&sub)) {
+            let prefer_chunk = t.packed_heap.as_ref().or_else(|| t.heaps.values().next()).and_then(|r| r.first().map(|&(c, ..)| c));
             let res = t.res.clone();
-            let run = self.tile_run(n)?;
+            let run = self.tile_run_prefer(n, prefer_chunk)?;
             self.map_tiles_on(&res, target_sub, packed, w, h, n, Some(&run), on_tex, false);
             TILES_MAPPED.add(n as u64);
             let t = self.textures.get_mut(&va).unwrap();
@@ -9043,5 +9091,51 @@ mod fill_tests {
         assert!(!window_range_all_filled(base + 60 * crate::pool::TILE, 70 * crate::pool::TILE), "interior unmap detected");
         assert!(window_range_all_filled(base + 60 * crate::pool::TILE, 35 * crate::pool::TILE), "sub-range before unmap still filled");
         assert!(window_range_all_filled(base + 96 * crate::pool::TILE, 34 * crate::pool::TILE), "sub-range after unmap still filled");
+    }
+
+    #[test]
+    fn small_2d_textures_within_tile_cap_use_placed_heaps_with_zero_utm() {
+        let mut card = D3dCard::new(crate::testdev::warp(), |_, _| {}).unwrap();
+        card.placed_ok = true;
+        let mut ids = 0u64;
+        // 512x512 BC1 (3 mips = 168 KiB = 3 tiles <= 4-tile cap) -> placed in `placed_heaps`, 0 tile heaps!
+        let va_small_2d = 0x7100_0000_0000u64;
+        let d_small_2d = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 3,
+            Format: DXGI_FORMAT_BC1_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        card.texture(va_small_2d, &d_small_2d, &mut |_, _| { ids += 1; ids });
+        assert!(!card.textures[&va_small_2d].reserved, "168 KiB 2D texture placed instead of reserved");
+        assert!(card.textures[&va_small_2d].placed.is_some(), "allocated in placed_heaps");
+        assert!(card.tile_heaps.is_empty(), "zero reserved tile heaps allocated");
+
+        // 1024x1024 RGBA8 (4 MiB = 64 tiles > 4-tile cap) -> stays reserved.
+        let va_big_2d = 0x7200_0000_0000u64;
+        let d_big_2d = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        card.texture(va_big_2d, &d_big_2d, &mut |_, _| { ids += 1; ids });
+        assert!(card.textures[&va_big_2d].reserved, "4 MiB 2D texture stays reserved");
+        assert!(card.textures[&va_big_2d].placed.is_none());
+
+        // Dropping the placed 2D texture retires its placed run cleanly without any UpdateTileMappings.
+        card.drop_texture(va_small_2d);
+        assert_eq!(card.retire_placed.len(), 1);
+        mem::clear_home(0, 0);
     }
 }

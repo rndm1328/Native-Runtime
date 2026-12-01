@@ -34,6 +34,7 @@ extern "system" {
     fn SetWindowLongPtrW(w: usize, index: i32, val: isize) -> isize;
     fn CallWindowProcW(prev: isize, w: usize, m: u32, a: usize, b: isize) -> isize;
     fn ShowWindow(w: usize, cmd: i32) -> i32;
+    fn ShowWindowAsync(w: usize, cmd: i32) -> i32;
     fn AdjustWindowRectEx(r: *mut [i32; 4], style: u32, menu: i32, ex: u32) -> i32;
 }
 #[link(name = "gdi32", kind = "raw-dylib")]
@@ -135,19 +136,21 @@ pub(crate) fn show(line: &str) {
     unsafe { InvalidateRect(w, std::ptr::null(), 0) };
 }
 
-/// Immediately hide the overlay window during shutdown.
+/// Immediately hide the overlay window during shutdown (non-blocking across threads).
 pub(crate) fn hide() {
     let w = WINDOW.load(Ordering::Acquire);
     if w != 0 {
-        unsafe { ShowWindow(w, SW_HIDE) };
+        unsafe { ShowWindowAsync(w, SW_HIDE) };
     }
 }
 
 /// Immediately hide the game's window during shutdown while keeping the HWND valid for DXGI.
+/// Uses `ShowWindowAsync` so a shutdown thread (`quit-now` / `Ctrl+C`) never deadlocks waiting on
+/// a game UI thread that is no longer pumping messages.
 pub(crate) fn hide_game_window() {
     let w = GAME_WINDOW.load(Ordering::Acquire);
     if w != 0 {
-        unsafe { ShowWindow(w, SW_HIDE) };
+        unsafe { ShowWindowAsync(w, SW_HIDE) };
     }
 }
 

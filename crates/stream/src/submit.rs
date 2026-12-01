@@ -123,6 +123,9 @@ struct Shared {
     track_redundant_nulls: bool,
     /// Whether this submitter is the primary sync copy queue (updates `IN`/`COPY_SIGNALLED`).
     is_primary_sync: bool,
+    /// How long barrier-free pure tile ops linger to coalesce before draining (`500 us` for
+    /// latency-sensitive queues; `2 ms` for background NULL unmaps).
+    linger_timeout: std::time::Duration,
     /// Per-queue diagnostic counter name for `Op::WaitComplete` CPU wait time.
     wait_metric: &'static str,
     /// Per-submitter lock-free diagnostics for hang/removal reports.
@@ -254,12 +257,18 @@ impl Submitter {
         } else {
             "stream: microseconds q_unmap submitter waited for cross-queue fence completion"
         };
+        let linger_timeout = if thread_name.contains("unmap") {
+            std::time::Duration::from_millis(2)
+        } else {
+            LINGER_TIMEOUT
+        };
         let shared = Arc::new(Shared {
             ops: Mutex::new((VecDeque::new(), false, 0)),
             more: Condvar::new(),
             sweep_pending: AtomicUsize::new(0),
             track_redundant_nulls,
             is_primary_sync,
+            linger_timeout,
             wait_metric,
             queued: AtomicUsize::new(0),
             in_kind: AtomicU8::new(0),
@@ -745,7 +754,7 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
         let work = {
             let mut g = s.ops.lock().unwrap_or_else(|p| p.into_inner());
             loop {
-                let linger_expired = g.2 == 0 && linger_since.is_some_and(|t| t.elapsed() >= LINGER_TIMEOUT);
+                let linger_expired = g.2 == 0 && linger_since.is_some_and(|t| t.elapsed() >= s.linger_timeout);
                 if !g.0.is_empty() && (drain_now(&g) || linger_expired) {
                     linger_since = None;
                     let op = g.0.pop_front().unwrap();
@@ -764,7 +773,7 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
                         g = s.more.wait(g).unwrap_or_else(|p| p.into_inner());
                     } else {
                         let since = *linger_since.get_or_insert_with(std::time::Instant::now);
-                        let rem = LINGER_TIMEOUT.saturating_sub(since.elapsed());
+                        let rem = s.linger_timeout.saturating_sub(since.elapsed());
                         if !rem.is_zero() {
                             let (ng, _) = s.more.wait_timeout(g, rem).unwrap_or_else(|p| p.into_inner());
                             g = ng;

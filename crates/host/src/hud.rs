@@ -28,6 +28,7 @@ extern "system" {
     fn PeekMessageW(msg: *mut [usize; 6], w: usize, min: u32, max: u32, remove: u32) -> i32;
     fn DispatchMessageW(msg: *const [usize; 6]) -> isize;
     fn ShowWindow(w: usize, cmd: i32) -> i32;
+    fn ShowWindowAsync(w: usize, cmd: i32) -> i32;
     fn UpdateLayeredWindow(w: usize, dst: usize, pt: *const [i32; 2], size: *const [i32; 2], src: usize, src_pt: *const [i32; 2], key: u32, blend: *const [u8; 4], flags: u32) -> i32;
     fn GetAsyncKeyState(vk: i32) -> i16;
     fn GetForegroundWindow() -> usize;
@@ -147,11 +148,11 @@ pub(crate) fn set_game_window(w: usize) {
     GAME.store(w, Ordering::Release);
 }
 
-/// Immediately hide the HUD window during shutdown.
+/// Immediately hide the HUD window during shutdown (non-blocking across threads).
 pub(crate) fn hide() {
     let w = WINDOW.load(Ordering::Acquire);
     if w != 0 {
-        unsafe { ShowWindow(w, 0) };
+        unsafe { ShowWindowAsync(w, 0) };
     }
 }
 

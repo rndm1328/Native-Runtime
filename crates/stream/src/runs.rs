@@ -71,14 +71,113 @@ impl Runs {
         self.sizes.len()
     }
 
-    /// `len` units in pieces, from the lowest non-draining chunks first (so the highest and
-    /// draining ones empty out and can be given up, `release_empty`): no run needs to lie in one
-    /// place (a texture's tiles are mapped piece by piece). None when fewer units are free: `add`
-    /// a chunk of `chunk_for(len - free_now())` and take again.
+    /// `len` units in pieces, preferring `prefer_chunk` when it is non-draining and holds at least
+    /// `len` free units (keeps multiple mip levels of the same reserved texture in one `ID3D12Heap`
+    /// so batched `UpdateTileMappings` calls never split on a heap change), otherwise falling back
+    /// to `take_pieces(len)`.
+    pub fn take_pieces_prefer(&mut self, len: u64, prefer_chunk: Option<usize>) -> Option<Vec<(usize, u64, u64)>> {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        if let Some(pc) = prefer_chunk {
+            if !self.is_draining(pc) {
+                if let Some(k) = self.free.iter().position(|&(c, _, l)| c == pc && l >= len) {
+                    let (c, s) = self.take_at(k, len, 1);
+                    return Some(vec![(c, s, len)]);
+                }
+                let sum: u64 = self.free.iter().filter(|&&(c, _, _)| c == pc).map(|&(_, _, l)| l).sum();
+                if sum >= len {
+                    let (mut out, mut left) = (Vec::new(), len);
+                    let mut i = self.free.iter().position(|&(c, _, _)| c == pc).unwrap();
+                    while left > 0 && i < self.free.len() && self.free[i].0 == pc {
+                        let (c, s, l) = self.free[i];
+                        let n = l.min(left);
+                        if n == l {
+                            self.free.remove(i);
+                        } else {
+                            self.free[i] = (c, s + n, l - n);
+                            i += 1;
+                        }
+                        out.push((c, s, n));
+                        left -= n;
+                    }
+                    debug_assert_eq!(left, 0);
+                    return Some(out);
+                }
+            }
+        }
+        self.take_pieces(len)
+    }
+
+    /// `len` units in pieces, preferring single-heap allocations from the lowest non-draining
+    /// partly-used chunks first (avoiding multi-heap `UpdateTileMappings` splits while keeping
+    /// wholly-free spares and high/draining chunks empty for `release_empty`). Falls back to
+    /// multi-chunk spanning only when no single non-draining chunk has `len` free units.
     pub fn take_pieces(&mut self, len: u64) -> Option<Vec<(usize, u64, u64)>> {
+        if len == 0 {
+            return Some(Vec::new());
+        }
         if self.free_now() < len {
             return None;
         }
+        let is_wholly_free = |free: &[(usize, u64, u64)], sizes: &[u64], k: usize| -> bool {
+            let (c, s, l) = free[k];
+            s == 0 && l == sizes[c]
+        };
+
+        // 1. Lowest non-draining partly-used chunk with a single contiguous run >= len (1 range, 1 heap).
+        if let Some(k) = self.free.iter().enumerate().position(|(k, &(c, _, l))| {
+            !self.is_draining(c) && !is_wholly_free(&self.free, &self.sizes, k) && l >= len
+        }) {
+            let (c, s) = self.take_at(k, len, 1);
+            return Some(vec![(c, s, len)]);
+        }
+
+        // 2. Lowest non-draining partly-used chunk whose combined free runs >= len (still 1 heap = 1 UTM call).
+        let mut chosen_chunk: Option<usize> = None;
+        {
+            let mut idx = 0;
+            while idx < self.free.len() {
+                let c = self.free[idx].0;
+                let start_idx = idx;
+                let mut sum = 0u64;
+                while idx < self.free.len() && self.free[idx].0 == c {
+                    sum += self.free[idx].2;
+                    idx += 1;
+                }
+                let wholly = idx - start_idx == 1 && is_wholly_free(&self.free, &self.sizes, start_idx);
+                if !self.is_draining(c) && !wholly && sum >= len {
+                    chosen_chunk = Some(c);
+                    break;
+                }
+            }
+        }
+        if let Some(target_c) = chosen_chunk {
+            let (mut out, mut left) = (Vec::new(), len);
+            let mut i = self.free.iter().position(|&(c, _, _)| c == target_c).unwrap();
+            while left > 0 && i < self.free.len() && self.free[i].0 == target_c {
+                let (c, s, l) = self.free[i];
+                let n = l.min(left);
+                if n == l {
+                    self.free.remove(i);
+                } else {
+                    self.free[i] = (c, s + n, l - n);
+                    i += 1;
+                }
+                out.push((c, s, n));
+                left -= n;
+            }
+            debug_assert_eq!(left, 0);
+            return Some(out);
+        }
+
+        // 3. Lowest non-draining chunk (including a wholly-free spare) with a single contiguous run >= len.
+        if let Some(k) = self.free.iter().position(|&(c, _, l)| !self.is_draining(c) && l >= len) {
+            let (c, s) = self.take_at(k, len, 1);
+            return Some(vec![(c, s, len)]);
+        }
+
+        // 4. Multi-chunk fallback: lowest non-draining chunks first, then draining chunks if needed.
         let (mut out, mut left) = (Vec::new(), len);
         let mut i = 0;
         while left > 0 && i < self.free.len() {
@@ -421,14 +520,55 @@ mod tests {
         assert_eq!(r.take_pieces(31), None, "more than is free");
         let p = r.take_pieces(15).unwrap();
         assert_eq!(p, vec![(a, 0, 10), (b, 0, 5)]);
+        // Chunk `c` has a contiguous 10-unit run, so an 8-unit request avoids splitting across `b` and `c`.
         let q = r.take_pieces(8).unwrap();
-        assert_eq!(q, vec![(b, 5, 5), (c, 0, 3)], "split over chunks");
-        for &(k, s, n) in p.iter().chain(&q) {
-            r.give(k, s, n);
+        assert_eq!(q, vec![(c, 0, 8)], "single-heap contiguous preferred over splitting b+c");
+        // Now `b` has 5 free and `c` has 2 free; a 6-unit request must span both chunks.
+        let s = r.take_pieces(6).unwrap();
+        assert_eq!(s, vec![(b, 5, 5), (c, 8, 1)], "fallback spans chunks when no single chunk fits");
+        for &(k, st, n) in p.iter().chain(&q).chain(&s) {
+            r.give(k, st, n);
         }
         assert_eq!(r.release_empty(), vec![b, c], "the lowest empty chunk kept");
         assert_eq!(r.free_now(), 10);
         assert_eq!(r.take_pieces(10).unwrap(), vec![(a, 0, 10)]);
+    }
+
+    #[test]
+    fn take_pieces_prefers_single_partly_used_heap_over_wholly_free_spare() {
+        let mut r = Runs::new(16);
+        let (c0, c1) = (r.add(16), r.add(16));
+        // Fragment c0 into [0..4) free, [4..6) used, [6..12) free, [12..16) used -> 10 free total in 2 runs.
+        assert_eq!(r.take(16, 1), Some((c0, 0)));
+        r.give(c0, 0, 4);
+        r.give(c0, 6, 6);
+        // c1 is wholly free (16 tiles). Request 8 tiles: should combine c0's two runs (1 heap!) rather
+        // than dirtying wholly-free spare c1.
+        let got = r.take_pieces(8).unwrap();
+        assert_eq!(got, vec![(c0, 0, 4), (c0, 6, 4)], "multi-run in partly-used c0 keeps spare c1 empty");
+        assert_eq!(r.release_empties(0), vec![(c1, 16)], "spare c1 stayed wholly free");
+    }
+
+    #[test]
+    fn take_pieces_prefer_keeps_same_texture_mips_in_one_heap_unless_draining_or_full() {
+        let mut r = Runs::new(16);
+        let (c0, c1) = (r.add(16), r.add(16));
+        // Make c0 partly used (8 free) and c1 partly used (10 free, fragmented 4 + 6).
+        assert_eq!(r.take(8, 1), Some((c0, 0)));
+        assert_eq!(r.take(16, 1), Some((c1, 0)));
+        r.give(c1, 0, 4);
+        r.give(c1, 6, 6);
+        // Without preference, take_pieces(5) picks c0 (lowest partly-used). With prefer=Some(c1),
+        // it stays in c1 so another mip of the same texture lands in the same ID3D12Heap.
+        assert_eq!(r.take_pieces_prefer(5, Some(c1)).unwrap(), vec![(c1, 6, 5)]);
+        // Remaining in c1 is 4 + 1 = 5 tiles across two runs: prefer=Some(c1) combines them in c1.
+        assert_eq!(r.take_pieces_prefer(5, Some(c1)).unwrap(), vec![(c1, 0, 4), (c1, 11, 1)]);
+        // Now c1 is full; prefer=Some(c1) falls back cleanly to c0.
+        assert_eq!(r.take_pieces_prefer(4, Some(c1)).unwrap(), vec![(c0, 8, 4)]);
+        // Give c1 6 tiles back, mark c1 draining: prefer=Some(c1) must respect draining and use c0.
+        r.give(c1, 0, 6);
+        r.draining[c1] = true;
+        assert_eq!(r.take_pieces_prefer(4, Some(c1)).unwrap(), vec![(c0, 12, 4)]);
     }
 
     /// Compaction chooses the emptiest partly used chunks (highest index on ties) whose live tiles

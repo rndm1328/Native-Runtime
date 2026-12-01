@@ -663,8 +663,8 @@ pub(crate) fn on_worker(f: Box<dyn FnOnce() + Send>) {
 }
 
 /// Maximum queued texture sends a `stream tex-conv` worker coalesces per dequeue (bounds
-/// per-worker in-flight staging while amortizing `wire_lock!(task)` up to 16x during bursts).
-pub(crate) const TEX_DEQUEUE_MAX: usize = 16;
+/// per-worker in-flight staging while amortizing `wire_lock!(task)` up to 32x during bursts).
+pub(crate) const TEX_DEQUEUE_MAX: usize = 32;
 /// Maximum queued urgent window-page copies an urgent worker coalesces per dequeue.
 pub(crate) const URGENT_DEQUEUE_MAX: usize = 16;
 

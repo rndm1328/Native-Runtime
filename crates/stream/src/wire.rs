@@ -326,6 +326,11 @@ fn collect_game_wait(start_seq: u64, seq: u64) -> GameWaitInfo {
 static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Threads of normal priority waiting for the wire lock: background ones wait their turn.
 static FOREGROUND_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Zero-spin foreground priority gate for `Caller::Game`: incremented while any game thread is
+/// blocked waiting for `LIVE`, causing incoming `Caller::Task`/`Caller::Bg` callers to park on
+/// `GAME_GATE` instead of barging ahead of game threads on Windows' unfair `SRWLOCK`.
+static GAME_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static GAME_GATE: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
 /// The step-aside on (a test measures without it).
 // Off: in gate5u the workers' yield loops took 12-24 processor-seconds a second whenever a
 // normal thread waited, and the holders ran starved (a hold of the unmap's begin 17.7 ms).
@@ -435,6 +440,16 @@ impl WireGuard {
                 std::thread::yield_now();
             }
         }
+        if caller != Caller::Game && GAME_WAITING.load(Acquire) > 0 {
+            waited_any = true;
+            WAITING.fetch_add(1, Relaxed);
+            let mut gg = GAME_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+            while GAME_WAITING.load(Acquire) > 0 {
+                gg = GAME_GATE.1.wait(gg).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(gg);
+            WAITING.fetch_sub(1, Relaxed);
+        }
         // Raise below-normal threads outside `LIVE` (after `TASK_GATE` and any priority step-aside)
         // so `SetThreadPriority` never runs under the global lock and the thread wakes at normal.
         let old_prio = raise();
@@ -456,7 +471,17 @@ impl WireGuard {
                 if !background {
                     FOREGROUND_WAITING.fetch_add(1, AcqRel);
                 }
+                if caller == Caller::Game {
+                    let _gg = GAME_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+                    GAME_WAITING.fetch_add(1, AcqRel);
+                }
                 let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                if caller == Caller::Game {
+                    let _gg = GAME_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if GAME_WAITING.fetch_sub(1, AcqRel) == 1 {
+                        GAME_GATE.1.notify_all();
+                    }
+                }
                 if !background {
                     FOREGROUND_WAITING.fetch_sub(1, AcqRel);
                 }
@@ -839,16 +864,25 @@ fn give(want: u64) -> u64 {
 /// flush. All three flags are cleared strictly inside `D3dCard::flush_*()` under `wire_lock`.
 fn flusher() {
     set_thread_known_prio(windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0);
+    let mut tick = 0u32;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1));
+        tick = tick.wrapping_add(1);
         let r = std::panic::catch_unwind(|| {
             if crate::card::BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire) {
                 flush_sync_step(Caller::Bg);
             }
-            if crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire) {
+            // Pace periodic background `q_tex` flushes to 4 ms (game `before_submits`, batch caps,
+            // `TexPacer`, and cross-queue hazards still flush immediately on demand) so consecutive
+            // mip arrivals coalesce into fewer `UpdateTileMappings` and `ExecuteCommandLists` calls.
+            if tick % 4 == 0 && crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire) {
                 flush_tex_step();
             }
-            if crate::card::UNMAP_DIRTY.load(std::sync::atomic::Ordering::Acquire) {
+            // Pace periodic `q_unmap` watermark signals to 8 ms (cross-queue reuse and CardMark-
+            // ready `reclaim()` still signal immediately on demand) so NULL unmaps coalesce and
+            // subresource NULLs superseded by whole-resource NULLs are pruned without stalling
+            // `q_tex` cross-queue reuse.
+            if tick % 8 == 0 && crate::card::UNMAP_DIRTY.load(std::sync::atomic::Ordering::Acquire) {
                 flush_unmap_step();
             }
         });
