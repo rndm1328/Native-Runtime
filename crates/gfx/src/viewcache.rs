@@ -4,7 +4,7 @@
 //! 1.8 us on the software renderer). `VICTORY_VIEW_CACHE=0` makes every view directly instead.
 //!
 //! An entry holds a reference on its resources, so their addresses cannot be reused under it.
-//! Each present sweeps one of the 16 shards (`frame_done`), letting go of entries whose resources
+//! Each present sweeps one of the 64 shards (`frame_done`), letting go of entries whose resources
 //! only the cache still holds or that were not used in the last 64 presents (views of per-frame
 //! data at addresses that do not come back) and reusing their slots without a 64-present stall.
 
@@ -16,8 +16,8 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-const CHUNK: u32 = 1 << 16;
-const SHARDS: usize = 16;
+const CHUNK: u32 = 1 << 14;
+const SHARDS: usize = 64;
 
 /// Fast non-cryptographic hasher for internal `Key` lookups (no SipHash overhead on 56-byte keys).
 #[derive(Default)]
@@ -59,10 +59,28 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[inline]
 fn shard_of(key: &Key) -> usize {
-    let mut h = key.1 as u64 ^ ((key.0 as u64) << 1) ^ key.3[0] ^ key.3[1].rotate_left(17);
+    // Mix all 5 descriptor words (including buffer `FirstElement` in `key.3[2]` and `NumElements`
+    // in `key.3[3]`) so views over one large shared heap resource spread evenly across all shards
+    // instead of piling onto a single shard mutex and sweep.
+    let mut h = (key.1 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ ((key.0 as u64) << 1)
+        ^ (key.2 as u64).rotate_left(7)
+        ^ key.3[0]
+        ^ key.3[1].rotate_left(13)
+        ^ key.3[2].rotate_left(29)
+        ^ key.3[3].rotate_left(43)
+        ^ key.3[4].rotate_left(53);
     h ^= h >> 33;
-    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     ((h >> 32) as usize) & (SHARDS - 1)
+}
+
+#[inline]
+fn cache_view_id(gen: u32, shard: usize, slot: u32) -> u64 {
+    // Bit 63 is reserved for direct/bypass view IDs; 25-bit gen + 6-bit shard + 32-bit (slot+1).
+    (((gen as u64) & 0x01ff_ffff) << 38) | (((shard as u64) & 0x3f) << 32) | (slot as u64 + 1)
 }
 
 #[inline]
@@ -537,7 +555,7 @@ fn view(
                 is_hit = true;
                 e.uses = e.uses.saturating_add(1);
                 crate::descdiag::vc_note_hit(e.diag_tag);
-                crate::descdiag::set_last_view_id(((e.gen as u64) << 36) | ((shard as u64) << 32) | (e.slot as u64 + 1));
+                crate::descdiag::set_last_view_id(cache_view_id(e.gen, shard, e.slot));
             }
             e.slot
         }
@@ -580,7 +598,7 @@ fn view(
                     c.next_gen = 1;
                 }
                 let gen = c.next_gen;
-                crate::descdiag::set_last_view_id(((gen as u64) << 36) | ((shard as u64) << 32) | (slot as u64 + 1));
+                crate::descdiag::set_last_view_id(cache_view_id(gen, shard, slot));
                 (tag, gen)
             } else {
                 (0, 0)
@@ -1110,6 +1128,11 @@ pub(crate) fn frame_done() {
 #[cfg(test)]
 pub(crate) fn test_total_entries() -> usize {
     CACHE.iter().map(|s| s.lock().unwrap().as_ref().map_or(0, |c| c.map.len())).sum()
+}
+
+#[cfg(test)]
+pub(crate) fn test_occupied_shards() -> usize {
+    CACHE.iter().filter(|s| s.lock().unwrap().as_ref().is_some_and(|c| !c.map.is_empty())).count()
 }
 
 /// A probe, not a test of ours: one raw buffer view on the software renderer under the debug

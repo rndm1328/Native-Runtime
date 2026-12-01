@@ -5485,7 +5485,9 @@ fn viewcache_i3_single_shard_per_present_sweep_on_warp() {
     let base_h = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
     let incr = unsafe { real_dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
 
-    // Insert 64 distinct raw SRVs spread across all 16 shards (different FirstElement values).
+    // Insert 64 distinct raw SRVs over the SAME buffer (varying only FirstElement): `shard_of`
+    // must hash the buffer offset so entries spread evenly across the 64 shards instead of piling
+    // onto one shard mutex/sweep.
     let before_entries = viewcache::test_total_entries();
     for i in 0..64u64 {
         let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -5504,6 +5506,8 @@ fn viewcache_i3_single_shard_per_present_sweep_on_warp() {
         viewcache::srv(&real_dev, real_buf, Some(&d), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + (i as usize) * incr });
     }
     assert!(viewcache::test_total_entries() >= before_entries + 64, "64 distinct views inserted");
+    let occupied = viewcache::test_occupied_shards();
+    assert!(occupied >= 24, "same-resource buffer SRVs must spread across shards (only {occupied}/64 occupied)");
 
     // Advance 64 presents: every entry has age <= 64, so all 64 must still be retained.
     for _ in 0..64 {
@@ -5512,8 +5516,8 @@ fn viewcache_i3_single_shard_per_present_sweep_on_warp() {
     let at_64 = viewcache::test_total_entries();
     assert!(at_64 >= 64, "entries with age <= 64 must stay cached (got {at_64})");
 
-    // Refresh entry 0 so it stays fresh, then advance 16 presents (one full round-robin across
-    // all 16 shards): the 63 stale entries (>64 presents old) must be swept incrementally while
+    // Refresh entry 0 so it stays fresh, then advance 64 presents (one full round-robin across
+    // all 64 shards): the 63 stale entries (>64 presents old) must be swept incrementally while
     // entry 0 remains cached!
     let fresh = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
@@ -5527,7 +5531,7 @@ fn viewcache_i3_single_shard_per_present_sweep_on_warp() {
 
     let mut drops_per_present = 0usize;
     let mut prev = viewcache::test_total_entries();
-    for _ in 0..16 {
+    for _ in 0..64 {
         viewcache::frame_done();
         let cur = viewcache::test_total_entries();
         if cur < prev {
@@ -5535,8 +5539,8 @@ fn viewcache_i3_single_shard_per_present_sweep_on_warp() {
         }
         prev = cur;
     }
-    assert!(drops_per_present >= 2, "evictions must spread across multiple presents (saw drops on {drops_per_present}/16 presents)");
-    assert!(prev <= at_64 - 63, "all 63 stale entries evicted after 16 incremental shard sweeps (at_64={at_64}, now={prev})");
+    assert!(drops_per_present >= 20, "evictions must spread across many presents (saw drops on {drops_per_present}/64 presents)");
+    assert!(prev <= at_64 - 63, "all 63 stale entries evicted after 64 incremental shard sweeps (at_64={at_64}, now={prev})");
     assert!(prev >= 1, "refreshed entry 0 must survive the sweep");
 
     call!(buf, 2, fn() -> u32,);
