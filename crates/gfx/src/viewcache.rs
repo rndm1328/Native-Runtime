@@ -80,6 +80,133 @@ fn key_hash(key: &Key) -> u64 {
 static HITS: host::Counter = host::Counter::new("gfx: views copied from the view cache (made before)");
 static MADE: host::Counter = host::Counter::new("gfx: views made into the view cache (first of their kind)");
 static FREED: host::Counter = host::Counter::new("gfx: view cache entries let go (resources released, or unused for 64 presents)");
+static BYPASSED: host::Counter = host::Counter::new("gfx: views made straight at destination, bypassing the view cache (VICTORY_VIEW_CACHE_BYPASS=1)");
+static BYPASS_SHADOW: host::Counter = host::Counter::new("gfx: views that would bypass the view cache (VICTORY_VIEW_CACHE_BYPASS=shadow: bypass form also made into scratch slot)");
+
+/// I2 (`VICTORY_VIEW_CACHE_BYPASS=shadow|1|0`, default `0`): bypass the view cache for the
+/// single-use dynamic buffer classes proven by D4 (`>=85%` single-use, `77.8%` of all misses).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BypassMode {
+    Off = 0,
+    Shadow = 1,
+    On = 2,
+}
+
+static BYPASS_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+pub(crate) fn bypass_mode() -> BypassMode {
+    let v = BYPASS_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    if v != 0 {
+        return match v {
+            2 => BypassMode::Shadow,
+            3 => BypassMode::On,
+            _ => BypassMode::Off,
+        };
+    }
+    let m = match std::env::var("VICTORY_VIEW_CACHE_BYPASS").ok().as_deref() {
+        Some("1") | Some("on") | Some("true") => BypassMode::On,
+        Some("shadow") => BypassMode::Shadow,
+        _ => BypassMode::Off,
+    };
+    let enc = match m {
+        BypassMode::Off => 1,
+        BypassMode::Shadow => 2,
+        BypassMode::On => 3,
+    };
+    BYPASS_CACHE.store(enc, std::sync::atomic::Ordering::Relaxed);
+    m
+}
+
+/// Fixed class table derived from D4 (`desc_d0.viewcache.tsv`):
+/// - `srv_at` buffer views in `graphics heap part (tables and constants)` (91.3% single-use),
+///   `graphics heap part (write-combined)` (85.2% single-use), or `streaming GPU window` (99.8% single-use);
+/// - `cbv` buffer views in `graphics heap part (tables and constants)` (91.7% single-use) or
+///   `streaming GPU window` (100% single-use).
+/// High-reuse classes (`raw_twin`, `cbv | write-combined` 98.8% hit, `srv_at | cached` 77.9% hit,
+/// textures, null views) remain cached.
+#[inline]
+pub(crate) fn should_bypass_class(from_cbv: bool, bypass_cls: u8) -> bool {
+    if from_cbv {
+        matches!(bypass_cls, mem::BYPASS_CLASS_GH_TABLES | mem::BYPASS_CLASS_STREAM_WIN)
+    } else {
+        matches!(
+            bypass_cls,
+            mem::BYPASS_CLASS_GH_TABLES | mem::BYPASS_CLASS_GH_WC | mem::BYPASS_CLASS_STREAM_WIN
+        )
+    }
+}
+
+#[inline]
+fn should_bypass(from_cbv: bool, va: u64) -> bool {
+    if bypass_mode() == BypassMode::Off || va == 0 {
+        return false;
+    }
+    should_bypass_class(from_cbv, mem::view_cache_bypass_class(va as usize))
+}
+
+/// Per-thread CPU-only scratch descriptor slot for `VICTORY_VIEW_CACHE_BYPASS=shadow` so the
+/// bypass form is validated by Direct3D without overwriting the cached destination handle.
+fn shadow_scratch_handle(dev: &ID3D12Device) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    const SLOTS: u32 = 256;
+    struct ScratchHeap {
+        dev_raw: usize,
+        _heap: ID3D12DescriptorHeap,
+        base: usize,
+        incr: usize,
+        next: u32,
+    }
+    unsafe impl Send for ScratchHeap {}
+    static HEAPS: Mutex<Vec<ScratchHeap>> = Mutex::new(Vec::new());
+    thread_local! {
+        static MY_SLOT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    let raw = dev.as_raw() as usize;
+    let (cached_dev, cached_ptr) = MY_SLOT.get();
+    if cached_dev == raw && cached_ptr != 0 {
+        return Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cached_ptr });
+    }
+    let mut g = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = if let Some(e) = g.iter_mut().find(|e| e.dev_raw == raw) {
+        e
+    } else {
+        let heap: ID3D12DescriptorHeap = unsafe {
+            dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .ok()?;
+        let base = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let incr = unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+        g.push(ScratchHeap { dev_raw: raw, _heap: heap, base, incr, next: 0 });
+        g.last_mut().unwrap()
+    };
+    let idx = entry.next % SLOTS;
+    entry.next = entry.next.wrapping_add(1);
+    let ptr = entry.base + idx as usize * entry.incr;
+    MY_SLOT.set((raw, ptr));
+    Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr })
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_bypass_mode(mode: BypassMode) -> BypassMode {
+    let prev = bypass_mode();
+    let enc = match mode {
+        BypassMode::Off => 1,
+        BypassMode::Shadow => 2,
+        BypassMode::On => 3,
+    };
+    BYPASS_CACHE.store(enc, std::sync::atomic::Ordering::SeqCst);
+    prev
+}
+
+#[cfg(test)]
+pub(crate) fn test_counters() -> (u64, u64, u64, u64) {
+    (HITS.get(), MADE.get(), BYPASSED.get(), BYPASS_SHADOW.get())
+}
 
 /// (kind: 0 SRV, 1 UAV, 2 CBV; resource; counter; the description's bytes, 0 for none).
 type Key = (u8, usize, usize, [u64; 5]);
@@ -118,13 +245,125 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VIEW_CACHE").as_deref() != Ok("0"))
 }
 
-fn words<T>(d: Option<&T>) -> [u64; 5] {
-    let mut w = [0u64; 5];
-    if let Some(d) = d {
-        let n = std::mem::size_of::<T>().min(40);
-        unsafe { std::ptr::copy_nonoverlapping(d as *const T as *const u8, w.as_mut_ptr() as *mut u8, n) };
-    }
-    w
+/// Pack the active fields of an SRV description into 5 canonical `u64` words with zero
+/// uninitialized struct-padding or union-tail bytes (eliminates UB and spurious cache misses).
+fn srv_words(d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> [u64; 5] {
+    let Some(d) = d else { return [0; 5] };
+    let w0 = (d.Format.0 as u32 as u64) | ((d.ViewDimension.0 as u32 as u64) << 32);
+    let w1 = d.Shader4ComponentMapping as u64;
+    let (w2, w3, w4) = unsafe {
+        match d.ViewDimension {
+            D3D12_SRV_DIMENSION_BUFFER => {
+                let b = d.Anonymous.Buffer;
+                (
+                    b.FirstElement,
+                    (b.NumElements as u64) | ((b.StructureByteStride as u64) << 32),
+                    b.Flags.0 as u32 as u64,
+                )
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1D => {
+                let t = d.Anonymous.Texture1D;
+                ((t.MostDetailedMip as u64) | ((t.MipLevels as u64) << 32), t.ResourceMinLODClamp.to_bits() as u64, 0)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                let t = d.Anonymous.Texture1DArray;
+                (
+                    (t.MostDetailedMip as u64) | ((t.MipLevels as u64) << 32),
+                    (t.FirstArraySlice as u64) | ((t.ArraySize as u64) << 32),
+                    t.ResourceMinLODClamp.to_bits() as u64,
+                )
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let t = d.Anonymous.Texture2D;
+                (
+                    (t.MostDetailedMip as u64) | ((t.MipLevels as u64) << 32),
+                    (t.PlaneSlice as u64) | ((t.ResourceMinLODClamp.to_bits() as u64) << 32),
+                    0,
+                )
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let t = d.Anonymous.Texture2DArray;
+                (
+                    (t.MostDetailedMip as u64) | ((t.MipLevels as u64) << 32),
+                    (t.FirstArraySlice as u64) | ((t.ArraySize as u64) << 32),
+                    (t.PlaneSlice as u64) | ((t.ResourceMinLODClamp.to_bits() as u64) << 32),
+                )
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DMS => (d.Anonymous.Texture2DMS.UnusedField_NothingToDefine as u64, 0, 0),
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => {
+                let t = d.Anonymous.Texture2DMSArray;
+                ((t.FirstArraySlice as u64) | ((t.ArraySize as u64) << 32), 0, 0)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D => {
+                let t = d.Anonymous.Texture3D;
+                ((t.MostDetailedMip as u64) | ((t.MipLevels as u64) << 32), t.ResourceMinLODClamp.to_bits() as u64, 0)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let t = d.Anonymous.TextureCube;
+                ((t.MostDetailedMip as u64) | ((t.MipLevels as u64) << 32), t.ResourceMinLODClamp.to_bits() as u64, 0)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let t = d.Anonymous.TextureCubeArray;
+                (
+                    (t.MostDetailedMip as u64) | ((t.MipLevels as u64) << 32),
+                    (t.First2DArrayFace as u64) | ((t.NumCubes as u64) << 32),
+                    t.ResourceMinLODClamp.to_bits() as u64,
+                )
+            }
+            D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE => (d.Anonymous.RaytracingAccelerationStructure.Location, 0, 0),
+            _ => (0, 0, 0),
+        }
+    };
+    [w0, w1, w2, w3, w4]
+}
+
+/// Pack the active fields of a UAV description into 5 canonical `u64` words with zero
+/// uninitialized struct-padding or union-tail bytes.
+fn uav_words(d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> [u64; 5] {
+    let Some(d) = d else { return [0; 5] };
+    let w0 = (d.Format.0 as u32 as u64) | ((d.ViewDimension.0 as u32 as u64) << 32);
+    let (w1, w2, w3, w4) = unsafe {
+        match d.ViewDimension {
+            D3D12_UAV_DIMENSION_BUFFER => {
+                let b = d.Anonymous.Buffer;
+                (
+                    b.FirstElement,
+                    (b.NumElements as u64) | ((b.StructureByteStride as u64) << 32),
+                    b.CounterOffsetInBytes,
+                    b.Flags.0 as u32 as u64,
+                )
+            }
+            D3D12_UAV_DIMENSION_TEXTURE1D => (d.Anonymous.Texture1D.MipSlice as u64, 0, 0, 0),
+            D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+                let t = d.Anonymous.Texture1DArray;
+                ((t.MipSlice as u64) | ((t.FirstArraySlice as u64) << 32), t.ArraySize as u64, 0, 0)
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2D => {
+                let t = d.Anonymous.Texture2D;
+                ((t.MipSlice as u64) | ((t.PlaneSlice as u64) << 32), 0, 0, 0)
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+                let t = d.Anonymous.Texture2DArray;
+                (
+                    (t.MipSlice as u64) | ((t.FirstArraySlice as u64) << 32),
+                    (t.ArraySize as u64) | ((t.PlaneSlice as u64) << 32),
+                    0,
+                    0,
+                )
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2DMS => (d.Anonymous.Texture2DMS.UnusedField_NothingToDefine as u64, 0, 0, 0),
+            D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY => {
+                let t = d.Anonymous.Texture2DMSArray;
+                ((t.FirstArraySlice as u64) | ((t.ArraySize as u64) << 32), 0, 0, 0)
+            }
+            D3D12_UAV_DIMENSION_TEXTURE3D => {
+                let t = d.Anonymous.Texture3D;
+                ((t.MipSlice as u64) | ((t.FirstWSlice as u64) << 32), t.WSize as u64, 0, 0)
+            }
+            _ => (0, 0, 0, 0),
+        }
+    };
+    [w0, w1, w2, w3, w4]
 }
 
 fn owned(p: *mut c_void) -> Option<ID3D12Resource> {
@@ -219,24 +458,55 @@ pub(crate) mod live {
     }
 }
 
+/// Make a view straight at `dest` (bypassing `CACHE`, no key, no lock, no second copy, no sweep).
+#[inline]
+fn view_direct(dest: D3D12_CPU_DESCRIPTOR_HANDLE, diag: bool, make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE, bool)) {
+    if diag {
+        static DIRECT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let sample = crate::descdiag::vc_should_sample();
+        let t0 = sample.then(host::frames::qpc);
+        make(dest, true);
+        if let Some(t0) = t0 {
+            crate::descdiag::record_sampled_ticks(crate::descdiag::Part::VcMissCreate, host::frames::qpc().saturating_sub(t0));
+        }
+        crate::descdiag::count_part_call(crate::descdiag::Part::VcMissCreate);
+        // Set bit 63 so direct view IDs never collide with cached `(gen<<36)|(shard<<32)|(slot+1)`.
+        crate::descdiag::set_last_view_id((1u64 << 63) | DIRECT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    } else {
+        make(dest, true);
+    }
+}
+
 /// The view at `key` copied to `dest`, made with `make` into the cache the first time.
-fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, dest: D3D12_CPU_DESCRIPTOR_HANDLE, shape: crate::descdiag::ViewShape, make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE)) {
+fn view(
+    dev: &ID3D12Device,
+    key: Key,
+    res: *mut c_void,
+    counter: *mut c_void,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    shape: crate::descdiag::ViewShape,
+    bypass: bool,
+    make: impl Fn(D3D12_CPU_DESCRIPTOR_HANDLE, bool),
+) {
     live::made(dest.ptr, res);
     let diag = crate::descdiag::on();
     if !on() {
-        if diag {
-            static NOCACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            let sample = crate::descdiag::vc_should_sample();
-            let t0 = sample.then(host::frames::qpc);
-            make(dest);
-            if let Some(t0) = t0 {
-                crate::descdiag::record_sampled_ticks(crate::descdiag::Part::VcMissCreate, host::frames::qpc().saturating_sub(t0));
+        return view_direct(dest, diag, make);
+    }
+    if bypass {
+        match bypass_mode() {
+            BypassMode::On => {
+                BYPASSED.hit();
+                return view_direct(dest, diag, make);
             }
-            crate::descdiag::count_part_call(crate::descdiag::Part::VcMissCreate);
-            crate::descdiag::set_last_view_id(NOCACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-            return;
+            BypassMode::Shadow => {
+                BYPASS_SHADOW.hit();
+                if let Some(scratch) = shadow_scratch_handle(dev) {
+                    make(scratch, false);
+                }
+            }
+            BypassMode::Off => {}
         }
-        return make(dest);
     }
     let sample = if diag { crate::descdiag::vc_should_sample() } else { false };
     let shard = shard_of(&key);
@@ -285,7 +555,7 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
                             Err(e) => {
                                 host::log!("gfx: a view cache heap failed: {e}");
                                 drop(g);
-                                return make(dest);
+                                return make(dest, true);
                             }
                         };
                         let start = unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr;
@@ -297,7 +567,7 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
             };
             let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.heaps[(slot / CHUNK) as usize].1 + (slot % CHUNK) as usize * c.incr };
             let t_mk0 = sample.then(host::frames::qpc);
-            make(at);
+            make(at, true);
             if let Some(t_mk0) = t_mk0 {
                 mk_ticks = host::frames::qpc().saturating_sub(t_mk0);
             }
@@ -430,6 +700,37 @@ fn cube_array_as_2d() -> bool {
 
 /// A shader-resource view (None: the resource's default view).
 pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    srv_inner(dev, res, d, dest, false);
+}
+
+/// A buffer shader-resource view at title address `va` (`from_cbv`: originated in `make_cbv`,
+/// else `dev_view_at`): bypasses the view cache for the D4 single-use dynamic buffer classes
+/// when `VICTORY_VIEW_CACHE_BYPASS` is enabled.
+#[inline]
+pub(crate) fn srv_buf(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    d: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    va: u64,
+    from_cbv: bool,
+) {
+    let bypass = !res.is_null() && should_bypass(from_cbv, va);
+    srv_inner(dev, res, Some(d), dest, bypass);
+}
+
+#[cfg(test)]
+pub(crate) fn test_srv_with_bypass(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    d: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    bypass: bool,
+) {
+    srv_inner(dev, res, Some(d), dest, bypass);
+}
+
+fn srv_inner(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE, bypass: bool) {
     // Query `GetDesc()` once instead of 4-5 separate COM vtable calls per view.
     let rdesc = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
     // A texture made to deny shader reads (the console's hint) takes no view: a null one.
@@ -521,14 +822,31 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
         Some(r) if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER => crate::descdiag::ViewShape::Buf,
         Some(_) => crate::descdiag::ViewShape::Tex,
     };
-    let key = (0, res as usize, 0, words(d));
-    view(dev, key, res, std::ptr::null_mut(), dest, shape, |at| unsafe {
-        MAKING.set(Some((res as usize, "a shader-resource view", words(d))));
-        let null = d.filter(|d| !fits_desc(rdesc.as_ref(), d.ViewDimension.0) || !format_fits_desc(rdesc.as_ref(), d.Format) || (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_srv);
-        let (r, d) = match &null { Some(n) => (std::ptr::null_mut(), Some(n)), None => (res, d) };
+    let make = |at: D3D12_CPU_DESCRIPTOR_HANDLE, count_empty: bool| unsafe {
+        MAKING.set(Some((res as usize, "a shader-resource view", srv_words(d))));
+        let null = d
+            .filter(|d| {
+                !fits_desc(rdesc.as_ref(), d.ViewDimension.0)
+                    || !format_fits_desc(rdesc.as_ref(), d.Format)
+                    || (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER
+                        && d.Anonymous.Buffer.NumElements == 0
+                        && (!count_empty || EMPTY.hit() > 0))
+            })
+            .map(null_srv);
+        let (r, d) = match &null {
+            Some(n) => (std::ptr::null_mut(), Some(n)),
+            None => (res, d),
+        };
         (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), r, d.map_or(std::ptr::null(), |d| d as *const _), at);
         MAKING.set(None);
-    });
+    };
+    if bypass && bypass_mode() == BypassMode::On {
+        live::made(dest.ptr, res);
+        BYPASSED.hit();
+        return view_direct(dest, crate::descdiag::on(), make);
+    }
+    let key = (0, res as usize, 0, srv_words(d));
+    view(dev, key, res, std::ptr::null_mut(), dest, shape, bypass, make);
 }
 
 thread_local! {
@@ -689,12 +1007,12 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
         Some(r) if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER => crate::descdiag::ViewShape::Buf,
         Some(_) => crate::descdiag::ViewShape::Tex,
     };
-    let key = (1, res as usize, counter as usize, words(d));
-    view(dev, key, res, counter, dest, shape, |at| unsafe {
-        MAKING.set(Some((res as usize, "an unordered-access view", words(d))));
+    let key = (1, res as usize, counter as usize, uav_words(d));
+    view(dev, key, res, counter, dest, shape, false, |at, count_empty| unsafe {
+        MAKING.set(Some((res as usize, "an unordered-access view", uav_words(d))));
         // A format outside the texture's cast class is null, as for shader-resource views (w-r3o:
         // the unordered path made it, an invalid view on the PC).
-        let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits_desc(rdesc.as_ref(), d.ViewDimension.0)) || !format_fits_desc(rdesc.as_ref(), d.Format) || (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_uav);
+        let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits_desc(rdesc.as_ref(), d.ViewDimension.0)) || !format_fits_desc(rdesc.as_ref(), d.Format) || (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && (!count_empty || EMPTY.hit() > 0))).map(null_uav);
         let (r, c, d) = match &null { Some(n) => (std::ptr::null_mut(), std::ptr::null_mut(), Some(n)), None => (res, counter, d) };
         (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), r, c, d.map_or(std::ptr::null(), |d| d as *const _), at);
         MAKING.set(None);
@@ -703,8 +1021,19 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
 
 /// A constant-buffer view of `bytes` (rounded up to 256) at card address `gpu` in `res`.
 pub(crate) fn cbv(dev: &ID3D12Device, res: *mut c_void, gpu: u64, bytes: u32, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    cbv_inner(dev, res, gpu, bytes, dest, false);
+}
+
+/// A constant-buffer view at title address `va`: bypasses the view cache for the D4 single-use
+/// dynamic buffer classes when `VICTORY_VIEW_CACHE_BYPASS` is enabled.
+#[inline]
+pub(crate) fn cbv_at(dev: &ID3D12Device, res: *mut c_void, gpu: u64, bytes: u32, dest: D3D12_CPU_DESCRIPTOR_HANDLE, va: u64) {
+    let bypass = !res.is_null() && should_bypass(true, va);
+    cbv_inner(dev, res, gpu, bytes, dest, bypass);
+}
+
+fn cbv_inner(dev: &ID3D12Device, res: *mut c_void, gpu: u64, bytes: u32, dest: D3D12_CPU_DESCRIPTOR_HANDLE, bypass: bool) {
     let d = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu, SizeInBytes: bytes.max(1).next_multiple_of(256) };
-    let key = (2, res as usize, 0, [gpu, d.SizeInBytes as u64, 0, 0, 0]);
     // A constant-buffer view off the 256-byte line or over 64 KiB fails validation, and a void
     // call that fails removes the device: made null instead, counted and logged once.
     let d = if gpu % 256 != 0 || d.SizeInBytes > 65536 {
@@ -720,8 +1049,17 @@ pub(crate) fn cbv(dev: &ID3D12Device, res: *mut c_void, gpu: u64, bytes: u32, de
         let live = d.BufferLocation != 0 && base != 0;
         crate::views::truth::host_view(dest.ptr, if live { res as usize } else { 0 }, if live { d.BufferLocation - base } else { 0 }, d.SizeInBytes as u64);
     }
+    let make = |at: D3D12_CPU_DESCRIPTOR_HANDLE, _count_empty: bool| unsafe {
+        (Interface::vtable(dev).CreateConstantBufferView)(dev.as_raw(), &d, at);
+    };
+    if bypass && bypass_mode() == BypassMode::On {
+        live::made(dest.ptr, res);
+        BYPASSED.hit();
+        return view_direct(dest, crate::descdiag::on(), make);
+    }
     let shape = if res.is_null() { crate::descdiag::ViewShape::Null } else { crate::descdiag::ViewShape::Buf };
-    view(dev, key, res, std::ptr::null_mut(), dest, shape, |at| unsafe { (Interface::vtable(dev).CreateConstantBufferView)(dev.as_raw(), &d, at) });
+    let key = (2, res as usize, 0, [gpu, d.SizeInBytes as u64, 0, 0, 0]);
+    view(dev, key, res, std::ptr::null_mut(), dest, shape, bypass, make);
 }
 
 /// At each present, sweep one shard (`(now - 1) % SHARDS`) using the same 64-present age and

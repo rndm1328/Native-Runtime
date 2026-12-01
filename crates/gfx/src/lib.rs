@@ -2437,7 +2437,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         }
         if home.gpu != 0 && home.gpu % 256 == 0 {
             REAL_CBVS.hit();
-            return viewcache::cbv(&dev, home.resource.as_raw(), home.gpu, bytes, h);
+            return viewcache::cbv_at(&dev, home.resource.as_raw(), home.gpu, bytes, h, addr);
         }
         off_256("a constant-buffer view", addr, home.gpu, &CBVS_OFF256);
         return viewcache::cbv(&dev, std::ptr::null_mut(), 0, 0, h);
@@ -2458,7 +2458,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     views::set_remainder(game, rem);
     views::set_facts(game, [3, 4, span.div_ceil(4), span, 0, 0x1688, 1, 0]);
     let d = raw((home.offset - rem as u64) / 4, (rem + span).div_ceil(4).max(1));
-    viewcache::srv(&dev, home.resource.as_raw(), Some(&d), h);
+    viewcache::srv_buf(&dev, home.resource.as_raw(), &d, h, addr, true);
 }
 
 /// A committed resource just made (`real`, a raw ID3D12Resource) counted against `owner` while it
@@ -3943,7 +3943,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
                     raw_twin(game, use_real, use_off, clamped_n as u64 * elem, raw, false);
                     let (f, stride) = title_buffer_form(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride);
                     let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: clamped_n, StructureByteStride: stride, ..b } }, ..v };
-                    return viewcache::srv(dev, use_real, Some(&d), h);
+                    return viewcache::srv_buf(dev, use_real, &d, h, va, false);
                 }
                 note_engine_raw_view("srv_at", off, left, elem, b.NumElements, v.Format.0, b.StructureByteStride);
             }
@@ -3952,7 +3952,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, addr + b.FirstElement * elem);
             set_view_remainder(game, rem);
-            viewcache::srv(dev, home.resource.as_raw(), Some(&raw_srv(first, n)), h)
+            viewcache::srv_buf(dev, home.resource.as_raw(), &raw_srv(first, n), h, va, false)
         }
         AtHome::Texture(t) if view_fits(&t, v.ViewDimension.0, false, addr) => {
             // The chain from a most-detailed resident level m over the whole texture (stream

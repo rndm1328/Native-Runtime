@@ -5542,3 +5542,111 @@ fn viewcache_i3_single_shard_per_present_sweep_on_warp() {
     call!(buf, 2, fn() -> u32,);
     assert_eq!(debug_errors(), errors_before, "I3 sweep WARP test produced D3D12 debug errors");
 }
+
+/// I2 (`VICTORY_VIEW_CACHE_BYPASS`): verifies the fixed D4 class rule (`should_bypass_class`)
+/// and exercises `Off`, `Shadow`, and `On` modes end-to-end on WARP with zero D3D12 debug errors.
+#[test]
+fn viewcache_i2_bypass_off_shadow_and_on_on_warp() {
+    let _g = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let errors_before = debug_errors();
+    use_warp();
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), [0u8; 0x40].as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let real_dev = crate::device().expect("WARP device");
+
+    // 1. Verify fixed D4 bypass rule:
+    assert!(viewcache::should_bypass_class(false, mem::BYPASS_CLASS_GH_TABLES));
+    assert!(viewcache::should_bypass_class(false, mem::BYPASS_CLASS_GH_WC));
+    assert!(viewcache::should_bypass_class(false, mem::BYPASS_CLASS_STREAM_WIN));
+    assert!(!viewcache::should_bypass_class(false, mem::BYPASS_CLASS_NONE));
+    assert!(viewcache::should_bypass_class(true, mem::BYPASS_CLASS_GH_TABLES));
+    assert!(!viewcache::should_bypass_class(true, mem::BYPASS_CLASS_GH_WC), "cbv|write-combined is 98.8% hit: must stay cached");
+    assert!(viewcache::should_bypass_class(true, mem::BYPASS_CLASS_STREAM_WIN));
+    assert!(!viewcache::should_bypass_class(true, mem::BYPASS_CLASS_NONE));
+
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let buf = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc, D3D12_RESOURCE_STATE_COMMON);
+    let real_buf = crate::real_of(buf);
+    let heap: ID3D12DescriptorHeap = unsafe {
+        real_dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 8,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        })
+    }
+    .unwrap();
+    let base_h = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+    let incr = unsafe { real_dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+    let mk_desc = |first: u64| {
+        let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC::default();
+        d.Format = DXGI_FORMAT_R32_TYPELESS;
+        d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Anonymous.Buffer = D3D12_BUFFER_SRV {
+            FirstElement: first,
+            NumElements: 4,
+            StructureByteStride: 0,
+            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+        };
+        d
+    };
+
+    let prev_mode = viewcache::test_set_bypass_mode(viewcache::BypassMode::Off);
+
+    // 2. Off mode: bypass=true still inserts into cache.
+    let (h0, m0, b0, s0) = viewcache::test_counters();
+    viewcache::test_srv_with_bypass(&real_dev, real_buf, &mk_desc(100), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h }, true);
+    let (h1, m1, b1, s1) = viewcache::test_counters();
+    assert_eq!((h1 - h0, m1 - m0, b1 - b0, s1 - s0), (0, 1, 0, 0), "Off mode caches normally");
+
+    // 3. Shadow mode: bypass=true writes both scratch slot and cache, increments BYPASS_SHADOW.
+    viewcache::test_set_bypass_mode(viewcache::BypassMode::Shadow);
+    let (h0, m0, b0, s0) = viewcache::test_counters();
+    viewcache::test_srv_with_bypass(&real_dev, real_buf, &mk_desc(104), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + incr }, true);
+    viewcache::test_srv_with_bypass(&real_dev, real_buf, &mk_desc(104), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + 2 * incr }, true);
+    let (h1, m1, b1, s1) = viewcache::test_counters();
+    assert_eq!((h1 - h0, m1 - m0, b1 - b0, s1 - s0), (1, 1, 0, 2), "Shadow mode counts both bypass forms while answering from cache");
+
+    // 4. On mode: bypass=true writes straight to dest with zero cache inserts/hits; bypass=false still caches.
+    viewcache::test_set_bypass_mode(viewcache::BypassMode::On);
+    let entries_before = viewcache::test_total_entries();
+    let (h0, m0, b0, s0) = viewcache::test_counters();
+    viewcache::test_srv_with_bypass(&real_dev, real_buf, &mk_desc(108), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + 3 * incr }, true);
+    viewcache::test_srv_with_bypass(&real_dev, real_buf, &mk_desc(108), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + 4 * incr }, true);
+    let (h1, m1, b1, s1) = viewcache::test_counters();
+    assert_eq!((h1 - h0, m1 - m0, b1 - b0, s1 - s0), (0, 0, 2, 0), "On mode bypasses cache directly");
+    assert_eq!(viewcache::test_total_entries(), entries_before, "bypassed views add zero cache entries");
+
+    // Non-bypassed view still uses the cache normally in On mode.
+    let (h0, m0, b0, _) = viewcache::test_counters();
+    viewcache::test_srv_with_bypass(&real_dev, real_buf, &mk_desc(112), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + 5 * incr }, false);
+    viewcache::test_srv_with_bypass(&real_dev, real_buf, &mk_desc(112), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + 6 * incr }, false);
+    let (h1, m1, b1, _) = viewcache::test_counters();
+    assert_eq!((h1 - h0, m1 - m0, b1 - b0), (1, 1, 0), "non-bypassed views remain cached");
+
+    // Copy the bypassed descriptor to another slot to confirm Direct3D wrote a valid descriptor at dest.
+    unsafe {
+        real_dev.CopyDescriptorsSimple(
+            1,
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + 7 * incr },
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h + 3 * incr },
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+
+    viewcache::test_set_bypass_mode(prev_mode);
+    call!(buf, 2, fn() -> u32,);
+    assert_eq!(debug_errors(), errors_before, "I2 bypass WARP test produced D3D12 debug errors");
+}

@@ -173,6 +173,54 @@ pub fn class_index_at(va: usize) -> u8 {
     region_meta_at(va).map_or(CLASS_COUNT as u8, |(_, _, _, k, _)| k.min(CLASS_COUNT as u8))
 }
 
+/// Lock-free view-cache bypass class tags for `gfx::viewcache` (I2, fixed table from D4):
+/// - `1`: `"graphics heap part (tables and constants)"`
+/// - `2`: `"graphics heap part (write-combined)"`
+/// - `3`: `"streaming GPU window"`
+/// - `0`: all other classes (kept cached)
+pub const BYPASS_CLASS_NONE: u8 = 0;
+pub const BYPASS_CLASS_GH_TABLES: u8 = 1;
+pub const BYPASS_CLASS_GH_WC: u8 = 2;
+pub const BYPASS_CLASS_STREAM_WIN: u8 = 3;
+
+static BYPASS_BOUNDS: [(AtomicUsize, AtomicUsize); 3] = [
+    (AtomicUsize::new(0), AtomicUsize::new(0)),
+    (AtomicUsize::new(0), AtomicUsize::new(0)),
+    (AtomicUsize::new(0), AtomicUsize::new(0)),
+];
+static BYPASS_OVERFLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn bypass_tag_for_name(what: &str) -> u8 {
+    match what {
+        "graphics heap part (tables and constants)" => BYPASS_CLASS_GH_TABLES,
+        "graphics heap part (write-combined)" => BYPASS_CLASS_GH_WC,
+        "streaming GPU window" => BYPASS_CLASS_STREAM_WIN,
+        _ => BYPASS_CLASS_NONE,
+    }
+}
+
+/// Lock-free classification of `va` into the three D4 single-use dynamic buffer memory classes
+/// (`BYPASS_CLASS_*`), or `BYPASS_CLASS_NONE`. Takes zero locks in the normal 1-region-per-class
+/// layout (3 relaxed/acquire range checks).
+#[inline]
+pub fn view_cache_bypass_class(va: usize) -> u8 {
+    if va == 0 {
+        return BYPASS_CLASS_NONE;
+    }
+    if !BYPASS_OVERFLOW.load(Ordering::Acquire) {
+        for (idx, (lo, hi)) in BYPASS_BOUNDS.iter().enumerate() {
+            let h = hi.load(Ordering::Acquire);
+            if h != 0 && va >= lo.load(Ordering::Relaxed) && va < h {
+                return (idx as u8) + 1;
+            }
+        }
+        return BYPASS_CLASS_NONE;
+    }
+    let k = class_index_at(va) as usize;
+    CLASSES.get(k).map_or(BYPASS_CLASS_NONE, |c| bypass_tag_for_name(c.what))
+}
+
 /// Flags bit 2: the region must lie below 4 GiB (exe: B-01.16).
 const FLAG_32BIT: u64 = 0x4;
 
@@ -267,8 +315,31 @@ fn sync_regions_cache(regions: &[Region]) {
     }
     let mut m = REGIONS_META.write().unwrap_or_else(|e| e.into_inner());
     m.clear();
+    let mut bounds = [(0usize, 0usize); 3];
+    let mut overflow = false;
     for r in regions {
         m.push((r.base, r.size, r.home, class_index(r.what).min(31) as u8, resources::card_only(r.what)));
+        let tag = bypass_tag_for_name(r.what);
+        if tag != BYPASS_CLASS_NONE && r.size != 0 {
+            let slot = &mut bounds[(tag - 1) as usize];
+            if slot.1 == 0 {
+                *slot = (r.base, r.base.saturating_add(r.size));
+            } else {
+                overflow = true;
+            }
+        }
+    }
+    // Publish `overflow` first if set, or update bounds then clear `overflow`.
+    if overflow {
+        BYPASS_OVERFLOW.store(true, Ordering::Release);
+    }
+    for (i, &(lo, hi)) in bounds.iter().enumerate() {
+        BYPASS_BOUNDS[i].1.store(0, Ordering::Release);
+        BYPASS_BOUNDS[i].0.store(lo, Ordering::Relaxed);
+        BYPASS_BOUNDS[i].1.store(hi, Ordering::Release);
+    }
+    if !overflow {
+        BYPASS_OVERFLOW.store(false, Ordering::Release);
     }
 }
 

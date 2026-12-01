@@ -1619,3 +1619,44 @@ fn concurrent_reads_survive_multi_split_scatter_batch() {
         let _ = VirtualFree(a as _, 0, MEM_RELEASE);
     }
 }
+
+#[test]
+fn view_cache_bypass_class_tracks_single_and_overflow_regions() {
+    let _serial = crate::serial();
+    let prev: Vec<Region> = { state().regions.clone() };
+    let mk = |base: usize, size: usize, what: &'static str| Region {
+        base,
+        size,
+        ty: 0,
+        flags: 0,
+        protect: 0,
+        kind: Kind::PerFrame,
+        home: Home::Part,
+        what,
+    };
+    let sample = vec![
+        mk(0x1000_0000, 0x4000_0000, "graphics heap"),
+        mk(0x1000_0000, 0x1000_0000, "graphics heap part (tables and constants)"),
+        mk(0x2000_0000, 0x1000_0000, "graphics heap part (write-combined)"),
+        mk(0x3000_0000, 0x1000_0000, "graphics heap part (cached)"),
+        mk(0x5000_0000, 0x1000_0000, "streaming GPU window"),
+    ];
+    sync_regions_cache(&sample);
+    assert!(!BYPASS_OVERFLOW.load(Ordering::Acquire), "1 region per class uses lock-free fast path");
+    assert_eq!(view_cache_bypass_class(0x1000_1234), BYPASS_CLASS_GH_TABLES);
+    assert_eq!(view_cache_bypass_class(0x2000_5678), BYPASS_CLASS_GH_WC);
+    assert_eq!(view_cache_bypass_class(0x3000_9abc), BYPASS_CLASS_NONE, "cached part stays cached");
+    assert_eq!(view_cache_bypass_class(0x5000_def0), BYPASS_CLASS_STREAM_WIN);
+    assert_eq!(view_cache_bypass_class(0x9000_0000), BYPASS_CLASS_NONE);
+
+    // Overflow fallback when two regions share a bypassed class:
+    let mut dup = sample.clone();
+    dup.push(mk(0x6000_0000, 0x1000_0000, "streaming GPU window"));
+    sync_regions_cache(&dup);
+    assert!(BYPASS_OVERFLOW.load(Ordering::Acquire), "duplicate class enables fallback");
+    assert_eq!(view_cache_bypass_class(0x5000_0100), BYPASS_CLASS_STREAM_WIN);
+    assert_eq!(view_cache_bypass_class(0x6000_0100), BYPASS_CLASS_STREAM_WIN);
+    assert_eq!(view_cache_bypass_class(0x3000_0100), BYPASS_CLASS_NONE);
+
+    sync_regions_cache(&prev);
+}
