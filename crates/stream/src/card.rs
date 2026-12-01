@@ -244,7 +244,9 @@ pub fn make_heap(device: &ID3D12Device, tiles: u64, flags: D3D12_HEAP_FLAGS) -> 
         ..Default::default()
     };
     let mut h: Option<ID3D12Heap> = None;
-    unsafe { device.CreateHeap(&d, &mut h)? };
+    unsafe { device.CreateHeap(&d, &mut h) }.inspect_err(|e| {
+        host::log!("stream: CreateHeap failed HRESULT {:#010x}, requested {} bytes, flags {:#x}", e.code().0 as u32, d.SizeInBytes, flags.0);
+    })?;
     let h = h.unwrap();
     mem::ledger::heap("stream: tile heaps", &h);
     Ok(h)
@@ -1566,7 +1568,8 @@ pub(crate) fn make_reserved(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -
     let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
     let dev: ID3D12Device12 = device.cast()?;
     let mut r: Option<ID3D12Resource> = None;
-    unsafe { dev.CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
+    unsafe { dev.CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r) }
+        .inspect_err(|e| host::log!("stream: CreateReservedResource2 failed HRESULT {:#010x}, requested {}x{}x{} texture, {} mips, format {}", e.code().0 as u32, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0))?;
     Ok(r.unwrap())
 }
 
@@ -3082,7 +3085,8 @@ impl D3dCard {
                     // Unordered access: the game makes shader-written buffer views inside the window
                     // (gate5b: error 340 on one at present 3151, then the device was removed).
                     let mut r: Option<ID3D12Resource> = None;
-                    unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)? };
+                    unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }
+                        .inspect_err(|e| host::log!("stream: CreateReservedResource failed HRESULT {:#010x}, requested {len} buffer bytes", e.code().0 as u32))?;
                     Ok(r.unwrap())
                 })
                 .collect();
@@ -3670,10 +3674,7 @@ impl D3dCard {
             }
             Err(e) => {
                 self.small_tiles.give(c, at, units);
-                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                    host::log!("stream: a small texture ({}x{} format {}) not placed: {e}", d.Width, d.Height, d.Format.0);
-                }
+                host::log!("stream: small texture placement failed HRESULT {:#010x}, requested {} bytes ({}x{}, format {})", e.code().0 as u32, units as u64 * 4096, d.Width, d.Height, d.Format.0);
                 None
             }
         }

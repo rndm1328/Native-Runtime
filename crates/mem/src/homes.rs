@@ -1079,10 +1079,10 @@ fn region_home(va: usize, access: Access, bytes: u64) -> Option<GpuHome> {
                     if sb != 0 && size > sb && section_by_view() {
                         opened_region_slab(base, size as u64, sb as u64, off, need, handle, &dev)
                     } else {
-                        opened(false, base, || open_section_range(&dev, handle, 0, 0, size), size as u64, &dev).is_some()
+                        opened(false, base, || open_section_range(&dev, handle, 0, 0, size), size as u64, &dev, "from a guarded section's view", base).is_some()
                     }
                 } else {
-                    opened(false, base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(base as _) }.map(|h| (h, 0)), size as u64, &dev).is_some()
+                    opened(false, base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(base as _) }.map(|h| (h, 0)), size as u64, &dev, "from address", base).is_some()
                 };
                 made_ok.then(|| opened_fast(false, base, off, need, given)).flatten()
             })?;
@@ -1108,7 +1108,7 @@ fn region_home(va: usize, access: Access, bytes: u64) -> Option<GpuHome> {
                     (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
                 };
                 let sec_bytes = (pages as usize).saturating_mul(crate::PAGE);
-                let out = opened(true, sec, || open_section_range(&dev, handle, 0, 0, sec_bytes), pages * crate::PAGE as u64, &dev);
+                let out = opened(true, sec, || open_section_range(&dev, handle, 0, 0, sec_bytes), pages * crate::PAGE as u64, &dev, "from a section's view", va);
                 if out.is_some() {
                     crate::ownership::note_opened_region(base, size);
                 }
@@ -1476,7 +1476,7 @@ fn opened_region_slab(
 
     let mut retired: Vec<OpenedHeap> = Vec::new();
     let mut widened = false;
-    {
+    let heap_raw = {
         let mut g = OPENED_HEAPS.write().unwrap();
         let h = g.get_or_insert_with(Default::default);
         let entry = h.regions.entry(base).or_insert_with(|| OpenedEntry::new_slabbed(total_size, slab_size, Vec::new()));
@@ -1518,6 +1518,7 @@ fn opened_region_slab(
         let Some(new_idx) = u16::try_from(entry.heaps.len()).ok() else {
             return false;
         };
+        let heap_raw = heap.as_raw();
         let raw = r.as_raw() as usize;
         entry.heaps.push(Some(OpenedHeap {
             heap,
@@ -1533,7 +1534,8 @@ fn opened_region_slab(
             entry.record_group(lo as u16, hi as u16);
         }
         h.by_res.insert(raw, (false, base, new_idx, 0));
-    }
+        heap_raw
+    };
     OPENED.hit();
     if widened {
         SECTION_SLAB_WIDENED.hit();
@@ -1541,6 +1543,7 @@ fn opened_region_slab(
     let had_retired = !retired.is_empty();
     drop(retired);
     let slab_va = base + region_off as usize;
+    host::log!("mem: opened heap {:p} from a guarded section's slab view at VA {slab_va:#x}, {} MB ({group_len} bytes)", heap_raw, group_len >> 20);
     crate::ownership::note_opened_region(slab_va, group_len as usize);
     if had_retired {
         changed(&[(slab_va, group_len as usize)]);
@@ -1555,6 +1558,8 @@ fn opened(
     open: impl FnOnce() -> windows::core::Result<(ID3D12Heap, usize)>,
     size: u64,
     dev: &ID3D12Device3,
+    source: &str,
+    va: usize,
 ) -> Option<(ID3D12Resource, u64)> {
     unmap_retired();
     let mut g = OPENED_HEAPS.write().unwrap();
@@ -1580,6 +1585,7 @@ fn opened(
     match made {
         Ok((heap, view, r, gpu)) => {
             OPENED.hit();
+            host::log!("mem: opened heap {:p} {source} at VA {va:#x}, {} MB ({size} bytes)", heap.as_raw(), size >> 20);
             // The streaming pool's own section opened whole: its every page is then charged to the
             // card's shared segment, and a page of it can no longer be let go.
             if is_section && crate::streaming::is_pool_section(key) && POOL_SECTION_OPENED.hit() <= 4 {
