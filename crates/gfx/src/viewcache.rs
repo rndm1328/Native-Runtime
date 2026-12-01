@@ -1080,6 +1080,34 @@ fn cbv_inner(dev: &ID3D12Device, res: *mut c_void, gpu: u64, bytes: u32, dest: D
     view(dev, key, res, std::ptr::null_mut(), dest, shape, bypass, make);
 }
 
+/// Drop evicted resource references off the Present thread and outside shard locks so a
+/// sole-owner `ID3D12Resource::Release` (`D3DKMTDestroyAllocation`) never stalls `Present`.
+fn drop_evicted_resources(dead: Vec<ID3D12Resource>) {
+    if dead.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    {
+        drop(dead);
+    }
+    #[cfg(not(test))]
+    {
+        static TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<ID3D12Resource>>> = std::sync::OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<ID3D12Resource>>();
+            let _ = std::thread::Builder::new()
+                .name("gfx-vc-reaper".into())
+                .spawn(move || {
+                    while let Ok(batch) = rx.recv() {
+                        drop(batch);
+                    }
+                });
+            tx
+        });
+        let _ = tx.send(dead);
+    }
+}
+
 /// At each present, sweep one shard (`(now - 1) % SHARDS`) using the same 64-present age and
 /// sole-owner resource policy. Amortizes eviction across presents instead of stalling every 64th.
 pub(crate) fn frame_done() {
@@ -1096,6 +1124,7 @@ pub(crate) fn frame_done() {
     };
     let mut freed = 0u64;
     let mut kept_shard = 0u64;
+    let mut dead_res: Vec<ID3D12Resource> = Vec::new();
     {
         let mut g = CACHE[shard_idx].lock().unwrap();
         if let Some(c) = g.as_mut() {
@@ -1106,6 +1135,12 @@ pub(crate) fn frame_done() {
                     if diag {
                         crate::descdiag::vc_note_evict(e.diag_tag, key_hash(k), e.uses);
                     }
+                    if let Some(r) = e._res.take() {
+                        dead_res.push(r);
+                    }
+                    if let Some(r) = e._counter.take() {
+                        dead_res.push(r);
+                    }
                     gone.push(e.slot);
                 }
                 keep
@@ -1115,6 +1150,7 @@ pub(crate) fn frame_done() {
             c.free.extend(gone);
         }
     }
+    drop_evicted_resources(dead_res);
     SHARD_KEPT[shard_idx].store(kept_shard, std::sync::atomic::Ordering::Relaxed);
     if freed > 0 {
         FREED.add(freed);
