@@ -59,11 +59,15 @@ static FLAGS_CACHE: AtomicU8 = AtomicU8::new(0);
 static GUARDED_PAGES: AtomicUsize = AtomicUsize::new(0);
 static WORLD_PROMOTED: AtomicBool = AtomicBool::new(false);
 
-/// Whether O3's world-entry promotion pass has run (used by `gfx::o3` to stop tracking transient
-/// descriptor ring slots on the 51k copies/frame world hot path once startup promotion finishes).
+/// Whether `gfx::o3` should skip tracking transient shader-visible descriptor ring slots
+/// (`views::is_ring_handle`) on the 51k copies/frame hot path:
+/// - Immediately `true` when only O3b is active (O3b places area buffers on the card at creation
+///   time and never runs mid-flight promotion passes, so transient ring slots never need remaking);
+/// - Becomes `true` for O3c/O3d once the world-entry promotion pass completes (or immediately when
+///   `VICTORY_MEM_POOL_IN_PC=0` skips pool promotion).
 #[inline]
-pub fn world_promoted() -> bool {
-    WORLD_PROMOTED.load(Ordering::Acquire)
+pub fn skip_ring_views() -> bool {
+    WORLD_PROMOTED.load(Ordering::Acquire) || (flags() & (BIT_POOL_CARD | BIT_WO_UPLOAD)) == 0
 }
 /// Lock-free region bounds `[base, end)` for fast buffer-view tracking filter in `gfx`.
 static AREA_LO: AtomicUsize = AtomicUsize::new(0);
@@ -1648,6 +1652,7 @@ pub(crate) fn start() {
         crate::card::in_pc()
     );
     if !wants_pool_section_backing() {
+        WORLD_PROMOTED.store(true, Ordering::Release);
         return;
     }
     STARTED.call_once(|| {
@@ -1997,6 +2002,29 @@ mod tests {
             buffer_released(base + i * PAGE);
         }
         unsafe { let _ = VirtualFree(pool_ptr, 0, MEM_RELEASE); }
+        reset_for_test();
+        restore_flags_for_test(prev);
+    }
+
+    #[test]
+    fn o3_skip_ring_views_immediate_for_area_only_and_after_promote_for_pool() {
+        let _s = crate::serial();
+        reset_for_test();
+        let prev = set_flags_for_test(BIT_AREA_CARD);
+        assert!(
+            skip_ring_views(),
+            "O3b-only never runs mid-flight promotion and must skip transient ring view tracking immediately"
+        );
+        let _ = set_flags_for_test(BIT_AREA_CARD | BIT_POOL_CARD);
+        assert!(
+            !skip_ring_views(),
+            "O3c tracks ring views during startup until world-entry promotion finishes"
+        );
+        WORLD_PROMOTED.store(true, Ordering::Release);
+        assert!(
+            skip_ring_views(),
+            "O3c must skip transient ring view tracking once world-entry promotion finishes"
+        );
         reset_for_test();
         restore_flags_for_test(prev);
     }

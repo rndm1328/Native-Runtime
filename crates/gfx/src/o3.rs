@@ -52,7 +52,10 @@ impl ViewShard {
     }
 }
 
-static VIEW_LIVE: AtomicUsize = AtomicUsize::new(0);
+#[repr(align(64))]
+struct AlignedAtomicUsize(AtomicUsize);
+
+static VIEW_LIVE: AlignedAtomicUsize = AlignedAtomicUsize(AtomicUsize::new(0));
 static VIEW_MARK: [AtomicU32; VIEW_MARKS] = [const { AtomicU32::new(0) }; VIEW_MARKS];
 static VIEWS: [ViewShard; VIEW_SHARDS] = [const { ViewShard::new() }; VIEW_SHARDS];
 
@@ -116,7 +119,7 @@ fn view_buckets(game: usize) -> (usize, usize) {
 
 #[inline]
 fn view_maybe(game: usize) -> bool {
-    if VIEW_LIVE.load(Relaxed) == 0 {
+    if VIEW_LIVE.0.load(Relaxed) == 0 {
         return false;
     }
     let (b0, b1) = view_buckets(game);
@@ -134,7 +137,7 @@ fn view_insert(m: &mut ViewMap, game: usize, v: SavedView) {
         let (b0, b1) = view_buckets(game);
         VIEW_MARK[b0].fetch_add(1, Release);
         VIEW_MARK[b1].fetch_add(1, Release);
-        VIEW_LIVE.fetch_add(1, Relaxed);
+        VIEW_LIVE.0.fetch_add(1, Relaxed);
     }
 }
 
@@ -145,7 +148,7 @@ fn view_remove(m: &mut ViewMap, game: usize) -> bool {
         let (b0, b1) = view_buckets(game);
         VIEW_MARK[b0].fetch_sub(1, Release);
         VIEW_MARK[b1].fetch_sub(1, Release);
-        VIEW_LIVE.fetch_sub(1, Relaxed);
+        VIEW_LIVE.0.fetch_sub(1, Relaxed);
     }
     removed
 }
@@ -182,7 +185,10 @@ impl SavedView {
 /// Record a buffer SRV at `game` if it targets an O3-tracked buffer range.
 #[inline]
 pub(crate) fn record_srv(game: usize, base_va: u64, view_va: u64, buf_len: u64, desc: D3D12_SHADER_RESOURCE_VIEW_DESC) {
-    if !tracked_view(view_va) || REMAKING_O3.get() {
+    if (mem::o3::skip_ring_views() && crate::views::is_ring_handle(game))
+        || !tracked_view(view_va)
+        || REMAKING_O3.get()
+    {
         return;
     }
     VIEWS_TRACKED.hit();
@@ -192,7 +198,10 @@ pub(crate) fn record_srv(game: usize, base_va: u64, view_va: u64, buf_len: u64, 
 /// Record a buffer UAV at `game` if it targets an O3-tracked buffer range.
 #[inline]
 pub(crate) fn record_uav(game: usize, base_va: u64, view_va: u64, buf_len: u64, desc: D3D12_UNORDERED_ACCESS_VIEW_DESC) {
-    if !tracked_view(view_va) || REMAKING_O3.get() {
+    if (mem::o3::skip_ring_views() && crate::views::is_ring_handle(game))
+        || !tracked_view(view_va)
+        || REMAKING_O3.get()
+    {
         return;
     }
     VIEWS_TRACKED.hit();
@@ -202,7 +211,10 @@ pub(crate) fn record_uav(game: usize, base_va: u64, view_va: u64, buf_len: u64, 
 /// Record a CBV at `game` if it targets an O3-tracked buffer range.
 #[inline]
 pub(crate) fn record_cbv(game: usize, va: u64, bytes: u32) {
-    if !tracked_view(va) || REMAKING_O3.get() {
+    if (mem::o3::skip_ring_views() && crate::views::is_ring_handle(game))
+        || !tracked_view(va)
+        || REMAKING_O3.get()
+    {
         return;
     }
     VIEWS_TRACKED.hit();
@@ -210,14 +222,14 @@ pub(crate) fn record_cbv(game: usize, va: u64, bytes: u32) {
 }
 
 /// A fresh descriptor write overwrote `game`: forget any tracked O3 view there.
-/// When O3 is off (`VIEW_LIVE == 0`) or after world promotion for transient ring slots, returns
-/// with zero shard locks and zero TLS reads.
+/// When O3 is off (`VIEW_LIVE == 0`) or transient ring tracking is off (`skip_ring_views()`),
+/// returns with zero shard locks and zero TLS reads.
 #[inline]
 pub(crate) fn forget_view(game: usize) {
-    if VIEW_LIVE.load(Relaxed) == 0 {
+    if VIEW_LIVE.0.load(Relaxed) == 0 {
         return;
     }
-    if mem::o3::world_promoted() && crate::views::is_ring_handle(game) {
+    if mem::o3::skip_ring_views() && crate::views::is_ring_handle(game) {
         return;
     }
     if !view_maybe(game) || REMAKING_O3.get() {
@@ -230,14 +242,15 @@ pub(crate) fn forget_view(game: usize) {
 
 /// A descriptor copy `src -> dst` carries any tracked O3 view with it.
 /// Never holds two shard locks at once (matches `views::twin_carry`); `SavedView` is `Copy`
-/// (zero COM AddRef/Release). After world promotion finishes, transient ring destinations are
-/// skipped with two integer compares (zero shard locks on the 51k copies/frame world ring path).
+/// (zero COM AddRef/Release). When `skip_ring_views()` is set (always for O3b-only; after world
+/// promotion for O3c/O3d), transient ring destinations are skipped with two integer compares
+/// (zero shard locks on the 51k copies/frame world ring path).
 #[inline]
 pub(crate) fn carry_view(dst: usize, src: usize) {
-    if VIEW_LIVE.load(Relaxed) == 0 {
+    if VIEW_LIVE.0.load(Relaxed) == 0 {
         return;
     }
-    if mem::o3::world_promoted() && crate::views::is_ring_handle(dst) {
+    if mem::o3::skip_ring_views() && crate::views::is_ring_handle(dst) {
         return;
     }
     if REMAKING_O3.get() {
@@ -276,7 +289,7 @@ pub(crate) fn carry_view(dst: usize, src: usize) {
 /// Must be called AFTER `wait_submitted_queues()` and AFTER updating `mem`'s home so there is no
 /// GPU race on the shader-visible descriptor heap.
 fn remake_views_in(va: u64, width: u64) {
-    if VIEW_LIVE.load(Relaxed) == 0 || width == 0 {
+    if VIEW_LIVE.0.load(Relaxed) == 0 || width == 0 {
         return;
     }
     let hi = va.saturating_add(width);
@@ -318,10 +331,10 @@ static RESOURCES: Mutex<Option<BTreeMap<usize, LiveRes>>> = Mutex::new(None);
 /// after world-entry promotion) and transient ring slots once world promotion has completed, so
 /// the 51k copies/frame descriptor ring path incurs zero O3 shard locks during world gameplay.
 fn prune_views() {
-    if VIEW_LIVE.load(Relaxed) == 0 {
+    if VIEW_LIVE.0.load(Relaxed) == 0 {
         return;
     }
-    let drop_ring = mem::o3::world_promoted();
+    let drop_ring = mem::o3::skip_ring_views();
     let mut dropped = 0usize;
     for shard in &VIEWS {
         let mut m = shard.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -345,7 +358,7 @@ fn prune_views() {
     if dropped > 0 {
         host::log!(
             "gfx o3: pruned {dropped} unmoved/ring view slots after promotion ({} live persistent tracked views remain)",
-            VIEW_LIVE.load(Relaxed)
+            VIEW_LIVE.0.load(Relaxed)
         );
     }
 }
@@ -861,7 +874,7 @@ mod tests {
             }
         }
         let actual_live: usize = VIEWS.iter().map(|s| s.0.lock().unwrap_or_else(|e| e.into_inner()).len()).sum();
-        assert_eq!(VIEW_LIVE.load(Relaxed), actual_live, "VIEW_LIVE must match exact entries across all 256 shards");
+        assert_eq!(VIEW_LIVE.0.load(Relaxed), actual_live, "VIEW_LIVE must match exact entries across all 256 shards");
 
         let locks = VIEW_LOCKS.get() - locks0;
         let waits = VIEW_WAITS.get() - waits0;
