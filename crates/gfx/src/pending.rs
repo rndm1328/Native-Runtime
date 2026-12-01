@@ -52,8 +52,16 @@ pub(crate) static REMADE: host::Counter = host::Counter::new("gfx: texture views
 // `homes_changed` advances odd -> even (invalidating all views holding `snap_epoch` without
 // double-counting repeated `homes_changed` calls before a new `made_over`).
 
-static ADDR_EPOCHS: RwLock<BTreeMap<u64, &'static AtomicU64>> = RwLock::new(BTreeMap::new());
+struct AddrWatch {
+    epoch: AtomicU64,
+    pids: Mutex<Vec<u32>>,
+}
+
+static ADDR_EPOCHS: RwLock<BTreeMap<u64, &'static AddrWatch>> = RwLock::new(BTreeMap::new());
 static ADDR_EPOCH_LIVE: AtomicUsize = AtomicUsize::new(0);
+/// 1-bit-per-`pid` L1-resident bitmap indicating whether `pid` is null or its texture home was
+/// replaced (`needs_check(pid)` is a single bit test with zero 128-byte slab copy or heap chase).
+static NEEDS_CHECK_BITS: [AtomicU64; (MAX_SLOTS as usize) / 64] = [const { AtomicU64::new(0) }; (MAX_SLOTS as usize) / 64];
 /// Global monotonic epoch bumped whenever any null placeholder is created, any tracked texture
 /// home is replaced (`homes_changed`), or an active (null/replaced) pending id is copied into a
 /// view-table slot. Allows `engine::fill_holes` on unfolded rings to skip clean tables in O(1).
@@ -70,22 +78,35 @@ pub(crate) fn bump_change_epoch() {
 }
 
 #[inline]
+fn mark_needs_check(pid: u32) {
+    if let Some(idx) = pid.checked_sub(1).map(|i| i as usize).filter(|&i| i < MAX_SLOTS as usize) {
+        let word = &NEEDS_CHECK_BITS[idx >> 6];
+        let bit = 1u64 << (idx & 63);
+        if (word.load(Relaxed) & bit) == 0 {
+            word.fetch_or(bit, Release);
+        }
+    }
+}
+
+#[inline]
 pub(crate) fn needs_check(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let Some(slot) = get_slot(pid) else { return false };
-    slot.is_null || slot.is_replaced()
+    let idx = (pid - 1) as usize;
+    idx < MAX_SLOTS as usize && ((NEEDS_CHECK_BITS[idx >> 6].load(Acquire) >> (idx & 63)) & 1 != 0)
 }
 
-fn epoch_cell_for(addr: u64) -> &'static AtomicU64 {
-    if let Some(&cell) = ADDR_EPOCHS.read().unwrap_or_else(|e| e.into_inner()).get(&addr) {
-        return cell;
+fn addr_watch_for(addr: u64) -> &'static AddrWatch {
+    if let Some(&watch) = ADDR_EPOCHS.read().unwrap_or_else(|e| e.into_inner()).get(&addr) {
+        return watch;
     }
     let mut g = ADDR_EPOCHS.write().unwrap_or_else(|e| e.into_inner());
-    let cell = *g.entry(addr).or_insert_with(|| Box::leak(Box::new(AtomicU64::new(0))));
+    let watch = *g.entry(addr).or_insert_with(|| {
+        Box::leak(Box::new(AddrWatch { epoch: AtomicU64::new(0), pids: Mutex::new(Vec::new()) }))
+    });
     ADDR_EPOCH_LIVE.store(g.len(), Relaxed);
-    cell
+    watch
 }
 
 #[inline]
@@ -196,8 +217,13 @@ fn alloc_slot(slot: PendingSlot) -> u32 {
     }
     // SAFETY: `idx` is uniquely claimed by this thread via `NEXT_SLOT.fetch_add(1)`, and no
     // reader can observe `idx + 1` until after this write completes and is published with Release.
+    let is_null = slot.is_null;
     unsafe { *(*ptr).0[idx as usize % CHUNK_SIZE].get() = slot };
-    idx + 1
+    let pid = idx + 1;
+    if is_null {
+        mark_needs_check(pid);
+    }
+    pid
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -288,7 +314,7 @@ impl DedupShard {
 
 static DEDUP: [DedupShard; DEDUP_SHARDS] = [const { DedupShard::new() }; DEDUP_SHARDS];
 
-fn intern(res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: bool, is_null: bool, epoch_cell: *const AtomicU64, snap_epoch: u64) -> u32 {
+fn intern(res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: bool, is_null: bool, epoch_cell: *const AtomicU64, snap_epoch: u64) -> (u32, bool) {
     let key = PendingKey::from_desc(res, view, uav, is_null, snap_epoch);
     let mut h = FxHasher::default();
     key.hash(&mut h);
@@ -296,13 +322,13 @@ fn intern(res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: bool, is_null: bool, ep
     let mut g = DEDUP[shard].0.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(Default::default);
     if let Some(&pid) = m.get(&key) {
-        return pid;
+        return (pid, false);
     }
     let pid = alloc_slot(PendingSlot { res, view, uav, is_null, epoch_cell, snap_epoch });
     if pid != 0 {
         m.insert(key, pid);
     }
-    pid
+    (pid, pid != 0)
 }
 
 // --- Fallback handle -> pid map (handles outside both view table and ordinary heaps) ----------
@@ -348,7 +374,7 @@ static CHECKED: Mutex<Option<HashMap<usize, (u32, u64), BuildHasherDefault<crate
 /// The null view just made at game handle `game` waits for a texture at its address.
 pub(crate) fn keep(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: bool) {
     MADE_NULL.hit();
-    let pid = intern(res, view, uav, true, std::ptr::null(), 0);
+    let (pid, _) = intern(res, view, uav, true, std::ptr::null(), 0);
     store_pid(game, pid);
     bump_change_epoch();
 }
@@ -358,9 +384,19 @@ pub(crate) fn made_over(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], u
     static LISTEN: Once = Once::new();
     LISTEN.call_once(|| mem::on_homes_changed(homes_changed));
     let addr = view[5];
-    let cell = epoch_cell_for(addr);
-    let snap_epoch = capture_made_over_epoch(cell);
-    let pid = intern(res, view, uav, false, cell as *const AtomicU64, snap_epoch);
+    let watch = addr_watch_for(addr);
+    let snap_epoch = capture_made_over_epoch(&watch.epoch);
+    let (pid, fresh) = intern(res, view, uav, false, &watch.epoch as *const AtomicU64, snap_epoch);
+    if fresh {
+        {
+            let mut ps = watch.pids.lock().unwrap_or_else(|e| e.into_inner());
+            ps.push(pid);
+        }
+        // Close the race window if `homes_changed` bumped `watch.epoch` before we pushed `pid`.
+        if watch.epoch.load(Acquire) != snap_epoch {
+            mark_needs_check(pid);
+        }
+    }
     store_pid(game, pid);
 }
 
@@ -375,15 +411,23 @@ fn homes_changed(va: usize, len: usize) {
     let mut moved = 0usize;
     {
         let g = ADDR_EPOCHS.read().unwrap_or_else(|e| e.into_inner());
-        for (_, &cell) in g.range(lo..hi) {
+        for (_, &watch) in g.range(lo..hi) {
+            let mut flipped = false;
             loop {
-                let e = cell.load(Acquire);
+                let e = watch.epoch.load(Acquire);
                 if (e & 1) == 0 {
                     break;
                 }
-                if cell.compare_exchange_weak(e, e.wrapping_add(1), AcqRel, Acquire).is_ok() {
+                if watch.epoch.compare_exchange_weak(e, e.wrapping_add(1), AcqRel, Acquire).is_ok() {
                     moved += 1;
+                    flipped = true;
                     break;
+                }
+            }
+            if flipped {
+                let mut ps = watch.pids.lock().unwrap_or_else(|e| e.into_inner());
+                for pid in ps.drain(..) {
+                    mark_needs_check(pid);
                 }
             }
         }
@@ -486,6 +530,7 @@ mod tests {
         forget(h2);
         made_over(h1, res, view, false);
         assert!(noted(h1) && !kept(h1));
+        assert!(!needs_check(load_pid(h1)), "live noted texture view must have needs_check == false");
         assert!(due(h1, 100).is_none(), "live noted texture view is not due for remake");
 
         // Carry propagates the same pending_id to h2.
@@ -498,6 +543,8 @@ mod tests {
         assert_eq!(REPLACED.get(), r0 + 1, "single epoch flip covers all copied views");
         assert!(kept(h1) && !noted(h1));
         assert!(kept(h2) && !noted(h2));
+        assert!(needs_check(load_pid(h1)), "homes_changed must flip needs_check bitmap to true");
+        assert!(needs_check(load_pid(h2)), "copied view sharing pid sees needs_check == true");
 
         // Second homes_changed with no new live views at `addr` is a no-op.
         homes_changed(addr as usize, 0x10000);

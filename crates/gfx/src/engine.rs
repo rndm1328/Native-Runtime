@@ -2886,6 +2886,16 @@ fn fill_holes(st: &mut ListState, layout: &Layout) {
         }
         for &(param, start, end) in &b.fill_ranges {
             let Some(h) = get(&st.tables, param as u32) else { continue };
+            if let Some((a, b_hi, host_base)) = unfolded {
+                let first_game = (h as usize).wrapping_add(start as usize * crate::views::RECORD);
+                if let Some(off) = first_game.checked_sub(base) {
+                    let s0 = off / crate::views::RECORD;
+                    let cnt = end.saturating_sub(start) as usize;
+                    if views.ring_range_clean(s0, cnt, a, b_hi, host_base) {
+                        continue;
+                    }
+                }
+            }
             for i in start..end {
                 fill_hole_entry(views, unfolded, base, slots, &mut dev, &mut filled, &mut any_active_pending, now, h, param, i, false, 1, &b.key);
             }

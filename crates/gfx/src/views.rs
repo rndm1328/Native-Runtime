@@ -116,6 +116,9 @@ pub(crate) struct Views {
     /// `AtomicU32`s in the same cacheline: plain non-locked stores, zero `LOCK CMPXCHG`, half
     /// the cacheline touches on `copy_record`).
     slot_meta: Box<[(AtomicU32, AtomicU32)]>,
+    /// L2-resident 1-bit-per-game-slot bitmap: bit `s` is 1 iff `slot_meta[s].1 != 0`. Lets
+    /// `engine::fill_holes` skip `slot_meta` loads on all buffer slots and batch-check ranges.
+    slot_has_pending: Box<[std::sync::atomic::AtomicU64]>,
     /// Diag-only flat owner table per game slot: `(owner, dim + 1)` (`0` dim = unset). Replaces
     /// 278M+ `OWNERS` shard mutex locks on `copy_record` / view creation in diag builds.
     #[cfg(debug_assertions)]
@@ -194,6 +197,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         twin_mirror_state: (0..host_slots()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         twin_shadow_tid: OnceLock::new(),
         slot_meta: (0..slots).map(|_| (AtomicU32::new(0), AtomicU32::new(0))).collect(),
+        slot_has_pending: (0..slots.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         #[cfg(debug_assertions)]
         slot_owners: (0..slots).map(|_| (std::sync::atomic::AtomicUsize::new(0), AtomicU32::new(0))).collect(),
         spare: Default::default(),
@@ -575,10 +579,24 @@ impl Views {
         self.slot_meta[s].1.load(Acquire)
     }
     #[inline]
+    fn set_slot_pending_bit(&self, s: usize, nonzero: bool) {
+        let word = &self.slot_has_pending[s >> 6];
+        let bit = 1u64 << (s & 63);
+        let cur = word.load(Relaxed);
+        if nonzero {
+            if (cur & bit) == 0 {
+                word.fetch_or(bit, Release);
+            }
+        } else if (cur & bit) != 0 {
+            word.fetch_and(!bit, Release);
+        }
+    }
+    #[inline]
     fn set_slot_pending_id(&self, s: usize, pid: u32) {
         let slot = &self.slot_meta[s].1;
         if slot.load(Relaxed) != pid {
             slot.store(pid, Release);
+            self.set_slot_pending_bit(s, pid != 0);
             if pid != 0 && crate::pending::needs_check(pid) {
                 crate::pending::bump_change_epoch();
             }
@@ -1885,14 +1903,64 @@ impl Views {
     /// game slot `s` and optional `unfolded_ring_geom()`.
     #[inline]
     pub(crate) fn slot_hole_check(&self, s: usize, unfolded: Option<(usize, usize, u32)>) -> (u32, bool) {
-        let pid = self.slot_pending_id(s);
-        let h = match unfolded {
-            Some((a, b, host_base)) if s >= a && s < b => Some(host_base + (s - a) as u32),
-            Some(_) => self.map[s].load(Acquire).checked_sub(1),
-            None => self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1)),
+        let pid = if (self.slot_has_pending[s >> 6].load(Acquire) >> (s & 63)) & 1 != 0 {
+            self.slot_pending_id(s)
+        } else {
+            0
         };
-        let own = h.is_some_and(|h| self.was_written(h) && self.by_when[h as usize].0.load(Relaxed) == s as u32 + 1);
-        (pid, own)
+        match unfolded {
+            Some((a, b, host_base)) if s >= a && s < b => {
+                // Unfolded ring: host slot `h` belongs exclusively to game slot `s` forever.
+                let h = host_base + (s - a) as u32;
+                (pid, self.was_written(h))
+            }
+            Some(_) => {
+                // Persistent slot: `map[s]` is assigned permanently to `s` once allocated.
+                let own = self.map[s].load(Acquire).checked_sub(1).is_some_and(|h| self.was_written(h));
+                (pid, own)
+            }
+            None => {
+                let h = self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1));
+                let own = h.is_some_and(|h| self.was_written(h) && self.by_when[h as usize].0.load(Relaxed) == s as u32 + 1);
+                (pid, own)
+            }
+        }
+    }
+    /// Fast word-level check for a contiguous unfolded ring range `[s_start, s_start + count)`:
+    /// returns `true` iff every slot in the range is already written (`own`) and has `pending_id == 0`.
+    #[inline]
+    pub(crate) fn ring_range_clean(&self, s_start: usize, count: usize, a: usize, b: usize, host_base: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let Some(s_end) = s_start.checked_add(count) else { return false };
+        if s_start < a || s_end > b {
+            return false;
+        }
+        // Check `slot_has_pending` bitmap word-by-word.
+        let mut s = s_start;
+        while s < s_end {
+            let bit_off = s & 63;
+            let take = (64 - bit_off).min(s_end - s);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit_off };
+            if (self.slot_has_pending[s >> 6].load(Acquire) & mask) != 0 {
+                return false;
+            }
+            s += take;
+        }
+        // Check `written` bitmap word-by-word.
+        let mut h = (host_base as usize) + (s_start - a);
+        let h_end = h + count;
+        while h < h_end {
+            let bit_off = h & 63;
+            let take = (64 - bit_off).min(h_end - h);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit_off };
+            if (self.written[h >> 6].load(Relaxed) & mask) != mask {
+                return false;
+            }
+            h += take;
+        }
+        true
     }
     /// Number of game slots in the view table.
     #[inline]
@@ -2112,6 +2180,7 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
                 let dm = &v.slot_meta[ds];
                 if dm.1.load(Relaxed) != src_pid {
                     dm.1.store(src_pid, Release);
+                    v.set_slot_pending_bit(ds, src_pid != 0);
                     if src_pid != 0 && crate::pending::needs_check(src_pid) {
                         crate::pending::bump_change_epoch();
                     }
