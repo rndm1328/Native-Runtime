@@ -2,6 +2,7 @@
 //! (the fence of the frame's last submit) and when Windows showed it (DXGI's frame statistics
 //! for the swap chain, with the presentation mode it reports).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
 
@@ -49,6 +50,44 @@ pub(crate) fn watch(k: u64) {
         Mutex::new(tx)
     });
     let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send((k, last));
+}
+
+/// Watch an incomplete stream copy/gate fence wait `(kind, value)` observed at `t_wait` on
+/// `frame` without blocking the game's submission thread. Uses one lazy watcher thread per queue
+/// kind (`0=sync, 1=tex, 2=gate`) and deduplicates concurrent queues waiting on the same value.
+pub(crate) fn watch_copy_wait(frame: u64, kind: u8, fence: &ID3D12Fence, value: u64, t_wait: u64) {
+    let idx = kind as usize;
+    if idx >= 3 || value == 0 {
+        return;
+    }
+    static LAST_WATCHED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    if LAST_WATCHED[idx].fetch_max(value, Ordering::AcqRel) >= value {
+        return;
+    }
+    static TXS: [OnceLock<Mutex<Sender<(u64, u8, Last, u64)>>>; 3] = [const { OnceLock::new() }; 3];
+    let tx = TXS[idx].get_or_init(|| {
+        let (tx, rx) = channel::<(u64, u8, Last, u64)>();
+        let _ = std::thread::Builder::new()
+            .name(format!("gfx copy-wait {idx}"))
+            .spawn(move || {
+                let event = unsafe { CreateEventW(None, false, false, None) }.ok();
+                for (frame, kind, Last(fence, value), t_wait) in rx {
+                    unsafe {
+                        if fence.GetCompletedValue() < value {
+                            match event {
+                                Some(e) if fence.SetEventOnCompletion(value, e).is_ok() => {
+                                    WaitForSingleObject(e, INFINITE);
+                                }
+                                _ => continue,
+                            }
+                        }
+                    }
+                    host::frames::copy_wait_completed(frame, kind, value, t_wait, host::frames::qpc());
+                }
+            });
+        Mutex::new(tx)
+    });
+    let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send((frame, kind, Last(fence.clone(), value), t_wait));
 }
 
 /// Our Present of frame `k` returned: DXGI's count for it, then what DXGI last showed.

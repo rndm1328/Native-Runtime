@@ -18,7 +18,7 @@
 //! frame, written at exit), the per-second line and the scorecard carry it. Per frame it costs
 //! counter reads and a few uncontended locks; the file is written once.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -78,6 +78,358 @@ static SUBMITS: AtomicU64 = AtomicU64::new(0);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static ROWS: Mutex<Vec<Row>> = Mutex::new(Vec::new());
 
+// --- Deterministic per-frame sync & copy-fence stage diagnostics -------------------------------
+
+pub const COPY_QUEUE_SYNC: u8 = 0;
+pub const COPY_QUEUE_TEX: u8 = 1;
+pub const COPY_QUEUE_GATE: u8 = 2;
+
+pub const COPY_CLASS_WIN_PAGE: u16 = 1 << 0;
+pub const COPY_CLASS_TEX_LEVELS: u16 = 1 << 1;
+pub const COPY_CLASS_PROC_TEX: u16 = 1 << 2;
+pub const COPY_CLASS_FENCE_TILES: u16 = 1 << 3;
+pub const COPY_CLASS_COMPACT: u16 = 1 << 4;
+pub const COPY_CLASS_BUFFER: u16 = 1 << 5;
+pub const COPY_CLASS_GATE: u16 = 1 << 6;
+
+const COPY_RING_LEN: usize = 2048;
+const MAX_COPY_SAMPLES: usize = 100_000;
+
+/// Raw COM pointer (`ID3D12Fence::as_raw() as usize`) per stream copy/gate queue kind.
+static COPY_FENCES: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+struct CopySlot {
+    val: AtomicU64,
+    t_opened: AtomicU64,
+    t_flushed: AtomicU64,
+    t_signalled: AtomicU64,
+    meta: AtomicU64,
+}
+
+impl CopySlot {
+    const fn new() -> Self {
+        Self {
+            val: AtomicU64::new(0),
+            t_opened: AtomicU64::new(0),
+            t_flushed: AtomicU64::new(0),
+            t_signalled: AtomicU64::new(0),
+            meta: AtomicU64::new(0),
+        }
+    }
+}
+
+static COPY_RING: OnceLock<Box<[[CopySlot; COPY_RING_LEN]; 3]>> = OnceLock::new();
+
+fn copy_ring() -> &'static [[CopySlot; COPY_RING_LEN]; 3] {
+    COPY_RING.get_or_init(|| {
+        let mut v: Vec<[CopySlot; COPY_RING_LEN]> = Vec::with_capacity(3);
+        for _ in 0..3 {
+            v.push(std::array::from_fn(|_| CopySlot::new()));
+        }
+        v.into_boxed_slice().try_into().ok().unwrap()
+    })
+}
+
+#[inline]
+fn pack_meta(class_mask: u16, copies: u16, tiles: u32) -> u64 {
+    (class_mask as u64) | ((copies as u64) << 16) | ((tiles as u64) << 32)
+}
+
+#[inline]
+fn unpack_meta(meta: u64) -> (u16, u16, u32) {
+    ((meta & 0xffff) as u16, ((meta >> 16) & 0xffff) as u16, (meta >> 32) as u32)
+}
+
+#[inline]
+fn qpc_to_us(a: u64, b: u64) -> u64 {
+    if a == 0 || b <= a {
+        return 0;
+    }
+    ((b - a) as f64 * ms_per_tick() * 1000.0).round() as u64
+}
+
+/// Register a stream copy/gate fence pointer so `gfx::submit` recognizes incomplete waits on it
+/// without adding a reverse crate dependency.
+pub fn register_copy_fence(raw_ptr: usize, kind: u8) {
+    if let Some(slot) = COPY_FENCES.get(kind as usize) {
+        slot.store(raw_ptr, Release);
+    }
+}
+
+/// Returns the stream queue kind (`COPY_QUEUE_*`) if `raw_ptr` is a registered stream fence.
+#[inline]
+pub fn copy_fence_kind(raw_ptr: usize) -> Option<u8> {
+    if raw_ptr == 0 {
+        return None;
+    }
+    for (i, slot) in COPY_FENCES.iter().enumerate() {
+        if slot.load(Acquire) == raw_ptr {
+            return Some(i as u8);
+        }
+    }
+    None
+}
+
+/// Stamp when a copy batch `value` on queue `kind` opened (first copy recorded or gate ticket handed).
+pub fn copy_batch_opened(kind: u8, value: u64, at_qpc: u64) {
+    let Some(ring) = copy_ring().get(kind as usize) else { return };
+    let slot = &ring[(value as usize) & (COPY_RING_LEN - 1)];
+    slot.t_opened.store(at_qpc, Relaxed);
+    slot.t_flushed.store(0, Relaxed);
+    slot.t_signalled.store(0, Relaxed);
+    slot.meta.store(0, Relaxed);
+    slot.val.store(value, Release);
+}
+
+/// Stamp when a copy batch `value` on queue `kind` was flushed (pushed to its `Submitter` queue).
+pub fn copy_batch_flushed(kind: u8, value: u64, at_qpc: u64, class_mask: u16, copies: u16, tiles: u32) {
+    let Some(ring) = copy_ring().get(kind as usize) else { return };
+    let slot = &ring[(value as usize) & (COPY_RING_LEN - 1)];
+    if slot.val.load(Acquire) != value {
+        slot.t_opened.store(at_qpc, Relaxed);
+        slot.t_signalled.store(0, Relaxed);
+    }
+    slot.meta.store(pack_meta(class_mask, copies, tiles), Relaxed);
+    slot.t_flushed.store(at_qpc, Release);
+    slot.val.store(value, Release);
+}
+
+/// Stamp when `Submitter` finished `ExecuteCommandLists + Signal` (or `Signal`) for `value`.
+pub fn copy_batch_signalled(kind: u8, value: u64, at_qpc: u64) {
+    let Some(ring) = copy_ring().get(kind as usize) else { return };
+    let slot = &ring[(value as usize) & (COPY_RING_LEN - 1)];
+    if slot.val.load(Acquire) == value {
+        slot.t_signalled.store(at_qpc, Release);
+    }
+}
+
+/// Current in-progress 1-based frame number (matches what the next `present_called()` will return).
+#[inline]
+pub fn current_frame() -> u64 {
+    CALLS.load(Relaxed) + 1
+}
+
+/// Per-frame CPU sync-wait accumulators (microseconds), swapped in `present_called()`.
+static SYNC_SETTLE_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_WIRE_GAME_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_WIRE_GAME_MAX_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_WIRE_BG_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_WIRE_HOLD_MAX_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_WIRE_HOLD_MAX_SITE: Mutex<&'static str> = Mutex::new("");
+static SYNC_TEX_MAKE_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_READBACK_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_WRITEBACK_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_RAN_BEFORE_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_TEX_PACE_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_COPY_WAITS: AtomicU64 = AtomicU64::new(0);
+static SYNC_COPY_UNFLUSHED: AtomicU64 = AtomicU64::new(0);
+static SYNC_COPY_QUEUED: AtomicU64 = AtomicU64::new(0);
+static SYNC_COPY_ON_GPU: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn add_settle_wait_us(us: u64) {
+    if us > 0 { SYNC_SETTLE_US.fetch_add(us, Relaxed); }
+}
+#[inline]
+pub fn add_wire_game_wait_us(us: u64) {
+    if us > 0 {
+        SYNC_WIRE_GAME_US.fetch_add(us, Relaxed);
+        SYNC_WIRE_GAME_MAX_US.fetch_max(us, Relaxed);
+    }
+}
+#[inline]
+pub fn add_wire_bg_wait_us(us: u64) {
+    if us > 0 { SYNC_WIRE_BG_US.fetch_add(us, Relaxed); }
+}
+#[inline]
+pub fn note_wire_hold_us(us: u64, site: &'static str) {
+    if us > SYNC_WIRE_HOLD_MAX_US.load(Relaxed) {
+        let mut s = SYNC_WIRE_HOLD_MAX_SITE.lock().unwrap_or_else(|e| e.into_inner());
+        if us > SYNC_WIRE_HOLD_MAX_US.load(Relaxed) {
+            SYNC_WIRE_HOLD_MAX_US.store(us, Relaxed);
+            *s = site;
+        }
+    }
+}
+#[inline]
+pub fn add_tex_make_us(us: u64) {
+    if us > 0 { SYNC_TEX_MAKE_US.fetch_add(us, Relaxed); }
+}
+#[inline]
+pub fn add_readback_wait_us(us: u64) {
+    if us > 0 { SYNC_READBACK_US.fetch_add(us, Relaxed); }
+}
+#[inline]
+pub fn add_writeback_wait_us(us: u64) {
+    if us > 0 { SYNC_WRITEBACK_US.fetch_add(us, Relaxed); }
+}
+#[inline]
+pub fn add_ran_before_wait_us(us: u64) {
+    if us > 0 { SYNC_RAN_BEFORE_US.fetch_add(us, Relaxed); }
+}
+#[inline]
+pub fn add_tex_pace_wait_us(us: u64) {
+    if us > 0 { SYNC_TEX_PACE_US.fetch_add(us, Relaxed); }
+}
+
+/// Called in `gfx::submit` when a game queue emits `Wait(fence, value)` on a registered stream
+/// fence whose GPU completed value is still `< value`. Classifies the immediate stage (0=unflushed,
+/// 1=queued in submitter, 2=on GPU) and returns `(frame_num, stage)` with zero locks.
+pub fn copy_wait_observed(kind: u8, value: u64, t_wait: u64) -> (u64, u8) {
+    SYNC_COPY_WAITS.fetch_add(1, Relaxed);
+    let stage = if let Some(ring) = copy_ring().get(kind as usize) {
+        let slot = &ring[(value as usize) & (COPY_RING_LEN - 1)];
+        if slot.val.load(Acquire) == value {
+            let tf = slot.t_flushed.load(Acquire);
+            let ts = slot.t_signalled.load(Acquire);
+            if tf == 0 || tf > t_wait {
+                SYNC_COPY_UNFLUSHED.fetch_add(1, Relaxed);
+                0
+            } else if ts == 0 || ts > t_wait {
+                SYNC_COPY_QUEUED.fetch_add(1, Relaxed);
+                1
+            } else {
+                SYNC_COPY_ON_GPU.fetch_add(1, Relaxed);
+                2
+            }
+        } else {
+            SYNC_COPY_ON_GPU.fetch_add(1, Relaxed);
+            2
+        }
+    } else {
+        SYNC_COPY_ON_GPU.fetch_add(1, Relaxed);
+        2
+    };
+    (current_frame(), stage)
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SyncRow {
+    pub settle_us: u64,
+    pub wire_game_us: u64,
+    pub wire_game_max_us: u64,
+    pub wire_bg_us: u64,
+    pub wire_hold_max_us: u64,
+    pub wire_hold_max_site: &'static str,
+    pub tex_make_us: u64,
+    pub readback_us: u64,
+    pub writeback_us: u64,
+    pub ran_before_us: u64,
+    pub tex_pace_us: u64,
+    pub copy_waits: u32,
+    pub copy_unflushed: u32,
+    pub copy_queued: u32,
+    pub copy_on_gpu: u32,
+    pub copy_sum_us: u64,
+    pub copy_max_us: u32,
+    pub copy_max_a_us: u32,
+    pub copy_max_b_us: u32,
+    pub copy_max_c_us: u32,
+    pub copy_max_kind: u8,
+    pub copy_max_class: u16,
+    pub copy_class_mask: u16,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct CopyWaitSample {
+    frame: u64,
+    kind: u8,
+    class_mask: u16,
+    total_us: u32,
+    stage_a_us: u32,
+    stage_b_us: u32,
+    stage_c_us: u32,
+}
+
+static SYNC_ROWS: Mutex<Vec<SyncRow>> = Mutex::new(Vec::new());
+static COPY_SAMPLES: Mutex<Vec<CopyWaitSample>> = Mutex::new(Vec::new());
+
+/// Called by `gfx`'s background copy-wait watcher once `(kind, value)` reaches `value` at `t_done`.
+pub fn copy_wait_completed(frame: u64, kind: u8, value: u64, t_wait: u64, t_done: u64) {
+    let total_us = qpc_to_us(t_wait, t_done);
+    let (class_mask, stage_a_us, stage_b_us, stage_c_us) = if let Some(ring) = copy_ring().get(kind as usize) {
+        let slot = &ring[(value as usize) & (COPY_RING_LEN - 1)];
+        if slot.val.load(Acquire) == value {
+            let tf = slot.t_flushed.load(Acquire);
+            let ts = slot.t_signalled.load(Acquire);
+            let (cm, _, _) = unpack_meta(slot.meta.load(Relaxed));
+            let tf_eff = if tf != 0 { tf.min(t_done) } else { t_done };
+            let ts_eff = if ts != 0 { ts.min(t_done) } else { t_done };
+            let a = qpc_to_us(t_wait, tf_eff);
+            let b_lo = t_wait.max(tf_eff);
+            let b = qpc_to_us(b_lo, ts_eff);
+            let c_lo = b_lo.max(ts_eff);
+            let c = qpc_to_us(c_lo, t_done);
+            (cm, a, b, c)
+        } else {
+            (0, 0, 0, total_us)
+        }
+    } else {
+        (0, 0, 0, total_us)
+    };
+    if frame >= 1 {
+        let idx = frame as usize - 1;
+        let mut sr = SYNC_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+        if sr.len() <= idx {
+            sr.resize(idx + 1, SyncRow::default());
+        }
+        let s = &mut sr[idx];
+        s.copy_sum_us = s.copy_sum_us.saturating_add(total_us);
+        s.copy_class_mask |= class_mask;
+        let tot32 = total_us.min(u32::MAX as u64) as u32;
+        if tot32 >= s.copy_max_us {
+            s.copy_max_us = tot32;
+            s.copy_max_a_us = stage_a_us.min(u32::MAX as u64) as u32;
+            s.copy_max_b_us = stage_b_us.min(u32::MAX as u64) as u32;
+            s.copy_max_c_us = stage_c_us.min(u32::MAX as u64) as u32;
+            s.copy_max_kind = kind;
+            s.copy_max_class = class_mask;
+        }
+    }
+    let mut cs = COPY_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    if cs.len() < MAX_COPY_SAMPLES {
+        cs.push(CopyWaitSample {
+            frame,
+            kind,
+            class_mask,
+            total_us: total_us.min(u32::MAX as u64) as u32,
+            stage_a_us: stage_a_us.min(u32::MAX as u64) as u32,
+            stage_b_us: stage_b_us.min(u32::MAX as u64) as u32,
+            stage_c_us: stage_c_us.min(u32::MAX as u64) as u32,
+        });
+    }
+}
+
+fn copy_queue_name(kind: u8) -> &'static str {
+    match kind {
+        COPY_QUEUE_SYNC => "sync",
+        COPY_QUEUE_TEX => "tex",
+        COPY_QUEUE_GATE => "gate",
+        _ => "?",
+    }
+}
+
+fn copy_class_str(mask: u16) -> String {
+    if mask == 0 {
+        return "-".into();
+    }
+    let mut parts = Vec::new();
+    for (bit, name) in [
+        (COPY_CLASS_WIN_PAGE, "WIN"),
+        (COPY_CLASS_TEX_LEVELS, "TEX"),
+        (COPY_CLASS_PROC_TEX, "PROC"),
+        (COPY_CLASS_FENCE_TILES, "ZTILE"),
+        (COPY_CLASS_COMPACT, "CMP"),
+        (COPY_CLASS_BUFFER, "BUF"),
+        (COPY_CLASS_GATE, "GATE"),
+    ] {
+        if mask & bit != 0 {
+            parts.push(name);
+        }
+    }
+    parts.join("|")
+}
+
 fn rows() -> std::sync::MutexGuard<'static, Vec<Row>> {
     ROWS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -117,6 +469,25 @@ pub fn present_called() -> u64 {
         call,
         ..Default::default()
     };
+    let settle_us = SYNC_SETTLE_US.swap(0, Relaxed);
+    let wire_game_us = SYNC_WIRE_GAME_US.swap(0, Relaxed);
+    let wire_game_max_us = SYNC_WIRE_GAME_MAX_US.swap(0, Relaxed);
+    let wire_bg_us = SYNC_WIRE_BG_US.swap(0, Relaxed);
+    let (wire_hold_max_us, wire_hold_max_site) = {
+        let mut s = SYNC_WIRE_HOLD_MAX_SITE.lock().unwrap_or_else(|e| e.into_inner());
+        let us = SYNC_WIRE_HOLD_MAX_US.swap(0, Relaxed);
+        let site = std::mem::replace(&mut *s, "");
+        (us, site)
+    };
+    let tex_make_us = SYNC_TEX_MAKE_US.swap(0, Relaxed);
+    let readback_us = SYNC_READBACK_US.swap(0, Relaxed);
+    let writeback_us = SYNC_WRITEBACK_US.swap(0, Relaxed);
+    let ran_before_us = SYNC_RAN_BEFORE_US.swap(0, Relaxed);
+    let tex_pace_us = SYNC_TEX_PACE_US.swap(0, Relaxed);
+    let copy_waits = SYNC_COPY_WAITS.swap(0, Relaxed) as u32;
+    let copy_unflushed = SYNC_COPY_UNFLUSHED.swap(0, Relaxed) as u32;
+    let copy_queued = SYNC_COPY_QUEUED.swap(0, Relaxed) as u32;
+    let copy_on_gpu = SYNC_COPY_ON_GPU.swap(0, Relaxed) as u32;
     let mut r = rows();
     let k = CALLS.fetch_add(1, Relaxed) + 1;
     let i = k as usize - 1;
@@ -124,6 +495,27 @@ pub fn present_called() -> u64 {
         r.resize(i + 1, Row::default());
     }
     r[i] = row;
+    drop(r);
+    let mut sr = SYNC_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    if sr.len() <= i {
+        sr.resize(i + 1, SyncRow::default());
+    }
+    let s = &mut sr[i];
+    s.settle_us = settle_us;
+    s.wire_game_us = wire_game_us;
+    s.wire_game_max_us = wire_game_max_us;
+    s.wire_bg_us = wire_bg_us;
+    s.wire_hold_max_us = wire_hold_max_us;
+    s.wire_hold_max_site = wire_hold_max_site;
+    s.tex_make_us = tex_make_us;
+    s.readback_us = readback_us;
+    s.writeback_us = writeback_us;
+    s.ran_before_us = ran_before_us;
+    s.tex_pace_us = tex_pace_us;
+    s.copy_waits = copy_waits;
+    s.copy_unflushed = copy_unflushed;
+    s.copy_queued = copy_queued;
+    s.copy_on_gpu = copy_on_gpu;
     k
 }
 
@@ -338,9 +730,201 @@ pub(crate) fn write(path: &std::path::Path) {
     }
 }
 
+/// `<run>.slow-frames.tsv` and log summary: deterministic per-frame CPU sync waits and copy-fence
+/// stage breakdown (Stage A unflushed, Stage B submitter/UTM queued, Stage C on-GPU) for world
+/// frames (or all frames if no world present occurred).
+pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>) {
+    let r = rows().clone();
+    let sr = SYNC_ROWS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let samples = COPY_SAMPLES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if r.is_empty() {
+        return;
+    }
+    let min_frame = first_world.map_or(1, |fw| fw + 1);
+    let mpt = ms_per_tick();
+    let t0 = r.iter().find(|x| x.call != 0).map_or(0, |x| x.call);
+    let dms = |a: u64, b: u64| if a == 0 || b <= a { 0.0 } else { (b - a) as f64 * mpt };
+
+    // Copy-fence wait summary by queue kind (strictly in world scope when world frames exist).
+    let scope_samples: Vec<&CopyWaitSample> = samples.iter().filter(|s| s.frame >= min_frame).collect();
+    if !scope_samples.is_empty() {
+        let mut totals_ms: Vec<f64> = scope_samples.iter().map(|s| s.total_us as f64 / 1000.0).collect();
+        let sum_ms: f64 = totals_ms.iter().sum();
+        let sum_a: f64 = scope_samples.iter().map(|s| s.stage_a_us as f64 / 1000.0).sum();
+        let sum_b: f64 = scope_samples.iter().map(|s| s.stage_b_us as f64 / 1000.0).sum();
+        let sum_c: f64 = scope_samples.iter().map(|s| s.stage_c_us as f64 / 1000.0).sum();
+        let p50 = pct(&mut totals_ms, 0.50);
+        let p95 = pct(&mut totals_ms, 0.95);
+        let p99 = pct(&mut totals_ms, 0.99);
+        let worst = totals_ms.iter().cloned().fold(0.0f64, f64::max);
+        let mut by_q = [(0usize, 0.0f64, 0.0f64); 3];
+        let mut by_class = [0.0f64; 7];
+        for s in &scope_samples {
+            let k = (s.kind as usize).min(2);
+            let ms = s.total_us as f64 / 1000.0;
+            by_q[k].0 += 1;
+            by_q[k].1 += ms;
+            by_q[k].2 = by_q[k].2.max(ms);
+            for (bit, slot) in by_class.iter_mut().enumerate() {
+                if s.class_mask & (1u16 << bit) != 0 {
+                    *slot += ms;
+                }
+            }
+        }
+        let mut unflushed = 0u64;
+        let mut queued = 0u64;
+        let mut on_gpu = 0u64;
+        for (i, s) in sr.iter().enumerate() {
+            if (i as u64 + 1) >= min_frame {
+                unflushed += s.copy_unflushed as u64;
+                queued += s.copy_queued as u64;
+                on_gpu += s.copy_on_gpu as u64;
+            }
+        }
+        crate::log!(
+            "sync: copy-fence waits ({} watched in scope >= frame {min_frame}; observed waits: unflushed={unflushed} queued={queued} on_gpu={on_gpu}): sum={sum_ms:.1} ms (stageA_unflushed={sum_a:.1} stageB_sub={sum_b:.1} stageC_gpu={sum_c:.1}), p50={p50:.2} p95={p95:.2} p99={p99:.2} max={worst:.2} ms; by_queue sync={}({:.1}ms,max={:.2}) tex={}({:.1}ms,max={:.2}) gate={}({:.1}ms,max={:.2}); by_class_ms WIN={:.1} TEX={:.1} PROC={:.1} ZTILE={:.1} CMP={:.1} BUF={:.1} GATE={:.1}",
+            scope_samples.len(),
+            by_q[0].0, by_q[0].1, by_q[0].2,
+            by_q[1].0, by_q[1].1, by_q[1].2,
+            by_q[2].0, by_q[2].1, by_q[2].2,
+            by_class[0], by_class[1], by_class[2], by_class[3], by_class[4], by_class[5], by_class[6],
+        );
+    }
+
+    fn short_site(site: &str) -> &str {
+        if site.is_empty() {
+            "-"
+        } else {
+            site.rsplit(['\\', '/']).next().unwrap_or(site)
+        }
+    }
+
+    struct SlowRow {
+        frame: usize,
+        t_call_ms: f64,
+        d_call_ms: f64,
+        ap_ms: f64,
+        rec_ms: f64,
+        iss_ms: f64,
+        card_lag_ms: f64,
+        sync: SyncRow,
+    }
+    let mut all_scope: Vec<SlowRow> = Vec::new();
+    for i in 1..r.len() {
+        let frame = i + 1;
+        if (frame as u64) < min_frame {
+            continue;
+        }
+        let prev = r[i - 1];
+        let cur = r[i];
+        if prev.call == 0 || cur.call == 0 {
+            continue;
+        }
+        let d_call_ms = dms(prev.call, cur.call);
+        let ap_base = if prev.out != 0 { prev.out } else { prev.call };
+        let ap_ms = dms(ap_base, cur.first);
+        let rec_ms = dms(cur.first, cur.last_submit);
+        let iss_ms = dms(cur.first, cur.call);
+        let card_lag_ms = dms(cur.call, cur.card);
+        let sync = sr.get(i).copied().unwrap_or_default();
+        all_scope.push(SlowRow {
+            frame,
+            t_call_ms: dms(t0, cur.call),
+            d_call_ms,
+            ap_ms,
+            rec_ms,
+            iss_ms,
+            card_lag_ms,
+            sync,
+        });
+    }
+
+    let mut slow: Vec<&SlowRow> = all_scope.iter().filter(|x| x.d_call_ms >= 50.0).collect();
+    let mut tsv = String::from(
+        "frame\tt_call_ms\td_call_ms\tap_ms\trec_ms\tiss_ms\tcard_lag_ms\tcopy_waits\tcopy_unflushed\tcopy_queued\tcopy_gpu\tcopy_max_ms\tcopy_max_q\tcopy_a_ms\tcopy_b_ms\tcopy_c_ms\tcopy_class\tsettle_ms\twire_game_ms\twire_game_max_ms\twire_bg_ms\twire_hold_max_ms\twire_hold_site\ttex_make_ms\treadback_ms\twriteback_ms\tran_before_ms\tbg_pace_ms\n",
+    );
+    for x in &slow {
+        let s = &x.sync;
+        tsv.push_str(&format!(
+            "{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\n",
+            x.frame,
+            x.t_call_ms,
+            x.d_call_ms,
+            x.ap_ms,
+            x.rec_ms,
+            x.iss_ms,
+            x.card_lag_ms,
+            s.copy_waits,
+            s.copy_unflushed,
+            s.copy_queued,
+            s.copy_on_gpu,
+            s.copy_max_us as f64 / 1000.0,
+            if s.copy_max_us > 0 { copy_queue_name(s.copy_max_kind) } else { "-" },
+            s.copy_max_a_us as f64 / 1000.0,
+            s.copy_max_b_us as f64 / 1000.0,
+            s.copy_max_c_us as f64 / 1000.0,
+            copy_class_str(s.copy_class_mask),
+            s.settle_us as f64 / 1000.0,
+            s.wire_game_us as f64 / 1000.0,
+            s.wire_game_max_us as f64 / 1000.0,
+            s.wire_bg_us as f64 / 1000.0,
+            s.wire_hold_max_us as f64 / 1000.0,
+            short_site(s.wire_hold_max_site),
+            s.tex_make_us as f64 / 1000.0,
+            s.readback_us as f64 / 1000.0,
+            s.writeback_us as f64 / 1000.0,
+            s.ran_before_us as f64 / 1000.0,
+            s.tex_pace_us as f64 / 1000.0,
+        ));
+    }
+    if let Err(e) = std::fs::write(path, tsv) {
+        crate::log!("frames: {}: {e}", path.display());
+    }
+
+    slow.sort_by(|a, b| b.d_call_ms.total_cmp(&a.d_call_ms));
+    let top: Vec<&SlowRow> = slow.into_iter().filter(|x| x.d_call_ms >= 80.0).take(15).collect();
+    if !top.is_empty() {
+        crate::log!("sync: top {} slow frames (>=80 ms, scope >= frame {min_frame}):", top.len());
+        for x in top {
+            let s = &x.sync;
+            crate::log!(
+                "  frame {:>5} t={:>7.1}ms d_call={:>6.1}ms (ap={:>5.1} rec={:>5.1} card={:>5.1}) copy_max={:>5.1}ms[{} A={:.1} B={:.1} C={:.1} {}] wire_g={:.1}(max={:.1}) wire_bg={:.1} hold_max={:.1}[{}] tex_mk={:.1} settle={:.1} rb={:.1} wb={:.1} ran={:.1} bg_pace={:.1}",
+                x.frame,
+                x.t_call_ms,
+                x.d_call_ms,
+                x.ap_ms,
+                x.rec_ms,
+                x.card_lag_ms,
+                s.copy_max_us as f64 / 1000.0,
+                if s.copy_max_us > 0 { copy_queue_name(s.copy_max_kind) } else { "-" },
+                s.copy_max_a_us as f64 / 1000.0,
+                s.copy_max_b_us as f64 / 1000.0,
+                s.copy_max_c_us as f64 / 1000.0,
+                copy_class_str(s.copy_class_mask),
+                s.wire_game_us as f64 / 1000.0,
+                s.wire_game_max_us as f64 / 1000.0,
+                s.wire_bg_us as f64 / 1000.0,
+                s.wire_hold_max_us as f64 / 1000.0,
+                short_site(s.wire_hold_max_site),
+                s.tex_make_us as f64 / 1000.0,
+                s.settle_us as f64 / 1000.0,
+                s.readback_us as f64 / 1000.0,
+                s.writeback_us as f64 / 1000.0,
+                s.ran_before_us as f64 / 1000.0,
+                s.tex_pace_us as f64 / 1000.0,
+            );
+        }
+    }
+}
+
 /// The rows so far (tests).
 pub fn snapshot() -> Vec<Row> {
     rows().clone()
+}
+
+/// Sync rows so far (tests).
+pub fn sync_snapshot() -> Vec<SyncRow> {
+    SYNC_ROWS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[cfg(test)]
@@ -368,5 +952,62 @@ mod tests {
         assert!((p[3] - 4.0).abs() < 0.01);
         assert_eq!(first_blank(105, 130, 10), 110);
         assert_eq!(first_blank(110, 130, 10), 110);
+    }
+
+    /// Copy-fence stage diagnostics classify Stage A (unflushed), Stage B (queued in submitter),
+    /// and Stage C (on GPU) accurately and split completion latency across the three stages.
+    #[test]
+    fn copy_fence_stage_diagnostics_split_stages_and_attribute_to_frame() {
+        register_copy_fence(0xDEAD_BEE0, COPY_QUEUE_SYNC);
+        register_copy_fence(0xDEAD_BEE1, COPY_QUEUE_TEX);
+        assert_eq!(copy_fence_kind(0xDEAD_BEE0), Some(COPY_QUEUE_SYNC));
+        assert_eq!(copy_fence_kind(0xDEAD_BEE1), Some(COPY_QUEUE_TEX));
+        assert_eq!(copy_fence_kind(0x1234), None);
+
+        let tick = (1.0 / ms_per_tick()).round() as u64; // ~1 ms in QPC ticks
+        let t0 = 1_000_000 * tick;
+        let v_a = 7001u64;
+        copy_batch_opened(COPY_QUEUE_SYNC, v_a, t0);
+        // Observed before flush -> Stage A (unflushed)
+        let (f_a, st_a) = copy_wait_observed(COPY_QUEUE_SYNC, v_a, t0 + 2 * tick);
+        assert_eq!(st_a, 0, "before flush is Stage A");
+        // Flushed at t0 + 5 ms, signalled at t0 + 9 ms, completed at t0 + 14 ms.
+        copy_batch_flushed(COPY_QUEUE_SYNC, v_a, t0 + 5 * tick, COPY_CLASS_WIN_PAGE, 3, 2);
+        let (_, st_b) = copy_wait_observed(COPY_QUEUE_SYNC, v_a, t0 + 6 * tick);
+        assert_eq!(st_b, 1, "after flush, before signal is Stage B");
+        copy_batch_signalled(COPY_QUEUE_SYNC, v_a, t0 + 9 * tick);
+        let (_, st_c) = copy_wait_observed(COPY_QUEUE_SYNC, v_a, t0 + 10 * tick);
+        assert_eq!(st_c, 2, "after signal is Stage C");
+
+        copy_wait_completed(f_a, COPY_QUEUE_SYNC, v_a, t0 + 2 * tick, t0 + 14 * tick);
+        add_settle_wait_us(1200);
+        add_wire_game_wait_us(340);
+        add_wire_game_wait_us(910);
+        add_wire_bg_wait_us(4200);
+        note_wire_hold_us(150, "wire.rs:100");
+        note_wire_hold_us(2800, "crates\\stream\\src\\wire.rs:980");
+        note_wire_hold_us(900, "wire.rs:200");
+        add_tex_make_us(4500);
+        let k = present_called();
+        assert_eq!(k, f_a);
+        let sr = sync_snapshot()[k as usize - 1];
+        assert_eq!(sr.settle_us, 1200);
+        assert_eq!(sr.wire_game_us, 1250);
+        assert_eq!(sr.wire_game_max_us, 910);
+        assert_eq!(sr.wire_bg_us, 4200);
+        assert_eq!(sr.wire_hold_max_us, 2800);
+        assert_eq!(sr.wire_hold_max_site, "crates\\stream\\src\\wire.rs:980");
+        assert_eq!(sr.tex_make_us, 4500);
+        assert_eq!(sr.copy_waits, 3);
+        assert_eq!(sr.copy_unflushed, 1);
+        assert_eq!(sr.copy_queued, 1);
+        assert_eq!(sr.copy_on_gpu, 1);
+        // Total = 12 ms = 3 ms Stage A + 4 ms Stage B + 5 ms Stage C.
+        assert!((sr.copy_max_us as i64 - 12_000).abs() <= 50, "got {} us", sr.copy_max_us);
+        assert!((sr.copy_max_a_us as i64 - 3_000).abs() <= 50, "got {} us", sr.copy_max_a_us);
+        assert!((sr.copy_max_b_us as i64 - 4_000).abs() <= 50, "got {} us", sr.copy_max_b_us);
+        assert!((sr.copy_max_c_us as i64 - 5_000).abs() <= 50, "got {} us", sr.copy_max_c_us);
+        assert_eq!(sr.copy_max_kind, COPY_QUEUE_SYNC);
+        assert_eq!(sr.copy_class_mask, COPY_CLASS_WIN_PAGE);
     }
 }

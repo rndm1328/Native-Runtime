@@ -29,6 +29,17 @@ struct Live {
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 
+/// Who took `wire_lock!`, for deterministic game-vs-background wait attribution and `TASK_GATE`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    /// A game thread (`on_pool`, `on_gpu_use`, `before_submits`, `xg_rows`, `texture_diag`).
+    Game,
+    /// A background stream thread (`arrived_at`, `arrived_pages`, `convert_pages`, `flusher`, `maintainer`, `converter`).
+    Bg,
+    /// A background texture conversion task (`convert_batch`, `TexPacer` flush) serialized through `TASK_GATE`.
+    Task,
+}
+
 /// The wire lock, taken with the taker's site recorded. A waiter spins a moment, then blocks
 /// (gate4v: waiters spun with yields for up to 2 s, a core each, 18 to 24 cores busy in the
 /// loading screen). A watcher logs a hold past 2 s with its site and thread, once per hold (the
@@ -36,16 +47,31 @@ static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 /// a second (the meter's line) and held by site at the run's end (`write_holds`).
 macro_rules! wire_lock {
     () => {
-        WireGuard::take(concat!(file!(), ":", line!()), false)
+        WireGuard::take(concat!(file!(), ":", line!()), Caller::Game)
+    };
+    (bg) => {
+        WireGuard::take(concat!(file!(), ":", line!()), Caller::Bg)
     };
     // A stream conversion task's take: through the tasks' gate first (`TASK_GATE`).
     (task) => {
-        WireGuard::take(concat!(file!(), ":", line!()), true)
+        WireGuard::take(concat!(file!(), ":", line!()), Caller::Task)
+    };
+    ($caller:expr) => {
+        WireGuard::take(concat!(file!(), ":", line!()), $caller)
     };
 }
 
-/// The holder: site, thread, since when, and the hold's number.
-static HOLDER: Mutex<(&'static str, u32, Option<std::time::Instant>, u64)> = Mutex::new(("", 0, None, 0));
+struct HolderState {
+    site: &'static str,
+    tid: u32,
+    since: Option<std::time::Instant>,
+    seq: u64,
+    prev_site: &'static str,
+    prev_held_us: u64,
+}
+
+/// The current holder and immediately preceding completed hold (for causal wait attribution).
+static HOLDER: Mutex<HolderState> = Mutex::new(HolderState { site: "", tid: 0, since: None, seq: 0, prev_site: "", prev_held_us: 0 });
 static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Threads of normal priority waiting for the wire lock: background ones wait their turn.
 static FOREGROUND_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -54,15 +80,37 @@ static FOREGROUND_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 // normal thread waited, and the holders ran starved (a hold of the unmap's begin 17.7 ms).
 static PRIORITY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LONG_WAITS: host::Counter = host::Counter::new("stream: holds of the wire lock past 2 s while others waited");
-/// Held time by site: (takes, nanoseconds held, nanoseconds waited to take it there, takes
-/// that waited over a millisecond, their nanoseconds).
-#[allow(clippy::type_complexity)]
-static HOLDS: Mutex<Vec<(&'static str, u64, u64, u64, u64, u64)>> = Mutex::new(Vec::new());
+static GAME_LONG_WIRE_WAITS: host::Counter = host::Counter::new("stream: game-thread wire lock waits >= 5 ms");
+
+#[derive(Clone, Copy)]
+struct HoldStat {
+    site: &'static str,
+    takes: u64,
+    held_ns: u64,
+    max_held_ns: u64,
+    long_holds: u64,
+    long_held_ns: u64,
+    waited_ns: u64,
+    long_waits: u64,
+    long_wait_ns: u64,
+}
+
+/// Held and waited time by site, including max single hold and >1 ms hold counts.
+static HOLDS: Mutex<Vec<HoldStat>> = Mutex::new(Vec::new());
 
 /// The guard, its site, since when, and the holder's own priority when it was raised to normal
 /// for the hold (a stream worker runs below normal: preempted while it holds the lock, it would
 /// keep the game's threads waiting behind threads of lower priority than theirs).
-struct WireGuard(std::mem::ManuallyDrop<std::sync::MutexGuard<'static, Option<Live>>>, &'static str, std::time::Instant, Option<i32>, Option<std::sync::MutexGuard<'static, ()>>, u64);
+struct WireGuard {
+    live: std::mem::ManuallyDrop<std::sync::MutexGuard<'static, Option<Live>>>,
+    site: &'static str,
+    since: std::time::Instant,
+    old_prio: Option<i32>,
+    gate: Option<std::sync::MutexGuard<'static, ()>>,
+    waited_ns: u64,
+    caller: Caller,
+    long_wait_prev: Option<(&'static str, u64)>,
+}
 
 /// Stream's conversion tasks (`convert`, `convert_page`: up to half the workers, each taking the
 /// lock twice a job) queue here first, so one of them at a time stands at the wire lock beside the
@@ -89,11 +137,12 @@ fn raise() -> Option<i32> {
 }
 
 impl WireGuard {
-    fn take(site: &'static str, task: bool) -> WireGuard {
+    fn take(site: &'static str, caller: Caller) -> WireGuard {
         static WATCH: Once = Once::new();
         WATCH.call_once(|| {
             std::thread::spawn(watch);
         });
+        let task = caller == Caller::Task;
         let start = std::time::Instant::now();
         // Taken at once if free, else blocked on (no spinning: the holds are short, and a
         // spinner takes a core from the holder).
@@ -142,13 +191,30 @@ impl WireGuard {
             TASKS_AT_LOCK.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
         let now = std::time::Instant::now();
-        let waited = (now - start).as_nanos() as u64;
-        {
+        let waited_ns = (now - start).as_nanos() as u64;
+        let long_wait_prev = {
             let mut h = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
-            let n = h.3 + 1;
-            *h = (site, unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Some(now), n);
+            let prev = if caller == Caller::Game && waited_ns >= 5_000_000 {
+                Some((h.prev_site, h.prev_held_us))
+            } else {
+                None
+            };
+            h.site = site;
+            h.tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            h.since = Some(now);
+            h.seq += 1;
+            prev
+        };
+        WireGuard {
+            live: std::mem::ManuallyDrop::new(g),
+            site,
+            since: now,
+            old_prio: raise(),
+            gate,
+            waited_ns,
+            caller,
+            long_wait_prev,
         }
-        WireGuard(std::mem::ManuallyDrop::new(g), site, now, raise(), gate, waited)
     }
 }
 
@@ -157,38 +223,85 @@ impl Drop for WireGuard {
     /// after (the meter and the site table take locks of their own, which the next taker's hold
     /// would wait behind).
     fn drop(&mut self) {
-        let held = self.2.elapsed().as_nanos() as u64;
-        HOLDER.lock().unwrap_or_else(|e| e.into_inner()).2 = None;
+        let held = self.since.elapsed().as_nanos() as u64;
+        let held_us = held / 1000;
+        {
+            let mut h = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+            h.since = None;
+            h.prev_site = self.site;
+            h.prev_held_us = held_us;
+        }
         // SAFETY: dropped once, here; the field is not used after.
-        unsafe { std::mem::ManuallyDrop::drop(&mut self.0) };
-        let task = self.4.is_some();
-        drop(self.4.take());
-        if let Some(old) = self.3 {
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.live) };
+        drop(self.gate.take());
+        if let Some(old) = self.old_prio {
             use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(old)) };
         }
-        let waited = self.5;
-        host::meter::count("stream: wire lock waited, microseconds", waited / 1000, false);
-        // The same wait by who waited: a conversion task of stream's workers stands in line behind
-        // the other tasks by design (`TASK_GATE`); every other taker is a thread the game or its
-        // storage waits on.
-        if task {
-            host::meter::count("stream: wire lock waited by stream's conversion tasks (their gate and the lock), microseconds", waited / 1000, false);
-        } else {
-            host::meter::count("stream: wire lock waited by other takers (the game's threads, arrivals, the converter), microseconds", waited / 1000, false);
-        }
-        host::meter::count("stream: wire lock held, microseconds", held / 1000, false);
-        let mut hs = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
-        let (long, long_ns) = long_wait(waited);
-        match hs.iter_mut().find(|x| x.0 == self.1) {
-            Some(x) => {
-                x.1 += 1;
-                x.2 += held;
-                x.3 += waited;
-                x.4 += long;
-                x.5 += long_ns;
+        let waited = self.waited_ns;
+        let waited_us = waited / 1000;
+        host::meter::count("stream: wire lock waited, microseconds", waited_us, false);
+        // The same wait by who waited: conversion tasks serialize on TASK_GATE; game threads and
+        // background stream threads are counted separately so slow frames distinguish true game
+        // stalls from background DirectStorage / worker contention.
+        match self.caller {
+            Caller::Task => {
+                host::meter::count("stream: wire lock waited by stream's conversion tasks (their gate and the lock), microseconds", waited_us, false);
             }
-            None => hs.push((self.1, 1, held, waited, long, long_ns)),
+            Caller::Game => {
+                host::meter::count("stream: wire lock waited by other takers (the game's threads, arrivals, the converter), microseconds", waited_us, false);
+                host::meter::count("stream: wire lock waited by game threads, microseconds", waited_us, false);
+                host::frames::add_wire_game_wait_us(waited_us);
+                if let Some((prev_site, prev_held_us)) = self.long_wait_prev {
+                    GAME_LONG_WIRE_WAITS.hit();
+                    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
+                        let site = self.site.rsplit(['\\', '/']).next().unwrap_or(self.site);
+                        let prev = if prev_site.is_empty() { "-" } else { prev_site.rsplit(['\\', '/']).next().unwrap_or(prev_site) };
+                        host::log!(
+                            "stream: game wire-lock wait {:.2} ms at {site} (frame {}); previous holder {prev} held {:.2} ms",
+                            waited_us as f64 / 1000.0,
+                            host::frames::current_frame(),
+                            prev_held_us as f64 / 1000.0
+                        );
+                    }
+                }
+            }
+            Caller::Bg => {
+                host::meter::count("stream: wire lock waited by other takers (the game's threads, arrivals, the converter), microseconds", waited_us, false);
+                host::meter::count("stream: wire lock waited by background stream threads, microseconds", waited_us, false);
+                host::frames::add_wire_bg_wait_us(waited_us);
+            }
+        }
+        host::meter::count("stream: wire lock held, microseconds", held_us, false);
+        host::frames::note_wire_hold_us(held_us, self.site);
+        let mut hs = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        let (long_w, long_w_ns) = long_wait(waited);
+        let (long_h, long_h_ns) = long_wait(held);
+        match hs.iter_mut().find(|x| x.site == self.site) {
+            Some(x) => {
+                x.takes += 1;
+                x.held_ns += held;
+                if held > x.max_held_ns {
+                    x.max_held_ns = held;
+                }
+                x.long_holds += long_h;
+                x.long_held_ns += long_h_ns;
+                x.waited_ns += waited;
+                x.long_waits += long_w;
+                x.long_wait_ns += long_w_ns;
+            }
+            None => hs.push(HoldStat {
+                site: self.site,
+                takes: 1,
+                held_ns: held,
+                max_held_ns: held,
+                long_holds: long_h,
+                long_held_ns: long_h_ns,
+                waited_ns: waited,
+                long_waits: long_w,
+                long_wait_ns: long_w_ns,
+            }),
         }
     }
 }
@@ -229,7 +342,10 @@ fn watch() {
     let mut told = 0;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let (site, t, since, n) = *HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+        let (site, t, since, n) = {
+            let h = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+            (h.site, h.tid, h.since, h.seq)
+        };
         let waiting = WAITING.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(since) = since.filter(|s| s.elapsed() > std::time::Duration::from_secs(2) && n != told && waiting > 0) {
             told = n;
@@ -242,22 +358,33 @@ fn watch() {
 /// The wire lock's holds by site at the run's end, most time held first.
 fn write_holds() {
     let Ok(mut hs) = HOLDS.try_lock().map(|h| h.clone()) else { return };
-    hs.sort_by_key(|x| std::cmp::Reverse(x.2));
-    for (site, n, held, waited, long, long_ns) in hs.iter().take(16) {
-        host::log!("stream: wire lock at {site}: {n} takes, held {:.0} ms, others waited {:.0} ms to take it there; {long} waits past 1 ms, {:.0} ms in them", *held as f64 / 1e6, *waited as f64 / 1e6, *long_ns as f64 / 1e6);
+    hs.sort_by_key(|x| std::cmp::Reverse(x.held_ns));
+    for s in hs.iter().take(16) {
+        host::log!(
+            "stream: wire lock at {}: {} takes, held {:.0} ms (max {:.2} ms, {} holds >1 ms = {:.0} ms), others waited {:.0} ms to take it there; {} waits past 1 ms, {:.0} ms in them",
+            s.site,
+            s.takes,
+            s.held_ns as f64 / 1e6,
+            s.max_held_ns as f64 / 1e6,
+            s.long_holds,
+            s.long_held_ns as f64 / 1e6,
+            s.waited_ns as f64 / 1e6,
+            s.long_waits,
+            s.long_wait_ns as f64 / 1e6,
+        );
     }
 }
 
 impl std::ops::Deref for WireGuard {
     type Target = Option<Live>;
     fn deref(&self) -> &Option<Live> {
-        &self.0
+        &self.live
     }
 }
 
 impl std::ops::DerefMut for WireGuard {
     fn deref_mut(&mut self) -> &mut Option<Live> {
-        &mut self.0
+        &mut self.live
     }
 }
 static START: Once = Once::new();
@@ -439,19 +566,45 @@ fn give(want: u64) -> u64 {
     GIVEN.swap(0, std::sync::atomic::Ordering::AcqRel)
 }
 
-/// Submits an open copy batch about once a millisecond (the game's queues wait for its value).
+/// Fast 1 ms copy-batch flusher: flushes open sync copy batches, open background texture batches,
+/// and coalesced NULL-unmap watermarks. Slow maintenance (`CreateHeap`, `CreateReservedResource`,
+/// off-lock heap drops, compaction) runs on the separate `maintainer` thread so it never delays a
+/// flush. All three flags are cleared strictly inside `D3dCard::flush_*()` under `wire_lock`.
 fn flusher() {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let r = std::panic::catch_unwind(|| {
+            if crate::card::BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire) {
+                flush_sync_step(Caller::Bg);
+            }
+            if crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire) {
+                flush_tex_step();
+            }
+            if crate::card::UNMAP_DIRTY.load(std::sync::atomic::Ordering::Acquire) {
+                flush_unmap_step();
+            }
+        });
+        if r.is_err() {
+            FLUSHER_PANICKED.hit();
+            host::log!("stream: the flusher's step panicked (it goes on)");
+        }
+    }
+}
+
+/// Dedicated background maintenance thread for slow heap allocations, over-budget frees, periodic
+/// compaction, and hold diagnostics, isolated from the 1 ms `flusher` thread.
+fn maintainer() {
     let mut last_watch = std::time::Instant::now();
     let mut last_compact_check = std::time::Instant::now();
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(std::time::Duration::from_millis(10));
         let r = std::panic::catch_unwind(|| {
             if crate::card::HEAPS_LOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 make_heaps_ahead();
             }
             if GIVE.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 let (freed, dropped_heaps, plan) = {
-                    let mut g = wire_lock!();
+                    let mut g = wire_lock!(bg);
                     live(&mut g)
                         .and_then(|l| l.card.as_mut())
                         .map_or((0, Vec::new(), None), |c| c.give_spares_and_plan_compact())
@@ -464,19 +617,16 @@ fn flusher() {
                 GIVEN.fetch_add(freed, std::sync::atomic::Ordering::AcqRel);
                 if let Some(plan) = plan {
                     let (premade_shells, premade_buf) = build_compact_plan(plan);
-                    let mut g = wire_lock!();
+                    let mut g = wire_lock!(bg);
                     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
                         c.run_over_budget_compact(premade_shells, premade_buf);
                     }
                 }
             }
-            if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                flush_step();
-            }
         });
         if r.is_err() {
             FLUSHER_PANICKED.hit();
-            host::log!("stream: the flusher's step panicked (it goes on)");
+            host::log!("stream: the maintainer's step panicked (it goes on)");
         }
         if last_watch.elapsed() >= std::time::Duration::from_millis(100) {
             last_watch = std::time::Instant::now();
@@ -486,7 +636,7 @@ fn flusher() {
             last_compact_check = std::time::Instant::now();
             if std::panic::catch_unwind(maybe_compact).is_err() {
                 FLUSHER_PANICKED.hit();
-                host::log!("stream: the flusher's periodic compaction panicked (it goes on)");
+                host::log!("stream: the maintainer's periodic compaction panicked (it goes on)");
             }
         }
     }
@@ -517,7 +667,7 @@ fn maybe_compact() {
     };
     let Some(plan) = plan else { return };
     let (premade_shells, premade_buf) = build_compact_plan(plan);
-    let mut g = wire_lock!();
+    let mut g = wire_lock!(bg);
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         c.run_periodic_compact(premade_shells, premade_buf);
     }
@@ -527,13 +677,64 @@ static FLUSHER_PANICKED: host::Counter = host::Counter::new("stream: flusher ste
 static LONG_BATCHES: host::Counter = host::Counter::new("stream: copy batches seen open over 50 ms (the game's queues wait for their value)");
 static LONG_TICKETS: host::Counter = host::Counter::new("stream: gate tickets seen unpassed over 500 ms (the game's queues wait for them)");
 
-/// What the flusher does with an open batch: submitted.
-fn flush_step() {
+/// Flush any open copy batches (`q_sync` and/or `q_tex`) before a game command-list submission
+/// under a single `wire_lock` acquisition so no copy or tile-mapping op stays unflushed across
+/// `ExecuteCommandLists` and `wait_before_next_submits` receives every required fence value.
+fn flush_open_for_submit() {
     let mut g = wire_lock!();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-        if let Err(e) = c.flush() {
-            host::log!("stream: a copy batch refused: {e}");
+        if crate::card::BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire) {
+            if let Err(e) = c.flush_sync() {
+                host::log!("stream: a sync copy batch refused: {e}");
+            }
         }
+        if crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire) {
+            if let Err(e) = c.flush_tex() {
+                host::log!("stream: a tex copy batch refused: {e}");
+            }
+        }
+    }
+}
+
+/// Flush the sync copy queue's open batch (`q_sync`).
+fn flush_sync_step(caller: Caller) {
+    let mut g = wire_lock!(caller);
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        if let Err(e) = c.flush_sync() {
+            host::log!("stream: a sync copy batch refused: {e}");
+        }
+    }
+}
+
+/// Flush the background streamed texture queue's open batch (`q_tex`) from the flusher thread.
+fn flush_tex_step() {
+    let mut g = wire_lock!(bg);
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        if let Err(e) = c.flush_tex() {
+            host::log!("stream: a tex copy batch refused: {e}");
+        }
+    }
+}
+
+/// Flush `q_tex` from a background texture conversion worker through `TASK_GATE` (so `TexPacer`
+/// never bypasses `TASK_GATE` to contend directly with game threads on `wire_lock`).
+fn flush_tex_task_step() {
+    if !crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut g = wire_lock!(task);
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        if let Err(e) = c.flush_tex() {
+            host::log!("stream: a tex copy batch refused: {e}");
+        }
+    }
+}
+
+/// Signal the background NULL-unmap queue (`q_unmap`) if dirty.
+fn flush_unmap_step() {
+    let mut g = wire_lock!(bg);
+    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+        c.flush_unmap_signal();
     }
 }
 
@@ -577,19 +778,82 @@ fn watch_holds() {
 /// e3: the heaps the card runs low on, made without the lock (a 64 MiB CreateHeap takes
 /// milliseconds) and then added under it: a mapping call of the game's never makes one.
 fn make_heaps_ahead() {
-    let want = live(&mut wire_lock!()).and_then(|l| l.card.as_ref()).map(|c| c.heaps_wanted());
-    let Some((dev, tiles, pages)) = want else { return };
+    let want = live(&mut wire_lock!(bg))
+        .and_then(|l| l.card.as_ref())
+        .map(|c| (c.heaps_wanted(), c.small_heap_wanted()));
+    let Some(((dev, tiles, pages), small)) = want else { return };
     let made: Vec<_> = [(tiles, false, crate::card::TEXTURE_TILES), (pages, true, crate::card::WINDOW_HEAP)]
         .into_iter()
         .filter_map(|(n, p, f)| n.and_then(|n| crate::card::make_heap(&dev, n, f).ok().map(|h| (h, n, p))))
         .collect();
-    if made.is_empty() {
+    let made_small = small.and_then(|(sdev, n)| crate::card::make_heap(&sdev, n, crate::card::TEXTURE_TILES).ok().map(|h| (h, n)));
+    if made.is_empty() && made_small.is_none() {
         return;
     }
-    let mut g = wire_lock!();
+    let mut g = wire_lock!(bg);
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         for (h, n, p) in made {
             c.add_heap(h, n, p);
+        }
+        if let Some((h, n)) = made_small {
+            c.add_small_heap(h, n);
+        }
+    }
+}
+
+/// Event-driven low-priority background thread that pre-warms 0-VRAM reserved texture shells off
+/// `wire_lock` for dynamically observed shapes, keeping game-thread `PreMake::make()` off the
+/// critical frame path during streaming bursts.
+fn prewarmer() {
+    crate::card::register_prewarm_thread(std::thread::current());
+    unsafe {
+        let _ = windows::Win32::System::Threading::SetThreadPriority(
+            windows::Win32::System::Threading::GetCurrentThread(),
+            windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+        );
+    }
+    let mut more = false;
+    loop {
+        if !more && !crate::card::SHELLS_LOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            std::thread::park();
+            continue;
+        }
+        more = false;
+        let r = std::panic::catch_unwind(|| {
+            let plan = {
+                let mut g = wire_lock!(bg);
+                live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| c.plan_shell_prewarm(crate::card::PREWARM_BATCH))
+            };
+            let Some((dev, items, has_more)) = plan else { return false };
+            let t0 = std::time::Instant::now();
+            let mut made = Vec::with_capacity(crate::card::PREWARM_BATCH);
+            let mut failed = Vec::new();
+            for (k, desc, count) in items {
+                for _ in 0..count {
+                    match crate::card::make_reserved(&dev, &desc) {
+                        Ok(res) => made.push((k, res)),
+                        Err(_) => {
+                            failed.push(k);
+                            break;
+                        }
+                    }
+                }
+            }
+            host::meter::count("stream: microseconds pre-warming reserved shells (background thread, off wire lock)", t0.elapsed().as_micros() as u64, false);
+            if !made.is_empty() || !failed.is_empty() {
+                let mut g = wire_lock!(bg);
+                if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+                    c.add_prewarmed_shells(made, failed);
+                }
+            }
+            has_more
+        });
+        match r {
+            Ok(has_more) => more = has_more,
+            Err(_) => {
+                FLUSHER_PANICKED.hit();
+                host::log!("stream: the prewarmer's step panicked (it goes on)");
+            }
         }
     }
 }
@@ -597,6 +861,9 @@ fn make_heaps_ahead() {
 pub fn start() {
     START.call_once(|| {
         std::thread::Builder::new().name("stream flusher".into()).spawn(flusher).expect("the flusher thread");
+        std::thread::Builder::new().name("stream maintainer".into()).spawn(maintainer).expect("the maintainer thread");
+        let prewarm = std::thread::Builder::new().name("stream prewarmer".into()).spawn(prewarmer).expect("the prewarmer thread");
+        crate::card::register_prewarm_thread(prewarm.thread().clone());
         mem::residency::on_over_budget("stream: wholly free card heaps", give);
         mem::on_pool(on_pool);
         gfx::on_page_batch(on_page_batch);
@@ -678,8 +945,10 @@ fn before_submits() {
         work.dispatch();
     }
     crate::card::settle_window_copies();
-    if crate::card::BATCH_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
-        flush_step();
+    if crate::card::BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire)
+        || crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire)
+    {
+        flush_open_for_submit();
     }
 }
 
@@ -687,6 +956,9 @@ fn texture_diag(va: u64) -> Option<String> {
     let g = wire_lock!();
     g.as_ref()?.card.as_ref()?.texture_diag(va)
 }
+
+/// Live `q_tex` backpressure pacer (read by `convert_batch` workers outside `wire_lock`).
+static LIVE_TEX_PACER: Mutex<Option<std::sync::Arc<crate::card::TexPacer>>> = Mutex::new(None);
 
 /// The pool exists from the first event on, when both windows and the pages do.
 fn live(g: &mut Option<Live>) -> Option<&mut Live> {
@@ -718,6 +990,7 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
                     }
                     l.pool.refill(&at, &mut c);
                     *KNOWN.write().unwrap_or_else(|e| e.into_inner()) = Some(c.known());
+                    *LIVE_TEX_PACER.lock().unwrap_or_else(|e| e.into_inner()) = c.tex_pacer();
                     l.card = Some(c);
                     for (va, d) in std::mem::take(&mut l.early) {
                         describe_texture(l, va, d, None).dispatch();
@@ -804,7 +1077,9 @@ fn on_gpu_use(u: gfx::GpuUse) {
                     crate::card::Pre::Make(p) => p,
                 }
             };
+            let t_mk = std::time::Instant::now();
             let made = pre.make();
+            host::frames::add_tex_make_us(t_mk.elapsed().as_micros() as u64);
             let work = {
                 let mut g = wire_lock!();
                 let Some(l) = live(&mut g) else { return };
@@ -823,8 +1098,8 @@ static EARLY: host::Counter = host::Counter::new("stream: textures described bef
 /// described when the card comes (audit B3).
 /// What a description at `va` needs (`D3dCard::texture_premake`), for the window's textures only:
 /// before the device, at address 0 and outside the window, all of it is done under the lock.
-fn premake(l: &Live, va: u64, desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) -> crate::card::Pre {
-    match l.card.as_ref() {
+fn premake(l: &mut Live, va: u64, desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) -> crate::card::Pre {
+    match l.card.as_mut() {
         Some(c) if va != 0 && (l.gpu..l.gpu + l.window).contains(&va) => c.texture_premake(va, desc),
         _ => crate::card::Pre::Here,
     }
@@ -888,21 +1163,28 @@ pub fn console_size(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DES
     Some(s)
 }
 
-/// A batch of queued sends, on a stream worker: all plans are made under one `wire_lock!(task)`
-/// hold, all staging allocations and conversions run without the lock (reading through mem's own
-/// view of the pool's pages), then all ready jobs are recorded on the copy queue under a single
-/// `wire_lock!(task)` hold.
+/// A batch of queued sends, on a stream worker: paces on `q_tex` GPU headroom outside `wire_lock`
+/// and `TASK_GATE`, makes plans under one `wire_lock!(task)` hold, runs all staging allocations
+/// and conversions without the lock (reading through mem's own view of the pool's pages), then
+/// records all ready jobs on the copy queue under a single `wire_lock!(task)` hold.
 fn convert_batch(batch: Vec<(u64, u64, u64, u64)>) {
+    if crate::card::tex_pacing_on() {
+        let pacer = LIVE_TEX_PACER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(p) = pacer {
+            p.wait_for_headroom(flush_tex_task_step);
+        }
+    }
     let planned: Vec<(crate::card::Plan, Vec<u32>, u64, u64)> = {
         let mut g = wire_lock!(task);
         let Some(l) = live(&mut g) else { return };
         let mut out = Vec::with_capacity(batch.len());
+        let mut free_budget = l.card.as_ref().map_or(0, |c| c.tiles_free_now());
         for (range, gpu, len, ticket) in batch {
             if !l.pool.complete(gpu, len) {
                 continue;
             }
             let (Some(pages), Some(c)) = (l.pool.pages_of(gpu, len), l.card.as_mut()) else { continue };
-            if let Some(p) = c.plan(range, gpu, len, ticket) {
+            if let Some(p) = c.plan_with_budget(range, gpu, len, ticket, &mut free_budget) {
                 out.push((p, pages, gpu, len));
             }
         }
@@ -973,7 +1255,7 @@ fn convert_pages(ctx: crate::card::PagePlanCtx, batch: Vec<(u32, u64, u32, u64, 
     host::meter::count("stream: microseconds in convert_pages mem page lookup (outside the wire lock)", lookup_us, false);
     host::meter::count("stream: microseconds in convert_pages memcpy to staging (outside the wire lock)", copy_us, false);
     if !ready.is_empty() {
-        let mut g = wire_lock!();
+        let mut g = wire_lock!(bg);
         if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
             for (idx, job) in ready {
                 if c.finish_page(job) {
@@ -1071,7 +1353,7 @@ fn texture_mapped(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Res
 }
 
 fn texture_mapped_now(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
-    let mut g = wire_lock!();
+    let mut g = wire_lock!(bg);
     let Some(l) = live(&mut g) else {
         host::stub!("stream: a texture mapped before the pool exists (not converted)");
         return;
@@ -1100,7 +1382,7 @@ fn mapped_frame(only: Option<u64>) {
 
 fn mapped_frame_now(only: Option<u64>) {
     let jobs = {
-        let mut g = wire_lock!();
+        let mut g = wire_lock!(bg);
         let t = std::time::Instant::now();
         let l = live(&mut g);
         host::meter::count("stream: microseconds entering the pool at an unmap (settle; under the wire lock)", t.elapsed().as_micros() as u64, false);
@@ -1148,7 +1430,7 @@ fn fill_and_finish(jobs: Vec<(Job, u64, usize)>, at_unmap: bool) {
             Some(j)
         })
         .collect();
-    let mut g = wire_lock!();
+    let mut g = wire_lock!(bg);
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         for at in gone {
             c.not_readable(at);
@@ -1169,7 +1451,7 @@ pub fn bink_decoded(planes: &[u64]) {
 
 fn bink_decoded_now(planes: &[u64]) {
     let jobs = {
-        let mut g = wire_lock!();
+        let mut g = wire_lock!(bg);
         match live(&mut g).and_then(|l| l.card.as_mut()) {
             Some(c) => c.begin_planes(planes),
             None => return,
@@ -1192,10 +1474,11 @@ static WINDOW_AHEAD: host::Counter = host::Counter::new("stream: window tile hea
 /// milliseconds) and taken again to add it, so the take makes no window heap inline under the
 /// lock (run 19: 44 heaps made inline). Only when short; the guard is handed back.
 fn window_tiles_ahead(mut g: WireGuard, n: u64) -> WireGuard {
+    let caller = g.caller;
     let Some((dev, tiles)) = live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| c.window_heap_wanted(n)) else { return g };
     drop(g);
     let heap = crate::card::make_heap(&dev, tiles, crate::card::WINDOW_HEAP);
-    let mut g = wire_lock!();
+    let mut g = wire_lock!(caller);
     if let (Ok(h), Some(c)) = (heap, live(&mut g).and_then(|l| l.card.as_mut())) {
         WINDOW_AHEAD.hit();
         c.add_heap(h, tiles, true);
@@ -1213,7 +1496,7 @@ pub fn arrived_at(va: u64, len: u64) {
         return;
     }
     let work = {
-        let g = wire_lock!();
+        let g = wire_lock!(bg);
         let mut g = window_tiles_ahead(g, len / crate::pool::TILE + 2);
         let Some(l) = live(&mut g) else { return };
         let base = if va >= l.cpu && va < l.cpu + l.window {
@@ -1238,7 +1521,7 @@ pub fn arrived_at(va: u64, len: u64) {
 pub fn arrived_pages(pages: &[u64], off: u64, len: u64) {
     let idx: Vec<u32> = pages.iter().filter_map(|&p| mem::pool_page(p)).collect();
     let work = {
-        let g = wire_lock!();
+        let g = wire_lock!(bg);
         let mut g = window_tiles_ahead(g, idx.len() as u64);
         let Some(l) = live(&mut g) else { return };
         match l.card.as_mut() {
@@ -1313,7 +1596,9 @@ fn gate() -> Option<&'static Gate> {
     if let Some(g) = GATE.get() {
         return Some(g);
     }
-    let f = unsafe { gfx::device()?.CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }.ok()?;
+    let f: windows::Win32::Graphics::Direct3D12::ID3D12Fence = unsafe { gfx::device()?.CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }.ok()?;
+    use windows::core::Interface;
+    host::frames::register_copy_fence(f.as_raw() as usize, host::frames::COPY_QUEUE_GATE);
     let _ = GATE.set(Gate(f));
     GATE.get()
 }
@@ -1354,6 +1639,7 @@ fn hand(c: Conv, gated: bool) -> Result<(), Conv> {
     HANDED.hit();
     if t != 0 {
         GATED.hit();
+        host::frames::copy_batch_opened(host::frames::COPY_QUEUE_GATE, t, host::frames::qpc());
         gfx::wait_before_next_submits(&g.0, t);
     }
     Ok(())
@@ -1438,10 +1724,11 @@ fn pass(t: u64) {
     // Queued for the card submitter after the batch (no queue call under the wire lock; a
     // refused signal is passed on the processor there).
     let queued = {
-        let mut w = wire_lock!();
+        let mut w = wire_lock!(bg);
         match live(&mut w).and_then(|l| l.card.as_mut()) {
             Some(c) => {
-                let _ = c.flush();
+                let _ = c.flush_sync();
+                host::frames::copy_batch_flushed(host::frames::COPY_QUEUE_GATE, t, host::frames::qpc(), host::frames::COPY_CLASS_GATE, 1, 0);
                 c.signal_after(&g.0, t);
                 true
             }
@@ -1585,7 +1872,7 @@ mod tests {
             let _g = wire_lock!();
         });
         std::thread::sleep(std::time::Duration::from_millis(2700));
-        assert_eq!(HOLDER.lock().unwrap().0.split(':').next(), Some(file!()), "the holder's site is recorded");
+        assert_eq!(HOLDER.lock().unwrap().site.split(':').next(), Some(file!()), "the holder's site is recorded");
         assert!(WAITING.load(std::sync::atomic::Ordering::Relaxed) >= 1, "the waiter blocks");
         drop(held);
         t.join().unwrap();

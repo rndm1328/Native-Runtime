@@ -279,6 +279,7 @@ pub fn texture_read(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, a
             let n = READ_BACKS.hit();
             CARD_US.add(card);
             CONVERT_US.add(convert);
+            host::frames::add_readback_wait_us(card.saturating_add(convert));
             BYTES.add(size);
             if detect_on() {
                 detect_at_lock(at, size as usize);
@@ -344,7 +345,9 @@ fn write_back_at_unmap(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC
     }
     let t = Instant::now();
     let wrote = write_from(&dev, &queue, res, &d, at_layout, console);
-    WRITE_US.add(t.elapsed().as_micros() as u64);
+    let wb_us = t.elapsed().as_micros() as u64;
+    WRITE_US.add(wb_us);
+    host::frames::add_writeback_wait_us(wb_us);
     match wrote {
         Ok(()) => {
             WRITE_BYTES.add(size);

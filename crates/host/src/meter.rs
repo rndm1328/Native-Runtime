@@ -543,6 +543,9 @@ pub(crate) fn scorecard() {
     let mut ft = dir.join(&run);
     ft.as_mut_os_string().push(".frames.tsv");
     crate::frames::write(&ft);
+    let mut st = dir.join(&run);
+    st.as_mut_os_string().push(".slow-frames.tsv");
+    crate::frames::write_sync_report(&st, fw);
     for (ext, text) in [("score.json", json), ("score.md", md)] {
         let mut p = dir.join(&run);
         p.as_mut_os_string().push(".");

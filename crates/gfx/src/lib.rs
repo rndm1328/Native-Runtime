@@ -5798,6 +5798,13 @@ fn submit(this: usize, game: &[usize]) {
             if passes::times_on() {
                 waited.push(worldpasses::wait_label(f.as_raw(), value));
             }
+            if let Some(kind) = host::frames::copy_fence_kind(f.as_raw() as usize) {
+                if f.GetCompletedValue() < value {
+                    let t_wait = host::frames::qpc();
+                    let (frame, _) = host::frames::copy_wait_observed(kind, value, t_wait);
+                    frames::watch_copy_wait(frame, kind, &f, value, t_wait);
+                }
+            }
             let hr = (v.Wait)(r, f.as_raw(), value);
             if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&r) {
                 layouts::waited(q, &f, value);

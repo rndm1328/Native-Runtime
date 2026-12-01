@@ -381,6 +381,7 @@ pub(crate) fn ran_before(parts: &[Part]) {
             continue;
         }
         RAN_BEFORE.hit();
+        let t_ran = std::time::Instant::now();
         let _part = crate::part(207, "part a list's last run waited for at its submit");
         let ev = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
         if unsafe { f.SetEventOnCompletion(at, ev) }.is_err() {
@@ -393,6 +394,7 @@ pub(crate) fn ran_before(parts: &[Part]) {
             }
         }
         let _ = unsafe { CloseHandle(ev) };
+        host::frames::add_ran_before_wait_us(t_ran.elapsed().as_micros() as u64);
     }
 }
 

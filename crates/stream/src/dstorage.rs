@@ -649,8 +649,9 @@ fn settle(o: &mut Order) {
 enum Job {
     /// `log`: the request's archive record number (host::archlog), 0 for none.
     Request { seq: u64, req: Request, order: Arc<Mutex<Order>>, log: u64 },
-    /// Other stream work kept off the game's threads (a texture's levels converted when its
-    /// description came after its bytes).
+    /// Other stream work kept off the game's threads (used by worker-pool tests; production
+    /// texture conversions run on the dedicated `TexWorkers` pool).
+    #[cfg_attr(not(test), allow(dead_code))]
     Task(Box<dyn FnOnce() + Send>),
 }
 
@@ -662,9 +663,57 @@ pub(crate) fn on_worker(f: Box<dyn FnOnce() + Send>) {
     w.ready.notify_one();
 }
 
-/// Maximum conversion tasks that `next_job` allows to run concurrently (half the worker pool).
+/// Maximum concurrent background texture-conversion workers (`TexWorkers`).
 pub(crate) fn task_workers() -> usize {
-    (workers().n / 2).max(1)
+    tex_workers().n
+}
+
+/// Dedicated 4-thread below-normal-priority worker pool for background streamed texture
+/// conversions (`convert_batch`), isolated from both the DirectStorage I/O/decompression workers
+/// (`stream worker 0..N`) and latency-critical window-copy workers (`stream urgent 0..3`).
+/// Keeping `convert_batch` off the DirectStorage pool guarantees that `TexPacer` GPU backpressure
+/// can never starve disk reads, zlib/BCPack decompression, or status completions.
+struct TexWorkers {
+    jobs: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+    ready: Condvar,
+    n: usize,
+}
+
+static TEX_WORKERS: OnceLock<&'static TexWorkers> = OnceLock::new();
+
+fn tex_workers() -> &'static TexWorkers {
+    TEX_WORKERS.get_or_init(|| {
+        let n = 4usize;
+        let t: &'static TexWorkers = Box::leak(Box::new(TexWorkers { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new(), n }));
+        for k in 0..n {
+            std::thread::Builder::new()
+                .name(format!("stream tex-conv {k}"))
+                .spawn(move || {
+                    unsafe {
+                        let _ = windows::Win32::System::Threading::SetThreadPriority(
+                            windows::Win32::System::Threading::GetCurrentThread(),
+                            windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                        );
+                    }
+                    loop {
+                        let f = {
+                            let mut q = t.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(item) = q.pop_front() {
+                                    break item;
+                                }
+                                q = t.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                            PANICKED.hit();
+                        }
+                    }
+                })
+                .expect("a stream tex-conv worker thread");
+        }
+        t
+    })
 }
 
 /// Dedicated 4-thread worker pool for latency-critical window copies (`convert_pages`) that
@@ -704,23 +753,23 @@ fn urgent_workers() -> &'static UrgentWorkers {
     })
 }
 
-/// Runs batches of stream conversion tasks on the general worker pool and urgent window-copy jobs
-/// on the dedicated urgent pool (called outside the wire lock so workers never contend on it
-/// while work is being queued).
+/// Runs batches of background texture conversion tasks on the dedicated `tex-conv` pool and urgent
+/// window-copy jobs on the dedicated `urgent` pool (called outside the wire lock so workers never
+/// contend on it while work is being queued).
 pub(crate) fn on_worker_batches(tasks: Vec<Box<dyn FnOnce() + Send>>, urgent: Vec<Box<dyn FnOnce() + Send>>) {
     if !tasks.is_empty() {
         let n = tasks.len();
-        let w = workers();
+        let t = tex_workers();
         {
-            let mut q = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = t.jobs.lock().unwrap_or_else(|e| e.into_inner());
             for f in tasks {
-                q.push_back(Job::Task(f));
+                q.push_back(f);
             }
         }
         if n == 1 {
-            w.ready.notify_one();
+            t.ready.notify_one();
         } else {
-            w.ready.notify_all();
+            t.ready.notify_all();
         }
     }
     if !urgent.is_empty() {
@@ -782,8 +831,18 @@ static STATUSES_SET: host::Counter = host::Counter::new("stream: DirectStorage s
 pub fn write_pending() {
     let now = std::time::Instant::now();
     let jobs = WORKERS.get().and_then(|w| w.jobs.try_lock().ok().map(|j| (j.len(), j.iter().filter(|x| matches!(x, Job::Request { .. })).count())));
+    let tex_jobs = TEX_WORKERS.get().and_then(|t| t.jobs.try_lock().ok().map(|j| j.len()));
     let urgent_jobs = URGENT_WORKERS.get().and_then(|u| u.jobs.try_lock().ok().map(|j| j.len()));
-    host::log!("PENDING stream: requests enqueued {}, finished {}; statuses enqueued {}, set {}; worker queue {}, urgent queue {}", ENQUEUED.get(), FINISHED.get(), STATUSES.get(), STATUSES_SET.get(), jobs.map_or("locked".to_string(), |(n, r)| format!("{n} jobs ({r} requests)")), urgent_jobs.map_or("idle".to_string(), |n| format!("{n} jobs")));
+    host::log!(
+        "PENDING stream: requests enqueued {}, finished {}; statuses enqueued {}, set {}; worker queue {}, tex queue {}, urgent queue {}",
+        ENQUEUED.get(),
+        FINISHED.get(),
+        STATUSES.get(),
+        STATUSES_SET.get(),
+        jobs.map_or("locked".to_string(), |(n, r)| format!("{n} jobs ({r} requests)")),
+        tex_jobs.map_or("idle".to_string(), |n| format!("{n} jobs")),
+        urgent_jobs.map_or("idle".to_string(), |n| format!("{n} jobs"))
+    );
     for (k, slot) in RUNNING.iter().enumerate() {
         if let Some((q, seq, since)) = slot.try_lock().ok().and_then(|g| *g) {
             let what = if q == 0 { "a stream task".to_string() } else { format!("request {seq} of queue {q:#x}") };
@@ -1846,6 +1905,58 @@ mod tests {
         assert!(thread_name.starts_with("stream urgent "), "expected dedicated urgent worker thread, got {thread_name:?}");
 
         // Unblock general task workers cleanly.
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+
+    /// DirectStorage `Job::Request` workers remain completely unblocked even when every background
+    /// texture-conversion worker (`stream tex-conv ...`) is stalled (e.g. inside `TexPacer`).
+    #[test]
+    fn dstorage_requests_run_while_all_tex_conv_workers_are_blocked() {
+        let cap = task_workers();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut blockers: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            let tx = entered_tx.clone();
+            let rel = release.clone();
+            blockers.push(Box::new(move || {
+                let name = std::thread::current().name().unwrap_or("").to_string();
+                let _ = tx.send(name);
+                let (m, cv) = &*rel;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            }));
+        }
+        on_worker_batches(blockers, Vec::new());
+        for _ in 0..cap {
+            let name = entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("tex-conv worker entered");
+            assert!(name.starts_with("stream tex-conv "), "expected dedicated tex-conv worker, got {name:?}");
+        }
+
+        // Submit a DirectStorage memory request while all tex-conv workers are blocked.
+        unsafe {
+            let (queue, status, enqueue, enqueue_status, submit_fn, is_complete, close) = game_queue();
+            let src = vec![0x5Au8; 4096];
+            let mut dst = vec![0u8; 4096];
+            enqueue(queue, &memory_request(&src, &mut dst));
+            enqueue_status(queue, status, 0);
+            submit_fn(queue);
+            let t = std::time::Instant::now();
+            while is_complete(status, 0) == 0 {
+                assert!(t.elapsed() < std::time::Duration::from_secs(2), "DirectStorage request starved by blocked tex-conv workers");
+                std::thread::yield_now();
+            }
+            assert_eq!(dst, src);
+            close(queue);
+        }
+
+        // Unblock tex-conv workers cleanly.
         {
             let (m, cv) = &*release;
             *m.lock().unwrap() = true;
