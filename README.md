@@ -34,16 +34,22 @@ Development PC:
 Open-world frame rate with the [recommended settings](#launching): release build, 2560x1440 output, ray tracing off,
 150-second runs with a warm pipeline cache.
 
-| Open world | Standing still (4 runs) | Moving through the world (1 run) |
-|---|---|---|
-| Average frame rate | 26.6–27.7 fps | 23.9 fps |
-| Median frame rate | 30 fps | 30 fps |
-| 1% low | 14.6–14.9 fps | 10.0 fps |
-| 0.1% low | 7.5–10.0 fps | 7.5 fps |
-| Share of time in on-time (33 ms) frames | 79–85% | 61% |
+| Open world | Standing still (5 runs) | Standing still, reduced render size (1 run) | Moving through the world (1 run) |
+|---|---|---|---|
+| Average frame rate | 25.4–27.7 fps | 27.5 fps | 23.9 fps |
+| Median frame rate | 30 fps | 30 fps | 30 fps |
+| 1% low | 10.0–14.9 fps | 14.9 fps | 10.0 fps |
+| 0.1% low | 7.5–10.0 fps | 9.9 fps | 7.5 fps |
+| Share of time in on-time (33 ms) frames | 71–85% | 84% | 61% |
 
 - The title paces itself at 30 fps, so 30 is the ceiling. The average falls below it because of late frames, which
   cluster in the first minute or so after the world loads and while new parts of the world stream in.
+- Run-to-run spread is large. A frame is either on time (33 ms) or late by whole intervals (67 ms, 100 ms), so the
+  1% low sits at about 15 fps when fewer than 1% of world frames take 100 ms or more, and at 10 fps otherwise. Four
+  of the five standing-still runs measured 14.6–14.9 fps and one measured 10.0 fps.
+- The reduced-render run sets `VICTORY_OUTPUT_RENDER=game`: the world is rendered at 1706x960 and the title's own
+  upscaler fills the 2560x1440 output, where the default keeps the world render at 2560x1440. It is one run, and its
+  figures are inside the range of the full-size runs.
 - Menus run at 30 fps. First present comes about 2 seconds after launch.
 - With the recommended settings the card stays under Windows' VRAM budget for the whole run. Without the shared
   target heap and the card-heap moves, the same runs average 25.6–26.8 fps with a 1% low of 10.0 fps, and the card is
