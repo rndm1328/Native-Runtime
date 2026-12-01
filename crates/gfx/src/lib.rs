@@ -2084,7 +2084,7 @@ unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_
         if start == 0 {
             host::stop!("gfx: no memory for a descriptor heap's game handles", return E_OUTOFMEMORY);
         }
-        HEAPS.write().unwrap().push(Range { start, end: start + bytes, step, real, real_start });
+        push_heap(start, start + bytes, step, real, real_start);
         let hr = unsafe { give(Kind::Heap, r.clone(), out, "a descriptor heap") };
         if hr.is_ok() {
             pre(unsafe { *out }).shadow.store(start, Relaxed);
@@ -2204,8 +2204,8 @@ fn record_root(key: u64, blob: &[u8]) {
 }
 
 /// A descriptor heap the game made through us (slot 14): its real start, the end of its game
-/// handles, the game's step and the real one.
-struct Range {
+/// handles, the game's step, the real one, and its flat per-handle metadata array (I1).
+struct HeapEntry {
     /// The game's handles: memory of its own (X-548) from `start` to `end`.
     start: usize,
     /// The driver's first handle.
@@ -2213,27 +2213,144 @@ struct Range {
     end: usize,
     step: usize,
     real: usize,
+    /// One 64-byte seqlock record per descriptor slot in this heap (I1).
+    flat: Box<[views::flat::FlatRecord]>,
 }
-/// Added at a heap's creation, read at every handle the game passes (many threads at once).
-static HEAPS: std::sync::RwLock<Vec<Range>> = std::sync::RwLock::new(Vec::new());
 
-/// The real handle behind a game handle in one of our ordinary heaps.
+const MAX_HEAPS: usize = 64;
+static HEAP_PUSH_LOCK: Mutex<()> = Mutex::new(());
+static HEAP_LEN: AtomicUsize = AtomicUsize::new(0);
+/// Compact `(start, end)` bounds scanned lock-free before dereferencing `HEAP_ENTRIES`.
+static HEAP_BOUNDS: [(AtomicUsize, AtomicUsize); MAX_HEAPS] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; MAX_HEAPS];
+static HEAP_ENTRIES: [AtomicPtr<HeapEntry>; MAX_HEAPS] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_HEAPS];
+/// Rare overflow if more than `MAX_HEAPS` ordinary heaps are ever created (game creates ~15).
+static HEAP_OVERFLOW: std::sync::RwLock<Vec<&'static HeapEntry>> = std::sync::RwLock::new(Vec::new());
+
+fn push_heap(start: usize, end: usize, step: usize, real: usize, real_start: usize) {
+    let count = end.saturating_sub(start) / step.max(1);
+    let flat: Box<[views::flat::FlatRecord]> =
+        (0..count).map(|_| views::flat::FlatRecord::new()).collect();
+    let entry: &'static HeapEntry = Box::leak(Box::new(HeapEntry {
+        start,
+        real_start,
+        end,
+        step: step.max(1),
+        real,
+        flat,
+    }));
+    let _g = HEAP_PUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let len = HEAP_LEN.load(Relaxed);
+    if len < MAX_HEAPS {
+        HEAP_BOUNDS[len].0.store(start, Relaxed);
+        HEAP_BOUNDS[len].1.store(end, Relaxed);
+        HEAP_ENTRIES[len].store(entry as *const HeapEntry as *mut HeapEntry, Release);
+        HEAP_LEN.store(len + 1, Release);
+    } else {
+        HEAP_OVERFLOW.write().unwrap_or_else(|e| e.into_inner()).push(entry);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_register_heap(start: usize, count: usize, step: usize) {
+    push_heap(start, start + count * step, step, step, start + 0x1000_0000);
+}
+
+/// Lock-free lookup of a game handle in one of our ordinary heaps: returns `(real_cpu_ptr, flat_record)`.
+#[inline]
+pub(crate) fn heap_lookup(h: usize) -> Option<(usize, &'static views::flat::FlatRecord)> {
+    let n = HEAP_LEN.load(Acquire);
+    for i in 0..n {
+        let lo = HEAP_BOUNDS[i].0.load(Relaxed);
+        let hi = HEAP_BOUNDS[i].1.load(Relaxed);
+        if h >= lo && h < hi {
+            // SAFETY: entry pointer is leaked and published with Release before HEAP_LEN increment.
+            let e = unsafe { &*HEAP_ENTRIES[i].load(Relaxed) };
+            let slot = (h - e.start) / e.step;
+            return Some((e.real_start + slot * e.real, &e.flat[slot]));
+        }
+    }
+    if n == MAX_HEAPS {
+        let g = HEAP_OVERFLOW.read().unwrap_or_else(|e| e.into_inner());
+        for &e in g.iter() {
+            if h >= e.start && h < e.end {
+                let slot = (h - e.start) / e.step;
+                return Some((e.real_start + slot * e.real, &e.flat[slot]));
+            }
+        }
+    }
+    None
+}
+
+/// Lock-free lookup of the `FlatRecord` for a game handle in one of our ordinary heaps.
+#[inline]
+pub(crate) fn heap_flat_record(h: usize) -> Option<&'static views::flat::FlatRecord> {
+    heap_lookup(h).map(|(_, rec)| rec)
+}
+
+/// The real handle behind a game handle in one of our ordinary heaps (lock-free).
+#[inline]
 pub(crate) fn in_heaps(h: usize) -> Option<usize> {
     let t0 = descdiag::in_heaps_begin();
-    let out = HEAPS.read().unwrap().iter().find(|r| (r.start..r.end).contains(&h)).map(|r| r.real_start + (h - r.start) / r.step * r.real);
+    let out = heap_lookup(h).map(|(ptr, _)| ptr);
     descdiag::in_heaps_end(t0);
     out
 }
+
 /// Snapshot of ordinary descriptor heap ranges `(start, end, step)` (exit-only D2 audit).
 pub(crate) fn heaps_snapshot() -> Vec<(usize, usize, usize)> {
-    HEAPS.read().unwrap().iter().map(|r| (r.start, r.end, r.step)).collect()
+    let n = HEAP_LEN.load(Acquire);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let e = unsafe { &*HEAP_ENTRIES[i].load(Relaxed) };
+        out.push((e.start, e.end, e.step));
+    }
+    if n == MAX_HEAPS {
+        for &e in HEAP_OVERFLOW.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            out.push((e.start, e.end, e.step));
+        }
+    }
+    out
 }
+
 /// The game handle behind a real handle in one of our ordinary heaps (`in_heaps` the other way).
 pub(crate) fn game_handle_of(real: usize) -> Option<usize> {
-    HEAPS.read().unwrap().iter().find_map(|r| {
-        let n = (r.end - r.start) / r.step;
-        (real >= r.real_start && real < r.real_start + n * r.real).then(|| r.start + (real - r.real_start) / r.real * r.step)
-    })
+    let n = HEAP_LEN.load(Acquire);
+    for i in 0..n {
+        let e = unsafe { &*HEAP_ENTRIES[i].load(Relaxed) };
+        let cnt = e.flat.len();
+        if real >= e.real_start && real < e.real_start + cnt * e.real {
+            return Some(e.start + (real - e.real_start) / e.real * e.step);
+        }
+    }
+    if n == MAX_HEAPS {
+        for &e in HEAP_OVERFLOW.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            let cnt = e.flat.len();
+            if real >= e.real_start && real < e.real_start + cnt * e.real {
+                return Some(e.start + (real - e.real_start) / e.real * e.step);
+            }
+        }
+    }
+    None
+}
+
+fn heap_by_real_start(real_start: usize) -> Option<(usize, usize)> {
+    let n = HEAP_LEN.load(Acquire);
+    for i in 0..n {
+        let e = unsafe { &*HEAP_ENTRIES[i].load(Relaxed) };
+        if e.real_start == real_start {
+            return Some((e.start, e.step));
+        }
+    }
+    if n == MAX_HEAPS {
+        for &e in HEAP_OVERFLOW.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            if e.real_start == real_start {
+                return Some((e.start, e.step));
+            }
+        }
+    }
+    None
 }
 
 // exe: C-01#8
@@ -2275,9 +2392,10 @@ impl Drop for Copied {
     }
 }
 fn show(game: usize) {
-    if in_heaps(game).is_none() {
-        if let (Some(v), Some(dev)) = (views::get(), device()) {
-            v.publish(&dev, game);
+    // Check the view table first (pure range compare, no device clone) before ordinary heaps.
+    if let Some(v) = views::get() {
+        if v.publish_own(game) {
+            return;
         }
     }
 }
@@ -7474,7 +7592,7 @@ fn draw_facts(list: *mut c_void, what: std::fmt::Arguments) {
                         if let Some((base, n)) = samplers {
                             let made = SAMPLER_SLOTS.lock().unwrap().as_ref().is_some_and(|m| m.contains(&(base + sampler * sampler_step)));
                             // The game's own record at that slot (its heap handles are its memory: 16 bytes a sampler).
-                            let game = HEAPS.read().unwrap().iter().find(|r| r.real_start == base).map(|r| (r.start + sampler * r.step, r.step));
+                            let game = heap_by_real_start(base).map(|(s, step)| (s + sampler * step, step));
                             let rec: Vec<u32> = game.filter(|&(at, _)| sampler < n && readable(at, 16)).map_or(Vec::new(), |(at, _)| (0..4).map(|i| unsafe { std::ptr::read_unaligned((at + 4 * i) as *const u32) }).collect());
                             host::log!("gfx: DRAW FACTS       sampler {sampler:#x} (with slot {slot:#x}) of the visible sampler heap's {n}: {}; the game's record there (step {:?}): {rec:x?}", if sampler >= n { "PAST THE HEAP" } else if made { "a sampler was written there" } else { "NO SAMPLER WAS EVER WRITTEN THERE (uninitialised on the PC)" }, game.map(|g| g.1));
                         }

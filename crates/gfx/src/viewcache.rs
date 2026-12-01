@@ -1151,6 +1151,9 @@ pub(crate) fn frame_done() {
         }
     }
     drop_evicted_resources(dead_res);
+    if (now & 63) == 0 {
+        crate::views::flat::sweep_twins(now);
+    }
     SHARD_KEPT[shard_idx].store(kept_shard, std::sync::atomic::Ordering::Relaxed);
     if freed > 0 {
         FREED.add(freed);

@@ -93,6 +93,8 @@ fn with<R>(f: impl FnOnce(&mut HashMap<usize, Pending>) -> R) -> R {
 /// The null view just made at game handle `game` waits for a texture at its address.
 pub(crate) fn keep(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: bool) {
     MADE_NULL.hit();
+    // I1 invariant: set FLAG_PENDING before inserting into KEPT so no reader sees a false negative.
+    crate::views::flat_set_pending(game, true);
     with(|m| kept_insert(m, game, Pending { res, view, uav, checked: u64::MAX, replaced: false }));
 }
 
@@ -138,6 +140,8 @@ impl Over {
 pub(crate) fn made_over(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: bool) {
     static LISTEN: std::sync::Once = std::sync::Once::new();
     LISTEN.call_once(|| mem::on_homes_changed(homes_changed));
+    // I1 invariant: set FLAG_PENDING before inserting into OVER so no reader sees a false negative.
+    crate::views::flat_set_pending(game, true);
     over(|o| o.insert(game, Pending { res, view, uav, checked: u64::MAX, replaced: false }));
 }
 
@@ -205,6 +209,13 @@ pub(crate) fn due(game: usize, now: u64) -> Option<Pending> {
             *p
         })
     })
+}
+
+/// Whether `game` currently has an entry in `KEPT` or `OVER` (for I1 shadow verification).
+pub(crate) fn is_tracked(game: usize) -> bool {
+    let in_over = over_maybe(game) && over(|o| o.by.contains_key(&game));
+    let in_kept = kept_maybe(game) && with(|m| m.contains_key(&game));
+    in_over || in_kept
 }
 
 /// Whether a view at `game` is noted as made over the texture at its address.
