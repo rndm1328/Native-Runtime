@@ -15,10 +15,10 @@ Required paths may be supplied via parameters or environment variables:
 Optional: VICTORY_DXC / VICTORY_DXIL (auto-discovers the newest Windows SDK if unset).
 
 .EXAMPLE
-.\scripts\build-cache.ps1
+.\scripts\build-cache.ps1 -RtFastMiss
 
 .EXAMPLE
-.\scripts\build-cache.ps1 -MaxWave 64 -Rdna -RtFastMiss -Threads 12
+.\scripts\build-cache.ps1 -MaxWave 32 -Rdna:`$false -RtFastMiss -Threads 12
 #>
 [CmdletBinding()]
 param(
@@ -31,9 +31,9 @@ param(
     [string]$EngineCacheDir = $env:VICTORY_ENGINE_CACHE,
 
     [int]$Threads = 0,
-    [ValidateSet(32, 64)]
-    [int]$MaxWave = 64,
-    [bool]$Rdna = $true,
+    [ValidateSet(0, 32, 64)]
+    [int]$MaxWave = 0,
+    [Nullable[bool]]$Rdna = $null,
     [switch]$RtFastMiss,
     [switch]$NoPortCbv,
     [switch]$ForceExtract,
@@ -82,6 +82,18 @@ if (-not (Test-Path $packSites)) {
 
 if ($Threads -le 0) {
     $Threads = [Math]::Max(2, [Environment]::ProcessorCount - 2)
+}
+
+$gpu = Get-VictoryGpuTarget -RepoRoot $RepoRoot -Profile $Profile
+$resolvedMaxWave = if ($MaxWave -gt 0) { $MaxWave } else { $gpu.RecommendedMaxWave }
+$resolvedRdna = if ($null -ne $Rdna) { [bool]$Rdna } else { [bool]$gpu.RecommendedRdna }
+$modeDesc = if ($resolvedRdna) { "--max-wave $resolvedMaxWave --rdna" } else { "--max-wave $resolvedMaxWave (portable SM 6.6)" }
+Write-Host "Target GPU: $($gpu.Name) [$($gpu.Vendor), $($gpu.Source)] -> $modeDesc" -ForegroundColor Cyan
+if ($resolvedMaxWave -gt $gpu.WaveMax) {
+    Write-Warning "Requested -MaxWave $resolvedMaxWave exceeds $($gpu.Name)'s max wave size ($($gpu.WaveMax)). This cache will be rejected at runtime on this GPU."
+}
+if ($resolvedRdna -and -not $gpu.IsAmd) {
+    Write-Warning "Requested -Rdna:`$true on $($gpu.Vendor) GPU ($($gpu.Name)). AMD RDNA shader intrinsics will be rejected at runtime on non-AMD GPUs."
 }
 
 $env:VICTORY_GAME = $GameDir
@@ -152,8 +164,8 @@ try {
     $engineOut = Join-Path $EngineCacheDir "shader"
     New-Item -ItemType Directory -Force -Path $engineOut | Out-Null
 
-    $xlateArgs = @("build", $rpf, "--out", $engineOut, "--threads", "$Threads", "--max-wave", "$MaxWave")
-    if ($Rdna) { $xlateArgs += "--rdna" }
+    $xlateArgs = @("build", $rpf, "--out", $engineOut, "--threads", "$Threads", "--max-wave", "$resolvedMaxWave")
+    if ($resolvedRdna) { $xlateArgs += "--rdna" }
     if ($RtFastMiss) { $xlateArgs += "--rt-fast-miss" }
     if ($NoPortCbv) { $xlateArgs += "--no-port-cbv" }
 

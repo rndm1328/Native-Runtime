@@ -94,6 +94,20 @@ if ((Test-Path $enginePack) -and -not (Test-VictoryPackFooter -PackPath $engineP
     throw "Incompatible legacy shader.pack at $enginePack (expected VXAMDPK footer). Rebuild a fresh cache with .\scripts\build-cache.ps1 -RtFastMiss."
 }
 
+$gpu = Get-VictoryGpuTarget -RepoRoot $RepoRoot -Profile $Profile
+if (-not [string]::IsNullOrWhiteSpace($gpu.MissingFeatures)) {
+    throw "Active GPU '$($gpu.Name)' is missing required Direct3D 12 feature(s): $($gpu.MissingFeatures)."
+}
+$gpuMismatch = Test-VictoryCacheGpuMatch -Marker $engineMarker -Gpu $gpu
+if (-not [string]::IsNullOrWhiteSpace($gpuMismatch)) {
+    $fix = Get-VictoryCacheRebuildHint -Gpu $gpu
+    throw "Incompatible shader cache at $engineIndex ($gpuMismatch). Rebuild with: $fix"
+}
+if (-not $PSBoundParameters.ContainsKey('OwnershipO3') -and $gpu.LowVram) {
+    $OwnershipO3 = "0"
+    Write-Host "GPU '$($gpu.Name)' has $($gpu.VramMb) MB dedicated VRAM (< 14 GB); defaulting VICTORY_OWNERSHIP_O3=0 for headroom (pass -OwnershipO3 'b,c' to override)." -ForegroundColor Yellow
+}
+
 if (-not $SkipCommitCheck) {
     $os = Get-CimInstance Win32_OperatingSystem
     $freeCommitGb = [int]($os.FreeVirtualMemory / 1MB)

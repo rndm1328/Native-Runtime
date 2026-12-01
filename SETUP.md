@@ -35,7 +35,7 @@ After your **first run** exits, warm the recorded graphics pipelines to cut shad
 .\scripts\prebuild.ps1 -Profile release
 ```
 
-> **Non-AMD GPUs**: pass `-MaxWave 32 -Rdna:$false` to `setup.ps1` (or `build-cache.ps1`).
+> **Automatic GPU detection (AMD & NVIDIA)**: `setup.ps1` and `build-cache.ps1` automatically probe your active Direct3D 12 GPU via `victory-setup-amd --gpu-info` and select `-MaxWave 64 -Rdna:$true` on AMD RDNA GPUs or `-MaxWave 32 -Rdna:$false` (portable SM 6.6) on NVIDIA/Intel GPUs (even on dual-GPU AMD Ryzen iGPU + NVIDIA dGPU systems). On GPUs with `< 14 GB` VRAM, `run.ps1` also automatically disables `VICTORY_OWNERSHIP_O3` for VRAM headroom, and `prebuild.ps1` raises its default Phase 1 timeout to `1800s` on non-AMD GPUs.
 > **Headless / CI / LLM automation**: add `-NoPopups` (or set `$env:VICTORY_NO_POPUPS = "1"`) to suppress GUI progress popups and keep plain console output.
 
 ---
@@ -64,10 +64,13 @@ Once built, you can also run either binary directly:
 ## Prerequisites
 
 1. **OS**: Windows 11 x64 (uses inbox Direct3D 12), or Windows 10 x64 (`setup.ps1` automatically downloads and stages the DirectX 12 Agility SDK).
-2. **Rust**: `x86_64-pc-windows-msvc` stable **1.95+** (`cargo` / `rustc` on `PATH`).
-3. **MSVC Build Tools**: Visual Studio C++ Build Tools (for the x64 linker).
-4. **Windows 10/11 SDK**: provides `dxcompiler.dll` and `dxil.dll` for shader cache validation (auto-discovered; override with `VICTORY_DXC` / `VICTORY_DXIL`).
-5. **Virtual memory**: at least **24 GB** free virtual commit (RAM + page file) before live runs.
+2. **GPU**: DirectX 12 Ultimate GPU with Shader Model 6.6+, Enhanced Barriers, Resource Binding Tier 3, Mesh Shaders Tier 1, and Wave Ops.
+   - **AMD**: RDNA 2 / 3 / 4 (primary target, wave64 + RDNA mode).
+   - **NVIDIA**: Turing or newer (RTX 20 / 30 / 40 / 50 series, or GTX 16 series with `VICTORY_RT_OFF=1`; auto-configured to wave32 portable SM 6.6 with 1M-slot folded descriptor ring). Pascal (GTX 10 series) is unsupported because it lacks Mesh Shaders Tier 1.
+3. **Rust**: `x86_64-pc-windows-msvc` stable **1.95+** (`cargo` / `rustc` on `PATH`).
+4. **MSVC Build Tools**: Visual Studio C++ Build Tools (for the x64 linker).
+5. **Windows 10/11 SDK**: provides `dxcompiler.dll` and `dxil.dll` for shader cache validation (auto-discovered; override with `VICTORY_DXC` / `VICTORY_DXIL`).
+6. **Virtual memory**: at least **24 GB** free virtual commit (RAM + page file) before live runs.
 
 ---
 
@@ -109,9 +112,10 @@ To place generated caches on another drive (recommended if your repo drive has l
 
 | Symptom / Status Tag | Missed Step | Exact Fix |
 |---|---|---|
+| `[MISSING] Step 0: GPU hardware` | GPU missing required Direct3D 12 Ultimate features (e.g. Mesh Shaders Tier 1 on Pascal GTX 10) | Update GPU drivers or use AMD RDNA 2+ / NVIDIA Turing (RTX 20+/GTX 16+ with RT off) / Intel Arc |
 | `[MISSING] Step 1: Game dump` | `VICTORY_GAME` unset or wrong folder | `.\scripts\setup.ps1 -GameDir "<folder with shaders.rpf>"` |
 | `[MISSING] Step 2: Runtime sites` (or invalid `stream.bcpack.bin`) | `victory-setup-amd` not run yet | `.\scripts\setup-sites.ps1 -Force` |
-| `[MISSING] Step 4: Shader cache` (or `incompatible shader cache` / `VXAMDPK`) | Cache missing or copied from a previous/other Victory project | `.\scripts\build-cache.ps1 -RtFastMiss` (or `.\scripts\setup.ps1 -ForceCache`) |
+| `[MISSING] Step 4: Shader cache` (or `incompatible shader cache` / `VXAMDPK` / `GPU mismatch`) | Cache missing, copied from a previous Victory project, or built for another GPU's wave width / RDNA mode | `.\scripts\build-cache.ps1 -RtFastMiss` (auto-detects GPU; or `.\scripts\setup.ps1 -ForceCache`) |
 | `[STALE] Step 4: Shader cache` | `crates/xlate` changed since cache was built | `.\scripts\build-cache.ps1 -RtFastMiss` |
 | `[MISSING] Step 5: DirectX 12 Agility SDK` | Built with `VICTORY_AGILITY_SDK` (or Windows 10) without staging DLLs | `.\scripts\setup-agility.ps1 -Download -Profile release` |
 | `dxcompiler.dll` / `dxil.dll` not found | Windows SDK not installed | Install the Windows 10/11 SDK or set `$env:VICTORY_DXC` & `$env:VICTORY_DXIL` |

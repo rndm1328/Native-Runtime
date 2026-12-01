@@ -29,6 +29,7 @@ fn usage() {
          \n\
          Options:\n\
            --check, --doctor Check all setup steps and exit 0 if ready (makes no changes)\n\
+           --gpu-info        Probe the active Direct3D 12 GPU and print key=value capabilities\n\
            --game <dir>      Title dump folder (defaults to .victory-paths.json / VICTORY_AMD_GAME / VICTORY_GAME)\n\
            --exe <path>      Title executable path (defaults to VICTORY_EXE or <game>\\game_scarlett_master.exe)\n\
            --sites <dir>     Output sites folder (defaults to .victory-paths.json / VICTORY_AMD_SITES / VICTORY_SITES)\n\
@@ -46,6 +47,7 @@ fn run() -> Result<(), String> {
     let mut force = false;
     let mut no_bcpack = false;
     let mut check_only = false;
+    let mut gpu_info = false;
 
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -56,6 +58,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "--check" | "--doctor" => check_only = true,
+            "--gpu-info" => gpu_info = true,
             "--force" => force = true,
             "--no-bcpack" => no_bcpack = true,
             "--no-popup" => host::progress::set_disabled(true),
@@ -73,6 +76,25 @@ fn run() -> Result<(), String> {
             }
             other => return Err(format!("unknown argument: {other} (use --help)")),
         }
+    }
+
+    if gpu_info {
+        let g = gfx::probe_gpu().ok_or("no Direct3D 12 hardware adapter found")?;
+        println!("name={}", g.name);
+        println!("vendor={}", g.vendor_name());
+        println!("vendor_id=0x{:04x}", g.vendor_id);
+        println!("device_id=0x{:04x}", g.device_id);
+        println!("vram_mb={}", g.dedicated_vram_mb);
+        println!("wave_min={}", g.wave_lane_min);
+        println!("wave_max={}", g.wave_lane_max);
+        println!("recommended_max_wave={}", g.recommended_max_wave());
+        println!("recommended_rdna={}", u8::from(g.recommended_rdna()));
+        println!("native_16bit={}", u8::from(g.native_16bit_ops));
+        println!("max_view_heap={}", g.max_view_heap);
+        println!("gpu_upload_heap={}", u8::from(g.gpu_upload_heap));
+        let missing = g.missing_hardware_features();
+        println!("missing={}", missing.join("; "));
+        return Ok(());
     }
 
     if check_only {

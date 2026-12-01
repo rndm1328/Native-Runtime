@@ -43,9 +43,9 @@ param(
     [switch]$ForceSites,
     [switch]$ForceCache,
 
-    [ValidateSet(32, 64)]
-    [int]$MaxWave = 64,
-    [bool]$Rdna = $true,
+    [ValidateSet(0, 32, 64)]
+    [int]$MaxWave = 0,
+    [Nullable[bool]]$Rdna = $null,
     [bool]$RtFastMiss = $true,
     [int]$Threads = 0,
 
@@ -200,7 +200,17 @@ try {
         Pop-Location
     }
 
-    # Detect missing, legacy/incompatible, or stale engine shader cache using victory-setup-amd --check.
+    # Resolve target GPU via the freshly built victory-setup-amd --gpu-info (exact DXGI selection).
+    $gpu = Get-VictoryGpuTarget -RepoRoot $RepoRoot -Profile $Profile
+    $resolvedMaxWave = if ($MaxWave -gt 0) { $MaxWave } else { $gpu.RecommendedMaxWave }
+    $resolvedRdna = if ($null -ne $Rdna) { [bool]$Rdna } else { [bool]$gpu.RecommendedRdna }
+    $modeDesc = if ($resolvedRdna) { "--max-wave $resolvedMaxWave --rdna" } else { "--max-wave $resolvedMaxWave (portable SM 6.6)" }
+    Write-Host "Target GPU: $($gpu.Name) [$($gpu.Vendor), $($gpu.Source)] -> $modeDesc" -ForegroundColor Cyan
+    if (-not [string]::IsNullOrWhiteSpace($gpu.MissingFeatures)) {
+        throw "Active GPU '$($gpu.Name)' is missing required Direct3D 12 feature(s): $($gpu.MissingFeatures)."
+    }
+
+    # Detect missing, legacy/incompatible, GPU-mismatched, or stale engine shader cache using victory-setup-amd --check.
     $setupExe = Join-Path $RepoRoot "target\$Profile\$($script:VictorySetupBin).exe"
     $checkOut = ""
     $prevEap = $ErrorActionPreference
@@ -211,7 +221,8 @@ try {
         $ErrorActionPreference = $prevEap
     }
     $cacheStale = $checkOut -match '\[STALE\]'
-    $cacheMissing = (-not $st.EngineOk) -or (-not $st.ExtractOk) -or ($checkOut -match '\[MISSING\]\s+Step 4:')
+    $cacheGpuMismatch = Test-VictoryCacheGpuMatch -Marker $st.EngineMarker -Gpu $gpu
+    $cacheMissing = (-not $st.EngineOk) -or (-not $st.ExtractOk) -or (-not [string]::IsNullOrWhiteSpace($cacheGpuMismatch)) -or ($checkOut -match '\[MISSING\]\s+Step 4:')
 
     # Step D: Build fresh exclusive offline shader cache (unless -SkipCache).
     if ($SkipCache) {
@@ -220,7 +231,15 @@ try {
         if (-not $st.DxcOk) {
             throw "Windows SDK dxcompiler.dll / dxil.dll not found. Install the Windows 10/11 SDK (or set VICTORY_DXC / VICTORY_DXIL) and re-run .\scripts\setup.ps1."
         }
-        $reason = if ($ForceCache) { "-ForceCache" } elseif ($st.EngineLegacy -or $st.EnginePackBad) { "replacing incompatible legacy Victory cache" } else { "cache not built yet" }
+        $reason = if ($ForceCache) {
+            "-ForceCache"
+        } elseif (-not [string]::IsNullOrWhiteSpace($cacheGpuMismatch)) {
+            "rebuilding for $($gpu.Name): $cacheGpuMismatch"
+        } elseif ($st.EngineLegacy -or $st.EnginePackBad) {
+            "replacing incompatible legacy Victory cache"
+        } else {
+            "cache not built yet"
+        }
         Write-Host "[Step 3/3] Building fresh exclusive shader cache ($reason — please wait, this takes a few minutes)..." -ForegroundColor White
         $cacheArgs = @{
             Profile        = $Profile
@@ -228,8 +247,8 @@ try {
             SitesDir       = $paths["VICTORY_SITES"]
             CacheDir       = $paths["VICTORY_CACHE"]
             EngineCacheDir = $paths["VICTORY_ENGINE_CACHE"]
-            MaxWave        = $MaxWave
-            Rdna           = $Rdna
+            MaxWave        = $resolvedMaxWave
+            Rdna           = $resolvedRdna
         }
         if ($RtFastMiss) { $cacheArgs["RtFastMiss"] = $true }
         if ($Threads -gt 0) { $cacheArgs["Threads"] = $Threads }
@@ -237,7 +256,8 @@ try {
         if ($NoPopups) { $cacheArgs["NoPopups"] = $true }
         & (Join-Path $PSScriptRoot "build-cache.ps1") @cacheArgs
     } elseif ($cacheStale) {
-        Write-Host "[Step 3/3] Existing offline shader cache was built from an older crates/xlate revision (pass -ForceCache or run .\scripts\build-cache.ps1 -RtFastMiss to rebuild)." -ForegroundColor Yellow
+        $rebuildCmd = Get-VictoryCacheRebuildHint -Gpu $gpu
+        Write-Host "[Step 3/3] Existing offline shader cache was built from an older crates/xlate revision (pass -ForceCache or run $rebuildCmd to rebuild)." -ForegroundColor Yellow
     } else {
         Write-Host "[Step 3/3] Exclusive offline shader cache already up to date (use -ForceCache to rebuild)." -ForegroundColor Green
     }

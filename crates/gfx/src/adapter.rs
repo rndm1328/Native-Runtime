@@ -130,6 +130,64 @@ pub(super) fn create_device() -> Result<Option<ID3D12Device>> {
     Ok(device)
 }
 
+/// Quietly creates a temporary device on the exact adapter `create_device()` would select
+/// (honoring `VICTORY_D3D12_ADAPTER` and `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`) for preflight
+/// and `--gpu-info` probing without emitting runtime boot logs.
+pub(super) fn create_probe_device() -> Option<ID3D12Device> {
+    let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
+    let requested = requested.trim();
+    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+    let mut adapters = Vec::new();
+    for index in 0.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+        let name = String::from_utf16_lossy(&desc.Description);
+        let info = AdapterInfo {
+            index,
+            name: name.trim_end_matches('\0').to_owned(),
+            software: desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c),
+        };
+        adapters.push((info, adapter, desc));
+    }
+    if !requested.is_empty() {
+        let (index, _) = choose_adapter(adapters.iter().map(|(info, _, _)| (info, None::<()>)), requested)?;
+        let (_, adapter, _) = adapters.iter().find(|(info, _, _)| info.index == index)?;
+        return create_on(Some(adapter)).ok().flatten();
+    }
+    if let Ok(preferred) = factory.cast::<IDXGIFactory6>() {
+        let mut rank = 0;
+        let in_order = std::iter::from_fn(|| {
+            let adapter = unsafe {
+                preferred.EnumAdapterByGpuPreference::<IDXGIAdapter1>(rank, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            }
+            .ok()?;
+            rank += 1;
+            Some(adapter)
+        });
+        let candidates = in_order.filter_map(|adapter| {
+            let luid = unsafe { adapter.GetDesc1() }.ok()?.AdapterLuid;
+            let (info, _, _) = adapters.iter().find(|(_, _, desc)| same_luid(desc.AdapterLuid, luid))?;
+            let dev = if info.software {
+                None
+            } else {
+                create_on(Some(&adapter)).ok().flatten().filter(enhanced_barriers)
+            };
+            Some((info, dev))
+        });
+        if let Some((_, Some(dev))) = choose_adapter(candidates, "") {
+            return Some(dev);
+        }
+    }
+    // Fallback: first non-software adapter even if it lacks enhanced barriers so preflight can report why.
+    if let Some((_, adapter, _)) = adapters.iter().find(|(info, _, _)| !info.software) {
+        if let Some(dev) = create_on(Some(adapter)).ok().flatten() {
+            return Some(dev);
+        }
+    }
+    create_on(None).ok().flatten()
+}
+
 fn same_luid(a: windows::Win32::Foundation::LUID, b: windows::Win32::Foundation::LUID) -> bool {
     a.LowPart == b.LowPart && a.HighPart == b.HighPart
 }

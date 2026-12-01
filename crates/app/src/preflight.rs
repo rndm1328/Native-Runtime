@@ -144,6 +144,7 @@ pub fn inspect() -> Report {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
+    let gpu = gfx::probe_gpu();
 
     inspect_paths(
         &host::paths::game_dir(),
@@ -155,6 +156,7 @@ pub fn inspect() -> Report {
         exe_dir.as_deref(),
         host::AGILITY_SDK_VERSION,
         gfx::engine_cache_expected(),
+        gpu.as_ref(),
         config_source,
     )
 }
@@ -170,9 +172,54 @@ pub fn inspect_paths(
     exe_dir: Option<&Path>,
     agility_version: Option<u32>,
     expected_engine: (&str, u32, &str),
+    gpu: Option<&gfx::GpuCaps>,
     config_source: String,
 ) -> Report {
     let mut checks = Vec::new();
+
+    // Step 0: GPU capability check (when a hardware adapter was probed)
+    if let Some(g) = gpu {
+        let missing = g.missing_hardware_features();
+        if !missing.is_empty() {
+            checks.push(Check {
+                step: "Step 0: GPU hardware (Direct3D 12)",
+                status: Status::Missing,
+                detail: format!(
+                    "{} ({}, {} MiB VRAM) lacks required feature(s): {}",
+                    g.name,
+                    g.vendor_name(),
+                    g.dedicated_vram_mb,
+                    missing.join("; ")
+                ),
+                fix: Some("Requires an SM 6.6 + Mesh Shaders Tier 1 + Enhanced Barriers GPU (AMD RDNA 2+ or NVIDIA Turing/RTX 20+/GTX 16+); on Windows 10 stage DirectX 12 Agility SDK.".into()),
+            });
+        } else {
+            let rec = if g.recommended_rdna() {
+                format!("-MaxWave {} -Rdna", g.recommended_max_wave())
+            } else {
+                format!("-MaxWave {} -Rdna:$false", g.recommended_max_wave())
+            };
+            let vram_note = if g.dedicated_vram_mb > 0 && g.dedicated_vram_mb < 14 * 1024 {
+                "; <14 GB VRAM (run.ps1 auto-disables OwnershipO3)"
+            } else {
+                ""
+            };
+            checks.push(Check {
+                step: "Step 0: GPU hardware (Direct3D 12)",
+                status: Status::Ok,
+                detail: format!(
+                    "{} ({}, {} MiB VRAM, waves {}..{}, view heap {}, recommended cache: {rec}{vram_note})",
+                    g.name,
+                    g.vendor_name(),
+                    g.dedicated_vram_mb,
+                    g.wave_lane_min,
+                    g.wave_lane_max,
+                    if g.max_view_heap > 0 { g.max_view_heap.to_string() } else { "probed".into() },
+                ),
+                fix: None,
+            });
+        }
+    }
 
     // Step 1: Game dump (VICTORY_GAME)
     let rpf = game_dir.join("shaders.rpf");
@@ -343,6 +390,23 @@ pub fn inspect_paths(
                     ),
                     fix: Some(r".\scripts\build-cache.ps1 -RtFastMiss".into()),
                 });
+            } else if let Some(Err(gpu_err)) = gpu.map(|g| g.supports_cache_marker(first)) {
+                let rec_fix = gpu.map_or_else(
+                    || r".\scripts\build-cache.ps1 -RtFastMiss".to_string(),
+                    |g| {
+                        if g.recommended_rdna() {
+                            format!(r".\scripts\build-cache.ps1 -MaxWave {} -RtFastMiss", g.recommended_max_wave())
+                        } else {
+                            format!(r".\scripts\build-cache.ps1 -MaxWave {} -Rdna:$false -RtFastMiss", g.recommended_max_wave())
+                        }
+                    },
+                );
+                checks.push(Check {
+                    step: "Step 4: Engine shader cache (VICTORY_ENGINE_CACHE)",
+                    status: Status::Missing,
+                    detail: gpu_err,
+                    fix: Some(rec_fix),
+                });
             } else {
                 let packed_note = if engine_pack.is_file() { "shader.pack present" } else { "unpacked loose files" };
                 if got_src != Some(exp_src) {
@@ -488,6 +552,28 @@ mod tests {
         std::fs::write(path, buf).unwrap();
     }
 
+    fn fake_gpu(name: &str, vendor_id: u32, max_wave: u32, mesh_tier: u32) -> gfx::GpuCaps {
+        gfx::GpuCaps {
+            name: name.into(),
+            vendor_id,
+            device_id: 0x1234,
+            dedicated_vram_mb: 16384,
+            shader_model: 0x66,
+            resource_binding_tier: 3,
+            root_sig_version: 2,
+            enhanced_barriers: true,
+            mesh_shader_tier: mesh_tier,
+            raytracing_tier: 11,
+            wave_ops: true,
+            wave_lane_min: 32,
+            wave_lane_max: max_wave,
+            native_16bit_ops: mesh_tier >= 1,
+            typed_uav_loads: true,
+            gpu_upload_heap: true,
+            max_view_heap: if vendor_id == 0x10DE { 1_000_000 } else { 33_554_432 },
+        }
+    }
+
     #[test]
     fn missing_directories_report_exact_steps_and_fixes() {
         let root = temp_root("missing");
@@ -501,6 +587,7 @@ mod tests {
             Some(&root),
             Some(620),
             ("native-runtime-amd", 2, "abc123"),
+            None,
             "test".into(),
         );
         assert!(!rep.ready());
@@ -513,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_layout_passes_and_rejects_legacy_victory_caches() {
+    fn complete_layout_passes_and_rejects_legacy_and_mismatched_gpu_caches() {
         let root = temp_root("complete");
         let game = root.join("game");
         let sites = root.join("sites");
@@ -539,18 +626,36 @@ mod tests {
         std::fs::write(cache.join("shader\\index.tsv"), b"key\n").unwrap();
         std::fs::write(cache.join("shader\\containers\\a.dxbc"), b"DXBC").unwrap();
 
-        // 1. Valid exclusive cache with runtime=native-runtime-amd + VXAMDPK footer.
-        let marker = "engine=container\truntime=native-runtime-amd\txlate=2\tsource=deadbeef\tslot_remap=1";
-        std::fs::write(engine.join("shader\\index.tsv"), format!("{marker}\n")).unwrap();
+        let amd = fake_gpu("AMD Radeon RX 9070 XT", 0x1002, 64, 10);
+        let nvidia = fake_gpu("NVIDIA GeForce RTX 4080", 0x10DE, 32, 10);
+        let pascal = fake_gpu("NVIDIA GeForce GTX 1080", 0x10DE, 32, 0);
+
+        // 1. Valid exclusive AMD cache with runtime=native-runtime-amd + VXAMDPK footer.
+        let amd_marker = "engine=container\truntime=native-runtime-amd\txlate=2\tsource=deadbeef\tmax_wave=64\trdna=31\tslot_remap=1";
+        std::fs::write(engine.join("shader\\index.tsv"), format!("{amd_marker}\n")).unwrap();
         write_dummy_pack(&engine.join("shader\\shader.pack"), PACK_FOOTER_AMD);
 
-        let ok = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), "test".into());
+        let ok = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), Some(&amd), "test".into());
         assert!(ok.ready());
         assert_eq!(ok.stale_count(), 0);
         assert!(ok.format_text().contains("READY TO RUN"));
 
+        // 1b. Same AMD wave64/rdna cache MUST be hard-rejected on NVIDIA 32-lane GPU!
+        let nv_bad = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), Some(&nvidia), "test".into());
+        assert!(!nv_bad.ready());
+        assert!(nv_bad.format_text().contains("max_wave=64") && nv_bad.format_text().contains("-MaxWave 32 -Rdna:$false"));
+
+        // 1c. Portable wave32/rdna=0 cache passes on NVIDIA (and fails hardware check on Pascal GTX 1080).
+        let nv_marker = "engine=container\truntime=native-runtime-amd\txlate=2\tsource=deadbeef\tmax_wave=32\trdna=0\tslot_remap=1";
+        std::fs::write(engine.join("shader\\index.tsv"), format!("{nv_marker}\n")).unwrap();
+        let nv_ok = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), Some(&nvidia), "test".into());
+        assert!(nv_ok.ready());
+        let pascal_bad = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), Some(&pascal), "test".into());
+        assert!(!pascal_bad.ready());
+        assert!(pascal_bad.format_text().contains("Mesh Shaders Tier 1"));
+
         // 2. Older source hash -> READY WITH WARNINGS ([STALE]).
-        let stale = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "newsource"), "test".into());
+        let stale = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "newsource"), Some(&nvidia), "test".into());
         assert!(stale.ready());
         assert_eq!(stale.stale_count(), 1);
         assert!(stale.format_text().contains("[STALE]"));
@@ -558,24 +663,24 @@ mod tests {
         // 3. Legacy Victory cache missing runtime=native-runtime-amd -> HARD REJECTED ([MISSING]).
         std::fs::write(
             engine.join("shader\\index.tsv"),
-            "engine=container\txlate=2\tsource=deadbeef\tslot_remap=1\n",
+            "engine=container\txlate=2\tsource=deadbeef\tmax_wave=32\trdna=0\tslot_remap=1\n",
         )
         .unwrap();
-        let legacy = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), "test".into());
+        let legacy = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), Some(&nvidia), "test".into());
         assert!(!legacy.ready());
         assert!(legacy.format_text().contains("incompatible shader cache"));
 
         // 4. Legacy VXPKEND\0 shader.pack footer -> HARD REJECTED ([MISSING]).
-        std::fs::write(engine.join("shader\\index.tsv"), format!("{marker}\n")).unwrap();
+        std::fs::write(engine.join("shader\\index.tsv"), format!("{nv_marker}\n")).unwrap();
         write_dummy_pack(&engine.join("shader\\shader.pack"), b"VXPKEND\0");
-        let bad_pack = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), "test".into());
+        let bad_pack = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), Some(&nvidia), "test".into());
         assert!(!bad_pack.ready());
         assert!(bad_pack.format_text().contains("VXAMDPK"));
 
         // 5. Corrupt stream.bcpack.bin size -> HARD REJECTED ([MISSING]).
         write_dummy_pack(&engine.join("shader\\shader.pack"), PACK_FOOTER_AMD);
         std::fs::write(sites.join("stream.bcpack.bin"), b"short").unwrap();
-        let bad = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), "test".into());
+        let bad = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), Some(&nvidia), "test".into());
         assert!(!bad.ready());
         assert!(bad.format_alert().contains("stream.bcpack.bin"));
 

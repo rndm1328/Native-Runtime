@@ -196,6 +196,175 @@ function Find-WindowsSdkDxc {
     return $null
 }
 
+# Probes the active Direct3D 12 GPU so setup/build/run/prebuild scripts auto-select compatible
+# shader wave width, RDNA mode, VRAM headroom, and prebuild timeout.
+# Prefers `victory-setup-amd.exe --gpu-info` (exact DXGI high-performance + enhanced-barriers
+# adapter selection matching victory-native-amd), avoiding AMD Ryzen iGPU + NVIDIA dGPU traps
+# and WMI's 32-bit AdapterRAM 4 GB truncation. Falls back to Win32_VideoController before build.
+function Get-VictoryGpuTarget {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [string]$Profile = "release"
+    )
+    $altProfile = if ($Profile -eq "release") { "diag" } else { "release" }
+    $candidates = @(
+        (Join-Path $RepoRoot "target\$Profile\$($script:VictorySetupBin).exe"),
+        (Join-Path $RepoRoot "target\$altProfile\$($script:VictorySetupBin).exe")
+    )
+    foreach ($exe in $candidates) {
+        if (-not (Test-Path $exe)) { continue }
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $lines = @(& $exe --gpu-info 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $lines.Count -gt 0) {
+                $kv = @{}
+                foreach ($line in $lines) {
+                    $idx = ([string]$line).IndexOf("=")
+                    if ($idx -gt 0) {
+                        $k = ([string]$line).Substring(0, $idx).Trim()
+                        $v = ([string]$line).Substring($idx + 1).Trim()
+                        $kv[$k] = $v
+                    }
+                }
+                if ($kv.ContainsKey("vendor")) {
+                    $vramMb = if ($kv.ContainsKey("vram_mb") -and $kv["vram_mb"] -match '^\d+$') { [int64]$kv["vram_mb"] } else { 0 }
+                    $waveMin = if ($kv.ContainsKey("wave_min") -and $kv["wave_min"] -match '^\d+$') { [int]$kv["wave_min"] } else { 32 }
+                    $waveMax = if ($kv.ContainsKey("wave_max") -and $kv["wave_max"] -match '^\d+$') { [int]$kv["wave_max"] } else { 32 }
+                    $recWave = if ($kv.ContainsKey("recommended_max_wave") -and $kv["recommended_max_wave"] -match '^\d+$') { [int]$kv["recommended_max_wave"] } else { 32 }
+                    $recRdna = ($kv.ContainsKey("recommended_rdna") -and $kv["recommended_rdna"] -eq "1")
+                    $vendor = $kv["vendor"]
+                    $missing = if ($kv.ContainsKey("missing")) { $kv["missing"] } else { "" }
+                    $native16 = -not ($kv.ContainsKey("native_16bit") -and $kv["native_16bit"] -eq "0")
+                    return [pscustomobject]@{
+                        Name               = $(if ($kv.ContainsKey("name")) { $kv["name"] } else { "Unknown GPU" })
+                        Vendor             = $vendor
+                        VendorId           = $(if ($kv.ContainsKey("vendor_id")) { $kv["vendor_id"] } else { "0x0000" })
+                        VramMb             = $vramMb
+                        WaveMin            = $waveMin
+                        WaveMax            = $waveMax
+                        RecommendedMaxWave = $recWave
+                        RecommendedRdna    = $recRdna
+                        Native16Bit        = $native16
+                        IsAmd              = ($vendor -eq "AMD")
+                        IsNvidia           = ($vendor -eq "NVIDIA")
+                        LowVram            = ($vramMb -gt 0 -and $vramMb -lt 14336)
+                        MissingFeatures    = $missing
+                        Source             = "dxgi"
+                    }
+                }
+            }
+        } catch {
+            # Fall through to next candidate or WMI fallback.
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+    }
+
+    # Pre-build WMI fallback: rank discrete GPUs above integrated GPUs (e.g. Ryzen iGPU + NVIDIA RTX).
+    # Do not infer LowVram from Win32_VideoController.AdapterRAM because WMI truncates it to uint32 (~4 GB).
+    try {
+        $best = $null
+        $bestScore = -1
+        $controllers = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+        foreach ($c in $controllers) {
+            $pnp = [string]$c.PNPDeviceID
+            $name = [string]$c.Name
+            if ([string]::IsNullOrWhiteSpace($name)) { continue }
+            if ($pnp -notmatch 'VEN_([0-9A-Fa-f]{4})') { continue }
+            $ven = $matches[1].ToUpperInvariant()
+            if ($ven -eq "1414") { continue } # Microsoft Basic Render / WARP
+            $isIntegrated = ($name -match '(?i)Radeon\(TM\)\s+Graphics|Intel\(R\)\s+(UHD|HD|Iris)|Microsoft\s+Basic')
+            $score = switch ($ven) {
+                "10DE" { 100 } # NVIDIA discrete
+                "1002" { if ($isIntegrated) { 20 } else { 95 } } # AMD discrete vs Ryzen iGPU
+                "8086" { if ($isIntegrated) { 10 } else { 80 } } # Intel Arc vs iGPU
+                default { 5 }
+            }
+            if ($score -gt $bestScore) {
+                $bestScore = $score
+                $best = [pscustomobject]@{ Name = $name; Ven = $ven }
+            }
+        }
+        if ($null -ne $best) {
+            $vendor = switch ($best.Ven) {
+                "1002" { "AMD" }
+                "10DE" { "NVIDIA" }
+                "8086" { "Intel" }
+                default { "Unknown" }
+            }
+            $isAmd = ($vendor -eq "AMD")
+            return [pscustomobject]@{
+                Name               = $best.Name
+                Vendor             = $vendor
+                VendorId           = "0x$($best.Ven.ToLowerInvariant())"
+                VramMb             = [int64]0
+                WaveMin            = 32
+                WaveMax            = $(if ($isAmd) { 64 } else { 32 })
+                RecommendedMaxWave = $(if ($isAmd) { 64 } else { 32 })
+                RecommendedRdna    = $isAmd
+                Native16Bit        = $true
+                IsAmd              = $isAmd
+                IsNvidia           = ($vendor -eq "NVIDIA")
+                LowVram            = $false
+                MissingFeatures    = ""
+                Source             = "wmi"
+            }
+        }
+    } catch {}
+
+    return [pscustomobject]@{
+        Name               = "Unknown GPU"
+        Vendor             = "Unknown"
+        VendorId           = "0x0000"
+        VramMb             = [int64]0
+        WaveMin            = 32
+        WaveMax            = 32
+        RecommendedMaxWave = 32
+        RecommendedRdna    = $false
+        Native16Bit        = $true
+        IsAmd              = $false
+        IsNvidia           = $false
+        LowVram            = $false
+        MissingFeatures    = ""
+        Source             = "fallback"
+    }
+}
+
+# Returns an empty string if the engine shader cache marker is compatible with the target GPU,
+# or a human-readable mismatch description otherwise.
+function Test-VictoryCacheGpuMatch {
+    param(
+        [string]$Marker = "",
+        $Gpu = $null
+    )
+    if ([string]::IsNullOrWhiteSpace($Marker) -or $null -eq $Gpu) { return "" }
+    if ($Marker -match '(?:^|\t)max_wave=(\d+)(?:\t|$)') {
+        $mw = [int]$matches[1]
+        if ($mw -gt $Gpu.WaveMax) {
+            return "cache built for max_wave=$mw, but $($Gpu.Name) supports max $($Gpu.WaveMax) wave lanes"
+        }
+    }
+    if ($Marker -match '(?:^|\t)rdna=(\d+)(?:\t|$)') {
+        $rdna = [int]$matches[1]
+        if ($rdna -ne 0 -and -not $Gpu.IsAmd) {
+            return "cache built with AMD-only rdna=$rdna on $($Gpu.Vendor) GPU ($($Gpu.Name))"
+        }
+        if ((($rdna -band 16) -ne 0) -and (-not $Gpu.Native16Bit)) {
+            return "cache uses native 16-bit shader ops (rdna=$rdna), which $($Gpu.Name) does not support"
+        }
+    }
+    return ""
+}
+
+function Get-VictoryCacheRebuildHint {
+    param($Gpu = $null)
+    if ($null -ne $Gpu -and -not $Gpu.RecommendedRdna) {
+        return ".\scripts\build-cache.ps1 -MaxWave $($Gpu.RecommendedMaxWave) -Rdna:`$false -RtFastMiss"
+    }
+    return ".\scripts\build-cache.ps1 -RtFastMiss"
+}
+
 function Get-VictoryStatus {
     param(
         [Parameter(Mandatory)][string]$RepoRoot,
@@ -214,6 +383,8 @@ function Get-VictoryStatus {
     $dxcDir = Find-WindowsSdkDxc
     $os = Get-CimInstance Win32_OperatingSystem
     $freeCommitGb = [int]($os.FreeVirtualMemory / 1MB)
+    $gpu = Get-VictoryGpuTarget -RepoRoot $RepoRoot -Profile $Profile
+    $gpuOk = [string]::IsNullOrWhiteSpace($gpu.MissingFeatures)
 
     $gameDir = $env:VICTORY_GAME
     $exePath = if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_EXE)) { $env:VICTORY_EXE } elseif (-not [string]::IsNullOrWhiteSpace($gameDir)) { Join-Path $gameDir "game_scarlett_master.exe" } else { "" }
@@ -252,6 +423,7 @@ function Get-VictoryStatus {
     $engineOk = $false
     $engineLegacy = $false
     $enginePackBad = $false
+    $engineGpuMismatch = ""
     $enginePacked = (-not [string]::IsNullOrWhiteSpace($enginePack)) -and (Test-Path $enginePack)
     if (-not [string]::IsNullOrWhiteSpace($engineIndex) -and (Test-Path $engineIndex)) {
         $engineMarker = [string](Get-Content -Path $engineIndex -TotalCount 1 -ErrorAction SilentlyContinue)
@@ -263,7 +435,10 @@ function Get-VictoryStatus {
             if ($enginePacked -and -not (Test-VictoryPackFooter -PackPath $enginePack)) {
                 $enginePackBad = $true
             } else {
-                $engineOk = $true
+                $engineGpuMismatch = Test-VictoryCacheGpuMatch -Marker $engineMarker -Gpu $gpu
+                if ([string]::IsNullOrWhiteSpace($engineGpuMismatch)) {
+                    $engineOk = $true
+                }
             }
         }
     }
@@ -317,7 +492,10 @@ function Get-VictoryStatus {
         EngineOk         = $engineOk
         EngineLegacy     = $engineLegacy
         EnginePackBad    = $enginePackBad
+        EngineGpuMismatch = $engineGpuMismatch
         EnginePacked     = $enginePacked
+        Gpu              = $gpu
+        GpuOk            = $gpuOk
         RunnerExe        = $runnerExe
         RunnerBuilt      = $runnerBuilt
         SetupExe         = $setupExe
@@ -327,7 +505,7 @@ function Get-VictoryStatus {
         PipeScope        = $pipeScope
         PipeDir          = $pipeDir
         PipeWarm         = $pipeWarm
-        Ready            = ($cargoCmd -and $gameOk -and $sitesOk -and $engineOk -and $agilityOk -and $runnerBuilt)
+        Ready            = ($cargoCmd -and $gpuOk -and $gameOk -and $sitesOk -and $engineOk -and $agilityOk -and $runnerBuilt)
     }
 }
 
@@ -373,6 +551,19 @@ function Show-VictoryStatus {
     } else {
         Line "[MISSING]" "DirectX 12 Agility" "missing $($Status.AgilityDll) (required on Windows 10 or when VICTORY_AGILITY_SDK is set)" ".\scripts\setup-agility.ps1 -Download -Profile $($Status.Profile)"
     }
+    if ($null -ne $Status.Gpu) {
+        $g = $Status.Gpu
+        $vramNote = if ($g.VramMb -gt 0) { ", $($g.VramMb) MB VRAM" } else { "" }
+        $modeNote = if ($g.RecommendedRdna) { "max_wave=$($g.RecommendedMaxWave), rdna=on" } else { "max_wave=$($g.RecommendedMaxWave), portable SM 6.6" }
+        if ($Status.GpuOk) {
+            Line "[OK]" "GPU ($($g.Source))" "$($g.Name) [$($g.Vendor)$vramNote; auto cache: $modeNote]"
+            if ($g.LowVram) {
+                Line "[WARN]" "GPU VRAM" "$($g.VramMb) MB dedicated VRAM (< 14 GB) — run.ps1 will automatically set VICTORY_OWNERSHIP_O3=0 for headroom"
+            }
+        } else {
+            Line "[MISSING]" "GPU ($($g.Source))" "$($g.Name) missing required Direct3D 12 feature(s): $($g.MissingFeatures)" "Update GPU drivers or use a DirectX 12 Ultimate GPU (AMD RDNA 2+, NVIDIA RTX 20+/GTX 16+ with RT off, or Intel Arc)"
+        }
+    }
     if ($Status.GameOk) {
         Line "[OK]" "Step 1: Game dump" "$($Status.GameDir)"
     } else {
@@ -391,16 +582,19 @@ function Show-VictoryStatus {
     } else {
         Line "[OPTIONAL]" "Step 3: Shader extract" "not yet extracted (created by build-cache.ps1; needed for pipeline prebuild)" ".\scripts\build-cache.ps1 -RtFastMiss"
     }
+    $cacheFix = Get-VictoryCacheRebuildHint -Gpu $Status.Gpu
     if ($Status.EngineOk) {
         $pnote = if ($Status.EnginePacked) { "shader.pack present" } else { "loose files" }
         Line "[OK]" "Step 4: Shader cache" "exclusive $($script:VictoryRuntimeId) cache ($pnote) in $($Status.EngineDir)\shader"
+    } elseif (-not [string]::IsNullOrWhiteSpace($Status.EngineGpuMismatch)) {
+        Line "[MISSING]" "Step 4: Shader cache" "GPU mismatch in $($Status.EngineDir)\shader — $($Status.EngineGpuMismatch)" $cacheFix
     } elseif ($Status.EngineLegacy) {
-        Line "[MISSING]" "Step 4: Shader cache" "incompatible cache from a previous Victory project in $($Status.EngineDir)\shader (missing runtime=$($script:VictoryRuntimeId)); fresh cache mandatory" ".\scripts\build-cache.ps1 -RtFastMiss"
+        Line "[MISSING]" "Step 4: Shader cache" "incompatible cache from a previous Victory project in $($Status.EngineDir)\shader (missing runtime=$($script:VictoryRuntimeId)); fresh cache mandatory" $cacheFix
     } elseif ($Status.EnginePackBad) {
-        Line "[MISSING]" "Step 4: Shader cache" "legacy/foreign shader.pack format in $($Status.EngineDir)\shader (expected VXAMDPK footer); fresh cache mandatory" ".\scripts\build-cache.ps1 -RtFastMiss"
+        Line "[MISSING]" "Step 4: Shader cache" "legacy/foreign shader.pack format in $($Status.EngineDir)\shader (expected VXAMDPK footer); fresh cache mandatory" $cacheFix
     } else {
         $ed = if ([string]::IsNullOrWhiteSpace($Status.EngineDir)) { "VICTORY_ENGINE_CACHE is not set" } else { "missing or invalid index.tsv under $($Status.EngineDir)\shader" }
-        Line "[MISSING]" "Step 4: Shader cache" $ed ".\scripts\build-cache.ps1 -RtFastMiss"
+        Line "[MISSING]" "Step 4: Shader cache" $ed $cacheFix
     }
     if ($Status.RunnerBuilt) {
         Line "[OK]" "Step 5: Runner binary" "$($Status.RunnerExe)"

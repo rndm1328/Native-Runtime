@@ -2499,4 +2499,114 @@ mod opt_tests {
         }
         crate::engine::TEST_ENGINE.set(prev_eng);
     }
+
+    /// NVIDIA's D3D12 shader-visible CBV/SRV/UAV heap cap is 1,000,000 descriptors (vs 2^21 on
+    /// RDNA), smaller than the 1,245,184-slot view table. Verify that `ring_size` folds below the
+    /// 1M cap with persistent + reserve headroom, dynamic `ring::Chunks` cycles all 216 game chunks
+    /// through valid host slots in `[bottom, 1_000_000)` with zero concurrent aliasing or bottom
+    /// overlap, and fixed-fold offsets stay strictly in bounds.
+    #[test]
+    fn nvidia_1m_view_heap_folds_ring_strictly_below_cap_without_bottom_overlap() {
+        use std::cell::Cell;
+        use std::collections::{HashMap, HashSet};
+
+        const NVIDIA_HOST: usize = 1_000_000;
+        const AMD_HOST: usize = 1 << 21;
+        const TABLE_SLOTS: usize = 1_245_184;
+        const CHUNK: usize = 4_096;
+        const GAME_CHUNKS: usize = 216;
+        const RING_SLOTS: usize = GAME_CHUNKS * CHUNK; // 884,736
+        const PERSISTENT_SLOTS: usize = TABLE_SLOTS - RING_SLOTS; // 360,448
+
+        // At AMD's 2^21 cap the full ring fits unfolded; at NVIDIA's 1M cap it folds to a divisor.
+        assert_eq!(ring_size(RING_SLOTS, CHUNK, PERSISTENT_SLOTS, AMD_HOST), Some(RING_SLOTS));
+        let folded = ring_size(RING_SLOTS, CHUNK, PERSISTENT_SLOTS, NVIDIA_HOST).expect("folded ring fits 1M heap");
+        assert!(folded < RING_SLOTS, "1M heap must trigger ring folding (got {folded})");
+        assert_eq!(folded % CHUNK, 0);
+        assert_eq!(GAME_CHUNKS % (folded / CHUNK), 0);
+        assert!(NVIDIA_HOST - folded >= PERSISTENT_SLOTS + OWN_RESERVE, "folded ring must leave persistent + OWN_RESERVE headroom");
+
+        // Fixed-fold (`VICTORY_RING_FOLD=1`) maps every game ring slot into [NVIDIA_HOST - folded, NVIDIA_HOST).
+        for i in [0usize, 1, CHUNK - 1, CHUNK, folded - 1, folded, RING_SLOTS - 1] {
+            let hs = NVIDIA_HOST - folded + (i % folded);
+            assert!(hs >= NVIDIA_HOST - folded && hs < NVIDIA_HOST, "fixed-fold host slot {hs} out of [{}..{NVIDIA_HOST})", NVIDIA_HOST - folded);
+        }
+
+        // Dynamic chunk ring (`ring::Chunks`, the default folded path) cycled across all 216 game
+        // chunks with realistic bottom usage (persistent + live raw twins + gfx reserve).
+        const BOTTOM_SLOTS: usize = 260_000;
+        struct CapModel {
+            completed: Cell<u64>,
+            handed: Cell<u64>,
+        }
+        impl ring::Tokens for CapModel {
+            fn done(&self, t: u64) -> bool {
+                ring::reached(self.completed.get(), t)
+            }
+            fn coming(&self, t: u64) -> bool {
+                ring::reached(self.handed.get(), t)
+            }
+            fn takes(&self, _rec: usize) -> Option<u32> {
+                Some(1)
+            }
+            fn room(&self, chunks: usize) -> bool {
+                BOTTOM_SLOTS <= NVIDIA_HOST.saturating_sub(chunks * CHUNK)
+            }
+        }
+
+        let max_host_chunks = GAME_CHUNKS.min(NVIDIA_HOST / CHUNK);
+        let chunks = ring::Chunks::new(GAME_CHUNKS, max_host_chunks);
+        let model = CapModel { completed: Cell::new(0), handed: Cell::new(0) };
+        let max_fit_chunks = (NVIDIA_HOST - BOTTOM_SLOTS) / CHUNK;
+        assert!(max_fit_chunks < GAME_CHUNKS, "test must force chunk recycling under 1M cap");
+
+        let mut live: HashMap<usize, usize> = HashMap::new();
+        let slot_table: Vec<AtomicU32> = (0..RING_SLOTS).map(|_| AtomicU32::new(u32::MAX)).collect();
+        let mut token = 1u64;
+
+        // Allocate all 216 game chunks in rolling windows of 96 concurrent live chunks, retiring
+        // and completing older chunks so host chunks recycle cleanly below 1,000,000.
+        for g in 0..GAME_CHUNKS {
+            if live.len() >= 96 {
+                let oldest = g - 96;
+                let t = token;
+                token += 1;
+                model.handed.set(t);
+                model.completed.set(t);
+                chunks.retired(&[(oldest, 0x1000 + oldest * 88, 1, t)], &model);
+                live.remove(&oldest);
+            }
+            let h = chunks.host_of(g, &model, &|gg, hh| {
+                let first = NVIDIA_HOST - (hh + 1) * CHUNK;
+                for i in 0..CHUNK {
+                    slot_table[gg * CHUNK + i].store((first + i) as u32, Relaxed);
+                }
+            });
+            let first = NVIDIA_HOST - (h + 1) * CHUNK;
+            let last = first + CHUNK;
+            assert!(first >= BOTTOM_SLOTS, "host chunk {h} [{first}, {last}) overlapped bottom slots ({BOTTOM_SLOTS})");
+            assert!(last <= NVIDIA_HOST, "host chunk {h} [{first}, {last}) exceeded 1M heap cap");
+            assert!(!live.values().any(|&other_h| other_h == h), "concurrent game chunks aliased host chunk {h}");
+            live.insert(g, h);
+        }
+
+        // Every live chunk has distinct host slots, and every slot in the ring table was populated < 1M.
+        let unique_hosts: HashSet<usize> = live.values().copied().collect();
+        assert_eq!(unique_hosts.len(), live.len());
+        assert!(slot_table.iter().all(|hs| {
+            let v = hs.load(Relaxed) as usize;
+            v >= BOTTOM_SLOTS && v < NVIDIA_HOST
+        }));
+
+        // Retire all remaining live chunks and verify top-down shrink releases host chunks back to 0.
+        let remaining: Vec<_> = live.keys().copied().map(|g| {
+            let t = token;
+            token += 1;
+            model.handed.set(t);
+            model.completed.set(t);
+            (g, 0x1000 + g * 88, 1u32, t)
+        }).collect();
+        chunks.retired(&remaining, &model);
+        assert_eq!(chunks.count(), 0, "all retired chunks must shrink back to 0");
+    }
 }

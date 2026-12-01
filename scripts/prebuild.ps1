@@ -58,6 +58,27 @@ if ([string]::IsNullOrWhiteSpace($CacheDir)) {
 if ([string]::IsNullOrWhiteSpace($EngineCacheDir)) {
     throw 'VICTORY_ENGINE_CACHE is not set. Run .\scripts\setup.ps1 -GameDir "<path>" or set $env:VICTORY_ENGINE_CACHE.'
 }
+
+$gpu = Get-VictoryGpuTarget -RepoRoot $RepoRoot -Profile $Profile
+if (-not [string]::IsNullOrWhiteSpace($gpu.MissingFeatures)) {
+    throw "Active GPU '$($gpu.Name)' is missing required Direct3D 12 feature(s): $($gpu.MissingFeatures)."
+}
+$engineIndex = Join-Path $EngineCacheDir "shader\index.tsv"
+if (-not (Test-Path $engineIndex)) {
+    throw "Engine shader cache not found at $engineIndex. Run $(Get-VictoryCacheRebuildHint -Gpu $gpu) first."
+}
+$engineMarker = [string](Get-Content -Path $engineIndex -TotalCount 1 -ErrorAction SilentlyContinue)
+if (-not ($engineMarker -match ("(^|\t)runtime=" + [regex]::Escape($script:VictoryRuntimeId) + "(\t|$)"))) {
+    throw "Incompatible shader cache at $engineIndex (missing runtime=$($script:VictoryRuntimeId)). Rebuild with: $(Get-VictoryCacheRebuildHint -Gpu $gpu)"
+}
+$gpuMismatch = Test-VictoryCacheGpuMatch -Marker $engineMarker -Gpu $gpu
+if (-not [string]::IsNullOrWhiteSpace($gpuMismatch)) {
+    throw "Incompatible shader cache at $engineIndex ($gpuMismatch). Rebuild with: $(Get-VictoryCacheRebuildHint -Gpu $gpu)"
+}
+if (-not $PSBoundParameters.ContainsKey('TimeoutSeconds') -and -not $gpu.IsAmd) {
+    $TimeoutSeconds = 1800
+    Write-Host "Non-AMD GPU ($($gpu.Name)) uses serialized ID3D12PipelineLibrary1; raising default Phase 1 timeout to ${TimeoutSeconds}s (pass -TimeoutSeconds to override)." -ForegroundColor Cyan
+}
 if ([string]::IsNullOrWhiteSpace($ListsDir)) {
     if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_LOGS)) {
         $ListsDir = $env:VICTORY_LOGS

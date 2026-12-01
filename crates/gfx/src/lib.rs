@@ -309,6 +309,12 @@ pub fn engine_cache_expected() -> (&'static str, u32, &'static str) {
     (xlate::RUNTIME_ID, xlate::TRANSLATOR_VERSION, xlate::SHADER_SOURCE_HASH)
 }
 
+/// Hardware capabilities of the selected D3D12 GPU adapter (used by preflight & `--gpu-info`).
+pub use card::GpuCaps;
+pub fn probe_gpu() -> Option<GpuCaps> {
+    card::probe_gpu()
+}
+
 /// Deterministic scoped subdirectory name (`amd-<16hex>`) under `<cache>\pipelines\` for a given
 /// `index.tsv` line-1 marker so pipelines and `driver-faults.txt` stay isolated per shader cache.
 pub fn pipeline_cache_scope(marker: &str) -> String {
