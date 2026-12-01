@@ -32,16 +32,21 @@ Development PC:
 | OS | Windows 11 Home (build 26300), DirectX 12 Agility SDK `1.620.x` |
 
 Open-world frame rate with the [recommended settings](#launching): release build, 2560x1440 output, ray tracing off,
-150-second runs with a warm pipeline cache.
+a warm pipeline cache. The first column is the current build; the other three are 150-second runs made before the
+descriptor-path rework.
 
-| Open world | Standing still (5 runs) | Standing still, reduced render size (1 run) | Moving through the world (1 run) |
-|---|---|---|---|
-| Average frame rate | 25.4–27.7 fps | 27.5 fps | 23.9 fps |
-| Median frame rate | 30 fps | 30 fps | 30 fps |
-| 1% low | 10.0–14.9 fps | 14.9 fps | 10.0 fps |
-| 0.1% low | 7.5–10.0 fps | 9.9 fps | 7.5 fps |
-| Share of time in on-time (33 ms) frames | 71–85% | 84% | 61% |
+| Open world | Current build, diagnostics off (2 runs, 180 s) | Earlier build, standing still (5 runs) | Earlier build, reduced render size (1 run) | Earlier build, moving through the world (1 run) |
+|---|---|---|---|---|
+| Average frame rate | 27.8–28.5 fps | 25.4–27.7 fps | 27.5 fps | 23.9 fps |
+| Median frame rate | 30 fps | 30 fps | 30 fps | 30 fps |
+| 1% low | 14.9–15.0 fps | 10.0–14.9 fps | 14.9 fps | 10.0 fps |
+| 0.1% low | 5.0–5.2 fps | 7.5–10.0 fps | 9.9 fps | 7.5 fps |
+| Share of time in on-time (33 ms) frames | 87–91% | 71–85% | 84% | 61% |
 
+- The current-build runs have the listener, overlay and stills off. Their world frames: median 33.3 ms, 99th
+  percentile 66.8–67.2 ms, 99.9th percentile 194–200 ms; 3,885 of 4,148 and 3,971 of 4,134 on time. With the listener
+  off the world loads about 8 to 10 seconds after Enter is pressed (about 21 seconds with it on), so these runs'
+  open-world count starts earlier, while more of the world is still streaming in.
 - The title paces itself at 30 fps, so 30 is the ceiling. The average falls below it because of late frames, which
   cluster in the first minute or so after the world loads and while new parts of the world stream in.
 - Run-to-run spread is large. A frame is either on time (33 ms) or late by whole intervals (67 ms, 100 ms), so the
