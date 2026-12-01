@@ -1211,6 +1211,7 @@ pub fn start() {
         gfx::add_report(crate::card::copy_queue_report);
         gfx::set_fill_reporter(crate::card::fill_report);
         // The texture ledger with the run's other files: at exit, a stop, a crash, a stall.
+        host::on_closing(crate::card::quiesce_on_close);
         host::on_write(crate::ledger::write);
         host::on_write(write_holds);
         // Every DirectStorage request not finished, by queue (the game's load watchdog, X-695).

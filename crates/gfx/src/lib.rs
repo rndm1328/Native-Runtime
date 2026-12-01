@@ -743,6 +743,7 @@ unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c
     let w = find_window();
     host::log!("gfx: the game's window is {:?}", w.0);
     present::set_window(w);
+    install_queue_close_hook();
     present::install_close_hook();
     host::place_game_window(w.0 as usize);
     let o = wrap(Kind::Device, dev);
@@ -754,6 +755,46 @@ unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c
     let _ = DEVICE.compare_exchange(std::ptr::null_mut(), o, AcqRel, Acquire);
     unsafe { *out = o as *mut c_void };
     S_OK
+}
+
+fn install_queue_close_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| host::on_closing(quiesce_queues_on_close));
+}
+
+/// Bounded drain of all game command queues (direct, compute/RT, copy) on shutdown so
+/// `TerminateProcess` does not force-preempt in-flight GPU work in `dxgkrnl` / KMD.
+fn quiesce_queues_on_close() {
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    let lock_end = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let queues: Vec<usize> = loop {
+        match QUEUES.try_lock() {
+            Ok(g) => break g.clone(),
+            Err(_) if std::time::Instant::now() < lock_end => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(_) => return,
+        }
+    };
+    if queues.is_empty() {
+        return;
+    }
+    let Ok(ev) = (unsafe { CreateEventW(None, false, false, None) }) else { return };
+    let budget_end = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    for q in queues {
+        let rem = budget_end.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+        if rem == 0 {
+            break;
+        }
+        let p = pre_queue(q as *mut c_void);
+        let last = p.signalled.load(Acquire);
+        if let Some(fence) = p.fence.get() {
+            if unsafe { fence.GetCompletedValue() } < last && unsafe { fence.SetEventOnCompletion(last, ev) }.is_ok() {
+                unsafe { WaitForSingleObject(ev, rem) };
+            }
+        }
+    }
+    let _ = unsafe { CloseHandle(ev) };
 }
 
 static CONFIGURE_VM: host::Counter = host::Counter::new("gfx: D3D12ConfigureVirtualMemoryX answered (a PC device has no address window to set)");

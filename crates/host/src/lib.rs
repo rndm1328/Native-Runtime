@@ -191,11 +191,27 @@ pub fn on_closing(f: fn()) {
 }
 
 fn run_closing_hooks() {
-    if let Ok(hooks) = ON_CLOSING.try_read() {
-        for &f in hooks.iter() {
-            f();
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Ok(hooks) = ON_CLOSING.try_read() {
+            for &f in hooks.iter() {
+                f();
+            }
         }
-    }
+    });
+}
+
+/// Stop new GPU work, hide windows, and run closing hooks once (before exit reports or process
+/// termination). Safe to call from `quit-now`, `request_close`, and `exit`.
+pub(crate) fn begin_closing() -> u128 {
+    CLOSING.store(true, Ordering::Release);
+    progress::close_startup();
+    hud::hide();
+    overlay::hide();
+    overlay::hide_game_window();
+    let t = std::time::Instant::now();
+    run_closing_hooks();
+    t.elapsed().as_millis()
 }
 
 /// Begin an immediate, clean process shutdown (idempotent). Used by the game window's `WM_CLOSE` /
@@ -218,13 +234,13 @@ pub fn request_close(reason: &'static str) {
     progress::close_startup();
     hud::hide();
     overlay::hide();
+    overlay::hide_game_window();
     // Hard watchdog: guarantee full process termination even if an exit hook or driver call stalls.
     let _ = std::thread::Builder::new().name("victory-close-watchdog".into()).spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(2000));
+        std::thread::sleep(std::time::Duration::from_millis(4000));
         unsafe { pe::TerminateProcess(pe::GetCurrentProcess(), 0) };
     });
     let spawned = std::thread::Builder::new().name("victory-shutdown".into()).spawn(|| {
-        run_closing_hooks();
         exit(0)
     });
     if spawned.is_err() {
@@ -258,10 +274,13 @@ pub(crate) fn install_console_ctrl_handler() {
 /// End the process at once. Not `process::exit`: once game code has run, the shared C
 /// runtime's exit list belongs to a live game and must not run under it.
 pub(crate) fn exit(code: u32) -> ! {
-    CLOSING.store(true, Ordering::Release);
+    let q_ms = begin_closing();
+    let t_w = std::time::Instant::now();
     listen::write();
     verdict::write();
     meter::scorecard();
+    let w_ms = t_w.elapsed().as_millis();
+    write_log(format_args!("host: exit(code={code}): gpu quiesce {q_ms} ms, reports {w_ms} ms; terminating process"));
     unsafe { pe::TerminateProcess(pe::GetCurrentProcess(), code) };
     std::process::abort()
 }

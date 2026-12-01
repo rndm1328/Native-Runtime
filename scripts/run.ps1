@@ -274,9 +274,14 @@ try {
 
         if ($Seconds -gt 0) {
             if (-not $proc.WaitForExit($Seconds * 1000)) {
-                Write-Host "Run '$Name' reached ${Seconds}s limit; stopping..."
-                try { $proc.Kill() } catch {}
-                $proc.WaitForExit(5000) | Out-Null
+                Write-Host "Run '$Name' reached ${Seconds}s limit; requesting clean shutdown..."
+                $quitFile = Join-Path $env:VICTORY_LOGS "quit-now"
+                try { Set-Content -Path $quitFile -Value "run.ps1 timeout" -NoNewline } catch {}
+                if (-not $proc.WaitForExit(8000)) {
+                    Write-Host "Run '$Name' did not exit within 8s after quit-now; forcing kill..."
+                    try { $proc.Kill() } catch {}
+                    $proc.WaitForExit(5000) | Out-Null
+                }
             }
         } else {
             $proc.WaitForExit()

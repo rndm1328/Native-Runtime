@@ -2247,6 +2247,40 @@ pub fn copy_queue_report() -> String {
     format!("stream copy queues [{}], {} lists; {}", parts.join("; "), COPY_LISTS.load(std::sync::atomic::Ordering::Relaxed), crate::submit::report())
 }
 
+/// Bounded drain of all stream copy-queue fences (`sync`, `tex`, `unmap`) on shutdown, taking no
+/// wire lock so shutdown can never deadlock behind an in-flight streaming thread.
+pub(crate) fn quiesce_on_close() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    let Ok(ev) = (unsafe { CreateEventW(None, false, false, None) }) else { return };
+    let budget_end = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    let wait_one = |fence: &ID3D12Fence, stats: &std::sync::Mutex<Option<crate::submit::SubmitterStats>>, fallback_sig: Option<u64>| {
+        let rem = budget_end.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+        if rem == 0 {
+            return;
+        }
+        let sig = stats
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|s| s.report()).map(|(_, _, sig, _)| sig))
+            .or(fallback_sig)
+            .unwrap_or(0);
+        if sig > 0 && unsafe { fence.GetCompletedValue() } < sig && unsafe { fence.SetEventOnCompletion(sig, ev) }.is_ok() {
+            unsafe { WaitForSingleObject(ev, rem) };
+        }
+    };
+    if let Some(f) = COPY_FENCE.get() {
+        wait_one(f, &SYNC_SUB_STATS, Some(crate::submit::COPY_SIGNALLED.load(std::sync::atomic::Ordering::Acquire)));
+    }
+    if let Some(tf) = TEX_FENCE.get() {
+        wait_one(tf, &TEX_SUB_STATS, None);
+    }
+    if let Some(uf) = UNMAP_FENCE.get() {
+        wait_one(uf, &UNMAP_SUB_STATS, None);
+    }
+    let _ = unsafe { CloseHandle(ev) };
+}
+
 /// What a copy command recorded into `D3dCard::open` touches, so unmaps only flush the open
 /// batch when a copy in it actually references that resource or window tile (`Unknown` forces a
 /// conservative flush).

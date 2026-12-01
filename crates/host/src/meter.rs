@@ -397,6 +397,8 @@ pub(crate) fn start() {
             let quit = crate::paths::logs_dir().join("quit-now");
             if quit.exists() && std::fs::remove_file(&quit).is_ok() {
                 crate::log!("host: quit-now: the run ends by request at second {sec}");
+                let q_ms = crate::begin_closing();
+                crate::log!("host: quit-now: gpu quiesce {q_ms} ms");
                 crate::stop_counts();
                 crate::exit(0);
             }

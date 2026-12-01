@@ -60,6 +60,8 @@ struct WndClass {
 
 /// The overlay's window, 0 while there is none.
 pub(crate) static WINDOW: AtomicUsize = AtomicUsize::new(0);
+/// The game's main window, 0 until gfx registers it.
+static GAME_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static TEXT: Mutex<String> = Mutex::new(String::new());
 
 unsafe extern "system" fn proc_(w: usize, m: u32, a: usize, b: isize) -> isize {
@@ -141,6 +143,14 @@ pub(crate) fn hide() {
     }
 }
 
+/// Immediately hide the game's window during shutdown while keeping the HWND valid for DXGI.
+pub(crate) fn hide_game_window() {
+    let w = GAME_WINDOW.load(Ordering::Acquire);
+    if w != 0 {
+        unsafe { ShowWindow(w, SW_HIDE) };
+    }
+}
+
 /// Original `WNDPROC` pointers for subclassed game windows (keyed by HWND).
 static SUBCLASSED: Mutex<Option<HashMap<usize, isize>>> = Mutex::new(None);
 
@@ -209,6 +219,7 @@ pub(crate) fn attach_close_handler(w: usize) {
 /// messages, so the caller never waits on the game. Also subclasses the window so `WM_CLOSE`
 /// cleanly terminates the process.
 pub fn place_game_window(w: usize) {
+    GAME_WINDOW.store(w, Ordering::Release);
     crate::hud::set_game_window(w);
     attach_close_handler(w);
     let v = std::env::var("VICTORY_WINDOW").unwrap_or_default();
