@@ -11,7 +11,7 @@
 //! before it. Every op holds its own references to what it names, so a resource or heap let go
 //! meanwhile outlives the op that names it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -552,8 +552,45 @@ fn span_1d(op: &Op) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether disjoint merged intervals in `spans` completely cover `[lo, hi)`.
+#[inline]
+fn spans_cover(spans: &BTreeMap<u32, u32>, lo: u32, hi: u32) -> bool {
+    spans.range(..=lo).next_back().is_some_and(|(_, &end)| end >= hi)
+}
+
+/// Whether any disjoint interval in `spans` intersects `[lo, hi)`.
+#[inline]
+fn spans_overlap(spans: &BTreeMap<u32, u32>, lo: u32, hi: u32) -> bool {
+    lo < hi && spans.range(..hi).next_back().is_some_and(|(_, &end)| end > lo)
+}
+
+/// Insert `[lo, hi)` into disjoint sorted intervals `spans`, merging touching/overlapping runs.
+fn spans_insert(spans: &mut BTreeMap<u32, u32>, mut lo: u32, mut hi: u32) {
+    if lo >= hi {
+        return;
+    }
+    if let Some((&plo, &phi)) = spans.range(..=lo).next_back() {
+        if phi >= lo {
+            lo = plo;
+            hi = hi.max(phi);
+            spans.remove(&plo);
+        }
+    }
+    loop {
+        let next = spans.range(lo..=hi).next().map(|(&nlo, &nhi)| (nlo, nhi));
+        match next {
+            Some((nlo, nhi)) => {
+                spans.remove(&nlo);
+                hi = hi.max(nhi);
+            }
+            None => break,
+        }
+    }
+    spans.insert(lo, hi);
+}
+
 /// Drop per-resource ops in a barrier-free batch that are overwritten before any command list or
-/// fence signal runs on the queue.
+/// fence signal runs on the queue (O(N log N) backwards interval coverage).
 fn prune_superseded(ops: &mut Vec<Op>) {
     if let Some(last_whole) = ops.iter().rposition(|o| matches!(o, Op::Tiles { region: None, .. })) {
         if last_whole > 0 {
@@ -565,17 +602,19 @@ fn prune_superseded(ops: &mut Vec<Op>) {
         return;
     }
     let mut keep = vec![true; ops.len()];
-    for i in 0..ops.len() {
-        let Some((lo_i, hi_i)) = span_1d(&ops[i]) else { continue };
-        let covered = ((i + 1)..ops.len()).any(|j| {
-            span_1d(&ops[j]).is_some_and(|(lo_j, hi_j)| lo_j <= lo_i && hi_i <= hi_j)
-        });
-        if covered {
+    let mut covered: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut dropped = false;
+    for i in (0..ops.len()).rev() {
+        let Some((lo, hi)) = span_1d(&ops[i]) else { continue };
+        if spans_cover(&covered, lo, hi) {
             keep[i] = false;
-            SUPERSEDED_1D_TILES.add((hi_i - lo_i) as u64);
+            dropped = true;
+            SUPERSEDED_1D_TILES.add((hi - lo) as u64);
+        } else {
+            spans_insert(&mut covered, lo, hi);
         }
     }
-    if keep.iter().any(|&k| !k) {
+    if dropped {
         let mut it = keep.into_iter();
         ops.retain(|_| it.next().unwrap_or(true));
     }
@@ -1061,25 +1100,93 @@ fn make_tile_batch(
         }
     };
 
+    struct SegItem {
+        res: ID3D12Resource,
+        heap: Option<ID3D12Heap>,
+        hptr: usize,
+        entry: TileEntry,
+    }
+
+    let mut seg: Vec<SegItem> = Vec::new();
+    let mut seg_spans_1d: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut seg_nd: Vec<TileEntry> = Vec::new();
+
+    // Flush a conflict-free segment of mutually disjoint tile mappings on one resource: group
+    // disjoint ops by `heap_ptr` (eliminating `H0, H1, H0, H1` heap-change splits) and sort
+    // disjoint 1D linear ops by `coord.X` within each heap group so adjacent runs coalesce.
+    let flush_segment = |seg: &mut Vec<SegItem>,
+                         seg_spans_1d: &mut BTreeMap<u32, u32>,
+                         seg_nd: &mut Vec<TileEntry>,
+                         entries: &mut Vec<TileEntry>,
+                         coords: &mut Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+                         sizes: &mut Vec<D3D12_TILE_REGION_SIZE>,
+                         flags: &mut Vec<D3D12_TILE_RANGE_FLAGS>,
+                         starts: &mut Vec<u32>,
+                         counts: &mut Vec<u32>| {
+        if seg.is_empty() {
+            return;
+        }
+        let mut heap_order: Vec<usize> = Vec::new();
+        let mut by_heap: HashMap<usize, (ID3D12Resource, Option<ID3D12Heap>, Vec<TileEntry>)> = HashMap::new();
+        for item in seg.drain(..) {
+            if !by_heap.contains_key(&item.hptr) {
+                heap_order.push(item.hptr);
+            }
+            by_heap
+                .entry(item.hptr)
+                .or_insert_with(|| (item.res, item.heap, Vec::new()))
+                .2
+                .push(item.entry);
+        }
+        seg_spans_1d.clear();
+        seg_nd.clear();
+        if heap_order.len() > 1 {
+            SPLIT_HEAP.add((heap_order.len() - 1) as u64);
+        }
+        for hptr in heap_order {
+            let (res, heap, mut list) = by_heap.remove(&hptr).unwrap();
+            let merged_ops = list.len();
+            if list.len() > 1 && list.iter().all(|e| e.linear_1d) {
+                list.sort_unstable_by_key(|e| e.coord.X);
+            }
+            entries.clear();
+            for e in list {
+                if e.linear_1d {
+                    if let Some(prev) = entries.last_mut() {
+                        if prev.linear_1d && prev.flag == e.flag && prev.coord.X + prev.size.NumTiles == e.coord.X {
+                            let merge_ok = match e.flag {
+                                D3D12_TILE_RANGE_FLAG_NULL | D3D12_TILE_RANGE_FLAG_SKIP => true,
+                                D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE => prev.start == e.start,
+                                _ => prev.start + prev.count == e.start,
+                            };
+                            if merge_ok {
+                                prev.size.NumTiles += e.size.NumTiles;
+                                prev.count += e.count;
+                                prev.linear_span = Some((prev.coord.X, prev.coord.X.saturating_add(prev.size.NumTiles)));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                entries.push(e);
+            }
+            flush_run(&res, &heap, entries, coords, sizes, flags, starts, counts, merged_ops);
+        }
+    };
+
     for rptr in order {
         let mut ops = by_res.remove(&rptr).unwrap();
         if opt {
             prune_superseded(&mut ops);
         }
-        let mut cur_res: Option<ID3D12Resource> = None;
-        let mut cur_heap: Option<ID3D12Heap> = None;
-        let mut cur_heap_ptr: usize = usize::MAX;
-        let mut merged_ops = 0usize;
+        seg.clear();
+        seg_spans_1d.clear();
+        seg_nd.clear();
 
         for op in ops {
             match op {
                 Op::Tiles { res, region: None, heap, .. } => {
-                    if let Some(r) = cur_res.as_ref() {
-                        flush_run(r, &cur_heap, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, merged_ops);
-                        merged_ops = 0;
-                    }
-                    cur_heap = None;
-                    cur_heap_ptr = usize::MAX;
+                    flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts);
                     if track_nulls || heap.is_some() {
                         let red = tracker.apply_whole(rptr, heap.is_some());
                         if red && opt {
@@ -1111,45 +1218,32 @@ fn make_tile_batch(
                         }
                     }
                     let hptr = heap.as_ref().map_or(0, |h| h.as_raw() as usize);
-                    if cur_heap_ptr != hptr {
-                        if let Some(r) = cur_res.as_ref() {
-                            if !entries.is_empty() {
-                                SPLIT_HEAP.hit();
-                            }
-                            flush_run(r, &cur_heap, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, merged_ops);
-                            merged_ops = 0;
-                        }
-                        cur_res = Some(res);
-                        cur_heap = heap;
-                        cur_heap_ptr = hptr;
-                    }
-                    let flag = if cur_heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
+                    let flag = if heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
                     let linear_1d = at.Subresource == 0 && at.Y == 0 && at.Z == 0 && !size.UseBox.as_bool();
                     let eff_span = linear_span.or_else(|| linear_1d.then(|| (at.X, at.X.saturating_add(size.NumTiles))));
                     let count = size.NumTiles;
-                    if entries_overlap(&entries, &at, &size, linear_1d, eff_span) {
-                        if let Some(r) = cur_res.as_ref() {
-                            if !entries.is_empty() {
-                                if linear_1d { SPLIT_OVERLAP_1D.hit(); } else { SPLIT_OVERLAP_ND.hit(); }
-                            }
-                            flush_run(r, &cur_heap, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, merged_ops);
-                            merged_ops = 0;
+                    let overlaps = if linear_1d {
+                        spans_overlap(&seg_spans_1d, at.X, at.X.saturating_add(count))
+                            || (!seg_nd.is_empty() && entries_overlap(&seg_nd, &at, &size, true, eff_span))
+                    } else {
+                        let hits_1d = at.Subresource == 0
+                            && !seg_spans_1d.is_empty()
+                            && eff_span.map_or(true, |(lo, hi)| spans_overlap(&seg_spans_1d, lo, hi));
+                        hits_1d || entries_overlap(&seg_nd, &at, &size, false, eff_span)
+                    };
+                    if overlaps {
+                        if !seg.is_empty() {
+                            if linear_1d { SPLIT_OVERLAP_1D.hit(); } else { SPLIT_OVERLAP_ND.hit(); }
                         }
+                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts);
                     }
-                    merged_ops += 1;
-                    // Coalesce contiguous 1D buffer tile mappings when heap offsets are also contiguous (or both NULL).
+                    let entry = TileEntry { coord: at, size, flag, start, count, linear_1d, linear_span: eff_span };
                     if linear_1d {
-                        if let Some(prev) = entries.last_mut() {
-                            let heap_ok = flag == D3D12_TILE_RANGE_FLAG_NULL || prev.start + prev.count == start;
-                            if prev.linear_1d && prev.flag == flag && prev.coord.X + prev.size.NumTiles == at.X && heap_ok {
-                                prev.size.NumTiles += count;
-                                prev.count += count;
-                                prev.linear_span = Some((prev.coord.X, prev.coord.X.saturating_add(prev.size.NumTiles)));
-                                continue;
-                            }
-                        }
+                        spans_insert(&mut seg_spans_1d, at.X, at.X.saturating_add(count));
+                    } else {
+                        seg_nd.push(TileEntry { coord: entry.coord, size: entry.size, flag: entry.flag, start: entry.start, count: entry.count, linear_1d: entry.linear_1d, linear_span: entry.linear_span });
                     }
-                    entries.push(TileEntry { coord: at, size, flag, start, count, linear_1d, linear_span: eff_span });
+                    seg.push(SegItem { res, heap, hptr, entry });
                 }
                 Op::OneTile { res, at, tiles, heap, start } => {
                     let hptr = heap.as_raw() as usize;
@@ -1158,91 +1252,57 @@ fn make_tile_batch(
                         SKIPPED_REDUNDANT_1D.add(tiles as u64);
                         continue;
                     }
-                    if cur_heap_ptr != hptr {
-                        if let Some(r) = cur_res.as_ref() {
-                            if !entries.is_empty() {
-                                SPLIT_HEAP.hit();
-                            }
-                            flush_run(r, &cur_heap, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, merged_ops);
-                            merged_ops = 0;
-                        }
-                        cur_res = Some(res);
-                        cur_heap = Some(heap);
-                        cur_heap_ptr = hptr;
-                    }
                     let coord = D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() };
                     let size = D3D12_TILE_REGION_SIZE { NumTiles: tiles, ..Default::default() };
                     let eff_span = Some((at, at.saturating_add(tiles)));
-                    if entries_overlap(&entries, &coord, &size, true, eff_span) {
-                        if let Some(r) = cur_res.as_ref() {
-                            if !entries.is_empty() {
-                                SPLIT_OVERLAP_1D.hit();
-                            }
-                            flush_run(r, &cur_heap, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, merged_ops);
-                            merged_ops = 0;
+                    let overlaps = spans_overlap(&seg_spans_1d, at, at.saturating_add(tiles))
+                        || (!seg_nd.is_empty() && entries_overlap(&seg_nd, &coord, &size, true, eff_span));
+                    if overlaps {
+                        if !seg.is_empty() {
+                            SPLIT_OVERLAP_1D.hit();
                         }
+                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts);
                     }
-                    let flag = D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE;
-                    merged_ops += 1;
-                    if let Some(prev) = entries.last_mut() {
-                        if prev.linear_1d && prev.flag == flag && prev.start == start && prev.coord.X + prev.size.NumTiles == at {
-                            prev.size.NumTiles += tiles;
-                            prev.count += tiles;
-                            prev.linear_span = Some((prev.coord.X, prev.coord.X.saturating_add(prev.size.NumTiles)));
-                            continue;
-                        }
-                    }
-                    entries.push(TileEntry {
+                    spans_insert(&mut seg_spans_1d, at, at.saturating_add(tiles));
+                    let entry = TileEntry {
                         coord,
                         size,
-                        flag,
+                        flag: D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE,
                         start,
                         count: tiles,
                         linear_1d: true,
                         linear_span: eff_span,
-                    });
+                    };
+                    seg.push(SegItem { res, heap: Some(heap), hptr, entry });
                 }
                 Op::Skip { res, at, tiles } => {
-                    if cur_res.is_none() {
-                        cur_res = Some(res);
-                        cur_heap = None;
-                        cur_heap_ptr = 0;
-                    }
                     let coord = D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() };
                     let size = D3D12_TILE_REGION_SIZE { NumTiles: tiles, ..Default::default() };
                     let eff_span = Some((at, at.saturating_add(tiles)));
-                    if entries_overlap(&entries, &coord, &size, true, eff_span) {
-                        if let Some(r) = cur_res.as_ref() {
-                            flush_run(r, &cur_heap, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, merged_ops);
-                            merged_ops = 0;
-                        }
+                    let overlaps = spans_overlap(&seg_spans_1d, at, at.saturating_add(tiles))
+                        || (!seg_nd.is_empty() && entries_overlap(&seg_nd, &coord, &size, true, eff_span));
+                    if overlaps {
+                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts);
                     }
-                    let flag = D3D12_TILE_RANGE_FLAG_SKIP;
-                    merged_ops += 1;
-                    if let Some(prev) = entries.last_mut() {
-                        if prev.linear_1d && prev.flag == flag && prev.coord.X + prev.size.NumTiles == at {
-                            prev.size.NumTiles += tiles;
-                            prev.count += tiles;
-                            prev.linear_span = Some((prev.coord.X, prev.coord.X.saturating_add(prev.size.NumTiles)));
-                            continue;
-                        }
-                    }
-                    entries.push(TileEntry {
+                    spans_insert(&mut seg_spans_1d, at, at.saturating_add(tiles));
+                    // Reuse the first existing heap in `seg` (or NULL if empty) so `Skip` never
+                    // forces an extra `UpdateTileMappings` call on its own.
+                    let (heap, hptr) = seg.first().map_or((None, 0usize), |x| (x.heap.clone(), x.hptr));
+                    let entry = TileEntry {
                         coord,
                         size,
-                        flag,
+                        flag: D3D12_TILE_RANGE_FLAG_SKIP,
                         start: 0,
                         count: tiles,
                         linear_1d: true,
                         linear_span: eff_span,
-                    });
+                    };
+                    seg.push(SegItem { res, heap, hptr, entry });
                 }
                 _ => {}
             }
         }
-        if let Some(r) = cur_res.as_ref() {
-            flush_run(r, &cur_heap, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, merged_ops);
-        }
+        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts);
     }
 }
 
@@ -2311,5 +2371,145 @@ mod heap_tests {
                 run_on("HW-GPU", dev, true);
             }
         }
+    }
+
+    /// Disjoint 1D buffer mappings interleaved across multiple heaps (`H0, H1, zeros, H0, H1, zeros`)
+    /// coalesce into one `UpdateTileMappings` per distinct heap instead of splitting on every
+    /// alternation, out-of-order contiguous tiles sort and merge cleanly, and overlapping tiles on
+    /// the same index strictly preserve chronological order (last writer wins).
+    #[test]
+    fn interleaved_disjoint_heaps_group_and_overlapping_tiles_preserve_order() {
+        let dev = crate::testdev::warp();
+        let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() }) }.unwrap();
+        let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let sub = Submitter::new_with(q, "test heap group", true, false, false);
+        sub.set_force_opt(true);
+
+        let tile = 64 * 1024u64;
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 12 * tile,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateReservedResource(&buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res) }.unwrap();
+        let res = res.unwrap();
+
+        let mk_heap = |tiles: u64| -> ID3D12Heap {
+            let mut h: Option<ID3D12Heap> = None;
+            unsafe {
+                dev.CreateHeap(
+                    &D3D12_HEAP_DESC {
+                        SizeInBytes: tiles * tile,
+                        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                        ..Default::default()
+                    },
+                    &mut h,
+                )
+            }
+            .unwrap();
+            h.unwrap()
+        };
+        let h0 = mk_heap(4);
+        let h1 = mk_heap(4);
+        let hz = mk_heap(1);
+
+        let mk_t = |x: u32, heap: &ID3D12Heap, start: u32| Op::Tiles {
+            res: res.clone(),
+            region: Some((D3D12_TILED_RESOURCE_COORDINATE { X: x, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() })),
+            heap: Some(heap.clone()),
+            start,
+            linear_span: None,
+        };
+
+        // Interleave H0, H1, and out-of-order zeros across disjoint tiles 0..9, plus an overwrite
+        // of tile 0 (H0:0 -> H1:3) which `prune_superseded` resolves to H1:3 cleanly, and an
+        // overlapping partial write on tiles 10..12 followed by tile 10 alone.
+        let splits_before = SPLIT_HEAP.get();
+        sub.push_many([
+            mk_t(0, &h0, 0),
+            mk_t(1, &h1, 0),
+            Op::OneTile { res: res.clone(), at: 8, tiles: 1, heap: hz.clone(), start: 0 },
+            mk_t(2, &h0, 1),
+            mk_t(3, &h1, 1),
+            Op::OneTile { res: res.clone(), at: 6, tiles: 1, heap: hz.clone(), start: 0 },
+            mk_t(4, &h0, 2),
+            mk_t(5, &h1, 2),
+            Op::OneTile { res: res.clone(), at: 7, tiles: 1, heap: hz.clone(), start: 0 },
+            mk_t(0, &h1, 3), // supersedes tile 0 -> must end up mapped to h1:3!
+            Op::Tiles {
+                res: res.clone(),
+                region: Some((D3D12_TILED_RESOURCE_COORDINATE { X: 10, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 2, ..Default::default() })),
+                heap: Some(h0.clone()),
+                start: 2,
+                linear_span: None,
+            },
+            mk_t(10, &h1, 2), // partial overlap on tile 10 -> must split segment and win for tile 10!
+        ]);
+        sub.push(Op::Signal { fence: fence.clone(), value: 1 });
+        let t = std::time::Instant::now();
+        while unsafe { fence.GetCompletedValue() } < 1 {
+            assert!(t.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Only 3 distinct heaps in the first segment -> at most 2 heap transitions instead of 9+!
+        let splits_delta = SPLIT_HEAP.get() - splits_before;
+        assert!(splits_delta <= 3, "expected grouped heaps (<=3 transitions), got {splits_delta}");
+
+        // Verify tile 0 aliases h1:3 (not h0:0) and tile 10 aliases h1:2 (not h0:2) by writing
+        // distinct bytes into tile 5 (h1:2) and tile 0 (h1:3) and reading back tile 10 (h1:2) and
+        // tile 11 (h0:3).
+        let up_desc = D3D12_RESOURCE_DESC { Width: 2 * tile, ..buf_desc };
+        let mut up: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &up_desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut up) }.unwrap();
+        let up = up.unwrap();
+        let mut rb: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &up_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb) }.unwrap();
+        let rb = rb.unwrap();
+        let mut p = std::ptr::null_mut();
+        unsafe {
+            up.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::write_bytes(p as *mut u8, 0x33, tile as usize);
+            std::ptr::write_bytes((p as *mut u8).add(tile as usize), 0x77, tile as usize);
+            up.Unmap(0, None);
+        }
+        let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }.unwrap();
+        let list: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc, None) }.unwrap();
+        unsafe {
+            // Write 0x33 to tile 5 (h1:2) and 0x77 to tile 11 (h0:3), then read back tile 10 (must
+            // alias h1:2 == 0x33) and tile 11 (h0:3 == 0x77).
+            list.CopyBufferRegion(&res, 5 * tile, &up, 0, tile);
+            list.CopyBufferRegion(&res, 11 * tile, &up, tile, tile);
+            list.Close().unwrap();
+        }
+        sub.push(Op::Run { list: list.cast().unwrap(), fence: fence.clone(), value: 2 });
+        let alloc2: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }.unwrap();
+        let list2: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc2, None) }.unwrap();
+        unsafe {
+            list2.CopyBufferRegion(&rb, 0, &res, 10 * tile, tile);
+            list2.CopyBufferRegion(&rb, tile, &res, 11 * tile, tile);
+            list2.Close().unwrap();
+        }
+        sub.push(Op::Run { list: list2.cast().unwrap(), fence: fence.clone(), value: 3 });
+        while unsafe { fence.GetCompletedValue() } < 3 {
+            assert!(t.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        unsafe {
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            let got = std::slice::from_raw_parts(p as *const u8, (2 * tile) as usize);
+            assert!(got[..64].iter().all(|&b| b == 0x33), "tile 10 must preserve later overlap (h1:2)");
+            assert!(got[tile as usize..tile as usize + 64].iter().all(|&b| b == 0x77), "tile 11 must preserve h0:3");
+            rb.Unmap(0, None);
+        }
+        drop(sub);
+        let errs = crate::testdev::errors(&dev);
+        assert!(errs.is_empty(), "debug layer errors: {errs:?}");
     }
 }

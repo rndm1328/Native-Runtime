@@ -6453,6 +6453,9 @@ impl Drop for PageBatchGuard {
 
 fn map_regions(regions: Vec<(u64, Vec<[u32; 3]>)>) {
     let _batch = PageBatchGuard(ON_PAGE_BATCH.get().copied().inspect(|f| f(true)));
+    let mut ops: Vec<mem::PageMapOp> = Vec::with_capacity(regions.len() * 2);
+    let mut maps_total = 0u64;
+    let mut unmaps_total = 0u64;
     for (rva, entries) in regions {
         if page_census_on() {
             let (same, none_again) = PAGE_CENSUS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).region(rva, &entries);
@@ -6466,14 +6469,10 @@ fn map_regions(regions: Vec<(u64, Vec<[u32; 3]>)>) {
         let mut va = rva as usize;
         let mut run: Vec<u64> = Vec::new();
         let mut run_va = va;
-        let flush = |run: &mut Vec<u64>, at: usize| {
+        let push_run = |ops: &mut Vec<mem::PageMapOp>, run: &mut Vec<u64>, at: usize, maps_total: &mut u64| {
             if !run.is_empty() {
-                if !mem::map_pages(at, run) {
-                    host::log!("gfx: mapping {} pool pages at {at:#x} failed", run.len());
-                    host::stop!("gfx: mem refused a streaming page mapping (those pages left unmapped)", ());
-                }
-                PAGE_MAPS.add(run.len() as u64);
-                run.clear();
+                *maps_total += run.len() as u64;
+                ops.push(mem::PageMapOp::Map { va: at, pages: std::mem::take(run) });
             }
         };
         for e in entries {
@@ -6492,9 +6491,9 @@ fn map_regions(regions: Vec<(u64, Vec<[u32; 3]>)>) {
                     va += POOL_PAGE;
                 }
                 [2, 0, count] => {
-                    flush(&mut run, run_va);
-                    mem::unmap_pages(va, count as usize * POOL_PAGE / mem::PAGE);
-                    PAGE_UNMAPS.add(count as u64);
+                    push_run(&mut ops, &mut run, run_va, &mut maps_total);
+                    ops.push(mem::PageMapOp::Unmap { va, count: count as usize * POOL_PAGE / mem::PAGE });
+                    unmaps_total += count as u64;
                     va += count as usize * POOL_PAGE;
                 }
                 e => {
@@ -6503,7 +6502,19 @@ fn map_regions(regions: Vec<(u64, Vec<[u32; 3]>)>) {
                 }
             }
         }
-        flush(&mut run, run_va);
+        push_run(&mut ops, &mut run, run_va, &mut maps_total);
+    }
+    if !ops.is_empty() {
+        if !mem::map_gpu_page_ops(&ops) {
+            host::log!("gfx: mapping {} pool pages across {} ops failed", maps_total, ops.len());
+            host::stop!("gfx: mem refused a streaming page mapping (those pages left unmapped)", ());
+        }
+        if maps_total != 0 {
+            PAGE_MAPS.add(maps_total);
+        }
+        if unmaps_total != 0 {
+            PAGE_UNMAPS.add(unmaps_total);
+        }
     }
 }
 

@@ -53,6 +53,10 @@ static NOT_WHOLLY: host::Counter = host::Counter::new("mem: pool release: sent p
 static WINDOW_DELAYED: host::Counter = host::Counter::new("mem: pool release: sent pages read by a window fill, their trim delayed");
 static NOWHERE: host::Counter = host::Counter::new("mem: pool release: sent pages shown at no address mem knows (nothing to drop)");
 
+pub(crate) fn trim_on() -> bool {
+    trim()
+}
+
 fn trim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_POOL_RELEASE").as_deref() {

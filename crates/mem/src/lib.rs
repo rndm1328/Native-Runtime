@@ -73,7 +73,7 @@ pub use resident::in_working_set;
 pub use residue::{graphics_page_sent, read_census_holds};
 pub use viewed::viewed;
 pub use ring::{chunk_handed, ring_address, ring_flush, ring_home};
-pub use streaming::{gpu_window_virtual_only_active, on_pool, pool_page, pool_page_bytes, pool_page_number, pool_windows, PoolEvent, PoolView, PoolWindows};
+pub use streaming::{gpu_window_virtual_only_active, on_pool, on_pool_batch, pool_page, pool_page_bytes, pool_page_number, pool_windows, PoolEvent, PoolView, PoolWindows};
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -361,6 +361,7 @@ fn freed_range(addr: usize, size: usize, release: bool) -> (usize, usize) {
         };
         let before = s.regions.len();
         if release && len != 0 {
+            s.pages.drain_deferred_cpu_views_in(addr, len);
             s.pages.unregister_placeholder(addr, len);
             streaming::clear_virtual_gpu_window_if_in(addr, len);
             s.regions.retain(|o| o.base + o.size <= addr || o.base >= addr + len);
@@ -1250,6 +1251,101 @@ pub fn on_map(f: fn(&MapEvent)) {
 /// (`stream`'s cache of ranges known readable).
 pub fn on_free(f: fn(usize, usize)) {
     FREE_LISTENERS.write().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
+/// One map or unmap step inside a batched GPU-view page mapping call (`map_gpu_page_ops`).
+pub enum PageMapOp {
+    Map { va: usize, pages: Vec<u64> },
+    Unmap { va: usize, count: usize },
+}
+
+/// Apply a sequence of GPU-view page map/unmap operations under a single `mem::state()` hold
+/// (when not in shared single-window mode) and dispatch one coalesced `fire(ev)` / `on_pool_batch`
+/// notification afterward, preserving exact per-address order.
+pub fn map_gpu_page_ops(ops: &[PageMapOp]) -> bool {
+    if ops.is_empty() {
+        return true;
+    }
+    let shared_win = streaming::pool_windows().filter(|w| w.cpu == w.gpu);
+    if shared_win.is_some() {
+        let mut ok = true;
+        for op in ops {
+            match op {
+                PageMapOp::Map { va, pages } => ok &= map_as(PoolView::Gpu, *va, pages.len(), Some(pages)),
+                PageMapOp::Unmap { va, count } => {
+                    map_as(PoolView::Gpu, *va, *count, None);
+                }
+            }
+        }
+        return ok;
+    }
+    let mut ev = Vec::new();
+    let mut ok = true;
+    let mut mapped_vas = Vec::new();
+    let mut coalesce_regions: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut s = state();
+        for op in ops {
+            match op {
+                PageMapOp::Map { va, pages } => {
+                    if pages.is_empty() {
+                        continue;
+                    }
+                    let bytes = pages.len() * PAGE;
+                    if resources::on_card(*va, bytes) {
+                        drop(s);
+                        ok &= show_on_card(*va, pages);
+                        s = state();
+                        continue;
+                    }
+                    let is_part = s.regions.iter().filter(|r| *va >= r.base && *va < r.base + r.size).min_by_key(|r| r.size).is_some_and(|r| r.home == Part);
+                    if is_part {
+                        drop(s);
+                        ok &= map_pages_inner(*va, pages.len(), Some(pages));
+                        s = state();
+                        continue;
+                    }
+                    shown_twice(&s, *va, pages);
+                    let m_ok = s.pages.map(*va, pages, &mut ev);
+                    ok &= m_ok;
+                    if m_ok {
+                        mapped_vas.push(*va);
+                    }
+                }
+                PageMapOp::Unmap { va, count } => {
+                    if *count == 0 {
+                        continue;
+                    }
+                    let bytes = *count * PAGE;
+                    if resources::on_card(*va, bytes) {
+                        drop(s);
+                        card_pages_gone(*va, bytes);
+                        s = state();
+                        continue;
+                    }
+                    s.pages.unmap(*va, bytes, &mut ev);
+                    if !streaming::is_virtual_gpu_window(*va, bytes) {
+                        if let Some(r) = s.region(*va, bytes) {
+                            let pair = (r.base, r.size);
+                            if !coalesce_regions.contains(&pair) {
+                                coalesce_regions.push(pair);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (base, size) in coalesce_regions {
+            s.pages.coalesce(base, size);
+        }
+    }
+    fire(ev);
+    for va in mapped_vas {
+        if region_at(va).is_some_and(|r| r.home == Part) {
+            resources::graphics_heap_mapped(Some(va));
+        }
+    }
+    ok
 }
 
 /// Map `pages` (numbers from XMemAllocatePhysicalPages) at `va`, as the game's own call does.

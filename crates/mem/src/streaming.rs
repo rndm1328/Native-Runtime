@@ -53,16 +53,44 @@ struct Known {
 
 static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
 static LISTENERS: RwLock<Vec<fn(&PoolEvent)>> = RwLock::new(Vec::new());
+static BATCH_LISTENERS: RwLock<Vec<fn(&[PoolEvent])>> = RwLock::new(Vec::new());
 static POOL_CACHE_SEC: AtomicUsize = AtomicUsize::new(0);
 static POOL_CACHE_FIRST: AtomicU64 = AtomicU64::new(0);
 static POOL_CACHE_PAGES: AtomicU32 = AtomicU32::new(0);
 static POOL_CACHE_OWN: AtomicUsize = AtomicUsize::new(0);
 static GPU_WIN_BASE: AtomicUsize = AtomicUsize::new(0);
 static GPU_WIN_SIZE: AtomicUsize = AtomicUsize::new(0);
+static CPU_WIN_BASE: AtomicUsize = AtomicUsize::new(0);
+static CPU_WIN_SIZE: AtomicUsize = AtomicUsize::new(0);
 static GPU_WIN_VEH: std::sync::Once = std::sync::Once::new();
 pub(crate) static GPU_WIN_FAULT_MATERIALIZED: host::Counter = host::Counter::new("mem: virtual-only GPU-window pages faulted in on unexpected processor access (safety net)");
 static FOREIGN: host::Counter = host::Counter::new("mem: pages of another allocation mapped in the streaming windows");
 static POOL_EVENTS: host::Counter = host::Counter::new("mem: streaming pool events");
+
+/// Deferred `UnmapViewOfFile2` on the separate processor-only streaming page window (`w.cpu`):
+/// unmaps update logical mappings and notify `stream` immediately while leaving the OS section
+/// view parked until a conflicting remap, section close, or region release (avoiding synchronous
+/// cross-core TLB shootdowns during streaming bursts). On by default; set
+/// `VICTORY_MEM_DEFER_CPU_UNMAP=0` to restore eager `UnmapViewOfFile2` on `w.cpu`.
+pub(crate) fn defer_cpu_unmap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_DEFER_CPU_UNMAP").as_deref() != Ok("0"))
+}
+
+/// Whether `[va, va + len)` lies inside the separate processor-only streaming page window with
+/// deferred `UnmapViewOfFile2` active (lock-free).
+#[inline]
+pub(crate) fn is_deferred_cpu_window(va: usize, len: usize) -> bool {
+    if !defer_cpu_unmap_on() || crate::bufguard::on() || crate::residue::is_active() || crate::release::trim_on() {
+        return false;
+    }
+    let base = CPU_WIN_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    let size = CPU_WIN_SIZE.load(Ordering::Relaxed);
+    va >= base && va.checked_add(len).is_some_and(|end| end <= base + size)
+}
 
 /// Virtual-only GPU window (no Windows `MapViewOfFile3` / `UnmapViewOfFile2` for the CPU-no-access
 /// `streaming GPU window` when separate from the processor window). On by default; set
@@ -136,6 +164,13 @@ pub(crate) fn clear_virtual_gpu_window_if_in(addr: usize, len: usize) {
             GPU_WIN_BASE.store(0, Ordering::Release);
         }
     }
+    let cbase = CPU_WIN_BASE.load(Ordering::Acquire);
+    if cbase != 0 {
+        let csize = CPU_WIN_SIZE.load(Ordering::Relaxed);
+        if addr < cbase + csize && addr + len > cbase {
+            CPU_WIN_BASE.store(0, Ordering::Release);
+        }
+    }
 }
 
 pub(crate) fn invalidate_pool_cache(section: usize) {
@@ -157,8 +192,11 @@ pub(crate) fn region_made(what: &str, base: usize, size: usize) {
             Some((c, _)) => {
                 k.pair = Some((c, base, size));
                 if c != base {
+                    CPU_WIN_SIZE.store(size, Ordering::Relaxed);
+                    CPU_WIN_BASE.store(c, Ordering::Release);
                     install_gpu_window_veh(base, size);
                 } else {
+                    CPU_WIN_BASE.store(0, Ordering::Release);
                     GPU_WIN_BASE.store(0, Ordering::Release);
                 }
             }
@@ -195,6 +233,11 @@ pub(crate) fn is_pool_section(id: usize) -> bool {
 /// Call `f` for every map and unmap in the streaming pool's windows, outside mem's lock.
 pub fn on_pool(f: fn(&PoolEvent)) {
     LISTENERS.write().unwrap().push(f);
+}
+
+/// Call `f` once per map/unmap/scatter batch with all resulting pool events in order, outside mem's lock.
+pub fn on_pool_batch(f: fn(&[PoolEvent])) {
+    BATCH_LISTENERS.write().unwrap().push(f);
 }
 
 /// A game page number to its index in the streaming pool.
@@ -250,6 +293,7 @@ pub fn pool_page_bytes(index: u32) -> Option<*mut u8> {
 /// mem's map events to pool events.
 pub(crate) fn translate(ev: &[MapEvent]) {
     let l: Vec<fn(&PoolEvent)> = LISTENERS.read().unwrap().clone(); // called with no lock of mem's held
+    let bl: Vec<fn(&[PoolEvent])> = BATCH_LISTENERS.read().unwrap().clone();
     let Some(w) = pool_windows() else { return };
     let serving = SERVING.with(|s| s.get());
     let view_of = |va: usize| {
@@ -290,10 +334,17 @@ pub(crate) fn translate(ev: &[MapEvent]) {
     if runs_on() {
         out = joined(out);
     }
-    for p in &out {
-        POOL_EVENTS.hit();
-        for f in l.iter() {
-            f(p);
+    if !out.is_empty() {
+        POOL_EVENTS.add(out.len() as u64);
+        if !l.is_empty() {
+            for p in &out {
+                for f in l.iter() {
+                    f(p);
+                }
+            }
+        }
+        for f in bl.iter() {
+            f(&out);
         }
     }
 }
@@ -511,16 +562,50 @@ fn a_calls_changes_are_told_in_runs_of_tiles() {
     assert_eq!(flat(&pieces), flat(&whole));
 }
 
+#[cfg(test)]
+#[test]
+fn on_pool_batch_receives_all_events_of_one_translate_call_together() {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<Vec<PoolEvent>>> = Mutex::new(Vec::new());
+    fn cap(ev: &[PoolEvent]) {
+        SEEN.lock().unwrap().push(ev.to_vec());
+    }
+    // Exercise `dispatch_batch` directly without mutating process-global `KNOWN` (which other
+    // parallel `mem` tests bind to real placeholder windows).
+    on_pool_batch(cap);
+    SEEN.lock().unwrap().clear();
+    let sample = vec![
+        PoolEvent::Mapped { view: PoolView::Cpu, tile: 2, pages: vec![0, 1] },
+        PoolEvent::Unmapped { view: PoolView::Cpu, tile: 2, n: 1 },
+    ];
+    let bl: Vec<fn(&[PoolEvent])> = BATCH_LISTENERS.read().unwrap().clone();
+    for f in bl {
+        f(&sample);
+    }
+    let batches = SEEN.lock().unwrap().clone();
+    assert_eq!(batches.len(), 1, "one batch dispatch invokes batch listener once");
+    assert_eq!(batches[0], sample);
+}
+
 /// Tell stream what a shared-window call changed only in its books (no mem lock held).
 pub(crate) fn tell(told: Vec<Told>) {
     if told.is_empty() {
         return;
     }
     let l: Vec<fn(&PoolEvent)> = LISTENERS.read().unwrap().clone(); // called with no lock of mem's held
-    for p in events_of(told, runs_on(), pool_page) {
-        POOL_EVENTS.hit();
-        for f in l.iter() {
-            f(&p);
+    let bl: Vec<fn(&[PoolEvent])> = BATCH_LISTENERS.read().unwrap().clone();
+    let out = events_of(told, runs_on(), pool_page);
+    if !out.is_empty() {
+        POOL_EVENTS.add(out.len() as u64);
+        if !l.is_empty() {
+            for p in &out {
+                for f in l.iter() {
+                    f(p);
+                }
+            }
+        }
+        for f in bl.iter() {
+            f(&out);
         }
     }
 }

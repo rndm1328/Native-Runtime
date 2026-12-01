@@ -1038,6 +1038,12 @@ static ARRIVALS: host::Counter = host::Counter::new("stream: requests arrived");
 static ARRIVED_BYTES: host::Counter = host::Counter::new("stream: bytes arrived");
 static FAILED: host::Counter = host::Counter::new("stream: requests failed");
 static PANICKED: host::Counter = host::Counter::new("stream: requests whose work panicked (failed, the queue goes on)");
+static REQUEST_BATCHES: host::Counter = host::Counter::new("stream: DirectStorage worker request mini-batches");
+
+/// Maximum DirectStorage requests coalesced into one worker mini-batch during backlogs so
+/// `wire::arrived_batch`, `urgent`, and `tex-conv` amortize `wire_lock` without delaying quiet bursts.
+const DSTORAGE_BATCH_MAX: usize = 8;
+const DSTORAGE_BATCH_MAX_BYTES: u64 = 1 << 20;
 
 fn workers() -> &'static Workers {
     WORKERS.get_or_init(|| {
@@ -1049,29 +1055,56 @@ fn workers() -> &'static Workers {
                 .spawn(move || {
                     crate::wire::set_thread_known_prio(windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0);
                     let mut buf = Vec::new();
+                    enum Work {
+                        Task(Box<dyn FnOnce() + Send>),
+                        Requests(Vec<(u64, Request, Arc<Mutex<Order>>, u64)>),
+                    }
                     loop {
-                        let job = {
+                        let work = {
                             let mut q = w.jobs.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 if let Some(j) = next_job(&mut q, w.n) {
-                                    // Marked running before the jobs lock goes, and cleared under
-                                    // the order lock once finished: a request is always queued,
-                                    // running or finished (the pending dump and the tests read it).
-                                    if let Some(slot) = RUNNING.get(k) {
-                                        let mark = match &j {
-                                            Job::Request { seq, order, .. } => (Arc::as_ptr(order) as usize, *seq),
-                                            Job::Task(_) => (0, 0),
-                                        };
-                                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((mark.0, mark.1, std::time::Instant::now()));
+                                    match j {
+                                        Job::Task(f) => {
+                                            if let Some(slot) = RUNNING.get(k) {
+                                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((0, 0, std::time::Instant::now()));
+                                            }
+                                            break Work::Task(f);
+                                        }
+                                        Job::Request { seq, req, order, log } => {
+                                            if let Some(slot) = RUNNING.get(k) {
+                                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((Arc::as_ptr(&order) as usize, seq, std::time::Instant::now()));
+                                            }
+                                            let rem = q.len();
+                                            let target = if rem >= w.n {
+                                                ((rem / w.n) + 1).min(DSTORAGE_BATCH_MAX)
+                                            } else {
+                                                1
+                                            };
+                                            let mut batch = Vec::with_capacity(target);
+                                            let mut bytes = u64::from(req.dest_size);
+                                            batch.push((seq, req, order, log));
+                                            while batch.len() < target && bytes < DSTORAGE_BATCH_MAX_BYTES {
+                                                let Some(pos) = q.iter().position(|x| matches!(x, Job::Request { .. })) else { break };
+                                                if let Some(Job::Request { req: next_req, .. }) = q.get(pos) {
+                                                    if bytes + u64::from(next_req.dest_size) > DSTORAGE_BATCH_MAX_BYTES {
+                                                        break;
+                                                    }
+                                                }
+                                                let Some(Job::Request { seq, req, order, log }) = q.remove(pos) else { break };
+                                                bytes += u64::from(req.dest_size);
+                                                batch.push((seq, req, order, log));
+                                            }
+                                            break Work::Requests(batch);
+                                        }
                                     }
-                                    break j;
                                 }
                                 q = w.ready.wait(q).unwrap_or_else(|e| e.into_inner());
                             }
                         };
-                        let (seq, req, order, log) = match job {
-                            Job::Request { seq, req, order, log } => (seq, req, order, log),
-                            Job::Task(f) => {
+                        let batch = match work {
+                            Work::Requests(b) => b,
+                            Work::Task(f) => {
                                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
                                     PANICKED.hit();
                                 }
@@ -1086,39 +1119,69 @@ fn workers() -> &'static Workers {
                             }
                         };
                         let me = k;
-                        let cancelled = order.lock().unwrap_or_else(|e| e.into_inner()).cancels.iter().any(|&(before, mask, value)| seq < before && req.tag & mask == value);
-                        // A panic in a request fails it (named), never loses its sequence number.
-                        let hr = if cancelled {
-                            CANCELLED.hit();
-                            E_ABORT
-                        } else {
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&req, &mut buf))).unwrap_or_else(|_| {
-                                PANICKED.hit();
-                                E_FAIL
-                            })
-                        };
-                        if req.options & OPT_MEMORY == 0 && req.source != 0 {
-                            release::<DsFile>(req.source as *mut c_void);
-                        }
-                        if log != 0 {
-                            // The bytes in place (or not): before any status is set.
-                            let head = (hr == S_OK && req.options & OPT_PAGES == 0 && req.dest_size > 0).then(|| unsafe { std::slice::from_raw_parts(req.dest as *const u8, (req.dest_size as usize).min(16)) });
-                            host::archlog::done(log, if hr == S_OK { u64::from(req.dest_size) } else { 0 }, &format!("request finished (hr {hr:#x})"), head);
-                        }
-                        let mut o = order.lock().unwrap_or_else(|e| e.into_inner());
-                        if hr != S_OK {
-                            FAILED.hit();
-                            if o.failed == S_OK {
-                                o.failed = hr;
+                        REQUEST_BATCHES.hit();
+                        let mut arrivals = Vec::with_capacity(batch.len());
+                        let mut done_list = Vec::with_capacity(batch.len());
+                        for (idx, (seq, req, order, log)) in batch.into_iter().enumerate() {
+                            if idx > 0 {
+                                if let Some(slot) = RUNNING.get(me) {
+                                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((Arc::as_ptr(&order) as usize, seq, std::time::Instant::now()));
+                                }
                             }
+                            let cancelled = order.lock().unwrap_or_else(|e| e.into_inner()).cancels.iter().any(|&(before, mask, value)| seq < before && req.tag & mask == value);
+                            // A panic in a request fails it (named), never loses its sequence number.
+                            let (hr, arrived) = if cancelled {
+                                CANCELLED.hit();
+                                (E_ABORT, None)
+                            } else {
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_inner(&req, &mut buf))).unwrap_or_else(|_| {
+                                    PANICKED.hit();
+                                    (E_FAIL, None)
+                                })
+                            };
+                            if req.options & OPT_MEMORY == 0 && req.source != 0 {
+                                release::<DsFile>(req.source as *mut c_void);
+                            }
+                            if log != 0 {
+                                // The bytes in place (or not): before any status is set.
+                                let head = (hr == S_OK && req.options & OPT_PAGES == 0 && req.dest_size > 0).then(|| unsafe { std::slice::from_raw_parts(req.dest as *const u8, (req.dest_size as usize).min(16)) });
+                                host::archlog::done(log, if hr == S_OK { u64::from(req.dest_size) } else { 0 }, &format!("request finished (hr {hr:#x})"), head);
+                            }
+                            if let Some(a) = arrived {
+                                arrivals.push(a);
+                            }
+                            done_list.push((seq, hr, order));
                         }
-                        o.above.insert(seq);
-                        o.open.remove(&seq);
-                        if let Some(slot) = RUNNING.get(me) {
-                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        if !arrivals.is_empty() {
+                            crate::wire::arrived_batch(&arrivals);
                         }
-                        FINISHED.hit();
-                        settle(&mut o);
+                        let mut i = 0;
+                        while i < done_list.len() {
+                            let order = &done_list[i].2;
+                            let mut j = i + 1;
+                            while j < done_list.len() && Arc::ptr_eq(order, &done_list[j].2) {
+                                j += 1;
+                            }
+                            let mut o = order.lock().unwrap_or_else(|e| e.into_inner());
+                            for &(seq, hr, _) in &done_list[i..j] {
+                                if hr != S_OK {
+                                    FAILED.hit();
+                                    if o.failed == S_OK {
+                                        o.failed = hr;
+                                    }
+                                }
+                                o.above.insert(seq);
+                                o.open.remove(&seq);
+                                FINISHED.hit();
+                            }
+                            if j == done_list.len() {
+                                if let Some(slot) = RUNNING.get(me) {
+                                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                }
+                            }
+                            settle(&mut o);
+                            i = j;
+                        }
                     }
                 })
                 .expect("a stream worker thread");
@@ -1127,8 +1190,20 @@ fn workers() -> &'static Workers {
     })
 }
 
-/// One request: read its source, decode as its options ask, write its destination.
+/// One request: read its source, decode as its options ask, write its destination, and immediately
+/// notify `wire` (used by synchronous/inline test callers).
+#[cfg(test)]
 fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
+    let (hr, arrived) = run_inner(r, buf);
+    if let Some(a) = arrived {
+        crate::wire::arrived_batch(&[a]);
+    }
+    hr
+}
+
+/// One request: read its source, decode as its options ask, write its destination, returning any
+/// completed arrival record for batched notification (`wire::arrived_batch`).
+fn run_inner(r: &Request, buf: &mut Vec<u8>) -> (Hr, Option<crate::wire::Arrived>) {
     let src_len = r.source_size as usize;
     let src: &[u8] = if r.options & OPT_MEMORY != 0 {
         // SAFETY: the game's own memory, `source_size` bytes at `source`.
@@ -1136,13 +1211,13 @@ fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
     } else {
         if r.source == 0 {
             host::log!("stream: a DirectStorage request with no source file");
-            return E_INVALIDARG;
+            return (E_INVALIDARG, None);
         }
         let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
         buf.resize(src_len, 0);
         if let Err(e) = read_at(&f.file, buf, r.offset) {
             host::log!("stream: a DirectStorage read of {src_len} bytes at {:#x} failed: {e}", r.offset);
-            return E_FAIL;
+            return (E_FAIL, None);
         }
         buf
     };
@@ -1184,9 +1259,10 @@ fn run(r: &Request, buf: &mut Vec<u8>) -> Hr {
     if hr == S_OK {
         ARRIVALS.hit();
         ARRIVED_BYTES.add(n as u64);
-        crate::wire::arrived_at(r.dest, n as u64);
+        (hr, Some(crate::wire::Arrived::At { va: r.dest, len: n as u64 }))
+    } else {
+        (hr, None)
     }
-    hr
 }
 
 static VIA_BUFFER: host::Counter = host::Counter::new("stream: requests decoded into a worker's buffer, then copied (the destination is write-combined memory)");
@@ -1203,10 +1279,10 @@ fn write_combined(va: usize) -> bool {
 /// bytes start at the low 16 bits of `dest_page_offset` in the first page. exe: X-141 (the page
 /// table's values); X-344, X-345 (the destination is a page-table entry; the u16 at +0x10 is the
 /// address's offset in its 64 KiB tile).
-fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
+fn to_pages(r: &Request, src: &[u8], n: usize) -> (Hr, Option<crate::wire::Arrived>) {
     if n == 0 {
         ARRIVALS.hit();
-        return S_OK;
+        return (S_OK, None);
     }
     let off = (r.dest_page_offset & 0xffff) as usize;
     let count = (off + n).div_ceil(mem::PAGE);
@@ -1216,7 +1292,7 @@ fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
     for &page in pages {
         let Some(p) = mem::page_bytes(page) else {
             host::log!("stream: a page-list request names page {page:#x}, which mem does not know");
-            return E_FAIL;
+            return (E_FAIL, None);
         };
         at.push(p);
     }
@@ -1227,7 +1303,7 @@ fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
         let dst = unsafe { std::slice::from_raw_parts_mut(at[0].add(off), n) };
         let hr = decode(r.options, src, dst);
         if hr != S_OK {
-            return hr;
+            return (hr, None);
         }
     } else {
         SCATTERED.hit();
@@ -1245,13 +1321,13 @@ fn to_pages(r: &Request, src: &[u8], n: usize) -> Hr {
             hr
         });
         if hr != S_OK {
-            return hr;
+            return (hr, None);
         }
     }
     ARRIVALS.hit();
     ARRIVED_BYTES.add(n as u64);
-    crate::wire::arrived_pages(pages, off as u64, n as u64);
-    S_OK
+    let idx: Vec<u32> = pages.iter().filter_map(|&p| mem::pool_page(p)).collect();
+    (S_OK, Some(crate::wire::Arrived::Pages { idx, off: off as u64, len: n as u64 }))
 }
 
 static SCATTERED: host::Counter = host::Counter::new("stream: page-list requests over pages not in a row (decoded into a worker's buffer, then copied)");
