@@ -611,10 +611,15 @@ pub(crate) fn debug_first() {
                 }
             }
             let mut debug: Option<ID3D12Debug> = None;
-            // VICTORY_D3D_DEBUG=0: no debug layer (a measured release run); on otherwise.
-            let want_debug = std::env::var("VICTORY_D3D_DEBUG").as_deref() != Ok("0");
+            // VICTORY_D3D_DEBUG=1: force debug layer on; =0: force off.
+            // Unset: off in release builds (normal play/benchmarks), on in diag and test builds.
+            let want_debug = match std::env::var("VICTORY_D3D_DEBUG").as_deref() {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => cfg!(debug_assertions) || cfg!(test),
+            };
             if !want_debug {
-                host::log!("gfx: device step: the debug layer left off (VICTORY_D3D_DEBUG=0)");
+                host::log!("gfx: device step: the debug layer left off (VICTORY_D3D_DEBUG=1 to enable)");
             }
             match if want_debug { step("debug interface", || D3D12GetDebugInterface(&mut debug)) } else { Ok(()) } {
                 Ok(()) => {
@@ -940,6 +945,9 @@ pub(crate) struct PipelinePre {
     /// Pipelines: the game's description's key (`pipelib::game_*_key`), published via `has_game_key`.
     game_key_lo: AtomicU64,
     game_key_hi: AtomicU64,
+    /// Graphics pipelines: exact shader-stage combo hash (`0`: none / compute), for background
+    /// sibling pre-warming on `first_bind`.
+    stage_combo: AtomicU64,
     /// Compiled state, populated once in `pipeline_made()`.
     made: OnceLock<Box<PipelineMade>>,
     /// Pipelines: their colour target formats (PC DXGI_FORMAT values, written once at creation).
@@ -951,6 +959,8 @@ pub(crate) struct PipelinePre {
     pending: AtomicBool,
     /// Pipelines: a list has bound it this run.
     bound: AtomicBool,
+    /// Pipelines: queued ahead from `bound_before` (eligible for low-priority fade prebuild).
+    ahead: AtomicBool,
 }
 
 impl PipelinePre {
@@ -973,6 +983,14 @@ impl PipelinePre {
             debug_assert!(v <= u16::MAX as u32);
             a.store(v as u16, Relaxed);
         }
+    }
+    #[inline]
+    fn set_stage_combo(&self, combo: u64) {
+        self.stage_combo.store(combo, Relaxed);
+    }
+    #[inline]
+    fn stage_combo(&self) -> u64 {
+        self.stage_combo.load(Relaxed)
     }
     #[inline]
     fn rt_formats(&self) -> [u32; 8] {
@@ -1009,6 +1027,9 @@ pub(crate) struct ResourcePre {
     /// Textures: the layout gfx last moved the whole resource to (slot 146), plus one; 0 unknown.
     /// Read by the present; checked against barriers out of layout 31.
     layout: AtomicU32,
+    /// Textures: packed immutable subresource shape `(mips | slices << 6 | planes << 19)` once
+    /// registered in `layouts::SUBMITTED` (0: not cached yet), avoiding `SUBMITTED.lock()` per barrier.
+    layout_shape: AtomicU32,
     /// Textures `stream` made for a streamed address (slot 133): only stream writes them, and they
     /// stay in the common layout, so the game's barriers on them are dropped (agreed with lane E).
     streamed: AtomicBool,
@@ -1415,6 +1436,11 @@ static DIRECT_QUEUE: AtomicPtr<Obj> = AtomicPtr::new(std::ptr::null_mut());
 /// The real device, once made (it may be before the game's own device creation).
 pub fn device() -> Option<ID3D12Device> {
     REAL_DEVICE.get().cloned()
+}
+/// Raw pointer of the real device without COM `AddRef`/`Release` (0 before device creation).
+#[inline]
+pub(crate) fn device_raw() -> usize {
+    REAL_DEVICE.get().map_or(0, |d| d.as_raw() as usize)
 }
 /// The real direct queue: the first direct queue the game made.
 pub fn direct_queue() -> Option<ID3D12CommandQueue> {
@@ -2932,27 +2958,12 @@ impl Drop for Shown {
     }
 }
 /// A descriptor copy into game handle `.0` from `.1`, shown when it ends (the record goes with it).
-struct Copied(usize, usize);
-impl Drop for Copied {
-    fn drop(&mut self) {
-        views::truth::copied(self.0, self.1);
-        show(self.0);
-    }
-}
 fn show(game: usize) {
     // Check the view table first (pure range compare, no device clone) before ordinary heaps.
     if let Some(v) = views::get() {
         if v.publish_own(game) {
             return;
         }
-    }
-}
-
-/// A copy between game slots carries the constant remainder with it.
-struct CopyRemainder(usize, usize);
-impl Drop for CopyRemainder {
-    fn drop(&mut self) {
-        views::copy_remainder(self.0, self.1);
     }
 }
 
@@ -3058,7 +3069,7 @@ static CBVS_OFF16: host::Counter = host::Counter::new("gfx: constant-buffer view
 /// (reads past it give 0, as the console's do); the remainder goes in the table converted shaders
 /// add to every constant read.
 unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u32), h: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let _ours = crate::ours_at(11, "dev_create_cbv");
+    let _ours = crate::ours_sampled(11, "dev_create_cbv");
     let _desc_make = descdiag::enter_make(descdiag::Part::MakeCbv, descdiag::ViewOrigin::Cbv);
     let game = h.ptr;
     texdump::clear(game);
@@ -3195,7 +3206,7 @@ fn still_home(o: *mut c_void, what: &str) {
 static STALE_HOMES: host::Counter = host::Counter::new("gfx: barriers, views and copies of a resource after another took its address's home (gathering runs; a stop otherwise)");
 
 unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let _ours = crate::ours_at(12, "dev_create_srv");
+    let _ours = crate::ours_sampled(12, "dev_create_srv");
     let _desc_make = descdiag::enter_make(descdiag::Part::MakeSrv, descdiag::ViewOrigin::Srv);
     still_home(res, "a shader-resource view");
     let game = h.ptr;
@@ -3302,7 +3313,7 @@ fn pool_uav(va: u64, len: u64) {
 }
 
 unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let _ours = crate::ours_at(13, "dev_create_uav");
+    let _ours = crate::ours_sampled(13, "dev_create_uav");
     let _desc_make = descdiag::enter_make(descdiag::Part::MakeUav, descdiag::ViewOrigin::Uav);
     still_home(res, "an unordered-access view");
     let game = h.ptr;
@@ -3537,9 +3548,28 @@ unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, de
         (v.CreateDepthStencilView)(r, real, d.as_ref().map_or(std::ptr::null(), |d| d as *const _), h)
     }
 }
+/// Cached `GetDescriptorHandleIncrementSize` per standard heap type (0..4) for the active device.
+#[inline]
+fn cached_desc_increment(dev: &ID3D12Device, ty: D3D12_DESCRIPTOR_HEAP_TYPE) -> usize {
+    static INCR: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+    let idx = ty.0 as usize;
+    if idx < 4 {
+        let v = INCR[idx].load(Relaxed);
+        if v != 0 {
+            return v as usize;
+        }
+        let n = unsafe { dev.GetDescriptorHandleIncrementSize(ty) };
+        if n != 0 {
+            INCR[idx].store(n, Relaxed);
+        }
+        return n as usize;
+    }
+    (unsafe { dev.GetDescriptorHandleIncrementSize(ty) }) as usize
+}
+
 // exe: C-01#14
 unsafe extern "system" fn dev_copy_descriptors_simple(this: *mut c_void, n: u32, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE, ty: D3D12_DESCRIPTOR_HEAP_TYPE) {
-    let _ours = crate::ours_at(16, "dev_copy_descriptors_simple");
+    let _ours = crate::ours_sampled(16, "dev_copy_descriptors_simple");
     let dev = unsafe { typed::<ID3D12Device>(this) };
     // The console's heap type 4 (its unbounded sampler heap) is the PC's sampler heap, as at a
     // heap's creation and at the increment's size: a copy of that type is a sampler copy (sent
@@ -3548,46 +3578,46 @@ unsafe extern "system" fn dev_copy_descriptors_simple(this: *mut c_void, n: u32,
         TYPE4_COPIES.hit();
     }
     let ty = pcrange::descriptor_heap_type(ty);
-    let in_table = |h: D3D12_CPU_DESCRIPTOR_HANDLE| in_heaps(h.ptr).is_none() && views::get().is_some_and(|v| v.host_cpu(h.ptr).is_some());
-    // Game slots are not contiguous on the host: one at a time, at the game's step.
-    let step = game_step(ty, (unsafe { dev.GetDescriptorHandleIncrementSize(ty) }) as usize);
-    if !in_table(dst) && !in_table(src) {
-        let (Some(d), Some(s)) = (dest(dst), dest(src)) else { return };
-        // Between the game's CPU-only heaps: what gfx keeps beside each view goes with it (a
-        // later copy into the table carries it on).
+    if ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+        if let Some(v) = views::get() {
+            if v.game_slot(dst.ptr).is_some() || v.game_slot(src.ptr).is_some() {
+                for i in 0..n as usize {
+                    views::copy_descriptor_fused(dst.ptr + i * views::RECORD, src.ptr + i * views::RECORD);
+                }
+                return;
+            }
+        }
+    }
+    let incr = cached_desc_increment(dev, ty);
+    let step = game_step(ty, incr);
+    let (Some(d), Some(s)) = (dest(dst), dest(src)) else { return };
+    // Between the game's CPU-only CBV/SRV/UAV heaps: what gfx keeps beside each view goes with it
+    // (a later copy into the table carries it on). Sampler/RTV/DSV heaps carry no CBV/SRV/UAV
+    // buffer-view metadata.
+    if ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
         for i in 0..n as usize {
             views::copy_remainder(dst.ptr + i * step, src.ptr + i * step);
             views::truth::copied(dst.ptr + i * step, src.ptr + i * step);
             descdiag::d5_carry_only(dst.ptr + i * step, src.ptr + i * step);
         }
-        if draw_facts_wanted() {
-            let incr = unsafe { dev.GetDescriptorHandleIncrementSize(ty) } as usize;
+    }
+    if draw_facts_wanted() {
+        for i in 0..n as usize {
+            viewcache::live::copied(d.ptr + i * incr, s.ptr + i * incr);
+        }
+        if ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
+            let mut g = SAMPLER_SLOTS.lock().unwrap();
+            let m = g.get_or_insert_with(Default::default);
             for i in 0..n as usize {
-                viewcache::live::copied(d.ptr + i * incr, s.ptr + i * incr);
-            }
-            if ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
-                let mut g = SAMPLER_SLOTS.lock().unwrap();
-                let m = g.get_or_insert_with(Default::default);
-                for i in 0..n as usize {
-                    if m.contains(&(s.ptr + i * incr)) {
-                        m.insert(d.ptr + i * incr);
-                    } else {
-                        m.remove(&(d.ptr + i * incr));
-                    }
+                if m.contains(&(s.ptr + i * incr)) {
+                    m.insert(d.ptr + i * incr);
+                } else {
+                    m.remove(&(d.ptr + i * incr));
                 }
             }
         }
-        return unsafe { dev.CopyDescriptorsSimple(n, d, s, ty) };
     }
-    let (sd, ss) = (step, step);
-    for i in 0..n as usize {
-        let _shown = Copied(dst.ptr + i * sd, src.ptr + i * ss);
-        let _rem = CopyRemainder(dst.ptr + i * sd, src.ptr + i * ss);
-        let (Some(d), Some(s)) = (dest(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst.ptr + i * sd }), dest(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src.ptr + i * ss })) else { continue };
-        viewcache::live::copied(d.ptr, s.ptr);
-        unsafe { dev.CopyDescriptorsSimple(1, d, s, ty) };
-        descdiag::d5_carry_only(dst.ptr + i * sd, src.ptr + i * ss);
-    }
+    unsafe { dev.CopyDescriptorsSimple(n, d, s, ty) };
 }
 
 // exe: X-113
@@ -4656,7 +4686,7 @@ fn view_fits(t: &ID3D12Resource, view: i32, uav: bool, addr: u64) -> bool {
 /// description followed by the u64 GPU address, dest). A view at an address with no resource
 /// (PLAN section 6) becomes a view over the address's home at the home's offset.
 unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOURCE_DESC, view: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let _ours = crate::ours_at(27, "dev_view_at");
+    let _ours = crate::ours_sampled(27, "dev_view_at");
     let _desc_make = descdiag::enter_make(descdiag::Part::MakeSrvAt, descdiag::ViewOrigin::SrvAt);
     VIEWS_AT.hit();
     let game = h.ptr;
@@ -4795,7 +4825,7 @@ static UAVS_AT: host::Counter = host::Counter::new("gfx: unordered-access views 
 /// Slot 71: slot 70's form with the standard 40-byte UAV description (no counter) followed by the
 /// u64 GPU address.
 unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOURCE_DESC, view: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let _ours = crate::ours_at(28, "dev_uav_at");
+    let _ours = crate::ours_sampled(28, "dev_uav_at");
     let _desc_make = descdiag::enter_make(descdiag::Part::MakeUavAt, descdiag::ViewOrigin::UavAt);
     UAVS_AT.hit();
     let game = h.ptr;
@@ -4930,9 +4960,12 @@ unsafe extern "system" fn dev_create_pipeline(this: *mut c_void, desc: *const [u
         let owned = programs::Owned::new(stream);
         let keep = unsafe { ID3D12RootSignature::from_raw_borrowed(&root) }.cloned();
         let o = later_pipeline();
-        pre_pipeline(o).set_rt_formats(formats);
+        let combo = pipelib::game_graphics_stage_combo(stream);
+        let pp = pre_pipeline(o);
+        pp.set_rt_formats(formats);
+        pp.set_stage_combo(combo);
         let at = o as usize;
-        later_or_at_bind(o, pipelib::game_graphics_key(stream, key), Box::new(move || {
+        later_or_at_bind_with_combo(o, pipelib::game_graphics_key(stream, key), combo, Box::new(move || {
             let _keep = keep;
             let r = programs::make(&dev, owned.bytes(), root_raw(&_keep), key);
             pipeline_made(at as *mut c_void, r);
@@ -4963,12 +4996,18 @@ static BOUND_MADE: host::Counter = host::Counter::new("gfx: pipelines first boun
 /// A pipeline the workers make (`o`, its description's key `k`): ahead if an earlier run bound
 /// the description, else at its first bind (`first_bind`).
 fn later_or_at_bind(o: *mut c_void, k: u128, work: Box<dyn FnOnce() + Send>) {
-    pre_pipeline(o).set_game_key(k);
+    later_or_at_bind_with_combo(o, k, 0, work);
+}
+
+fn later_or_at_bind_with_combo(o: *mut c_void, k: u128, combo: u64, work: Box<dyn FnOnce() + Send>) {
+    let pp = pre_pipeline(o);
+    pp.set_game_key(k);
     if pipelib::bound_before(k) {
+        pp.ahead.store(true, Relaxed);
         AHEAD.hit();
         later::push(o as usize, work);
     } else {
-        later::park(o as usize, work);
+        later::park_with_combo(o as usize, combo, work);
     }
 }
 
@@ -4978,21 +5017,59 @@ fn first_bind(p: *mut c_void) {
     let Some(pp) = try_pre_pipeline(p) else {
         return;
     };
-    if pp.bound.swap(true, SeqCst) {
+    // Fast read-only check avoids 18M+ `LOCK XCHG` cache-line invalidations across render threads.
+    if pp.bound.load(Relaxed) || pp.bound.swap(true, SeqCst) {
         return;
     }
     if let Some(k) = pp.game_key() {
         pipelib::bound_now(k);
     }
     // Its fade form, if it is made already (a pipeline still being made hands it over when it
-    // is: `pipeline_made`).
+    // is: `pipeline_made`), promoted to urgent so faded draws don't stall behind background work.
     if let Some(f) = pp.made().and_then(|m| m.fade_form.as_ref()) {
-        f.make_ahead();
+        f.make_ahead_urgent();
     }
     if pp.pending.load(Acquire) && later::urge(p as usize) {
         MADE_AT_BIND.hit();
     } else {
         BOUND_MADE.hit();
+    }
+    // Speculatively pre-warm parked state-variant siblings sharing the exact same shader-stage
+    // combo at bounded low priority once urgent/ahead/background queues drain.
+    let combo = pp.stage_combo();
+    if combo != 0 {
+        later::urge_combo_siblings(combo);
+    }
+}
+
+/// Active waiters in [`ready`] and their condition variable: zero cost when uncontended (one
+/// atomic load on `pipeline_made`), immediate microsecond wakeup instead of a Windows timer-tick
+/// `sleep(50 us)` poll when a draw blocks waiting for a worker-compiled pipeline.
+static PIPELINE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static PIPELINE_DONE: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+
+struct PipelineWaiterGuard;
+impl Drop for PipelineWaiterGuard {
+    fn drop(&mut self) {
+        PIPELINE_WAITERS.fetch_sub(1, Release);
+    }
+}
+
+fn wait_pipeline_pending(pending: &AtomicBool) {
+    PIPELINE_WAITERS.fetch_add(1, SeqCst);
+    let _guard = PipelineWaiterGuard;
+    let mut g = PIPELINE_DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+    while pending.load(SeqCst) {
+        let (next, _) = PIPELINE_DONE.1.wait_timeout(g, std::time::Duration::from_millis(2)).unwrap_or_else(|e| e.into_inner());
+        g = next;
+    }
+}
+
+#[inline]
+pub(crate) fn notify_pipeline_done() {
+    if PIPELINE_WAITERS.load(SeqCst) > 0 {
+        let _g = PIPELINE_DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+        PIPELINE_DONE.1.notify_all();
     }
 }
 
@@ -5038,18 +5115,25 @@ fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>
         }
         // Bound before it was made (the bind urged it): the form follows at once. Paired with
         // `bound.swap(true, SeqCst)` + `made()` in `first_bind` so one always observes the other.
+        // For `bound_before` pipelines made ahead, speculatively queue the fade form at lowest
+        // (`background`) priority so it finishes before any faded draw without delaying primary PSOs.
         std::sync::atomic::fence(SeqCst);
-        if pp.bound.load(SeqCst) {
-            if let Some(f) = pp.made().and_then(|m| m.fade_form.as_ref()) {
-                f.make_ahead();
+        if let Some(f) = pp.made().and_then(|m| m.fade_form.as_ref()) {
+            if pp.bound.load(SeqCst) {
+                f.make_ahead_urgent();
+            } else if pp.ahead.load(Relaxed) {
+                f.make_ahead_bg();
             }
         }
     }
     if let Some(p) = real_ok {
         unsafe { AtomicPtr::from_ptr(&raw mut (*(o as *mut Obj)).real).store(p.into_raw(), Release) };
     }
-    if pp.pending.swap(false, AcqRel) {
+    if pp.pending.swap(false, SeqCst) {
+        notify_pipeline_done();
         unsafe { release(o) };
+    } else {
+        notify_pipeline_done();
     }
 }
 
@@ -5486,11 +5570,7 @@ fn ready(list: *mut c_void) -> bool {
             MADE_HERE.hit();
         }
         let start = std::time::Instant::now();
-        // ponytail: a 50 us sleep poll while a worker finishes (a driver compile is ms); an event
-        // per pipeline if this shows in the part lines.
-        while pp.pending.load(Acquire) {
-            std::thread::sleep(std::time::Duration::from_micros(50));
-        }
+        wait_pipeline_pending(&pp.pending);
         waited(p, start.elapsed(), queued);
     }
     let real = real_of(p);
@@ -7632,6 +7712,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     drop_held_batch(discarded);
     p.copy_outs.lock().unwrap().clear();
     p.compute_root.store(std::ptr::null_mut(), Relaxed);
+    p.graphics_root.store(std::ptr::null_mut(), Relaxed);
     first_bind(pipeline);
     p.pipeline.store(pipeline, Relaxed);
     p.pc_pipeline.store(real_of(pipeline), Relaxed);
@@ -7712,15 +7793,22 @@ pub(crate) const OWNER_AT: usize = 1 << 63;
 /// eight views: their facts, and what each was made over (the game resource and its game desc,
 /// whether stream made it, the layout gfx last moved it to; or the game address and its home).
 /// The picture question: a draw that leaves black reads a black, unbound or unfilled source.
+fn views_log_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(debug_assertions) && std::env::var("VICTORY_VIEWS_LOG").as_deref() == Ok("1"))
+}
+
+#[inline]
+fn tables_tracked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| draw_facts_wanted() || census_on() || views_log_on() || texdump::on())
+}
+
 fn bound_views(list: *mut c_void) {
     // Off unless `VICTORY_VIEWS_LOG=1` (gate6c): at the world's door this dump, with its stream
     // lookups per view, ran for some 870 mesh pipelines inside one frame, and the game's watchdog
     // ends a frame that takes 30 s.
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("VICTORY_VIEWS_LOG").as_deref() == Ok("1")) {
-        return;
-    }
-    if !cfg!(debug_assertions) {
+    if !views_log_on() {
         return;
     }
     let lp = pre_list(list);
@@ -7879,17 +7967,10 @@ fn engine_apply(list: *mut c_void, compute: bool) {
     st.fp16 = made.fp16;
     st.program = (pp.number.load(Relaxed) & ((1 << 30) - 1)) as u32;
     st.list = list as usize;
-    let a = engine::before_draw(&mut st, root, layout);
-    drop(st);
+    let a = engine::before_draw_in_place(&mut st, root, layout);
     if !compute && texdump::on() {
-        texdump::on_draw(list, pp.number.load(Relaxed), &a.user);
+        texdump::on_draw(list, pp.number.load(Relaxed), &st.user_buf);
     }
-    // The user data's and root views' buffers go back to the list for its next draw (no allocation per draw).
-    let give_back = |a: engine::Apply| {
-        let mut st = if compute { &lp.ceng } else { &lp.eng }.lock().unwrap();
-        st.user_buf = a.user;
-        st.views_buf = a.views;
-    };
     unsafe {
         let (v, r) = pc::<List>(list);
         let (sig, consts, cbv, srv, uav) = if compute {
@@ -7897,11 +7978,13 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         } else {
             (v.SetGraphicsRootSignature, v.SetGraphicsRoot32BitConstants, v.SetGraphicsRootConstantBufferView, v.SetGraphicsRootShaderResourceView, v.SetGraphicsRootUnorderedAccessView)
         };
-        if let Some(root) = &a.root {
-            sig(r, root.as_raw());
+        if !a.root_raw.is_null() {
+            sig(r, a.root_raw);
         }
-        for (i, vals) in &a.user {
-            consts(r, *i, vals.len() as u32, vals.as_ptr() as *const c_void, 0);
+        for (ui, (i, vals)) in st.user_buf.iter().enumerate() {
+            if ui >= 64 || (a.user_dirty >> ui) & 1 != 0 {
+                consts(r, *i, vals.len() as u32, vals.as_ptr() as *const c_void, 0);
+            }
         }
         if let Some((i, va)) = a.slots {
             srv(r, i, va);
@@ -7916,7 +7999,10 @@ fn engine_apply(list: *mut c_void, compute: bool) {
         if let Some((i, va)) = a.remainders {
             srv(r, i, va);
         }
-        for &(_, i, kind, addr, gpu, _) in &a.views {
+        for (vi, &(_, i, kind, addr, gpu, _)) in st.views_buf.iter().enumerate() {
+            if vi < 64 && (a.views_dirty >> vi) & 1 == 0 {
+                continue;
+            }
             match kind {
                 0 if gpu % 256 != 0 => {
                     // Never left unset (a root view has no bounds): the sink's zeros.
@@ -7929,7 +8015,6 @@ fn engine_apply(list: *mut c_void, compute: bool) {
             }
         }
     }
-    give_back(a);
 }
 
 /// A game address the card reads (index and vertex buffers): its home's card address.
@@ -7981,7 +8066,7 @@ pub(crate) fn card_range(addr: u64, bytes: u64) -> (u64, u64) {
 /// Slot 47, IASetIndexBuffer: the index buffer at its home (input assembly stays real: a
 /// DrawIndexed program's vertex index is the raw index).
 unsafe extern "system" fn list_index_buffer(this: *mut c_void, v: *const D3D12_INDEX_BUFFER_VIEW) {
-    let _ours = crate::ours_at(59, "list_index_buffer");
+    let _ours = crate::ours_sampled(59, "list_index_buffer");
     let real = (!v.is_null()).then(|| {
         let mut d = unsafe { *v };
         (d.BufferLocation, d.SizeInBytes) = { let (a, n) = card_range(d.BufferLocation, d.SizeInBytes as u64); (a, n as u32) };
@@ -7996,7 +8081,7 @@ unsafe extern "system" fn list_index_buffer(this: *mut c_void, v: *const D3D12_I
 /// Slot 48, IASetVertexBuffers(start, count, views): kept for the draw constants (draw.rs), and
 /// bound at their homes for the input layout the stream declares.
 unsafe extern "system" fn list_vertex_buffers(this: *mut c_void, start: u32, n: u32, views: *const D3D12_VERTEX_BUFFER_VIEW) {
-    let _ours = crate::ours_at(60, "list_vertex_buffers");
+    let _ours = crate::ours_sampled(60, "list_vertex_buffers");
     // At most 32 slots (Direct3D 12's): on the stack, no allocation per call.
     let n = n.min(32);
     let mut vs = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -8038,7 +8123,7 @@ fn cursor_unmoved(list: *mut c_void) {
     CURSOR_CHECKS.hit();
 }
 unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, first: u32, first_inst: u32) {
-    let _ours = crate::ours_at(61, "list_draw");
+    let _ours = crate::ours_sampled(61, "list_draw");
     sched::before_work(this);
     trace::note(this, trace::What::Draw { indexed: false }, verts as u64, insts as u64, 0);
     tally(DRAW);
@@ -8067,7 +8152,7 @@ unsafe extern "system" fn list_draw(this: *mut c_void, verts: u32, insts: u32, f
     }
 }
 unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: u32, first: u32, base: i32, first_inst: u32) {
-    let _ours = crate::ours_at(62, "list_draw_indexed");
+    let _ours = crate::ours_sampled(62, "list_draw_indexed");
     sched::before_work(this);
     trace::note(this, trace::What::Draw { indexed: true }, idx as u64, insts as u64, 0);
     tally(DRAW);
@@ -8096,7 +8181,7 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
     }
 }
 unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
-    let _ours = crate::ours_at(63, "list_dispatch");
+    let _ours = crate::ours_sampled(63, "list_dispatch");
     sched::before_work(this);
     trace::note(this, trace::What::Dispatch, x as u64, y as u64, z as u64);
     tally(DISPATCH);
@@ -8230,7 +8315,7 @@ static THREAD_DISPATCHES: host::Counter = host::Counter::new("gfx: DispatchX cal
 /// List slot 129: DispatchMesh(x, y, z): the mesh path of a draw, the same rules (a mesh pipeline
 /// without its programs is skipped and counted, as draws are); lane G owns the mesh programs.
 unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
-    let _ours = crate::ours_at(64, "list_dispatch_mesh");
+    let _ours = crate::ours_sampled(64, "list_dispatch_mesh");
     sched::before_work(this);
     trace::note(this, trace::What::Mesh, x as u64, y as u64, z as u64);
     tally(MESH);
@@ -8269,7 +8354,7 @@ unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, 
     // gate5q: the card hung in the first DispatchMesh of a depth pass; which pipeline and counts.
     {
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if SAID.fetch_add(1, Relaxed) < 3000 {
+        if SAID.load(Relaxed) < 3000 && SAID.fetch_add(1, Relaxed) < 3000 {
             let p = pre_list(this).pipeline.load(Relaxed);
             host::log!("gfx: mesh dispatch {x}x{y}x{z} on list {this:p}: game pipeline {}", if p.is_null() { 0 } else { pre_pipeline(p).number.load(Relaxed) });
         }
@@ -8333,6 +8418,9 @@ fn draw_facts_note(n: u64, stages: &str) {
     }
 }
 fn draw_facts(list: *mut c_void, what: std::fmt::Arguments) {
+    if !draw_facts_wanted() {
+        return;
+    }
     let lp = pre_list(list);
     let p = lp.pipeline.load(Relaxed);
     if p.is_null() {
@@ -8464,7 +8552,14 @@ pub(crate) fn leave_out_note(n: u64, stages: &str) {
         LEFT_OUT.lock().unwrap().push(n);
     }
 }
+fn leave_out_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEAVE_OUT").is_some_and(|v| !v.is_empty()))
+}
 fn left_out(list: *mut c_void) -> bool {
+    if !leave_out_wanted() {
+        return false;
+    }
     let lp = pre_list(list);
     let p = lp.pipeline.load(Relaxed);
     if p.is_null() {
@@ -8513,7 +8608,7 @@ unsafe extern "system" fn list_begin_query(this: *mut c_void, heap: *mut c_void,
 
 /// List slots 37/38: Set{Compute,Graphics}Root32BitConstant(index, value, offset); parameters keep their indices (roots.rs).
 unsafe extern "system" fn list_compute_constant(this: *mut c_void, i: u32, value: u32, off: u32) {
-    let _ours = crate::ours_at(66, "list_compute_constant");
+    let _ours = crate::ours_sampled(66, "list_compute_constant");
     trace::note(this, trace::What::Constants { compute: true }, i as u64 | (off as u64) << 8 | 1 << 16, value as u64, 0);
     if engine::on() {
         return pre_list(this).ceng.lock().unwrap().constants(i, 1, &value, off);
@@ -8524,7 +8619,7 @@ unsafe extern "system" fn list_compute_constant(this: *mut c_void, i: u32, value
     }
 }
 unsafe extern "system" fn list_graphics_constant(this: *mut c_void, i: u32, value: u32, off: u32) {
-    let _ours = crate::ours_at(67, "list_graphics_constant");
+    let _ours = crate::ours_sampled(67, "list_graphics_constant");
     trace::note(this, trace::What::Constants { compute: false }, i as u64 | (off as u64) << 8 | 1 << 16, value as u64, 0);
     if engine::on() {
         return pre_list(this).eng.lock().unwrap().constants(i, 1, &value, off);
@@ -8722,7 +8817,7 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
 /// List slots 39/40: Set{Compute,Graphics}Root32BitConstants(index, count, values, offset). The
 /// game's parameters keep their indices (gfx's own come after them, roots.rs).
 unsafe extern "system" fn list_compute_constants(this: *mut c_void, i: u32, n: u32, src: *const c_void, off: u32) {
-    let _ours = crate::ours_at(72, "list_compute_constants");
+    let _ours = crate::ours_sampled(72, "list_compute_constants");
     if cfg!(debug_assertions) {
         let (b, c) = trace::words(src as *const u32, n);
         trace::note(this, trace::What::Constants { compute: true }, i as u64 | (off as u64) << 8 | (n as u64) << 16, b, c);
@@ -8736,7 +8831,7 @@ unsafe extern "system" fn list_compute_constants(this: *mut c_void, i: u32, n: u
     }
 }
 unsafe extern "system" fn list_graphics_constants(this: *mut c_void, i: u32, n: u32, src: *const c_void, off: u32) {
-    let _ours = crate::ours_at(73, "list_graphics_constants");
+    let _ours = crate::ours_sampled(73, "list_graphics_constants");
     if cfg!(debug_assertions) {
         let (b, c) = trace::words(src as *const u32, n);
         trace::note(this, trace::What::Constants { compute: false }, i as u64 | (off as u64) << 8 | (n as u64) << 16, b, c);
@@ -8847,7 +8942,7 @@ unsafe extern "system" fn list_clear_bracket(_this: *mut c_void, _feature: u64, 
 /// programs as two root constants (b3 in REMAINDER_SPACE, roots.rs), which write it into
 /// SV_Coverage (lane D); kept per list and set again at each graphics root-signature bind.
 unsafe extern "system" fn list_quad_sample_mask(this: *mut c_void, mask: u64) {
-    let _ours = crate::ours_at(77, "list_quad_sample_mask");
+    let _ours = crate::ours_sampled(77, "list_quad_sample_mask");
     if mask != u64::MAX {
         QUAD_MASKS.hit();
     }
@@ -9040,7 +9135,7 @@ static RESOLVES: host::Counter = host::Counter::new("gfx: resolves (list slot 19
 /// Slot 20. The console's rect list (17) has no PC topology: sent raw, the driver hung the card
 /// at the first frame that set it (pcrange).
 unsafe extern "system" fn list_topology(this: *mut c_void, t: D3D_PRIMITIVE_TOPOLOGY) {
-    let _ours = crate::ours_at(81, "list_topology");
+    let _ours = crate::ours_sampled(81, "list_topology");
     pre_list(this).draw.lock().unwrap().rect = t.0 == pcrange::RECTLIST;
     let t = pcrange::topology(t);
     unsafe {
@@ -9049,7 +9144,7 @@ unsafe extern "system" fn list_topology(this: *mut c_void, t: D3D_PRIMITIVE_TOPO
     }
 }
 unsafe extern "system" fn list_viewports(this: *mut c_void, n: u32, vp: *const D3D12_VIEWPORT) {
-    let _ours = crate::ours_at(82, "list_viewports");
+    let _ours = crate::ours_sampled(82, "list_viewports");
     if n != 0 && !vp.is_null() {
         let v = unsafe { &*vp };
         LAST_VIEWPORT.set([v.TopLeftX, v.TopLeftY, v.Width, v.Height]);
@@ -9060,28 +9155,28 @@ unsafe extern "system" fn list_viewports(this: *mut c_void, n: u32, vp: *const D
     }
 }
 unsafe extern "system" fn list_scissors(this: *mut c_void, n: u32, rects: *const RECT) {
-    let _ours = crate::ours_at(83, "list_scissors");
+    let _ours = crate::ours_sampled(83, "list_scissors");
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.RSSetScissorRects)(r, n, rects)
     }
 }
 unsafe extern "system" fn list_blend_factor(this: *mut c_void, f: *const [f32; 4]) {
-    let _ours = crate::ours_at(84, "list_blend_factor");
+    let _ours = crate::ours_sampled(84, "list_blend_factor");
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.OMSetBlendFactor)(r, f as *const f32)
     }
 }
 unsafe extern "system" fn list_stencil_ref(this: *mut c_void, s: u32) {
-    let _ours = crate::ours_at(85, "list_stencil_ref");
+    let _ours = crate::ours_sampled(85, "list_stencil_ref");
     unsafe {
         let (v, r) = pc::<List>(this);
         (v.OMSetStencilRef)(r, s)
     }
 }
 unsafe extern "system" fn list_set_pipeline(this: *mut c_void, p: *mut c_void) {
-    let _ours = crate::ours_at(86, "list_set_pipeline");
+    let _ours = crate::ours_sampled(86, "list_set_pipeline");
     trace::note(this, trace::What::Pipeline, if p.is_null() { 0 } else { pre_pipeline(p).number.load(Relaxed) }, p as u64, 0);
     tally(BIND);
     first_bind(p);
@@ -9199,7 +9294,7 @@ fn the_games_aliasing_and_undefined_barriers_are_sorted_by_side() {
 }
 
 unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D12_RESOURCE_BARRIER) -> u64 {
-    let _ours = crate::ours_at(87, "list_barrier");
+    let _ours = crate::ours_sampled(87, "list_barrier");
     sched::before_work(this);
     for k in 0..n as usize {
         let o = unsafe { *((b as *const u8).add(32 * k + 8) as *const *mut c_void) };
@@ -9542,22 +9637,58 @@ fn layout31_log(o: *mut c_void, sent: &[u64], gb: u32, ga: u32) {
     );
 }
 
+#[derive(Default)]
+struct BarrierScratch {
+    /// `(type, entry_count, start_offset_in_words)` for each non-empty output barrier group.
+    groups: Vec<(u32, u32, usize)>,
+    words: Vec<u64>,
+    globals: Vec<u64>,
+    out: Vec<[u64; 2]>,
+}
+
+thread_local! {
+    static BARRIER_SCRATCH: std::cell::Cell<Option<Box<BarrierScratch>>> = const { std::cell::Cell::new(None) };
+}
+
+struct BarrierScratchGuard(Box<BarrierScratch>);
+impl BarrierScratchGuard {
+    #[inline]
+    fn take() -> Self {
+        let mut b = BARRIER_SCRATCH.take().unwrap_or_default();
+        b.groups.clear();
+        b.words.clear();
+        b.globals.clear();
+        b.out.clear();
+        Self(b)
+    }
+}
+impl Drop for BarrierScratchGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let b = std::mem::take(&mut self.0);
+        BARRIER_SCRATCH.set(Some(b));
+    }
+}
+
 // exe: X-444, X-445
 /// List slot 146: Barrier(group count, D3D12_BARRIER_GROUP*), the standard enhanced barriers
 /// (groups {type, count, pointer}; texture entries 0x40 bytes with the resource at +0x18, buffer
 /// entries 0x28 with it at +0x10). Resources become the real ones as in slot 26: a streamed
 /// texture's barriers are stream's (dropped), a split buffer's go to each of its card parts.
 unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, groups: *const [u64; 2]) {
-    let _ours = crate::ours_at(89, "list_enhanced_barriers");
+    let _ours = crate::ours_sampled(89, "list_enhanced_barriers");
     sched::before_work(this);
     // Entries copied as words: globals 2, textures 8 (resource word 3), buffers 5 (resource word 2, then
     // offset and size); a group is {u32 type, u32 count, pointer}.
     let groups = unsafe { std::slice::from_raw_parts(groups, n as usize) };
-    let mut lists: Vec<(u32, u32, Vec<u64>)> = Vec::new();
-    // The game's buffer barriers on homes in PC memory, as global barriers (sync, access words).
-    let mut globals: Vec<u64> = Vec::new();
+    let mut scratch = BarrierScratchGuard::take();
+    let sc = &mut *scratch.0;
     // Depth twins' copies (twin.rs): before the batch, after it.
     let mut twin_ops: Vec<(twin::Op, ID3D12Resource, Arc<twin::Twin>, [u64; 3], Vec<([u64; 3], u32)>)> = Vec::new();
+    let layouts_active = layouts::on();
+    let track_own = cfg!(debug_assertions) || !layouts_active;
+    let draw_facts_on = draw_facts_wanted();
+    let real_this = real_of(this);
     for g in groups {
         let (ty, count, at) = (g[0] as u32, (g[0] >> 32) as u32, g[1] as *const u64);
         let (words, res) = match ty {
@@ -9570,26 +9701,29 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             }
         };
         let src = unsafe { std::slice::from_raw_parts(at, words * count as usize) };
-        let mut v = Vec::with_capacity(src.len());
-        for e in src.chunks(words) {
+        let start = sc.words.len();
+        sc.words.reserve(src.len());
+        for raw_e in src.chunks(words) {
             if ENHANCED_BARRIERS.get() < 32 {
-                let w: Vec<u32> = e.iter().flat_map(|&q| [q as u32, (q >> 32) as u32]).collect();
+                let w: Vec<u32> = raw_e.iter().flat_map(|&q| [q as u32, (q >> 32) as u32]).collect();
                 host::log!("gfx: enhanced barrier type {ty}: {w:x?}");
             }
             if ty == 0 {
-                v.extend_from_slice(e);
+                sc.words.extend_from_slice(raw_e);
                 continue;
             }
-            let o = e[res] as *mut c_void;
-            if kind_of(o) == Some(Kind::Resource) {
-                writers::touch(real_of(this), real_of(o));
+            let o = raw_e[res] as *mut c_void;
+            let is_res = kind_of(o) == Some(Kind::Resource);
+            let real_o = real_of(o);
+            if is_res {
+                writers::touch(real_this, real_o);
             }
             still_home(o, "an enhanced barrier");
-            if ty == 1 && kind_of(o) == Some(Kind::Resource) && pre_resource(o).streamed.load(Relaxed) {
+            if ty == 1 && is_res && pre_resource(o).streamed.load(Relaxed) {
                 STREAMED_BARRIERS.hit();
                 continue;
             }
-            if ty == 2 && kind_of(o) == Some(Kind::Resource) {
+            if ty == 2 && is_res {
                 let rp = pre_resource(o);
                 if let Some(parts) = rp.parts_arc() {
                     // A card part takes the game's buffer barrier as given. A part in PC memory (the
@@ -9597,49 +9731,61 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                     // argument and record buffers live) is a window of a home many game buffers
                     // share, which gfx's own legacy moves (states.rs) also name: the game's barrier
                     // there is sent as a global one with its own sync and access (lane S, round 3h).
-                    // Round 3g sent it on the home itself, and run 33 had 1351 (the home in a legacy
-                    // state from states.rs's moves), 1417 (two windows' different pairs on the one
-                    // home in one submission) and 901 (a reserved home asked for its heap). Before
-                    // round 3g these barriers were dropped: the order the console's ExecuteIndirect
-                    // relies on (it adds no wait of its own) never reached the card.
-                    if BUFFER_BARRIER_LINES.fetch_add(1, Relaxed) < 32 {
+                    if BUFFER_BARRIER_LINES.load(Relaxed) < 32 && BUFFER_BARRIER_LINES.fetch_add(1, Relaxed) < 32 {
                         let ps: Vec<String> = parts.iter().map(|p| format!("+{:#x} {} bytes {} {:p}", p.offset, p.len, if p.card { "card" } else { "PC home" }, p.res.as_raw())).collect();
-                        host::log!("gfx: the game's buffer barrier on {:#x} (list {}): sync {:#x} -> {:#x}, access {:#x} -> {:#x}; parts {ps:?}", rp.at.load(Relaxed), object_name(real_of(this)), e[0] as u32, (e[0] >> 32) as u32, e[1] as u32, (e[1] >> 32) as u32);
+                        host::log!("gfx: the game's buffer barrier on {:#x} (list {}): sync {:#x} -> {:#x}, access {:#x} -> {:#x}; parts {ps:?}", rp.at.load(Relaxed), object_name(real_this), raw_e[0] as u32, (raw_e[0] >> 32) as u32, raw_e[1] as u32, (raw_e[1] >> 32) as u32);
                     }
                     // One entry per real card resource (two parts can share one).
-                    let mut sent: Vec<usize> = Vec::new();
+                    let mut sent_stack = [0usize; 8];
+                    let mut sent_len = 0usize;
+                    let mut sent_overflow: Vec<usize> = Vec::new();
                     for p in parts.iter().filter(|p| p.card) {
-                        if sent.contains(&(p.res.as_raw() as usize)) {
+                        let pr = p.res.as_raw() as usize;
+                        if sent_stack[..sent_len].contains(&pr) || sent_overflow.contains(&pr) {
                             continue;
                         }
-                        sent.push(p.res.as_raw() as usize);
-                        let mut e = e.to_vec();
-                        (e[2], e[3], e[4]) = (p.res.as_raw() as u64, 0, u64::MAX);
-                        v.extend_from_slice(&e);
+                        if sent_len < sent_stack.len() {
+                            sent_stack[sent_len] = pr;
+                            sent_len += 1;
+                        } else {
+                            sent_overflow.push(pr);
+                        }
+                        let mut buf = [0u64; 5];
+                        buf.copy_from_slice(raw_e);
+                        (buf[2], buf[3], buf[4]) = (pr as u64, 0, u64::MAX);
+                        sc.words.extend_from_slice(&buf);
                     }
                     if parts.iter().any(|p| !p.card) {
                         BUFFER_BARRIERS_PC.hit();
                         // A side with sync NONE takes SYNC_ALL, its access as given (as a buffer's
                         // below): the home was accessed earlier in the submission through other windows.
-                        let mut g = [e[0], e[1]];
+                        let mut g = [raw_e[0], raw_e[1]];
                         for side in [0, 32] {
                             if (g[0] >> side) as u32 == 0 {
                                 g[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
                             }
                         }
-                        if !globals.chunks(2).any(|x| x == g) {
-                            globals.extend_from_slice(&g);
+                        if !sc.globals.chunks(2).any(|x| x == g) {
+                            sc.globals.extend_from_slice(&g);
                         }
                     }
                     continue;
                 }
             }
-            let mut e = e.to_vec();
-            e[res] = real_of(o) as u64;
+            let mut e_buf = [0u64; 8];
+            e_buf[..words].copy_from_slice(raw_e);
+            e_buf[res] = real_o as u64;
+            let e = &mut e_buf[..words];
             if ty == 2 {
                 note_shared_area_barrier(e[2] as usize);
             }
-            let game_words = e.clone();
+            let game_words = if ty == 1 && draw_facts_on {
+                let mut gw = [0u64; 8];
+                gw.copy_from_slice(e);
+                Some(gw)
+            } else {
+                None
+            };
             let mut leave_idx: Option<usize> = None;
             if ty == 1 {
                 // LayoutBefore and LayoutAfter: word 2's halves. 31 on either side is the same
@@ -9656,11 +9802,12 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 // names depth-write on that side (sync all, access and layout depth-stencil write).
                 // ponytail: the shader writes the console makes there do not reach the texture; the
                 // PC form is a twin colour texture copied into the depth one (lane C).
-                let twinned = [before, after].iter().any(|&l| twin::is_twin_layout(l)).then(|| twin::of(real_of(o) as usize)).flatten();
+                let is_twin_side = twin::is_twin_layout(before) || twin::is_twin_layout(after);
+                let twinned = if is_twin_side { twin::of(real_o as usize) } else { None };
                 if let Some(t) = twinned {
                     let sub = [e[4], e[5], e[6]];
-                    if let Some(op) = twin::rewrite(&mut e, &t, &mut before, &mut after) {
-                        if TWIN_BARRIER_LINES.fetch_add(1, Relaxed) < 64 {
+                    if let Some(op) = twin::rewrite(e, &t, &mut before, &mut after) {
+                        if TWIN_BARRIER_LINES.load(Relaxed) < 64 && TWIN_BARRIER_LINES.fetch_add(1, Relaxed) < 64 {
                             host::log!("gfx: present {}: depth twin {op:?} on {o:p}, game layouts {gb} -> {ga}, subresources {sub:x?}", host::meter::presents());
                         }
                         if op == twin::Op::Leave {
@@ -9668,11 +9815,11 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                         }
                         twin_ops.push((op, unsafe { typed::<ID3D12Resource>(o) }.clone(), t, sub, Vec::new()));
                     }
-                } else if [before, after].iter().any(|&l| twin::is_twin_layout(l)) {
+                } else if is_twin_side {
                     // A target or unordered layout on a texture whose flag for it went in
                     // `pc_desc1` (the card cannot take it): a depth texture without a twin takes
                     // depth-write there, any other the common layout.
-                    let fl = unsafe { ID3D12Resource::from_raw_borrowed(&real_of(o)) }.map_or(!0, |r| unsafe { r.GetDesc() }.Flags.0);
+                    let fl = unsafe { ID3D12Resource::from_raw_borrowed(&real_o) }.map_or(!0, |r| unsafe { r.GetDesc() }.Flags.0);
                     let depth = fl & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
                     for (side, l) in [(0u32, &mut before), (32, &mut after)] {
                         let need = match *l {
@@ -9695,17 +9842,24 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                         e[1] = e[1] & !(0xffff_ffffu64 << side) | (access as u32 as u64) << side;
                     }
                 }
-                // This list's own last move of it first (exact here), else the submitted lists'.
-                let known = own_layout(this, o).or_else(|| texture_layout(o));
-                if gb == 31 && known.is_some_and(|l| l != before) {
-                    LAYOUT_DISAGREES.hit();
-                    if LAYOUT_DISAGREES.get() <= 8 {
-                        host::log!("gfx: a barrier out of layout 31 on {o:p} where gfx last recorded layout {} (lists recorded out of their run order, or the game's 31 is not where it left the texture)", known.unwrap());
+                // Only inspect recorded layout when the barrier actually exits console layout 31.
+                if gb == 31 {
+                    let known = if track_own {
+                        own_layout(this, o)
+                    } else {
+                        layouts::own_at_sub(this, real_o, 0)
+                    }
+                    .or_else(|| texture_layout(o));
+                    if known.is_some_and(|l| l != before) {
+                        LAYOUT_DISAGREES.hit();
+                        if LAYOUT_DISAGREES.get() <= 8 {
+                            host::log!("gfx: a barrier out of layout 31 on {o:p} where gfx last recorded layout {} (lists recorded out of their run order, or the game's 31 is not where it left the texture)", known.unwrap());
+                        }
                     }
                 }
                 e[2] = before as u64 | (after as u64) << 32;
                 trace::note(this, trace::What::TextureBarrier, o as u64, e[2], e[4]);
-                {
+                if track_own {
                     let first = e[4] as u32;
                     let num_mips = (e[4] >> 32) as u32;
                     let mut own = pre_list(this).own_layouts.lock().unwrap();
@@ -9723,40 +9877,24 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                     }
                 }
                 // Subresources word 4: IndexOrFirstMipLevel u32::MAX with no count is the whole texture.
-                if !layouts::on() && e[4] as u32 == u32::MAX && kind_of(o) == Some(Kind::Resource) {
-                    let real = real_of(o) as usize;
+                if !layouts_active && e[4] as u32 == u32::MAX && is_res {
+                    let real = real_o as usize;
                     let mut whole = pre_list(this).whole_layouts.lock().unwrap();
                     whole.retain(|t| t.0 != real);
                     whole.push((real, after));
                 }
                 if gb == 31 || ga == 31 {
-                    layout31_log(o, &e, gb, ga);
+                    layout31_log(o, e, gb, ga);
                 }
                 // Diag: both halves of the 1334 class of the game's own (a barrier from
                 // SHADER_RESOURCE where the layer holds DIRECT_QUEUE_GENERIC_READ, a depth texture
                 // with stencil: s-on, runs 1, 8): the game's barriers into and out of that layout.
                 let dq_read = D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32;
                 if (before == dq_read || after == dq_read) && DQ_READ.hit() <= 24 {
-                    let d = unsafe { ID3D12Resource::from_raw_borrowed(&real_of(o)) }.map(|r| unsafe { r.GetDesc() });
-                    host::log!("gfx: a texture barrier with DIRECT_QUEUE_GENERIC_READ on {:p} ({}): game layouts {gb} -> {ga}, sent {before} -> {after}, subresources word {:#x}, on list {}", real_of(o), d.map_or(String::new(), |d| format!("{}x{} format {} flags {:#x}", d.Width, d.Height, d.Format.0, d.Flags.0)), e[4], object_name(real_of(this)));
+                    let d = unsafe { ID3D12Resource::from_raw_borrowed(&real_o) }.map(|r| unsafe { r.GetDesc() });
+                    host::log!("gfx: a texture barrier with DIRECT_QUEUE_GENERIC_READ on {:p} ({}): game layouts {gb} -> {ga}, sent {before} -> {after}, subresources word {:#x}, on list {}", real_o, d.map_or(String::new(), |d| format!("{}x{} format {} flags {:#x}", d.Width, d.Height, d.Format.0, d.Flags.0)), e[4], object_name(real_this));
                 }
             }
-            // Sync NONE: on the console the barrier's own; on the PC SyncAfter NONE bars every
-            // later access to the resource in the same ExecuteCommandLists, and SyncBefore NONE
-            // any earlier one (error 1417, gate5i and gate5j: the submission dropped, the game's
-            // fence never reached, its removal trap). SYNC_ALL there, the accesses as given.
-            // A texture side with NO_ACCESS must keep NONE unless its layout is UNDEFINED (error
-            // 1331, the merged build's boot: the list in error, its Reset failed, the game
-            // trapped). The game's such sides are its frame-end park in PRESENT (31, the common
-            // layout here) and the take-up from it, often in one submission (the logs' shapes):
-            // there the common access, which the common layout allows, and SYNC_ALL. A side with
-            // no access in another layout (gate6a: 1417 twice, a texture's two subresources)
-            // gets that layout's own access and SYNC_ALL the same way. One in the undefined layout
-            // keeps no access (its only access) and takes SYNC_ALL, which the PC allows there
-            // (lane S's probes: a park into undefined and a discard out of it in one submission,
-            // in one list or two, are 1417 with NONE and clean with ALL; lanes1 and lanes2's
-            // 1417s). One in a layout with no access of its own keeps NONE (counted). A buffer has
-            // no layout: SYNC_ALL with its access as given.
             for side in [0, 32] {
                 if (e[0] >> side) as u32 != 0 {
                     continue;
@@ -9786,22 +9924,6 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 e[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
                 SYNC_NONE.hit();
             }
-            // Out of the undefined layout into a target or depth-stencil write layout with no
-            // DISCARD flag: the flag is added. Direct3D 12's rule for enhanced barriers: a
-            // subresource taken out of UNDEFINED must be initialised by a clear, a copy or a
-            // discard before its first use unless the barrier carries DISCARD, which initialises
-            // the card's compression metadata. The console needs neither, and the game sends its
-            // first barrier on a new target without it, then clears and draws one plane only (run
-            // m18 on an RX 9070 XT: the decoration bake's 256x256 depth-stencil texture, UNDEFINED
-            // -> DEPTH_STENCIL_WRITE with flags 0, a stencil-only clear, a stencil-only draw: its
-            // depth plane is never written, and the card hung in that draw in runs m4, m7, m12,
-            // m14 and m16; NVIDIA's cards run it).
-            // Once for each range of a texture, at its first such barrier: the console keeps a
-            // texture's bytes across a barrier out of the undefined layout wherever it holds no
-            // compression data for it (on console enhanced barriers, a layout only decides
-            // what is decompressed; the game denies compression on many textures, flags
-            // 0x100000 and up), so a discard at every one throws away what the game may still
-            // read. Later ones go as the game sent them.
             let mut discard_added = false;
             if ty == 1 && undefined_discard() {
                 note_shared_area_barrier(e[3] as usize);
@@ -9817,27 +9939,37 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                     }
                 }
             }
-            if ty == 1 && draw_facts_wanted() {
+            if let Some(gw) = game_words {
                 let w = |e: &[u64]| format!("sync {:#x} -> {:#x}, access {:#x} -> {:#x}, layout {} -> {}, subresources {:x?}, flags {:#x}", e[0] as u32, (e[0] >> 32) as u32, e[1] as u32, (e[1] >> 32) as u32, e[2] as u32 as i32, (e[2] >> 32) as u32 as i32, [e[4] as u32, (e[4] >> 32) as u32, e[5] as u32, (e[5] >> 32) as u32, e[6] as u32, (e[6] >> 32) as u32], e[7] as u32);
-                barrier_fact(real_of(o) as usize, format!("present {}, list {this:p}: game [{}]; sent [{}]", host::meter::presents(), w(&game_words), w(&e)));
+                barrier_fact(real_o as usize, format!("present {}, list {this:p}: game [{}]; sent [{}]", host::meter::presents(), w(&gw), w(e)));
             }
-            if ty == 1 && layouts::on() {
+            if ty == 1 && layouts_active {
                 // The layout model (lane S, round 3): sent from the layout this list left each
                 // subresource in, where it touched it before; else the game's, checked at submit.
-                let made = match try_pre_resource(o).map_or(0, |r| r.layout.load(Relaxed)) {
+                let rp = try_pre_resource(o);
+                let made = match rp.map_or(0, |r| r.layout.load(Relaxed)) {
                     0 => D3D12_BARRIER_LAYOUT_COMMON.0 as u32,
                     l => l - 1,
                 };
                 let (before, after) = (e[2] as u32, (e[2] >> 32) as u32);
-                let noted = layouts::note(real_of(this), e[3] as *mut c_void, made, [e[4], e[5], e[6]], before, after);
+                let noted = layouts::note_with_shape(
+                    real_this,
+                    e[3] as *mut c_void,
+                    made,
+                    [e[4], e[5], e[6]],
+                    before,
+                    after,
+                    rp.map(|r| &r.layout_shape),
+                );
                 if let Some(idx) = leave_idx {
                     // `twin::leave` runs right before `out` and transitions each subresource from
                     // its real list-tracked layout `b` into `COMMON` (COPY_DEST), then copies
                     // twin -> depth, so `out` always sees `before = COMMON`.
-                    twin_ops[idx].4 = noted.clone();
+                    twin_ops[idx].4 = noted.to_vec();
                 }
-                for (sub, b) in noted {
-                    let mut x = e.clone();
+                for &(sub, b) in noted.as_slice() {
+                    let mut x = [0u64; 8];
+                    x.copy_from_slice(e);
                     (x[4], x[5], x[6]) = (sub[0], sub[1], sub[2]);
                     if leave_idx.is_none() && b != before {
                         // (the flag added above is for a before side that is undefined)
@@ -9849,33 +9981,40 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                         x[1] = x[1] & !0xffff_ffff | access.0 as u32 as u64;
                         x[2] = b as u64 | (after as u64) << 32;
                     }
-                    v.extend_from_slice(&x);
+                    sc.words.extend_from_slice(&x);
                 }
                 continue;
             }
-            v.extend_from_slice(&e);
+            sc.words.extend_from_slice(e);
         }
-        let k = (v.len() / words) as u32;
+        let k = ((sc.words.len() - start) / words) as u32;
         if k > 0 {
-            lists.push((ty, k, v));
+            sc.groups.push((ty, k, start));
         }
     }
-    if !globals.is_empty() {
+    if !sc.globals.is_empty() {
         // Diag (lane S, round 3i): the sync points these add, and those joining could save.
-        if lists.is_empty() {
+        if sc.groups.is_empty() {
             GLOBAL_ONLY.hit();
         }
-        for g in globals.chunks(2) {
+        for g in sc.globals.chunks(2) {
             if trace::global(this, g[0], g[1]) {
                 GLOBAL_JOINABLE.hit();
             }
         }
-        let k = (globals.len() / 2) as u32;
-        lists.push((0, k, globals));
+        let k = (sc.globals.len() / 2) as u32;
+        let start = sc.words.len();
+        sc.words.extend_from_slice(&sc.globals);
+        sc.groups.push((0, k, start));
     }
-    let out: Vec<[u64; 2]> = lists.iter().map(|(ty, k, v)| [*ty as u64 | (*k as u64) << 32, v.as_ptr() as u64]).collect();
-    ENHANCED_BARRIERS.add(lists.iter().map(|l| l.1 as u64).sum());
-    if out.is_empty() {
+    let base_ptr = sc.words.as_ptr();
+    let mut total_barriers = 0u64;
+    for &(ty, k, start) in &sc.groups {
+        total_barriers += k as u64;
+        sc.out.push([ty as u64 | (k as u64) << 32, unsafe { base_ptr.add(start) } as u64]);
+    }
+    ENHANCED_BARRIERS.add(total_barriers);
+    if sc.out.is_empty() {
         return;
     }
     match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList7>() {
@@ -9890,7 +10029,7 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                     twin::leave_batch(&l, &leaves);
                 }
             }
-            unsafe { (Interface::vtable(&l).Barrier)(l.as_raw(), out.len() as u32, out.as_ptr() as *const D3D12_BARRIER_GROUP) };
+            unsafe { (Interface::vtable(&l).Barrier)(l.as_raw(), sc.out.len() as u32, sc.out.as_ptr() as *const D3D12_BARRIER_GROUP) };
             if !twin_ops.is_empty() {
                 let enters: Vec<(&ID3D12Resource, &twin::Twin, [u64; 3])> = twin_ops
                     .iter()
@@ -9912,12 +10051,15 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
 }
 
 unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut c_void) {
-    let _ours = crate::ours_at(90, "list_compute_root_signature");
+    let _ours = crate::ours_sampled(90, "list_compute_root_signature");
     let lp = pre_list(this);
-    lp.compute_root.store(s, Relaxed);
+    let prev = lp.compute_root.swap(s, Relaxed);
     trace::note(this, trace::What::RootSignature { compute: true }, s as u64, root_key_of(s), 0);
     if engine::on() {
-        lp.ceng.lock().unwrap().signature(s as usize, places_of(s, true));
+        if prev == s && !s.is_null() {
+            return;
+        }
+        lp.ceng.lock().unwrap().signature_lazy(s as usize, || places_of(s, true));
         return;
     }
     unsafe {
@@ -9936,14 +10078,17 @@ unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut
 }
 // exe: C-01#17
 unsafe extern "system" fn list_graphics_root_signature(this: *mut c_void, s: *mut c_void) {
-    let _ours = crate::ours_at(91, "list_graphics_root_signature");
+    let _ours = crate::ours_sampled(91, "list_graphics_root_signature");
     let lp = pre_list(this);
-    lp.graphics_root.store(s, Relaxed);
+    let prev = lp.graphics_root.swap(s, Relaxed);
     trace::note(this, trace::What::RootSignature { compute: false }, s as u64, root_key_of(s), 0);
     // Engine runs: the PC list holds the drawing pipeline's engine root signature (set at its
     // draw), not the title's; the title's root arguments stay as they are (engine.rs ListState).
     if engine::on() {
-        lp.eng.lock().unwrap().signature(s as usize, places_of(s, false));
+        if prev == s && !s.is_null() {
+            return;
+        }
+        lp.eng.lock().unwrap().signature_lazy(s as usize, || places_of(s, false));
         return;
     }
     unsafe {
@@ -9996,7 +10141,7 @@ fn table_start(s: *mut c_void, root: u32, h: u64) -> Option<(u32, u32, u32)> {
 /// Slots 35/36, SetCompute/GraphicsRootDescriptorTable(root, handle): the path the game takes
 /// whenever the list's packet buffer is full, which ours always is.
 unsafe extern "system" fn list_compute_table(this: *mut c_void, root: u32, h: u64) {
-    let _ours = crate::ours_at(92, "list_compute_table");
+    let _ours = crate::ours_sampled(92, "list_compute_table");
     trace::note(this, trace::What::Table { compute: true }, root as u64, h, 0);
     writewatch::table_bound(h);
     views::bound(this, h);
@@ -10013,19 +10158,21 @@ unsafe extern "system" fn list_compute_table(this: *mut c_void, root: u32, h: u6
     }
 }
 unsafe extern "system" fn list_graphics_table(this: *mut c_void, root: u32, h: u64) {
-    let _ours = crate::ours_at(93, "list_graphics_table");
+    let _ours = crate::ours_sampled(93, "list_graphics_table");
     trace::note(this, trace::What::Table { compute: false }, root as u64, h, 0);
     writewatch::table_bound(h);
     views::bound(this, h);
     let lp = pre_list(this);
-    unsafe {
-        let (v, r) = pc::<List>(this);
+    if tables_tracked() {
         if let Some(t) = lp.tables.get(root as usize) {
             t.store(h, Relaxed);
         }
-        if engine::on() {
-            return lp.eng.lock().unwrap().table(root, h);
-        }
+    }
+    if engine::on() {
+        return lp.eng.lock().unwrap().table(root, h);
+    }
+    unsafe {
+        let (v, r) = pc::<List>(this);
         (v.SetGraphicsRootDescriptorTable)(r, root, table_handle(h));
         if let Some((p, k, start)) = table_start(lp.graphics_root.load(Relaxed), root, h) {
             (v.SetGraphicsRoot32BitConstant)(r, p, start, k);
@@ -10085,7 +10232,7 @@ pub(crate) fn sink_va() -> u64 {
 /// Slots 43-46, SetCompute/GraphicsRootShaderResourceView and ...UnorderedAccessView(root,
 /// address): the game's address made the card address of its home (the ring place first).
 unsafe extern "system" fn list_compute_root_srv(this: *mut c_void, root: u32, addr: u64) {
-    let _ours = crate::ours_at(94, "list_compute_root_srv");
+    let _ours = crate::ours_sampled(94, "list_compute_root_srv");
     trace::note(this, trace::What::RootView { compute: true, kind: 1 }, root as u64, addr, 0);
     if engine::on() {
         return pre_list(this).ceng.lock().unwrap().view(root, addr);
@@ -10096,7 +10243,7 @@ unsafe extern "system" fn list_compute_root_srv(this: *mut c_void, root: u32, ad
     }
 }
 unsafe extern "system" fn list_graphics_root_srv(this: *mut c_void, root: u32, addr: u64) {
-    let _ours = crate::ours_at(95, "list_graphics_root_srv");
+    let _ours = crate::ours_sampled(95, "list_graphics_root_srv");
     trace::note(this, trace::What::RootView { compute: false, kind: 1 }, root as u64, addr, 0);
     if draw_facts_wanted() && (root as usize) < 8 {
         let mut a = LAST_ROOT_SRVS.get();
@@ -10112,7 +10259,7 @@ unsafe extern "system" fn list_graphics_root_srv(this: *mut c_void, root: u32, a
     }
 }
 unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, addr: u64) {
-    let _ours = crate::ours_at(96, "list_compute_root_uav");
+    let _ours = crate::ours_sampled(96, "list_compute_root_uav");
     trace::note(this, trace::What::RootView { compute: true, kind: 2 }, root as u64, addr, 0);
     if engine::on() {
         return pre_list(this).ceng.lock().unwrap().view(root, addr);
@@ -10127,7 +10274,7 @@ unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, ad
     }
 }
 unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, addr: u64) {
-    let _ours = crate::ours_at(97, "list_graphics_root_uav");
+    let _ours = crate::ours_sampled(97, "list_graphics_root_uav");
     trace::note(this, trace::What::RootView { compute: false, kind: 2 }, root as u64, addr, 0);
     if engine::on() {
         return pre_list(this).eng.lock().unwrap().view(root, addr);
@@ -10143,7 +10290,7 @@ unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, a
 }
 /// Slots 41/42, SetCompute/GraphicsRootConstantBufferView(root, address): raw root SRVs (roots.rs).
 unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, addr: u64) {
-    let _ours = crate::ours_at(98, "list_compute_root_cbv");
+    let _ours = crate::ours_sampled(98, "list_compute_root_cbv");
     trace::note(this, trace::What::RootView { compute: true, kind: 0 }, root as u64, addr, 0);
     if engine::on() {
         return pre_list(this).ceng.lock().unwrap().view(root, addr);
@@ -10161,7 +10308,7 @@ unsafe extern "system" fn list_compute_root_cbv(this: *mut c_void, root: u32, ad
     }
 }
 unsafe extern "system" fn list_graphics_root_cbv(this: *mut c_void, root: u32, addr: u64) {
-    let _ours = crate::ours_at(99, "list_graphics_root_cbv");
+    let _ours = crate::ours_sampled(99, "list_graphics_root_cbv");
     trace::note(this, trace::What::RootView { compute: false, kind: 0 }, root as u64, addr, 0);
     if engine::on() {
         return pre_list(this).eng.lock().unwrap().view(root, addr);

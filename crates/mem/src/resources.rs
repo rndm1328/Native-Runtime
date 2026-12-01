@@ -310,9 +310,13 @@ pub fn buffer_made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS) -> ResourceHo
     let out = made(va, len, flags, true);
     let uav = flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
     if matches!(out, ResourceHome::PcMemory) || crate::ownership::on() {
-        let what = crate::region_at(va as usize).map_or("outside mem regions", |r| r.what);
+        let reg = crate::region_at(va as usize);
+        let what = reg.as_ref().map_or("outside mem regions", |r| r.what);
         crate::ownership::buffer_made(va as usize, len as usize, uav, what, &out);
         if matches!(out, ResourceHome::PcMemory) {
+            if let Some(r) = &reg {
+                crate::homes::note_buffer_span(r.base, r.size, va as usize - r.base, len as usize);
+            }
             crate::bufdetect::buffer_made(va as usize, len as usize, uav, what);
             crate::bufguard::buffer_made(va as usize, len as usize, uav, what);
             if what == "write-only pool" {

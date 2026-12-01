@@ -114,10 +114,12 @@ fn warm_policy_for(override_val: Option<&str>, _bypassed: bool) -> bool {
 }
 
 /// Pure threshold parser for [`drain_unclaimed_warm`]:
+/// - Default (unset / empty): `None` (retain warmed PSOs for the whole run; draining mid-session
+///   evicts pre-warmed PSOs that are bound later in gameplay and triggers multi-hundred-ms driver
+///   compile stalls).
 /// - `VICTORY_WARMUP_RETAIN=1|on|true` disables draining (returns `None`).
-/// - `VICTORY_WARMUP_DRAIN_PRESENTS=0|off|never` disables draining (returns `None`).
-/// - Default (unset / empty): `Some(2400)` presents (~80 s total / ~40 s into the world at 30 fps,
-///   after both title screen and world entry have claimed warmed PSOs).
+/// - `VICTORY_WARMUP_DRAIN_PRESENTS=<N>` (with `N > 0`) opts in to draining unclaimed PSOs once
+///   `presents >= N`; `0|off|never|false` disables draining.
 fn warm_drain_threshold(retain_env: Option<&str>, drain_env: Option<&str>) -> Option<u64> {
     if let Some(v) = retain_env {
         if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true") {
@@ -125,9 +127,9 @@ fn warm_drain_threshold(retain_env: Option<&str>, drain_env: Option<&str>) -> Op
         }
     }
     match drain_env.map(str::trim) {
-        None | Some("") => Some(2400),
+        None | Some("") => None,
         Some(s) if matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "never" | "false") => None,
-        Some(s) => s.parse::<u64>().ok().filter(|&n| n > 0).or(Some(2400)),
+        Some(s) => s.parse::<u64>().ok().filter(|&n| n > 0),
     }
 }
 
@@ -173,10 +175,23 @@ fn drain_map_now() -> usize {
     n
 }
 
+fn drain_unclaimed_warm_with(presents: u64, thresh: Option<u64>) {
+    if WARM_MAP_DRAINED_ONCE.load(Relaxed) || WARM_MAP_LIVE.load(Relaxed) == 0 || !WARMUP_DONE.load(Relaxed) {
+        return;
+    }
+    let Some(thresh) = thresh else { return };
+    if presents < thresh || WARM_MAP_DRAINED_ONCE.swap(true, Relaxed) {
+        return;
+    }
+    let drained = drain_map_now();
+    if drained > 0 {
+        host::log!("gfx: drained {drained} unclaimed warm-up PSOs from MAP at present {presents} (threshold {thresh}; set VICTORY_WARMUP_RETAIN=1 to keep)");
+    }
+}
+
 /// Called once per present (`present.rs`): when warm-up is active and has finished rebuilding its
-/// list, drains any remaining unclaimed PSOs out of `MAP` once `presents` crosses the configured
-/// threshold (`VICTORY_WARMUP_DRAIN_PRESENTS`, default 600; disabled by `VICTORY_WARMUP_RETAIN=1`),
-/// returning VRAM/commit from unused warm-up PSOs to the OS and driver.
+/// list, drains any remaining unclaimed PSOs out of `MAP` if an explicit
+/// `VICTORY_WARMUP_DRAIN_PRESENTS=<N>` threshold was configured (default: retain for the whole run).
 pub(crate) fn drain_unclaimed_warm(presents: u64) {
     if WARM_MAP_DRAINED_ONCE.load(Relaxed) || WARM_MAP_LIVE.load(Relaxed) == 0 || !WARMUP_DONE.load(Relaxed) {
         return;
@@ -196,14 +211,7 @@ pub(crate) fn drain_unclaimed_warm(presents: u64) {
             )
         })
     };
-    let Some(thresh) = thresh else { return };
-    if presents < thresh || WARM_MAP_DRAINED_ONCE.swap(true, Relaxed) {
-        return;
-    }
-    let drained = drain_map_now();
-    if drained > 0 {
-        host::log!("gfx: drained {drained} unclaimed warm-up PSOs from MAP at present {presents} (threshold {thresh}; set VICTORY_WARMUP_RETAIN=1 to keep)");
-    }
+    drain_unclaimed_warm_with(presents, thresh);
 }
 
 /// Files in use (the switch). Tests use files only in their own folder (`TEST_DIR`).
@@ -422,6 +430,33 @@ pub(crate) fn game_graphics_key(s: &[u8], root: u64) -> u128 {
     keyed(s, root as u128, &container_name, false).0
 }
 
+/// Content hash of only the graphics stream's shader stages (ignoring blend, rasterizer, depth,
+/// RT format, and root state), used to pre-warm parked exact-shader-combo state siblings when one
+/// variant is first bound. Returns `0` when no shader stages are present.
+pub(crate) fn game_graphics_stage_combo(s: &[u8]) -> u64 {
+    let mut h = Hasher::new();
+    let mut any = false;
+    for f in STAGE_FIELDS {
+        if f + 16 > s.len() {
+            continue;
+        }
+        let (p, len) = (word(s, f) as usize, word(s, f + 8) as usize);
+        if p != 0 && len != 0 {
+            let b = unsafe { std::slice::from_raw_parts(p as *const u8, len) };
+            let k = container_name(b);
+            h.feed(&(f as u64).to_le_bytes());
+            h.feed(&k.to_le_bytes());
+            any = true;
+        }
+    }
+    if !any {
+        return 0;
+    }
+    let v = h.finish();
+    let folded = (v as u64) ^ ((v >> 64) as u64);
+    if folded == 0 { 1 } else { folded }
+}
+
 /// The same for a compute description (slot 62).
 pub(crate) fn game_compute_key(cs: &[u8], root: u64) -> u128 {
     let mut h = Hasher::new();
@@ -550,7 +585,9 @@ static PROGRAMS_KEPT: Mutex<Option<HashSet<u128>>> = Mutex::new(None);
 
 fn asked(key: u128, row: &Row, programs: &[(u128, &[u8])]) {
     ASKED.hit();
-    if !warm_active() {
+    // Speculative exact-combo sibling pre-warms populate the driver's disk cache and live wrapper
+    // object without bloating `warm-bound.tsv` with rows the game may never bind.
+    if !warm_active() || crate::later::is_sibling_job() {
         return;
     }
     let mut g = WARM.lock().unwrap();
@@ -1655,7 +1692,19 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
                     if !d.layout.is_empty() {
                         s[LAYOUT_PTR..LAYOUT_PTR + 8].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
                     }
-                    crate::errors_expected(|| crate::programs::make(dev, &s, std::ptr::null_mut(), d.root_key)).ok()
+                    let res = crate::errors_expected(|| crate::programs::make(dev, &s, std::ptr::null_mut(), d.root_key)).ok();
+                    if res.is_some() {
+                        if let Some(fade) = crate::programs::take_fade() {
+                            let _ = crate::errors_expected(|| fade.make_on(dev));
+                        }
+                    } else {
+                        let _ = crate::programs::take_fade();
+                    }
+                    let _ = crate::programs::take_engine();
+                    let _ = crate::programs::take_variants();
+                    let _ = crate::programs::take_bounded();
+                    let _ = crate::programs::take_programs();
+                    res
                 };
                 let ok = made.is_some();
                 if let (Some(p), true) = (made, hold) {

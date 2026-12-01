@@ -2,11 +2,12 @@
 //! sent to the card is read by the card from its copy; the PC page under it stays committed and,
 //! once written, stays in the working set (RAM this process holds) for the rest of the run.
 //!
-//! `VICTORY_POOL_RELEASE=trim`: a little after a page is sent, each address that shows it (the
-//! processor window's, the card window's, mem's own view) is asked to leave the working set.
+//! `VICTORY_POOL_RELEASE=trim` (on by default; `VICTORY_POOL_RELEASE=0` turns it off): a little
+//! after a page is sent, each address that shows it (the processor window's, the card window's,
+//! mem's own view) is asked to leave the working set.
 //! The page's contents stay valid: Windows keeps the page on its lists and, under pressure, in the
 //! page file, and a later touch brings it back with no help from us. Commit does not fall; RAM in
-//! use does. A page mapped anew before its turn is left alone. Off by default.
+//! use does. A page mapped anew before its turn is left alone.
 //!
 //! The drops are made by a thread of the trim's own, never by the thread that reports a send (a
 //! game thread or a stream worker): that thread only queues the page. The processor window's
@@ -70,22 +71,42 @@ static PARKED_TRIMMED: host::Counter = host::Counter::new("mem: pool release: pa
 static PARKED_STALE: host::Counter = host::Counter::new("mem: pool release: parked processor-window addresses showing a page again at their turn (left alone)");
 static SPLIT: host::Counter = host::Counter::new("mem: pool release: runs of addresses Windows refused whole, asked again in halves");
 
+/// Parse `VICTORY_POOL_RELEASE`: defaults to `true` (`trim`) in runtime builds (`false` under
+/// `cfg!(test)` unless explicitly set to `"trim"` so deterministic `steps` tests run without the
+/// background thread), and turns off on `"0"` / `"off"` / `"none"`. Unknown values return `None`.
+pub(crate) fn parse_trim_switch(raw: Option<&str>, default_on: bool) -> Option<bool> {
+    match raw.map(str::trim) {
+        None | Some("") => Some(default_on),
+        Some("trim") | Some("1") => Some(true),
+        Some("0") | Some("off") | Some("none") => Some(false),
+        Some(_) => None,
+    }
+}
+
 fn trim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_POOL_RELEASE").as_deref() {
-        Ok("trim") => {
-            host::log!(
-                "mem: pool release: sent graphics pages wholly on the card leave the working set {} s after they are sent, every {} ms (VICTORY_POOL_RELEASE=trim)",
-                settle().as_secs(),
-                cadence().as_millis()
-            );
-            true
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_POOL_RELEASE").ok();
+        match parse_trim_switch(raw.as_deref(), !cfg!(test)) {
+            Some(true) => {
+                host::log!(
+                    "mem: pool release: sent graphics pages wholly on the card leave the working set {} s after they are sent, every {} ms (VICTORY_POOL_RELEASE=trim; =0 disables)",
+                    settle().as_secs(),
+                    cadence().as_millis()
+                );
+                true
+            }
+            Some(false) => {
+                if !cfg!(test) {
+                    host::log!("mem: pool release disabled (VICTORY_POOL_RELEASE=0)");
+                }
+                false
+            }
+            None => {
+                host::stub!("mem: VICTORY_POOL_RELEASE has a form that is not written (only trim or 0 is): nothing is released");
+                false
+            }
         }
-        Ok(other) if !other.is_empty() && other != "0" => {
-            host::stub!("mem: VICTORY_POOL_RELEASE has a form that is not written (only trim is): nothing is released");
-            false
-        }
-        _ => false,
     })
 }
 
@@ -745,5 +766,18 @@ mod tests {
         assert!(!is_wholly(78));
         pool_page_wholly(77, false);
         assert!(!is_wholly(77));
+    }
+
+    #[test]
+    fn pool_release_switch_defaults_on_in_runtime_and_honors_explicit_off() {
+        assert_eq!(parse_trim_switch(None, true), Some(true));
+        assert_eq!(parse_trim_switch(Some(""), true), Some(true));
+        assert_eq!(parse_trim_switch(None, false), Some(false));
+        assert_eq!(parse_trim_switch(Some("trim"), false), Some(true));
+        assert_eq!(parse_trim_switch(Some("1"), false), Some(true));
+        assert_eq!(parse_trim_switch(Some("0"), true), Some(false));
+        assert_eq!(parse_trim_switch(Some("off"), true), Some(false));
+        assert_eq!(parse_trim_switch(Some("none"), true), Some(false));
+        assert_eq!(parse_trim_switch(Some("bogus"), true), None);
     }
 }

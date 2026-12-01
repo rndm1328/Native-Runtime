@@ -33,6 +33,13 @@ param(
     [bool]$TrimCardResults = $true,
     # Card-heap moves for buffers only the GPU uses (VICTORY_OWNERSHIP_O3). "0" turns them off.
     [string]$OwnershipO3 = "b,c",
+    # Working-set trim for streamed graphics pages and parked processor-window spans (VICTORY_POOL_RELEASE). "0" turns it off.
+    [string]$PoolRelease = "trim",
+    # On-demand slab size in MiB when opening large PC-memory pools as Direct3D 12 heaps (VICTORY_OPENED_SLAB_MB). 0 opens whole regions.
+    [int]$OpenedSlabMb = 16,
+    # Thread affinity mode for game cores (VICTORY_CPU_AFFINITY): smt uses all logical threads, core pins 1 per physical core, none skips pinning.
+    [ValidateSet("smt", "core", "none")]
+    [string]$CpuAffinity = "smt",
 
     [string]$EngineCacheDir = "",
     [string]$FsrDll = "",
@@ -41,6 +48,7 @@ param(
     [string[]]$GameArgs = @(),
     [hashtable]$ExtraEnv = @{},
 
+    [switch]$D3dDebug,
     [switch]$Fsr,
     [switch]$GameRenderScale,
     [switch]$AllowShaderOverrides,
@@ -240,6 +248,12 @@ try {
         "VICTORY_OUTPUT_RENDER" = $(if ($GameRenderScale) { "game" } else { $null })
         "VICTORY_FSR_DLL" = $resolvedFsrDll
         "VICTORY_OWNERSHIP_TRIM_CARD_RESULTS" = $(if ($TrimCardResults) { "1" } else { "0" })
+        "VICTORY_OPENED_SLAB_MB" = "$OpenedSlabMb"
+        "VICTORY_D3D_DEBUG" = $(if ($D3dDebug) { "1" } else { "0" })
+        "VICTORY_CPU_AFFINITY" = $CpuAffinity
+    }
+    if (-not [string]::IsNullOrWhiteSpace($PoolRelease)) {
+        $envMap["VICTORY_POOL_RELEASE"] = $PoolRelease
     }
     if (-not [string]::IsNullOrWhiteSpace($OwnershipO3)) {
         $envMap["VICTORY_OWNERSHIP_O3"] = $OwnershipO3
@@ -247,6 +261,8 @@ try {
     if ($Profile -eq "diag") {
         $envMap["VICTORY_UNWRITTEN"] = "continue"
         $envMap["VICTORY_LISTEN"] = "1"
+    } else {
+        $envMap["VICTORY_LISTEN"] = "0"
     }
     if ($NoPopups) {
         $envMap["VICTORY_NO_POPUPS"] = "1"

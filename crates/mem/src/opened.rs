@@ -39,6 +39,9 @@ pub(crate) struct Snap {
     pub starts: Vec<u64>,
     pub asked: Vec<u64>,
     pub recent: Vec<u64>,
+    /// For slab-opened regions: bitset of 64 KiB pages whose slab heap is actually opened (`None`
+    /// when the whole region/section was opened as a single heap).
+    pub opened: Option<Vec<u64>>,
 }
 
 /// Pages `first..=last` set in `words`; a word that already holds them is only read.
@@ -86,14 +89,17 @@ impl Used {
     pub(crate) fn snap(&self, take_recent: bool) -> Snap {
         let copy = |w: &[AtomicU64]| w.iter().map(|x| x.load(Relaxed)).collect::<Vec<u64>>();
         let recent = if take_recent { self.recent.iter().map(|x| x.swap(0, Relaxed)).collect() } else { copy(&self.recent) };
-        Snap { pages: self.pages, sized: copy(&self.sized), starts: copy(&self.starts), asked: copy(&self.asked), recent }
+        Snap { pages: self.pages, sized: copy(&self.sized), starts: copy(&self.starts), asked: copy(&self.asked), recent, opened: None }
     }
 }
 
 /// What the report keeps of one heap, in 64 KiB pages.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Tally {
+    /// Pages actually opened as Direct3D 12 heaps (all pages when whole-opened; opened slabs only when slabbed).
     pub pages: usize,
+    /// Total pages of the underlying region or section (`>= pages`).
+    pub region_pages: usize,
     /// Given to the card: `sized` or `starts`.
     pub given: usize,
     pub sized: usize,
@@ -118,6 +124,7 @@ const PIECES: [usize; 3] = [16, 256, 1024];
 impl Tally {
     fn add(&mut self, o: &Tally) {
         self.pages += o.pages;
+        self.region_pages += o.region_pages;
         self.given += o.given;
         self.sized += o.sized;
         self.starts_only += o.starts_only;
@@ -135,13 +142,15 @@ impl Tally {
 
 /// `s` counted, with `resident[page]` saying whether the page is resident at the game's address.
 pub(crate) fn tally(s: &Snap, resident: &[bool]) -> Tally {
-    let bit = |w: &[u64], p: usize| w[p / 64] >> (p % 64) & 1 != 0;
-    let mut t = Tally { pages: s.pages, ..Default::default() };
+    let bit = |w: &[u64], p: usize| w.get(p / 64).is_some_and(|&x| x >> (p % 64) & 1 != 0);
+    let mut t = Tally { region_pages: s.pages, ..Default::default() };
     let (mut in_piece, mut in_piece_recent) = ([false; 3], [false; 3]);
     for p in 0..s.pages {
+        let is_open = s.opened.as_deref().map_or(true, |w| bit(w, p));
         let (sized, start, asked, recent) = (bit(&s.sized, p), bit(&s.starts, p), bit(&s.asked, p), bit(&s.recent, p));
         let given = sized || start;
         let res = resident.get(p).copied().unwrap_or(false);
+        t.pages += is_open as usize;
         t.given += given as usize;
         t.sized += sized as usize;
         t.starts_only += (start && !sized) as usize;
@@ -149,7 +158,7 @@ pub(crate) fn tally(s: &Snap, resident: &[bool]) -> Tally {
         t.recent += recent as usize;
         t.resident += res as usize;
         t.given_resident += (given && res) as usize;
-        t.neither += (!given && !res) as usize;
+        t.neither += (is_open && !given && !res) as usize;
         for (k, &n) in PIECES.iter().enumerate() {
             in_piece[k] |= given;
             in_piece_recent[k] |= recent;
@@ -169,11 +178,15 @@ fn mb(pages: usize) -> usize {
 }
 
 /// One heap's line.
-fn line(name: &str, own_view: bool, t: &Tally, view_resident: Option<usize>) -> String {
+fn line(name: &str, own_view: bool, slab_heaps: Option<usize>, t: &Tally, view_resident: Option<usize>) -> String {
+    let where_str = match slab_heaps {
+        Some(n) => format!(" of {} MB ({n} slab heaps at views of our own)", mb(t.region_pages)),
+        None if own_view => " (at a view of our own)".to_string(),
+        None => " (at the game's address: the open made it resident there)".to_string(),
+    };
     format!(
-        "{name} {} MB{}: given to the card {} MB ({} sized, {} more at the starts of unsized uses), {} since the last report; in pieces of 1/16/64 MiB {}/{}/{} MB ({}/{}/{} since the last report); asked with no use {} MB more; resident at the game's address {} MB ({} of it given); neither given nor resident {} MB{}",
+        "{name} {} MB{where_str}: given to the card {} MB ({} sized, {} more at the starts of unsized uses), {} since the last report; in pieces of 1/16/64 MiB {}/{}/{} MB ({}/{}/{} since the last report); asked with no use {} MB more; resident at the game's address {} MB ({} of it given); neither given nor resident {} MB{}",
         mb(t.pages),
-        if own_view { " (at a view of our own)" } else { " (at the game's address: the open made it resident there)" },
         mb(t.given),
         mb(t.sized),
         mb(t.starts_only),
@@ -207,7 +220,9 @@ pub(crate) fn report() {
     let (mut small, mut small_n) = (Tally::default(), 0usize);
     let (mut views_resident, mut views_total) = (0usize, 0usize);
     let mut lines: Vec<(usize, String)> = Vec::new();
+    let mut heap_count = 0usize;
     for h in &heaps {
+        heap_count += h.slab_heaps.unwrap_or(1);
         // The game's address of each page of the heap (0: shown nowhere).
         let mut game = vec![0usize; h.used.pages];
         let name = if h.is_section {
@@ -234,25 +249,34 @@ pub(crate) fn report() {
         let mut answers = crate::in_working_set(&shown).into_iter();
         let resident: Vec<bool> = game.iter().map(|&g| g != 0 && answers.next().unwrap_or(false)).collect();
         let t = tally(&h.used, &resident);
-        let view_resident = (h.view != 0).then(|| {
-            let addrs: Vec<usize> = (0..h.used.pages).map(|k| h.view + k * PAGE).collect();
-            crate::in_working_set(&addrs).iter().filter(|&&b| b).count()
-        });
-        views_resident += view_resident.unwrap_or(0);
-        views_total += if h.view != 0 { h.used.pages } else { 0 };
+        let (view_res, view_pages) = if !h.views.is_empty() {
+            let mut addrs = Vec::new();
+            let mut total = 0usize;
+            for &(v, bytes) in &h.views {
+                let p = bytes / PAGE;
+                total += p;
+                addrs.extend((0..p).map(|k| v + k * PAGE));
+            }
+            (Some(crate::in_working_set(&addrs).iter().filter(|&&b| b).count()), total)
+        } else {
+            (None, 0)
+        };
+        views_resident += view_res.unwrap_or(0);
+        views_total += view_pages;
         all.add(&t);
-        if mb(t.pages) >= 16 {
-            lines.push((t.pages, line(name, h.view != 0, &t, view_resident)));
+        if mb(t.region_pages) >= 16 {
+            lines.push((t.pages, line(name, !h.views.is_empty(), h.slab_heaps, &t, view_res)));
         } else {
             small.add(&t);
             small_n += 1;
         }
     }
     host::log!(
-        "mem opened at {:.0} s: {} heaps over {} MB of PC memory, all of it held in RAM by the open: given to the card {} MB ({} sized, {} more at the starts of unsized uses), {} since the last report; in pieces of 1/16/64 MiB {}/{}/{} MB; asked with no use {} MB more; resident at the game's address {} MB; neither given nor resident {} MB; our own views resident {} of {} MB",
+        "mem opened at {:.0} s: {} heaps over {} MB of PC memory (of {} MB in those regions), all of it held in RAM by the open: given to the card {} MB ({} sized, {} more at the starts of unsized uses), {} since the last report; in pieces of 1/16/64 MiB {}/{}/{} MB; asked with no use {} MB more; resident at the game's address {} MB; neither given nor resident {} MB; our own views resident {} of {} MB",
         host::meter::since_launch(),
-        heaps.len(),
+        heap_count,
         mb(all.pages),
+        mb(all.region_pages),
         mb(all.given),
         mb(all.sized),
         mb(all.starts_only),
@@ -316,7 +340,23 @@ mod tests {
         u.mark(200 * p, p, Access::Read);
         let t2 = tally(&u.snap(false), &resident);
         assert_eq!((t2.given, t2.recent, t2.pieces_recent), (7, 1, [16, 256, 300]));
-        let l = line("write-only pool", true, &t, Some(32));
+        let l = line("write-only pool", true, None, &t, Some(32));
         assert!(l.starts_with("write-only pool 18 MB (at a view of our own): given to the card 0 MB") && l.ends_with("our view resident 2 MB"), "{l}");
+
+        // Slab-opened mask: only pages inside opened slabs count toward `pages` and `neither`, while
+        // `region_pages` retains the full region size.
+        let mut s_slab = u.snap(false);
+        let mut mask = vec![0u64; (300usize).div_ceil(64)];
+        for p_idx in 0..16 {
+            mask[p_idx / 64] |= 1u64 << (p_idx % 64);
+        }
+        s_slab.opened = Some(mask);
+        let ts = tally(&s_slab, &resident);
+        assert_eq!((ts.pages, ts.region_pages), (16, 300));
+        // In opened pages 0..16: pages 0..=4 resident (5), pages 3..=5 given (3, with 3 & 4 also resident -> 6 covered),
+        // leaving 16 - 6 = 10 opened pages neither given nor resident (unopened pages 16..300 add 0).
+        assert_eq!(ts.neither, 10);
+        let ls = line("coherent pool", true, Some(1), &ts, Some(0));
+        assert!(ls.contains("coherent pool 1 MB of 18 MB (1 slab heaps at views of our own)"), "{ls}");
     }
 }

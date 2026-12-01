@@ -480,7 +480,7 @@ fn hash_rel(rel: &str) -> u64 {
 }
 
 fn parse_dxil_cache_budget(val: Option<&str>) -> usize {
-    const DEFAULT_MB: usize = 32;
+    const DEFAULT_MB: usize = 256;
     match val.map(str::trim) {
         None | Some("") => DEFAULT_MB * 1024 * 1024,
         Some(s) if s.eq_ignore_ascii_case("unbounded") || s.eq_ignore_ascii_case("inf") || s.eq_ignore_ascii_case("unlimited") => usize::MAX,
@@ -942,6 +942,7 @@ impl Variants {
                 s[0x284 + 4 * i..0x288 + 4 * i].copy_from_slice(&f.to_le_bytes());
             }
         }
+        let t_var = std::time::Instant::now();
         let made = crate::device().and_then(|d| d.cast::<ID3D12Device2>().ok()).and_then(|dev2| {
             match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
                 Ok(p) => {
@@ -956,6 +957,7 @@ impl Variants {
                 }
             }
         });
+        host::frames::add_pso_wait_us(t_var.elapsed().as_micros() as u64);
         drop(keep);
         m.push((formats, made.clone()));
         made
@@ -970,6 +972,7 @@ static FADE_REFUSED: host::Counter = host::Counter::new("gfx: fade forms of pipe
 static FADE_AHEAD: host::Counter = host::Counter::new("gfx: fade forms handed to the workers at their pipeline's first bind (VICTORY_FADE_AHEAD=0: none)");
 static FADE_AT_DRAW: host::Counter = host::Counter::new("gfx: faded draws that found their fade form not made yet (made it, or waited for the worker making it)");
 static FADE_AT_DRAW_MS: host::Counter = host::Counter::new("gfx: milliseconds faded draws spent making or waiting for their fade form (on the drawing thread)");
+static FADE_AT_DRAW_US: AtomicU64 = AtomicU64::new(0);
 static FADE_BUILD_DROPPED: host::Counter = host::Counter::new("gfx: fade build inputs (stream, input layout, stage refs) released after decision");
 
 impl Fade {
@@ -1007,17 +1010,66 @@ impl Fade {
         if let Some(p) = self.made.get() {
             return p.as_ref();
         }
+        // Drop any unstarted queued background job before compiling inline so no worker duplicates work.
+        let _ = crate::later::take(Arc::as_ptr(self) as usize);
         let t = std::time::Instant::now();
         let p = self.make();
+        let us = t.elapsed().as_micros() as u64;
+        host::frames::add_pso_wait_us(us);
         FADE_AT_DRAW.hit();
-        FADE_AT_DRAW_MS.add(t.elapsed().as_millis() as u64);
+        let before = FADE_AT_DRAW_US.fetch_add(us, Relaxed);
+        FADE_AT_DRAW_MS.add((before + us) / 1000 - before / 1000);
         p
     }
     /// The pipeline was bound for the first time: its fade form goes to the workers, behind the
     /// pipelines draws wait for, so the first faded draw finds it made (a cold form costs the
     /// driver's compiler half a second or more: six on the drawing thread made one 3 s frame).
+    /// If it was already queued at background priority (`make_ahead_bg`), promotes it to urgent.
     /// Once per form. `VICTORY_FADE_AHEAD=0`: as before, made at the first faded draw.
+    #[allow(dead_code)]
     pub(crate) fn make_ahead(self: &Arc<Self>) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VICTORY_FADE_AHEAD").as_deref() != Ok("0")) || !crate::later::on() {
+            return;
+        }
+        if self.made.get().is_some() {
+            return;
+        }
+        if self.ahead.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            // Already queued (e.g. from `make_ahead_bg`): promote it ahead of background work.
+            let _ = crate::later::urge(Arc::as_ptr(self) as usize);
+            return;
+        }
+        FADE_AHEAD.hit();
+        let f = self.clone();
+        crate::later::push(Arc::as_ptr(self) as usize, Box::new(move || {
+            f.make();
+        }));
+    }
+    /// Queue this fade form immediately on the urgent queue (dedicated urgent workers), used when
+    /// a cold primary pipeline is already bound/urged so solid + fade compile concurrently.
+    pub(crate) fn make_ahead_urgent(self: &Arc<Self>) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VICTORY_FADE_AHEAD").as_deref() != Ok("0")) || !crate::later::on() {
+            return;
+        }
+        if self.made.get().is_some() {
+            return;
+        }
+        if self.ahead.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let _ = crate::later::urge(Arc::as_ptr(self) as usize);
+            return;
+        }
+        FADE_AHEAD.hit();
+        let f = self.clone();
+        crate::later::push_urgent(Arc::as_ptr(self) as usize, Box::new(move || {
+            f.make();
+        }));
+    }
+    /// Speculatively queue this fade form at lowest (`background`) worker priority once its
+    /// `bound_before` primary pipeline finishes building ahead, so fade forms are compiled during
+    /// idle worker time before the first faded draw without ever delaying any primary pipeline.
+    pub(crate) fn make_ahead_bg(self: &Arc<Self>) {
         static ON: OnceLock<bool> = OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("VICTORY_FADE_AHEAD").as_deref() != Ok("0")) || !crate::later::on() {
             return;
@@ -1027,9 +1079,14 @@ impl Fade {
         }
         FADE_AHEAD.hit();
         let f = self.clone();
-        crate::later::push(Arc::as_ptr(self) as usize, Box::new(move || {
+        crate::later::push_bg(Arc::as_ptr(self) as usize, Box::new(move || {
             f.make();
         }));
+    }
+    /// Compile this fade form directly on `dev` (used by `--prebuild` to warm fade PSOs into the
+    /// driver's disk cache and pipeline library ahead of live runs).
+    pub(crate) fn make_on(&self, dev: &ID3D12Device) -> Option<&ID3D12PipelineState> {
+        self.make_with(Some(dev))
     }
     /// Tests: whether its pipeline is decided (made or refused).
     #[cfg(test)]
@@ -1047,10 +1104,17 @@ impl Fade {
         (FADE_AHEAD.get(), FADE_AT_DRAW.get())
     }
     fn make(&self) -> Option<&ID3D12PipelineState> {
+        self.make_with(None)
+    }
+    fn make_with(&self, explicit_dev: Option<&ID3D12Device>) -> Option<&ID3D12PipelineState> {
         self.made.get_or_init(|| {
             let b = self.build.lock().unwrap().take()?;
             FADE_BUILD_DROPPED.hit();
-            let dev2: ID3D12Device2 = crate::device()?.cast().ok()?;
+            let dev = match explicit_dev {
+                Some(d) => d.clone(),
+                None => crate::device()?,
+            };
+            let dev2: ID3D12Device2 = dev.cast().ok()?;
             let FadeBuild { mut stream, stages, _names, _elements } = b;
             let mut keep: Vec<Arc<[u8]>> = Vec::with_capacity(stages.len());
             for (off, dxil_ref) in &stages {
@@ -1505,7 +1569,13 @@ impl Bounded {
     /// (None: refused, counted). A partial dispatch never runs the plain form, whose threads past
     /// the count would run, while the bounded one is being made (the fade form's class).
     pub(crate) fn pipeline(self: &Arc<Self>) -> Option<&(ID3D12PipelineState, ID3D12RootSignature, Arc<Layout>)> {
-        self.make()
+        if let Some(p) = self.made.get() {
+            return p.as_ref();
+        }
+        let t = std::time::Instant::now();
+        let p = self.make();
+        host::frames::add_pso_wait_us(t.elapsed().as_micros() as u64);
+        p
     }
     /// Tests: whether its pipeline is decided (made or refused).
     #[cfg(test)]
@@ -1701,8 +1771,8 @@ mod tests {
     #[test]
     fn dxil_hot_cache_enforces_budget_dedups_weak_and_counts_reloads() {
         use std::sync::{Arc, Mutex};
-        assert_eq!(super::parse_dxil_cache_budget(None), 32 * 1024 * 1024);
-        assert_eq!(super::parse_dxil_cache_budget(Some("")), 32 * 1024 * 1024);
+        assert_eq!(super::parse_dxil_cache_budget(None), 256 * 1024 * 1024);
+        assert_eq!(super::parse_dxil_cache_budget(Some("")), 256 * 1024 * 1024);
         assert_eq!(super::parse_dxil_cache_budget(Some("0")), 0);
         assert_eq!(super::parse_dxil_cache_budget(Some("16")), 16 * 1024 * 1024);
         assert_eq!(super::parse_dxil_cache_budget(Some("unbounded")), usize::MAX);
@@ -1848,9 +1918,23 @@ pub(crate) struct ListState {
     pub views_buf: Vec<(u8, u32, u8, u64, u64, u32)>,
     /// The engine root signature on the PC list now (its pointer; 0: none).
     root: usize,
-    /// Last bound `(param, va)` for the immutable slot/remainder tables under `root`.
+    /// Last bound `(param, va)` for the immutable slot/remainder/RT tables under `root`.
     last_slots: Option<(u32, u64)>,
     last_remainders: Option<(u32, u64)>,
+    last_rt: Option<(u32, u64)>,
+    /// Last user-data constant payloads bound on the PC list under `root`, indexed by stage slot;
+    /// bit `i` of `last_user_valid` is 1 while entry `i` matches what the PC list currently holds.
+    last_user: Vec<(u32, Vec<u32>)>,
+    last_user_valid: u64,
+    /// Last `(our_param, kind, gpu_va)` bound on the PC list under `root`; bit `i` of
+    /// `last_views_valid` is 1 while entry `i` matches what the PC list currently holds.
+    last_bound_views: Vec<(u32, u8, u64)>,
+    last_views_valid: u64,
+    /// Fast O(1) `fill_holes` cache on unfolded rings: layout id and `pending::change_epoch()` of
+    /// the last clean scan, invalidated whenever a table/signature changes or list resets.
+    fill_clean_layout: u64,
+    fill_clean_epoch: u64,
+    fill_tables_dirty: bool,
     /// The dispatch part's first group in x (UserKind::GroupBase).
     pub group_base: u32,
     /// The draw's screen-door mask (UserKind::QuadMask; all ones: none).
@@ -1902,14 +1986,25 @@ impl ListState {
         self.root = 0;
         self.last_slots = None;
         self.last_remainders = None;
+        self.last_rt = None;
+        self.last_user_valid = 0;
+        self.last_views_valid = 0;
+        self.fill_tables_dirty = true;
+        self.fill_clean_layout = 0;
     }
-    /// Set{Compute,Graphics}RootSignature. The console's rule (xgs12_10.dll, both functions):
+    /// Set{Compute,Graphics}RootSignature (eager map form, used by tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn signature(&mut self, s: usize, map: Option<Arc<[Slot]>>) {
+        self.signature_lazy(s, || map);
+    }
+    /// Set{Compute,Graphics}RootSignature with lazy `map` lookup so repeated binds of the same
+    /// signature avoid cloning `Arc<[Slot]>`. The console's rule (xgs12_10.dll, both functions):
     /// the list takes the signature's parameter-to-place map and writes the heap bases at its
     /// places; no root argument is cleared, each later bind is written at the place the signature
     /// then current gives its parameter, and a draw reads each parameter at its place under the
     /// signature set now. So a change keeps the user data and reads the new signature's
     /// parameters out of it.
-    pub(crate) fn signature(&mut self, s: usize, map: Option<Arc<[Slot]>>) {
+    pub(crate) fn signature_lazy(&mut self, s: usize, map: impl FnOnce() -> Option<Arc<[Slot]>>) {
         if s == self.sig {
             return;
         }
@@ -1917,7 +2012,8 @@ impl ListState {
             SIGNATURE_CHANGES.hit();
         }
         self.sig = s;
-        let had = std::mem::replace(&mut self.map, map).is_some();
+        self.fill_tables_dirty = true;
+        let had = std::mem::replace(&mut self.map, map()).is_some();
         (self.carried, self.other) = (0, 0);
         let Some(m) = self.map.clone() else { return };
         if had {
@@ -2032,14 +2128,33 @@ impl ListState {
         self.other
     }
     pub(crate) fn reset(&mut self) {
-        let (mut consts, user_buf, views_buf, mut store) = (std::mem::take(&mut self.consts), std::mem::take(&mut self.user_buf), std::mem::take(&mut self.views_buf), self.store.take());
+        let (mut consts, user_buf, views_buf, last_user, last_bound_views, mut store) = (
+            std::mem::take(&mut self.consts),
+            std::mem::take(&mut self.user_buf),
+            std::mem::take(&mut self.views_buf),
+            std::mem::take(&mut self.last_user),
+            std::mem::take(&mut self.last_bound_views),
+            self.store.take(),
+        );
         consts.iter_mut().for_each(Vec::clear);
         if let Some(st) = store.as_mut() {
             st.who = [0; DWORDS];
         }
-        *self = ListState { consts, user_buf, views_buf, store, ..ListState::default() };
+        *self = ListState {
+            consts,
+            user_buf,
+            views_buf,
+            last_user,
+            last_bound_views,
+            store,
+            fill_tables_dirty: true,
+            ..ListState::default()
+        };
     }
     pub(crate) fn table(&mut self, param: u32, h: u64) {
+        if get(&self.tables, param) != Some(h) {
+            self.fill_tables_dirty = true;
+        }
         set(&mut self.tables, param, h);
         if let Some(at) = self.bound(param) {
             self.write(at, &[h as u32], places::TABLE, (h >> 32) as u32);
@@ -2101,6 +2216,7 @@ fn table_value(h: u64) -> u32 {
 /// signature when it is not there yet, each stage's user data, the slot table, the root views
 /// (title parameter, our parameter, kind 0 CBV 1 SRV 2 UAV, the title's address, its card address,
 /// the bytes behind it).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Apply {
     pub root: Option<ID3D12RootSignature>,
     pub user: Vec<(u32, Vec<u32>)>,
@@ -2114,23 +2230,46 @@ pub(crate) struct Apply {
     pub remainders: Option<(u32, u64)>,
 }
 
-pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout: &Layout) -> Apply {
+/// Metadata returned by [`before_draw_in_place`]: computed `user_buf` and `views_buf` stay on
+/// `ListState` (avoiding `mem::take`, `give_back` second lock, and `ID3D12RootSignature::clone`)
+/// and bitmasks identify which user-constant / root-view slots actually changed on the PC list.
+pub(crate) struct ApplyInPlace {
+    pub root_raw: *mut std::ffi::c_void,
+    pub slots: Option<(u32, u64)>,
+    pub memory: Option<(u32, u64, u32, u64)>,
+    pub rt: Option<(u32, u64)>,
+    pub remainders: Option<(u32, u64)>,
+    pub user_dirty: u64,
+    pub views_dirty: u64,
+}
+
+/// Populate `st.user_buf` and `st.views_buf` in place and return only the PC-list root bindings
+/// that changed since the previous draw under the active root signature.
+pub(crate) fn before_draw_in_place(st: &mut ListState, root: &ID3D12RootSignature, layout: &Layout) -> ApplyInPlace {
     st.memory = layout.memory.and_then(|_| crate::memdir::bind());
     if layout.memory.is_some() && st.memory.is_none() {
         MEMORY_UNMADE.hit();
     }
-    let new_root = (st.root != root.as_raw() as usize).then(|| {
-        st.root = root.as_raw() as usize;
+    let root_ptr = root.as_raw();
+    let new_root = st.root != root_ptr as usize;
+    if new_root {
+        st.root = root_ptr as usize;
         st.last_slots = None;
         st.last_remainders = None;
-        root.clone()
-    });
+        st.last_rt = None;
+        st.last_user_valid = 0;
+        st.last_views_valid = 0;
+    }
     // The root views first: their card addresses and the bytes behind each (RootLimit). One the
     // title had not bound is the sink buffer with 0 bytes (a program's read there gives 0).
     // (title parameter, our parameter, kind, title address, card address, bytes behind it)
     let mut views = std::mem::take(&mut st.views_buf);
     views.clear();
-    for &(gp, kind, i) in &layout.views {
+    let mut views_dirty = 0u64;
+    if st.last_bound_views.len() < layout.views.len() {
+        st.last_bound_views.resize(layout.views.len(), (0, 0, 0));
+    }
+    for (vi, &(gp, kind, i)) in layout.views.iter().enumerate() {
         let access = if kind == 2 { mem::Access::Write } else { mem::Access::Read };
         let entry = match get(&st.views, gp as u32).filter(|&a| a != 0) {
             Some(a) => {
@@ -2145,13 +2284,33 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 (gp, i, kind, 0, crate::sink_va(), 0)
             }
         };
+        let key = (i, kind, entry.4);
+        let unchanged = !new_root
+            && vi < 64
+            && (st.last_views_valid >> vi) & 1 != 0
+            && st.last_bound_views[vi] == key
+            && !(kind == 0 && entry.4 % 256 != 0);
+        if !unchanged {
+            if vi < 64 {
+                st.last_bound_views[vi] = key;
+                st.last_views_valid |= 1u64 << vi;
+                views_dirty |= 1u64 << vi;
+            }
+        }
         views.push(entry);
     }
+    if layout.views.len() < 64 {
+        st.last_views_valid &= (1u64 << layout.views.len()) - 1;
+    }
     let limit_of = |param: u8| views.iter().find(|v| v.0 == param).map_or(0, |v| v.5);
-    let mut bufs = std::mem::take(&mut st.user_buf);
-    bufs.resize_with(layout.user.len(), Default::default);
-    let mut user = bufs;
-    for ((param, users, n), (p, vals)) in layout.user.iter().zip(user.iter_mut()) {
+    let mut user = std::mem::take(&mut st.user_buf);
+    user.resize_with(layout.user.len(), Default::default);
+    user.truncate(layout.user.len());
+    if st.last_user.len() < layout.user.len() {
+        st.last_user.resize_with(layout.user.len(), Default::default);
+    }
+    let mut user_dirty = 0u64;
+    for (ui, ((param, users, n), (p, vals))) in layout.user.iter().zip(user.iter_mut()).enumerate() {
         *p = *param;
         vals.clear();
         vals.resize(*n as usize, 0);
@@ -2182,6 +2341,23 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
                 *x = v;
             }
         }
+        let unchanged = !new_root
+            && ui < 64
+            && (st.last_user_valid >> ui) & 1 != 0
+            && st.last_user[ui].0 == *p
+            && st.last_user[ui].1.as_slice() == vals.as_slice();
+        if !unchanged {
+            if ui < 64 {
+                st.last_user[ui].0 = *p;
+                st.last_user[ui].1.clear();
+                st.last_user[ui].1.extend_from_slice(vals);
+                st.last_user_valid |= 1u64 << ui;
+                user_dirty |= 1u64 << ui;
+            }
+        }
+    }
+    if layout.user.len() < 64 {
+        st.last_user_valid &= (1u64 << layout.user.len()) - 1;
     }
     // Every root parameter the layout declares is bound (a root view has no bounds: one left
     // unset reads whatever the card finds at its address, a page fault and the device removed):
@@ -2191,13 +2367,19 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
         Some((dv, fv, _)) => (dp, dv, fp, fv),
         None => (dp, zero_va(), fp, crate::sink_va()),
     });
-    let rt = layout.rt.and_then(|i| match crate::memdir::rt_table() {
+    let rt_val = layout.rt.and_then(|i| match crate::memdir::rt_table() {
         0 => {
             RT_TABLE_UNSET.hit();
             crate::memdir::empty_rt_table().map(|va| (i, va))
         }
         va => Some((i, va)),
     });
+    let rt = if rt_val != st.last_rt {
+        st.last_rt = rt_val;
+        rt_val
+    } else {
+        None
+    };
     // The title parameters the programs read, against those read through an earlier
     // signature's place or another kind's.
     let reads = layout.reads_mask;
@@ -2233,7 +2415,33 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
     } else {
         None
     };
-    Apply { root: new_root, user, slots, views, memory, rt, remainders }
+    st.user_buf = user;
+    st.views_buf = views;
+    ApplyInPlace {
+        root_raw: if new_root { root_ptr } else { std::ptr::null_mut() },
+        slots,
+        memory,
+        rt,
+        remainders,
+        user_dirty,
+        views_dirty,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout: &Layout) -> Apply {
+    let meta = before_draw_in_place(st, root, layout);
+    let user = std::mem::take(&mut st.user_buf);
+    let views = std::mem::take(&mut st.views_buf);
+    Apply {
+        root: (!meta.root_raw.is_null()).then(|| root.clone()),
+        user,
+        slots: meta.slots,
+        views,
+        memory: meta.memory,
+        rt: meta.rt,
+        remainders: meta.remainders,
+    }
 }
 
 static ROOTS_ZERO: host::Counter = host::Counter::new("gfx: engine root tables bound at the zero buffer (the slot or remainder table not made yet)");
@@ -2293,10 +2501,58 @@ fn decoded(rec: [u64; 4], buffer: bool) -> String {
     }
 }
 
-fn fill_hole_one(
+#[cold]
+fn fill_hole_slow(
     views: &crate::views::Views,
     dev: &mut Option<ID3D12Device>,
     filled: &mut bool,
+    game: usize,
+    param: u8,
+    i: u32,
+    uav: bool,
+    dim: u32,
+    key: &str,
+) {
+    if dev.is_none() {
+        *dev = crate::device();
+    }
+    let Some(d) = dev.as_ref() else { return };
+    // What the console reads there: the game's own 32-byte record at the slot. Zero is
+    // a null descriptor on the console too (reads give 0, as our null view); bytes are
+    // a record gfx never saw made (the game wrote it itself) or another slot's.
+    // SAFETY: a slot of the view table (`slot_hole_check` verified `s < slots`), the game's own memory.
+    let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(game as *const [u64; 4]) };
+    let buffer = dim <= 1;
+    // (r3k) gfx writes nothing into the game's records, so where the game made a view
+    // through the API (this handle has one on record, or a tag with VICTORY_SLOT_TRUTH)
+    // the record is zero here but the console's holds that view's descriptor: a lost
+    // view, whatever the bytes say. Only the rest are judged by the record.
+    let made_here = crate::views::dim(game).is_some() || crate::views::truth::is_tag(&unsafe { std::mem::transmute::<[u64; 4], [u32; 8]>(rec) });
+    let kind = if made_here { 3 } else { console_record(rec, buffer) };
+    [&NULLS_ZERO_RECORD, &NULLS_READS_ZERO, &NULLS_GAME_RECORD, &NULLS_MADE_HERE][kind as usize].hit();
+    // A lost view: what the console's descriptor names (the first 32).
+    static LOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if kind == 2 && LOST.load(Relaxed) < 32 && LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+        host::log!("gfx: a console descriptor gfx never saw made at table {param} entry {i} of program {key}: {} (record {rec:x?})", decoded(rec, buffer));
+    }
+    // Which programs and entries (the next run names the passes): the first 32.
+    static NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if NAMED.load(Relaxed) < 32 && NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+        host::log!("gfx: a null view given at table {param} entry {i} ({}; game slot {:?}, the game's record {rec:x?}) of program {key}", if crate::views::written(game) == Some(true) { "its host slot taken by another game slot" } else { "never written" }, views.game_slot(game));
+    }
+    crate::views::fill_null(d, game, uav, dim);
+    *filled = true;
+}
+
+#[inline]
+fn fill_hole_entry(
+    views: &crate::views::Views,
+    unfolded: Option<(usize, usize, u32)>,
+    base: usize,
+    slots: usize,
+    dev: &mut Option<ID3D12Device>,
+    filled: &mut bool,
+    any_active_pending: &mut bool,
     now: u64,
     h: u64,
     param: u8,
@@ -2305,67 +2561,74 @@ fn fill_hole_one(
     dim: u32,
     key: &str,
 ) {
-    let game = h as usize + i as usize * crate::views::RECORD;
-    // A texture view made null before its texture was there, made again once it is.
-    crate::remake_pending(game, now);
-    if views.holds_own(game) == Some(false) {
-        if dev.is_none() {
-            *dev = crate::device();
+    let game = (h as usize).wrapping_add(i as usize * crate::views::RECORD);
+    let Some(off) = game.checked_sub(base) else { return };
+    let s = off / crate::views::RECORD;
+    if s >= slots {
+        return;
+    }
+    let (mut pid, mut own) = views.slot_hole_check(s, unfolded);
+    if pid != 0 && crate::pending::needs_check(pid) {
+        if crate::remake_pending(game, now) {
+            (pid, own) = views.slot_hole_check(s, unfolded);
         }
-        let Some(d) = dev.as_ref() else { return };
-        // What the console reads there: the game's own 32-byte record at the slot. Zero is
-        // a null descriptor on the console too (reads give 0, as our null view); bytes are
-        // a record gfx never saw made (the game wrote it itself) or another slot's.
-        // SAFETY: a slot of the view table (holds_own answered), the game's own memory.
-        let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(game as *const [u64; 4]) };
-        let buffer = dim <= 1;
-        // (r3k) gfx writes nothing into the game's records, so where the game made a view
-        // through the API (this handle has one on record, or a tag with VICTORY_SLOT_TRUTH)
-        // the record is zero here but the console's holds that view's descriptor: a lost
-        // view, whatever the bytes say. Only the rest are judged by the record.
-        let made_here = crate::views::dim(game).is_some() || crate::views::truth::is_tag(&unsafe { std::mem::transmute::<[u64; 4], [u32; 8]>(rec) });
-        let kind = if made_here { 3 } else { console_record(rec, buffer) };
-        [&NULLS_ZERO_RECORD, &NULLS_READS_ZERO, &NULLS_GAME_RECORD, &NULLS_MADE_HERE][kind as usize].hit();
-        // A lost view: what the console's descriptor names (the first 32).
-        static LOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if kind == 2 && LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
-            host::log!("gfx: a console descriptor gfx never saw made at table {param} entry {i} of program {key}: {} (record {rec:x?})", decoded(rec, buffer));
+        if pid != 0 && crate::pending::needs_check(pid) {
+            *any_active_pending = true;
         }
-        // Which programs and entries (the next run names the passes): the first 32.
-        static NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
-            host::log!("gfx: a null view given at table {param} entry {i} ({}; game slot {:?}, the game's record {rec:x?}) of program {key}", if crate::views::written(game) == Some(true) { "its host slot taken by another game slot" } else { "never written" }, views.game_slot(game));
-        }
-        crate::views::fill_null(d, game, uav, dim);
-        *filled = true;
+    }
+    if !own {
+        fill_hole_slow(views, dev, filled, game, param, i, uav, dim, key);
     }
 }
 
 /// Every table entry the stages' bind files say their programs read (`view` lines and `table`
 /// counts) holds a view of its own; one that does not (never written, or its host slot since
 /// another slot's) is given a null view of the program's kind before the draw.
-fn fill_holes(st: &ListState, layout: &Layout) {
+fn fill_holes(st: &mut ListState, layout: &Layout) {
     if !layout.has_fills {
         return;
     }
     let Some(views) = crate::views::get() else { return };
+    let unfolded = views.unfolded_ring_geom();
+    let epoch = crate::pending::change_epoch();
+    // On an unfolded 2M heap (`host_ring == game_ring`), `holds_own` transitions monotonically
+    // `false -> true` and never reverts. If this list already verified every table entry for
+    // `layout.id`, bound no new tables/signatures since, saw zero active pending views, and
+    // `pending::change_epoch()` has not advanced, skip the scan in O(1).
+    if unfolded.is_some()
+        && !st.fill_tables_dirty
+        && st.fill_clean_layout == layout.id
+        && st.fill_clean_epoch == epoch
+    {
+        return;
+    }
+    let base = views.base();
+    let slots = views.slots_len();
     let mut dev: Option<ID3D12Device> = None;
     let mut filled = false;
+    let mut any_active_pending = false;
     let now = host::meter::presents();
     for b in &layout.binds {
         for &(param, i, uav, dim) in &b.fill_explicit {
             let Some(h) = get(&st.tables, param as u32) else { continue };
-            fill_hole_one(views, &mut dev, &mut filled, now, h, param, i, uav, dim, &b.key);
+            fill_hole_entry(views, unfolded, base, slots, &mut dev, &mut filled, &mut any_active_pending, now, h, param, i, uav, dim, &b.key);
         }
         for &(param, start, end) in &b.fill_ranges {
             let Some(h) = get(&st.tables, param as u32) else { continue };
             for i in start..end {
-                fill_hole_one(views, &mut dev, &mut filled, now, h, param, i, false, 1, &b.key);
+                fill_hole_entry(views, unfolded, base, slots, &mut dev, &mut filled, &mut any_active_pending, now, h, param, i, false, 1, &b.key);
             }
         }
     }
     if filled {
         HOLES.hit();
+    }
+    if unfolded.is_some() && !any_active_pending {
+        st.fill_clean_layout = layout.id;
+        st.fill_clean_epoch = epoch;
+        st.fill_tables_dirty = false;
+    } else {
+        st.fill_clean_layout = 0;
     }
 }
 
@@ -2455,11 +2718,47 @@ pub(crate) fn slot_address_of(game: usize) -> u64 {
 /// read: constant-buffer views made raw, the title's raw buffer views).
 pub(crate) fn slot_mapped(game: usize, host: u32, twin: Option<u32>) {
     if let Some(t) = slot_table().filter(|_| game < ENTRIES) {
-        unsafe { *((t.1 + REMAP) as *mut u32).add(game) = host };
+        if slot_changed(SHADOW_REMAP, game, host) {
+            unsafe { *((t.1 + REMAP) as *mut u32).add(game) = host };
+        }
         if twin_run() {
-            unsafe { *((t.1 + TWIN) as *mut u32).add(game) = twin.unwrap_or(host) };
+            let tw = twin.unwrap_or(host);
+            if slot_changed(SHADOW_TWIN, game, tw) {
+                unsafe { *((t.1 + TWIN) as *mut u32).add(game) = tw };
+            }
         }
     }
+}
+
+const SHADOW_REMAP: usize = 0;
+const SHADOW_TWIN: usize = 1;
+const SHADOW_STRIDES: usize = 2;
+/// Processor-side shadows of the slot table's REMAP, TWIN and STRIDES runs, one u32 a game slot
+/// each (the value + 1; 0: nothing stored yet). The table is upload memory (write-combined: a read
+/// is slow, and each store to another line takes a fill buffer), and most copies and views leave
+/// these entries as they are: a game slot's host slot and twin slot rarely change. A store is made
+/// only when the shadow does not hold the value. Zeroed pages, taken as they are first touched.
+static SLOT_SHADOWS: OnceLock<[Box<[std::sync::atomic::AtomicU32]>; 3]> = OnceLock::new();
+
+/// Whether run `k`'s entry for game slot `game` must be stored: its shadow did not hold `v`
+/// (remembered now). Two threads storing other values to one game slot at once are the game's
+/// own race, as for the remainders.
+#[inline]
+fn slot_changed(k: usize, game: usize, v: u32) -> bool {
+    let shadows = SLOT_SHADOWS.get_or_init(|| {
+        std::array::from_fn(|_| {
+            let zeroed: Box<[u32]> = vec![0u32; ENTRIES].into_boxed_slice();
+            // SAFETY: AtomicU32 has u32's size, alignment and bit validity.
+            unsafe { Box::from_raw(Box::into_raw(zeroed) as *mut [std::sync::atomic::AtomicU32]) }
+        })
+    });
+    let s = &shadows[k][game];
+    let enc = v.wrapping_add(1);
+    if enc != 0 && s.load(std::sync::atomic::Ordering::Relaxed) == enc {
+        return false;
+    }
+    s.store(enc, std::sync::atomic::Ordering::Relaxed);
+    true
 }
 
 /// The slot table's two runs for game slot `game`: (its host slot, its twin's): for tests and the
@@ -2479,7 +2778,9 @@ pub(crate) fn slot_facts(game: usize, f: &[u32]) {
     } else {
         0
     };
-    unsafe { *((t.1 + STRIDES) as *mut u32).add(game) = w };
+    if slot_changed(SHADOW_STRIDES, game, w) {
+        unsafe { *((t.1 + STRIDES) as *mut u32).add(game) = w };
+    }
 }
 
 /// Whether a DXGI format is an integer one, and signed (the slot table's bits 31 and 30).
@@ -2592,5 +2893,61 @@ mod list_state_tests {
         st.signature(0x100, gfx(&[(TABLE, 1), (TABLE, 1)]));
         st.signature(0x200, gfx(&[(TABLE, 1), (TABLE, 1)]));
         assert_eq!(st.table_of(1), None, "the reset cleared the places");
+    }
+
+    #[test]
+    fn signature_lazy_skips_repeat_and_new_pc_list_clears_root_bind_dedup_caches() {
+        let mut st = ListState::default();
+        let mut calls = 0usize;
+        let a = [(TABLE, 1), (VIEW, 2)];
+        st.signature_lazy(0x500, || {
+            calls += 1;
+            gfx(&a)
+        });
+        assert_eq!(calls, 1);
+        // Repeating the same signature pointer must not invoke `map_fn` again.
+        st.signature_lazy(0x500, || {
+            calls += 1;
+            gfx(&a)
+        });
+        assert_eq!(calls, 1);
+        // Switching to a different signature invokes `map_fn` once.
+        st.signature_lazy(0x600, || {
+            calls += 1;
+            gfx(&a)
+        });
+        assert_eq!(calls, 2);
+
+        // Simulate bound root-dedup state and clean fill_holes cache, then verify `new_pc_list`
+        // invalidates all per-PC-list D3D12 bindings while preserving title bindings.
+        st.table(0, 0x7_0000_00a0);
+        st.last_rt = Some((4, 0x1000));
+        st.last_user_valid = 0b111;
+        st.last_views_valid = 0b101;
+        st.fill_tables_dirty = false;
+        st.fill_clean_layout = 99;
+        st.fill_clean_epoch = 42;
+        st.new_pc_list();
+        assert_eq!(st.table_of(0), Some(0x7_0000_00a0), "title table binding survives PC list cut");
+        assert_eq!(st.last_rt, None);
+        assert_eq!(st.last_user_valid, 0);
+        assert_eq!(st.last_views_valid, 0);
+        assert!(st.fill_tables_dirty);
+        assert_eq!(st.fill_clean_layout, 0);
+
+        // Binding a table marks `fill_tables_dirty` again.
+        st.fill_tables_dirty = false;
+        st.table(0, 0x7_0000_00c0);
+        assert!(st.fill_tables_dirty);
+    }
+
+    #[test]
+    fn pending_change_epoch_bumps_on_keep_and_needs_check_distinguishes_null_slots() {
+        let e0 = crate::pending::change_epoch();
+        crate::pending::bump_change_epoch();
+        let e1 = crate::pending::change_epoch();
+        assert!(e1 > e0);
+        // Unknown id 0 never needs a fill_holes remake check.
+        assert!(!crate::pending::needs_check(0));
     }
 }

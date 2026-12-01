@@ -1427,7 +1427,8 @@ enum What {
     /// Every subresource of a mapped texture from its console bytes (a Bink decode).
     Whole { va: u64, res: ID3D12Resource, desc: D3D12_RESOURCE_DESC, pattern: &'static Pattern, levels: std::sync::Arc<[Level]>, subs: Vec<u32>, slice: usize },
     /// One subresource's linear rows (an XG copy): no console layout on the way.
-    Rows { va: u64, sub: u32, res: ID3D12Resource, bytes: usize },
+    /// `gfx_desc: Some(_)` marks a copy directly into a texture `gfx` made itself.
+    Rows { va: u64, sub: u32, res: ID3D12Resource, bytes: usize, gfx_desc: Option<D3D12_RESOURCE_DESC> },
 }
 
 /// An upload buffer, mapped, and the footprints of the subresources it holds (none: a buffer's).
@@ -4026,7 +4027,31 @@ impl D3dCard {
             total,
             fps,
             rows,
-            what: What::Rows { va, sub, res, bytes },
+            what: What::Rows { va, sub, res, bytes, gfx_desc: None },
+        })
+    }
+
+    /// Plan an XG linear-row upload into a texture `gfx` made itself (`res` at `va`) under
+    /// `wire_lock` without allocating staging or copying rows (both run off `wire_lock` in
+    /// `RowsPlan::make()` + `Job::fill_rows()`, then `finish_rows()` records `CopyTextureRegion`).
+    pub fn plan_rows_gfx(&mut self, va: u64, res: &ID3D12Resource, sub: u32) -> Option<RowsPlan> {
+        let desc = unsafe { res.GetDesc() };
+        let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { desc.DepthOrArraySize.max(1) as u32 };
+        let (bpe, bc) = layout::element(desc.Format.0 as u32)?;
+        if sub >= desc.MipLevels as u32 * slices {
+            return None;
+        }
+        let (fps, rows, total) = self.footprints(&desc, &[sub]);
+        let fw = if bc { (fps[0].Footprint.Width as usize).div_ceil(4) } else { fps[0].Footprint.Width as usize };
+        Some(RowsPlan {
+            device: self.device.clone(),
+            staging: self.staging.clone(),
+            orphans: self.orphans.clone(),
+            va,
+            total,
+            fps,
+            rows,
+            what: What::Rows { va, sub, res: res.clone(), bytes: fw * bpe, gfx_desc: Some(desc) },
         })
     }
 
@@ -4044,58 +4069,49 @@ impl D3dCard {
     ///
     /// # Safety
     /// `src` holds every row of that level at those pitches, for the length of the call.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub unsafe fn rows_into_gfx(&mut self, va: u64, res: &ID3D12Resource, sub: u32, src: *const u8, pitch: usize, plane: usize) -> bool {
-        let desc = unsafe { res.GetDesc() };
-        let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { desc.DepthOrArraySize.max(1) as u32 };
-        let Some((bpe, bc)) = layout::element(desc.Format.0 as u32) else { return false };
-        if sub >= desc.MipLevels as u32 * slices {
-            return false;
-        }
-        let (fps, rows, total) = self.footprints(&desc, &[sub]);
-        let fw = if bc { (fps[0].Footprint.Width as usize).div_ceil(4) } else { fps[0].Footprint.Width as usize };
-        let up = match self.upload_buffer(total, fps, rows) {
-            Ok(up) => up,
-            Err(e) => {
-                FAILED.hit();
-                host::log!("stream: an upload for gfx's texture {va:#x} refused: {e}");
-                return false;
-            }
-        };
-        let mut job = Job { range: 0, ticket: 0, len: total, up, what: What::Rows { va, sub, res: res.clone(), bytes: fw * bpe } };
+        let Some(plan) = self.plan_rows_gfx(va, res, sub) else { return false };
+        let Some(mut job) = plan.make() else { return false };
         // SAFETY: the caller vouches for `src`.
         unsafe { job.fill_rows(src, pitch, plane) };
-        match self.copy_levels(res, &[sub], job.up) {
-            Ok(()) => {
-                GFX_ROWS.hit();
-                crate::ledger::made(va, crate::ledger::Route::ProcessorWritten, desc_tuple(&desc), 0, crate::ledger::Proof::None);
-                crate::ledger::note(va, "gfx's own texture, filled by XG row copies");
-                note_fill(va, FILL_ROWS, total);
-                true
-            }
-            Err(e) => {
-                FAILED.hit();
-                host::log!("stream: rows of gfx's texture {va:#x} refused: {e}");
-                false
-            }
-        }
+        self.finish_rows(job)
     }
 
     /// The pool's lock held again: filled rows copied in, unless the texture was replaced.
-    pub fn finish_rows(&mut self, j: Job) {
-        let What::Rows { va, sub, res, .. } = j.what else { unreachable!("finish_rows on a job that is not rows") };
+    pub fn finish_rows(&mut self, j: Job) -> bool {
+        let What::Rows { va, sub, res, gfx_desc, .. } = j.what else { unreachable!("finish_rows on a job that is not rows") };
+        let len = j.len;
+        if let Some(desc) = gfx_desc {
+            return match self.copy_levels(&res, &[sub], j.up) {
+                Ok(()) => {
+                    GFX_ROWS.hit();
+                    crate::ledger::made(va, crate::ledger::Route::ProcessorWritten, desc_tuple(&desc), 0, crate::ledger::Proof::None);
+                    crate::ledger::note(va, "gfx's own texture, filled by XG row copies");
+                    note_fill(va, FILL_ROWS, len);
+                    true
+                }
+                Err(e) => {
+                    FAILED.hit();
+                    host::log!("stream: rows of gfx's texture {va:#x} refused: {e}");
+                    false
+                }
+            };
+        }
         if !self.textures.get(&va).is_some_and(|t| t.res == res) {
             self.stale_job();
-            return;
+            return false;
         }
-        let len = j.len;
         match self.copy_levels(&res, &[sub], j.up) {
             Ok(()) => {
                 REWRITES.hit();
                 note_fill(va, FILL_ROWS, len);
+                true
             }
             Err(e) => {
                 FAILED.hit();
                 host::log!("stream: rows of written texture {va:#x} refused: {e}");
+                false
             }
         }
     }

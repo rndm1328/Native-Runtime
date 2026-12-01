@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, EXCEPTION_ACCESS_VIOLATION, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS};
 use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile3, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
+    CreateFileMappingW, MapViewOfFile3, UnmapViewOfFile2, VirtualProtect, VirtualQuery,
+    MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER,
     MEM_REPLACE_PLACEHOLDER, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, SEC_COMMIT,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -815,6 +816,33 @@ pub(crate) fn buffer_released(va: usize) {
     }
 }
 
+/// Unmap and close any `map_section_into_placeholder` backing in `[addr, addr + len)` on a
+/// `MEM_RELEASE` free (`lib.rs::freed` / `card.rs::release`), preserving the reservation
+/// placeholder so the caller's subsequent `VirtualFree(..., MEM_RELEASE)` succeeds cleanly even
+/// when `bufguard` itself is off or slab heaps still hold separate views of the section.
+pub(crate) fn release_section_backing(addr: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = addr.saturating_add(len);
+    let dead: Vec<(usize, usize)> = {
+        let mut g = SECTION_BACKING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = g.as_mut() else { return };
+        let keys: Vec<usize> = m.keys().copied().filter(|&b| b >= addr && b < end).collect();
+        keys.into_iter().filter_map(|b| m.remove(&b).map(|h| (b, h))).collect()
+    };
+    for (b, h) in dead {
+        unsafe {
+            let _ = UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS { Value: b as _ },
+                MEM_PRESERVE_PLACEHOLDER,
+            );
+            let _ = CloseHandle(HANDLE(h as _));
+        }
+    }
+}
+
 /// Disarm and retire any buffers inside a `VirtualFree`'d range `[addr, addr + len)`.
 pub(crate) fn range_freed(addr: usize, len: usize) {
     if !on() || len == 0 {
@@ -837,15 +865,6 @@ pub(crate) fn range_freed(addr: usize, len: usize) {
                 if e.held != HELD_OPEN {
                     let _ = protect(p, SYS_PAGE, PAGE_READWRITE);
                 }
-            }
-        }
-    }
-    drop(g);
-    if let Some(m) = SECTION_BACKING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        let dead: Vec<usize> = m.keys().copied().filter(|&b| b >= addr && b < end).collect();
-        for b in dead {
-            if let Some(h) = m.remove(&b) {
-                let _ = unsafe { CloseHandle(HANDLE(h as _)) };
             }
         }
     }

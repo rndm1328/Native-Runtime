@@ -396,18 +396,34 @@ pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineSt
     let Ok(dev2) = dev.cast::<ID3D12Device2>() else {
         return host::stop!("gfx: the device has no pipeline streams (ID3D12Device2; the pipeline made with none)", Err(record(n, &all, Some("no ID3D12Device2".into()))));
     };
+    // Build the fade form handle BEFORE compiling the solid pipeline so cold/urged pipelines
+    // compile solid + fade in parallel across workers (halving first-use faded draw stalls) and
+    // `bound_before` pipelines queue fade forms at background priority without waiting on solid.
+    let fade_arc = fade.map(|f| std::sync::Arc::new(crate::engine::Fade::new(&s, &stage_refs, f)));
+    if let Some(ref f) = fade_arc {
+        if crate::later::on() && crate::later::on_worker() && !crate::later::is_sibling_job() {
+            if crate::later::is_urgent_job() {
+                f.make_ahead_urgent();
+            } else {
+                f.make_ahead_bg();
+            }
+        }
+    }
     // From the warm-up, the pipeline library, or made (and stored).
     let res = match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
         Ok(p) => {
             name(&p, n);
             LAST_ENGINE.set(engine);
-            LAST_FADE.set(fade.map(|f| std::sync::Arc::new(crate::engine::Fade::new(&s, &stage_refs, f))));
+            LAST_FADE.set(fade_arc);
             LAST_VARIANTS.set(Some(std::sync::Arc::new(crate::engine::Variants::new(&s, stage_refs))));
             LAST_FP16.set(fp16);
             LAST_PROGRAMS.set(Some(all.iter().map(|(st, d, len, _)| format!("{st} {} ({len} bytes)", hex(d))).collect::<Vec<_>>().join(", ")));
             Ok(p)
         }
         Err(e) => {
+            if let Some(ref f) = fade_arc {
+                let _ = crate::later::forget(std::sync::Arc::as_ptr(f) as usize);
+            }
             host::log!("gfx: pipeline {n} failed: {e}");
             let why = match crate::last_debug_error() {
                 t if t.is_empty() => e.to_string(),

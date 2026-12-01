@@ -76,7 +76,17 @@ fn parse_at(v: &str) -> Option<(usize, usize)> {
 
 /// A table bound at game handle `h`: arms the ring chunk or shared-block page it lies in, once
 /// (and the address range, `VICTORY_WRITE_WATCH_AT`).
+#[inline]
 pub(crate) fn table_bound(h: u64) {
+    static ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ANY.get_or_init(|| on() || at_range().is_some()) {
+        return;
+    }
+    table_bound_slow(h);
+}
+
+#[cold]
+fn table_bound_slow(h: u64) {
     if let Some((start, len)) = at_range() {
         arm(2, start, len);
     }

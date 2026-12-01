@@ -300,6 +300,9 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
         cardtrim::range_freed(addr, len);
         bufdetect::range_freed(addr, len);
         bufguard::range_freed(addr, len);
+        if kind & RELEASE != 0 {
+            bufguard::release_section_backing(addr, len);
+        }
         o3::range_freed(addr, len);
         ownership::range_freed(addr, len);
         let l: Vec<fn(usize, usize)> = FREE_LISTENERS.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -699,7 +702,7 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
         Placeholder => reserve(size, flags & FLAG_32BIT != 0, gpu_window, true),
         // Processor-written, card-read: card memory from the start (a GPU upload heap).
         Plain if c.what == "write-only commit, uncached" => card::commit_on_card(size, flags & FLAG_32BIT != 0).unwrap_or_else(|| reserve(size, flags & FLAG_32BIT != 0, gpu_window, false)),
-        Plain if bufguard::wants_section_backing(c.what) => {
+        Plain if bufguard::wants_section_backing(c.what) || homes::wants_slab_section_backing(c.what, size) => {
             let ph = reserve(size, flags & FLAG_32BIT != 0, gpu_window, true);
             if ph != 0 && bufguard::map_section_into_placeholder(ph, size) {
                 ph

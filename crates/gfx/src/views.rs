@@ -279,6 +279,7 @@ pub(crate) fn ring_size(n: usize, chunk: usize, others: usize, host: usize) -> O
 
 static RING_LO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RING_HI: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RING_FOLDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Fast lock-free check whether game descriptor handle `game` lies inside the transient view ring.
 #[inline]
@@ -322,6 +323,7 @@ pub fn set_view_ring(lo: usize, bytes: usize) {
     if r < n && std::env::var("VICTORY_RING_FOLD").as_deref() != Ok("1") {
         // As many host chunks as the game has, the heap's room permitting (`GameTokens::room`).
         let _ = v.chunks.set(ring::Chunks::new(n / chunk, (n / chunk).min(host_slots() as usize / chunk)));
+        RING_FOLDED.store(true, Release);
         host::log!("gfx: view ring host chunks given per game chunk at its first use, taken back once no list in flight bound them");
     } else {
         for s in a..b {
@@ -564,6 +566,9 @@ impl Views {
         let slot = &self.slot_pending_id[s];
         if slot.load(Relaxed) != pid {
             slot.store(pid, Release);
+            if pid != 0 && crate::pending::needs_check(pid) {
+                crate::pending::bump_change_epoch();
+            }
         }
     }
     fn was_written(&self, h: u32) -> bool {
@@ -642,18 +647,24 @@ impl Views {
             crate::descdiag::record_sampled_ticks(crate::descdiag::Part::PublishNoTwin, pub_dt);
         }
     }
+    /// Pure headroom predicate for [`retain_ring_twin`]: `ring_base` already excludes the host
+    /// ring (`host_slots - host_ring`), and `next` already counts all allocated persistent and
+    /// retained-twin slots below the ring. On wide heaps (`>= 2M` slots, e.g. 2^21), retain ring
+    /// twins while at least `65,536` free slots remain below `ring_base`; once headroom drops to
+    /// `<= 65,536`, fall back to returning twins to `self.spare` with the 3-present quarantine.
+    #[inline]
+    pub(crate) fn retain_ring_twin_for(is_ring: bool, host_slots: usize, ring_base: u32, next: u32) -> bool {
+        is_ring && host_slots >= 2_000_000 && ring_base.saturating_sub(next) > 65_536
+    }
     /// Whether a transient ring slot should retain its attached twin host slot instead of
-    /// returning it to `self.spare`: true only on wide host heaps (`>= 2M` slots, e.g. RDNA's
-    /// 2^21 heap) while free headroom below the ring comfortably exceeds `host_ring + 65,536`.
-    /// Narrow 1M heaps (e.g. WARP / 1M hardware) and persistent slots always return twins to
-    /// `self.spare` with the 3-present quarantine.
+    /// returning it to `self.spare`. Narrow 1M heaps, `VICTORY_SLOT_TRUTH`, and persistent slots
+    /// always return twins to `self.spare` with the 3-present quarantine.
     #[inline]
     fn retain_ring_twin(&self, is_ring: bool) -> bool {
-        if !is_ring || truth::on() || self.twins.len() < 2_000_000 {
+        if truth::on() {
             return false;
         }
-        let ring_len = self.host_ring.get().copied().unwrap_or(0) as u32;
-        self.ring_base().saturating_sub(self.next.load(Relaxed)) > ring_len.saturating_add(65_536)
+        Self::retain_ring_twin_for(is_ring, self.twins.len(), self.ring_base(), self.next.load(Relaxed))
     }
     #[inline]
     fn release_twin_slot(&self, hs: u32, is_ring: bool) {
@@ -1506,6 +1517,9 @@ pub(crate) fn twin_src(game: usize) -> bool {
 /// chunk gets its host chunk now if it has none (a bind before any write: counted when the chunk's
 /// views were given back since they were written).
 pub(crate) fn bound(_list: *mut std::ffi::c_void, game: u64) {
+    if !RING_FOLDED.load(Relaxed) {
+        return;
+    }
     let Some(v) = get() else { return };
     let (Some(c), Some(&(a, b))) = (v.chunks.get(), v.ring.get()) else { return };
     let Some(s) = v.slot_of(game as usize).filter(|s| (a..b).contains(s)) else { return };
@@ -1822,6 +1836,35 @@ impl Views {
 }
 
 impl Views {
+    /// Snapshot of unfolded ring geometry `(ring_lo_slot, ring_hi_slot, host_ring_base)` for tight
+    /// slice-level `fill_holes` scans without per-slot `OnceLock` reads.
+    #[inline]
+    pub(crate) fn unfolded_ring_geom(&self) -> Option<(usize, usize, u32)> {
+        if self.chunks.get().is_some() {
+            return None;
+        }
+        let &(a, b) = self.ring.get()?;
+        let &r = self.host_ring.get()?;
+        (r == b - a).then(|| (a, b, host_slots() - r as u32))
+    }
+    /// Fast per-slot `(pending_id, holds_own)` check for `engine::fill_holes` given pre-resolved
+    /// game slot `s` and optional `unfolded_ring_geom()`.
+    #[inline]
+    pub(crate) fn slot_hole_check(&self, s: usize, unfolded: Option<(usize, usize, u32)>) -> (u32, bool) {
+        let pid = self.slot_pending_id[s].load(Acquire);
+        let h = match unfolded {
+            Some((a, b, host_base)) if s >= a && s < b => Some(host_base + (s - a) as u32),
+            Some(_) => self.map[s].load(Acquire).checked_sub(1),
+            None => self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1)),
+        };
+        let own = h.is_some_and(|h| self.was_written(h) && self.by[h as usize].load(Relaxed) == s as u32 + 1);
+        (pid, own)
+    }
+    /// Number of game slots in the view table.
+    #[inline]
+    pub(crate) fn slots_len(&self) -> usize {
+        self.slots
+    }
     /// Whether the host slot behind game handle `game` holds that slot's own view (None: not in
     /// the table). Gives no slot a host slot.
     pub(crate) fn holds_own(&self, game: usize) -> Option<bool> {
@@ -1921,6 +1964,14 @@ pub fn host_slot_of(game_slot: usize) -> Option<u32> {
 /// Both are addresses inside the game's view table.
 pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
     let _ours = crate::ours_sampled(120, "copy_descriptor");
+    let desc_outer = crate::descdiag::enter_copy(false);
+    copy_descriptor_with_guard(dst, src, desc_outer);
+}
+
+/// Fused single-pass CBV/SRV/UAV descriptor copy callable from `dev_copy_descriptors_simple`
+/// without double-metering `ours_sampled`.
+#[inline]
+pub(crate) fn copy_descriptor_fused(dst: usize, src: usize) {
     let desc_outer = crate::descdiag::enter_copy(false);
     copy_descriptor_with_guard(dst, src, desc_outer);
 }
@@ -2159,9 +2210,18 @@ impl Remainders {
     }
     #[inline]
     fn write_facts(&self, h: usize, f: [u32; FACT_WORDS]) {
+        // Facts hold a view's shape, not its address: a slot that takes a view of the shape it
+        // held (the same pass's table, frame after frame) makes no store to the write-combined table.
         let s = &self.facts_shadow[h];
+        let mut same = true;
         for i in 0..FACT_WORDS {
-            s[i].store(f[i], Relaxed);
+            if s[i].load(Relaxed) != f[i] {
+                s[i].store(f[i], Relaxed);
+                same = false;
+            }
+        }
+        if same {
+            return;
         }
         unsafe { *(self.facts_ptr as *mut [u32; FACT_WORDS]).add(h) = f };
     }
@@ -3055,5 +3115,29 @@ mod opt_tests {
         carry_owner(a, a);
         assert_eq!(owner(a), 0xDEAD_BEEF);
         assert_eq!(dim(a), Some(4));
+    }
+
+    /// Regression test for the `retain_ring_twin` double-counted `ring_len` bug: on an unfolded
+    /// 2^21-slot host heap (`ring_base = 2_097_152 - 884_736 = 1_212_416`), ring-slot raw twins
+    /// must be retained whenever `ring_base - next > 65_536` (avoiding millions of `spare.lock()`
+    /// round-trips), and stop retaining once `next` approaches `ring_base - 65_536`, for non-ring
+    /// slots, or on smaller heaps.
+    #[test]
+    fn retain_ring_twin_for_triggers_on_unfolded_2m_heap_with_headroom() {
+        const HOST_2M: usize = 1 << 21; // 2,097,152
+        const RING_LEN: u32 = 884_736;
+        const RING_BASE: u32 = (HOST_2M as u32) - RING_LEN; // 1,212,416
+
+        // Typical steady-state bottom usage (~301k persistent + twins): plenty of headroom -> retain.
+        assert!(Views::retain_ring_twin_for(true, HOST_2M, RING_BASE, 301_802));
+        // Just above the 65,536 safety margin -> still retains.
+        assert!(Views::retain_ring_twin_for(true, HOST_2M, RING_BASE, RING_BASE - 65_537));
+        // At or inside the 65,536 safety margin -> stops retaining so `spare` recycles slots.
+        assert!(!Views::retain_ring_twin_for(true, HOST_2M, RING_BASE, RING_BASE - 65_536));
+        assert!(!Views::retain_ring_twin_for(true, HOST_2M, RING_BASE, RING_BASE));
+        // Non-ring slots never use ring-twin retention (they still recycle via `spare`).
+        assert!(!Views::retain_ring_twin_for(false, HOST_2M, RING_BASE, 301_802));
+        // Smaller (1M) heaps do not retain ring twins.
+        assert!(!Views::retain_ring_twin_for(true, 1_000_000, 700_000, 100_000));
     }
 }

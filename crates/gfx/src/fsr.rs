@@ -525,6 +525,7 @@ fn enhanced_title_barrier(
             before.0 as u32,
             after.0 as u32,
         )
+        .to_vec()
     } else {
         vec![([u32::MAX as u64, 0, 0], before.0 as u32)]
     };

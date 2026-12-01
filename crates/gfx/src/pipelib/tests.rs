@@ -295,6 +295,14 @@ fn a_games_description_key_names_its_containers_not_their_addresses() {
     assert_eq!(k, game_graphics_key(&raw(&vs2, &ps2, &e2), 7), "pointers moved: the same key");
     assert_ne!(k, game_graphics_key(&raw(&vs, &ps, &e), 8), "another root");
     assert_ne!(k, game_graphics_key(&raw(&ps, &vs, &e), 7), "programs swapped");
+    // Exact shader-stage combo ignores non-shader state and root signature, but distinguishes shaders.
+    let mut s_state = raw(&vs, &ps, &e);
+    s_state[0x90] ^= 0x01; // different blend/rasterizer state byte
+    let c1 = game_graphics_stage_combo(&raw(&vs, &ps, &e));
+    assert_ne!(c1, 0);
+    assert_eq!(c1, game_graphics_stage_combo(&raw(&vs2, &ps2, &e2)), "pointers moved: same stage combo");
+    assert_eq!(c1, game_graphics_stage_combo(&s_state), "different raster/blend state: same stage combo");
+    assert_ne!(c1, game_graphics_stage_combo(&raw(&ps, &vs, &e)), "swapped shader stages: different combo");
     assert_ne!(game_compute_key(&vs, 7), game_compute_key(&ps, 7));
     assert_eq!(game_compute_key(&vs, 7), game_compute_key(&vs2, 7));
     // A first bind is written for the next run.
@@ -349,8 +357,8 @@ fn warm_policy_and_drain_threshold_predicates() {
     assert!(!warm_policy_for(Some("off"), false), "explicit off forces warm-up OFF in library mode");
     assert!(!warm_policy_for(Some("false"), false), "explicit false forces warm-up OFF in library mode");
 
-    assert_eq!(warm_drain_threshold(None, None), Some(2400));
-    assert_eq!(warm_drain_threshold(None, Some("")), Some(2400));
+    assert_eq!(warm_drain_threshold(None, None), None);
+    assert_eq!(warm_drain_threshold(None, Some("")), None);
     assert_eq!(warm_drain_threshold(None, Some("120")), Some(120));
     assert_eq!(warm_drain_threshold(None, Some("0")), None);
     assert_eq!(warm_drain_threshold(None, Some("off")), None);
@@ -469,12 +477,14 @@ fn driver_cache_bypass_runs_parallel_without_library_lock() {
     assert_eq!(WARM_MAP_LIVE.load(Relaxed), 1, "warmed PSO counted in live gauge");
     assert!(WARMUP_DONE.load(Relaxed), "warm_up marks completion for drain gating");
 
-    // Below threshold: PSO stays in MAP; at threshold (2400): unclaimed PSO drains deterministically.
+    // Default (None) retains warmed PSOs across presents; an explicit opt-in threshold drains deterministically.
     let drained0 = WARM_MAP_DRAINED.get();
-    drain_unclaimed_warm(2399);
-    assert_eq!(WARM_MAP_LIVE.load(Relaxed), 1, "below threshold MAP must not drain yet");
-    drain_unclaimed_warm(2400);
-    assert_eq!(WARM_MAP_LIVE.load(Relaxed), 0, "at threshold unclaimed MAP PSOs must drain");
+    drain_unclaimed_warm(10_000);
+    assert_eq!(WARM_MAP_LIVE.load(Relaxed), 1, "default policy must retain warmed MAP PSOs");
+    drain_unclaimed_warm_with(2399, Some(2400));
+    assert_eq!(WARM_MAP_LIVE.load(Relaxed), 1, "below opt-in threshold MAP must not drain yet");
+    drain_unclaimed_warm_with(2400, Some(2400));
+    assert_eq!(WARM_MAP_LIVE.load(Relaxed), 0, "at opt-in threshold unclaimed MAP PSOs must drain");
     assert_eq!(WARM_MAP_DRAINED.get(), drained0 + 1, "drained PSO count recorded");
     assert!(take(rows[0].0).is_none(), "drained PSO is no longer retained in MAP");
 

@@ -54,6 +54,29 @@ pub(crate) static REMADE: host::Counter = host::Counter::new("gfx: texture views
 
 static ADDR_EPOCHS: RwLock<BTreeMap<u64, &'static AtomicU64>> = RwLock::new(BTreeMap::new());
 static ADDR_EPOCH_LIVE: AtomicUsize = AtomicUsize::new(0);
+/// Global monotonic epoch bumped whenever any null placeholder is created, any tracked texture
+/// home is replaced (`homes_changed`), or an active (null/replaced) pending id is copied into a
+/// view-table slot. Allows `engine::fill_holes` on unfolded rings to skip clean tables in O(1).
+static CHANGE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn change_epoch() -> u64 {
+    CHANGE_EPOCH.load(Acquire)
+}
+
+#[inline]
+pub(crate) fn bump_change_epoch() {
+    CHANGE_EPOCH.fetch_add(1, Release);
+}
+
+#[inline]
+pub(crate) fn needs_check(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Some(slot) = get_slot(pid) else { return false };
+    slot.is_null || slot.is_replaced()
+}
 
 fn epoch_cell_for(addr: u64) -> &'static AtomicU64 {
     if let Some(&cell) = ADDR_EPOCHS.read().unwrap_or_else(|e| e.into_inner()).get(&addr) {
@@ -327,6 +350,7 @@ pub(crate) fn keep(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: b
     MADE_NULL.hit();
     let pid = intern(res, view, uav, true, std::ptr::null(), 0);
     store_pid(game, pid);
+    bump_change_epoch();
 }
 
 /// The view just made at game handle `game` is over the texture at its address.
@@ -366,6 +390,7 @@ fn homes_changed(va: usize, len: usize) {
     }
     if moved > 0 {
         REPLACED.add(moved as u64);
+        bump_change_epoch();
     }
 }
 

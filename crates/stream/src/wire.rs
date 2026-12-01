@@ -344,6 +344,8 @@ static GAME_GATE: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::
 static PRIORITY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LONG_WAITS: host::Counter = host::Counter::new("stream: holds of the wire lock past 2 s while others waited");
 static GAME_LONG_WIRE_WAITS: host::Counter = host::Counter::new("stream: game-thread wire lock waits >= 5 ms");
+static GAME_SPIN_WON: host::Counter = host::Counter::new("stream: game-thread wire lock contentions won in brief spin without kernel sleep");
+const GAME_SPIN_US: u64 = 30;
 
 thread_local! {
     /// Cached Win32 thread ID for lock-free hang diagnostics (avoids repeated calls under `LIVE`).
@@ -474,26 +476,57 @@ impl WireGuard {
                 let sb = HOLDER_SEQ.load(Acquire);
                 let active = HOLDER_ENTER_NS.load(Acquire) != 0;
                 start_seq = if active { sb } else { sb + 1 };
-                WAITING.fetch_add(1, Relaxed);
-                if !background {
-                    FOREGROUND_WAITING.fetch_add(1, AcqRel);
-                }
+                // Average wire-lock holds are 5-28 us; a brief PAUSE-only spin for Caller::Game
+                // (never background threads) avoids 1-5 ms Windows kernel sleep/wakeup delays and
+                // short-hold barging when LIVE is about to be released.
+                let mut spun = None;
                 if caller == Caller::Game {
-                    let _gg = GAME_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
-                    GAME_WAITING.fetch_add(1, AcqRel);
-                }
-                let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-                if caller == Caller::Game {
-                    let _gg = GAME_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
-                    if GAME_WAITING.fetch_sub(1, AcqRel) == 1 {
-                        GAME_GATE.1.notify_all();
+                    loop {
+                        for _ in 0..32 {
+                            std::hint::spin_loop();
+                        }
+                        match LIVE.try_lock() {
+                            Ok(x) => {
+                                spun = Some(x);
+                                break;
+                            }
+                            Err(std::sync::TryLockError::Poisoned(e)) => {
+                                spun = Some(e.into_inner());
+                                break;
+                            }
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                if start.elapsed().as_micros() >= GAME_SPIN_US as u128 {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
-                if !background {
-                    FOREGROUND_WAITING.fetch_sub(1, AcqRel);
+                if let Some(x) = spun {
+                    GAME_SPIN_WON.hit();
+                    x
+                } else {
+                    WAITING.fetch_add(1, Relaxed);
+                    if !background {
+                        FOREGROUND_WAITING.fetch_add(1, AcqRel);
+                    }
+                    if caller == Caller::Game {
+                        let _gg = GAME_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+                        GAME_WAITING.fetch_add(1, AcqRel);
+                    }
+                    let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+                    if caller == Caller::Game {
+                        let _gg = GAME_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if GAME_WAITING.fetch_sub(1, AcqRel) == 1 {
+                            GAME_GATE.1.notify_all();
+                        }
+                    }
+                    if !background {
+                        FOREGROUND_WAITING.fetch_sub(1, AcqRel);
+                    }
+                    WAITING.fetch_sub(1, Relaxed);
+                    g
                 }
-                WAITING.fetch_sub(1, Relaxed);
-                g
             }
         };
         if task {
@@ -1851,16 +1884,13 @@ pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: 
         let mut g = wire_lock!();
         let Some(l) = live(&mut g) else { return false };
         let base = if l.cpu != l.gpu && (l.cpu..l.cpu + l.window).contains(&base) { base - l.cpu + l.gpu } else { base };
-        let plan = l.card.as_mut().and_then(|c| c.plan_rows(base, sub));
-        // No texture of ours, but one gfx made itself at the address: the rows go onto it.
-        // ponytail: converted under the lock (the textures seen are small); a worker if one is not.
+        let mut plan = l.card.as_mut().and_then(|c| c.plan_rows(base, sub));
+        // No texture of ours, but one gfx made itself at the address: plan its footprints under
+        // the lock so staging allocation and row copies run off `wire_lock`.
         if plan.is_none() {
             let gfx = mem::home(base).filter(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension != windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_BUFFER);
             if let (Some(c), Some(h)) = (l.card.as_mut(), gfx) {
-                // SAFETY: the caller vouches for `src`.
-                if unsafe { c.rows_into_gfx(base, &h.resource, sub, src, pitch, plane) } {
-                    return true;
-                }
+                plan = c.plan_rows_gfx(base, &h.resource, sub);
             }
         }
         (base, plan)
@@ -2975,6 +3005,36 @@ mod tests {
         assert_eq!(summary.wakeup_waits.load(Relaxed), 1);
         assert_eq!(summary.barge_waits.load(Relaxed), 1);
         assert_eq!(summary.long_hold_waits.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn game_wire_lock_brief_spin_wins_short_hold_without_kernel_sleep() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = GAME_SPIN_WON.get();
+        // Repeat a few times in case of a scheduler hiccup during one ~5 us hold.
+        for _ in 0..8 {
+            let held = wire_lock!(bg);
+            let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let s2 = started.clone();
+            let t = std::thread::spawn(move || {
+                s2.store(true, std::sync::atomic::Ordering::Release);
+                let _g = wire_lock!();
+            });
+            while !started.load(std::sync::atomic::Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            // Brief ~5 us busy hold so Caller::Game hits WouldBlock and wins in the 30 us spin.
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_micros() < 5 {
+                std::hint::spin_loop();
+            }
+            drop(held);
+            t.join().unwrap();
+            if GAME_SPIN_WON.get() > before {
+                break;
+            }
+        }
+        assert!(GAME_SPIN_WON.get() > before, "Caller::Game should win a ~5 us contended hold in its brief spin");
     }
 }
 

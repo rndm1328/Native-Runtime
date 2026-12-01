@@ -876,13 +876,13 @@ pub(crate) fn enqueue_tex_sends(sends: Vec<(u64, u64, u64, u64)>) {
     if sends.is_empty() {
         return;
     }
-    let n = sends.len();
     let t = tex_workers();
-    {
+    let queued = {
         let mut q = t.sends.lock().unwrap_or_else(|e| e.into_inner());
         q.extend(sends.into_iter().map(TexItem::Send));
-    }
-    if n == 1 {
+        q.len()
+    };
+    if queued <= COALESCE_MIN_CHUNK {
         t.ready.notify_one();
     } else {
         t.ready.notify_all();
@@ -894,16 +894,16 @@ pub(crate) fn enqueue_urgent_pages(ctx: crate::card::PagePlanCtx, pages: Vec<(u3
     if pages.is_empty() {
         return;
     }
-    let n = pages.len();
     let u = urgent_workers();
     let now = std::time::Instant::now();
-    {
+    let queued = {
         let mut q = u.items.lock().unwrap_or_else(|e| e.into_inner());
         for p in pages {
             q.push_back(UrgentItem::Page(ctx.clone(), p, now));
         }
-    }
-    if n == 1 {
+        q.len()
+    };
+    if queued <= COALESCE_MIN_CHUNK {
         u.ready.notify_one();
     } else {
         u.ready.notify_all();

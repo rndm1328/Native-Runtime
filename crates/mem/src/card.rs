@@ -152,7 +152,8 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     let dev = dev.filter(|_| !in_pc());
     let use_section = dev.is_none()
         && (crate::bufguard::wants_section_backing("write-only pool")
-            || crate::o3::wants_pool_section_backing());
+            || crate::o3::wants_pool_section_backing()
+            || crate::homes::wants_slab_section_backing("write-only pool", size));
     let reserve_flags = if use_section {
         MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | VIRTUAL_ALLOCATION_TYPE(0x100000)
     } else {
@@ -266,6 +267,7 @@ pub(crate) fn reserve_at(va: usize, len: usize) -> bool {
 }
 
 pub(crate) fn release(va: usize) {
+    crate::bufguard::release_section_backing(va, crate::PAGE);
     unsafe {
         let _ = VirtualFree(va as _, 0, MEM_RELEASE);
     }

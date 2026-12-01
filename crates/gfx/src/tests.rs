@@ -6070,3 +6070,122 @@ fn empty_list_cuts_are_avoided_for_leading_waits_and_trailing_writes() {
     let _ = call!(alloc, 2, fn() -> u32,);
     let _ = call!(dev, 2, fn() -> u32,);
 }
+
+/// CARD (`VICTORY_CARD=1`, run alone): what gfx's descriptor paths cost a call on one thread, so the
+/// costly one is named with no game run. Views are made and copied through the game's own entries
+/// (device slot 18, the inlined-copy patch) at ring and persistent slots; the last rows are the
+/// driver's calls alone. Views here have no title address, so a raw twin comes from the view cache
+/// (in the game the twins of per-frame buffers are made by the driver each time: add the "driver
+/// alone" create to a twin's cost for that case).
+/// `VICTORY_CARD=1 cargo test --release -p gfx --lib descriptor_path_costs_on_the_card -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn descriptor_path_costs_on_the_card() {
+    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+        return;
+    }
+    engine::TEST_ENGINE.set(true);
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+    let (table, ring, _) = view_table(dev);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 20, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+    };
+    let b = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON);
+    let srv = |format: DXGI_FORMAT, first: u64, n: u32, stride: u32, flags: D3D12_BUFFER_SRV_FLAGS| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: 0x1688,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: n, StructureByteStride: stride, Flags: flags } },
+    };
+    let none = D3D12_BUFFER_SRV_FLAG_NONE;
+    let raw = D3D12_BUFFER_SRV_FLAG_RAW;
+    const SPAN: usize = 4096;
+    const N: usize = 400_000;
+    // Each case its own SPAN slots of the ring and of the persistent part.
+    let at = |case: usize, i: usize| ring + 32 * (40_000 + case * SPAN + i % SPAN);
+    let persist = |case: usize, i: usize| table + 32 * (40_000 + case * SPAN + i % SPAN);
+    let make = |d: &D3D12_SHADER_RESOURCE_VIEW_DESC, h: usize| call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), b, d, h);
+    let time = |name: &str, f: &mut dyn FnMut(usize)| -> f64 {
+        for i in 0..2 * SPAN {
+            f(i);
+        }
+        let t = std::time::Instant::now();
+        for i in 0..N {
+            f(i);
+        }
+        let ns = t.elapsed().as_nanos() as f64 / N as f64;
+        println!("{ns:9.1} ns a call: {name}");
+        ns
+    };
+    println!("host view slots {}; {N} calls a row, one thread", views::host_slots());
+
+    // Views made at ring slots (1,024 distinct ranges: the view cache holds them after the first round).
+    let typed_ns = time("view made at a ring slot: typed R32_UINT (a raw twin with it)", &mut |i| make(&srv(DXGI_FORMAT_R32_UINT, (i % 1024) as u64 * 4, 4, 0, none), at(0, i)));
+    let plain = time("view made at a ring slot: raw (no twin)", &mut |i| make(&srv(DXGI_FORMAT_R32_TYPELESS, (i % 1024) as u64 * 4, 4, 0, raw), at(1, i)));
+    time("view made at a ring slot: structured, 16-byte elements", &mut |i| make(&srv(DXGI_FORMAT_UNKNOWN, (i % 1024) as u64, 4, 16, none), at(2, i)));
+    println!("{:9.1} ns: what the twin adds to a view made (typed less raw)", typed_ns - plain);
+
+    // The game's inlined copy (the patch's entry), by where the source is and whether it has a twin.
+    for i in 0..SPAN {
+        make(&srv(DXGI_FORMAT_R32_UINT, (i % 1024) as u64 * 4, 4, 0, none), persist(3, i));
+        make(&srv(DXGI_FORMAT_R32_TYPELESS, (i % 1024) as u64 * 4, 4, 0, raw), persist(4, i));
+        make(&srv(DXGI_FORMAT_R32_UINT, (i % 1024) as u64 * 4, 4, 0, none), at(5, i));
+    }
+    let with_twin = time("copy, persistent slot -> ring slot: typed (twin carried)", &mut |i| unsafe { views::copy_record(persist(3, i), 0, at(6, i), 0) });
+    let no_twin = time("copy, persistent slot -> ring slot: raw (no twin)", &mut |i| unsafe { views::copy_record(persist(4, i), 0, at(7, i), 0) });
+    time("copy, ring slot -> ring slot: typed (twin carried)", &mut |i| unsafe { views::copy_record(at(5, i), 0, at(8, i), 0) });
+    println!("{:9.1} ns: what the twin adds to a copy", with_twin - no_twin);
+    // Each ring slot takes a view of another shape every round (typed with a twin, then structured):
+    // no store to the slot table or the facts table can be left out.
+    for i in 0..SPAN {
+        make(&srv(DXGI_FORMAT_UNKNOWN, (i % 1024) as u64, 4, 16, none), persist(10, i));
+    }
+    time("copy, persistent slot -> ring slot: another shape every round", &mut |i| unsafe {
+        views::copy_record(if (i / SPAN) % 2 == 0 { persist(3, i) } else { persist(10, i) }, 0, at(9, i), 0)
+    });
+
+    // The driver alone: one raw buffer view made, one descriptor copied, into processor-only and
+    // shader-visible heaps of its own.
+    unsafe {
+        let res = typed::<ID3D12Resource>(b).clone();
+        let heap = |flags: D3D12_DESCRIPTOR_HEAP_FLAGS| -> ID3D12DescriptorHeap {
+            dev12.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: SPAN as u32, Flags: flags, NodeMask: 0 }).unwrap()
+        };
+        let (cpu_a, cpu_b, vis) = (heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE));
+        let incr = dev12.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let h = |heap: &ID3D12DescriptorHeap, i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + (i % SPAN) * incr };
+        let ty = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        time("driver alone: raw buffer view made in a processor-only heap", &mut |i| dev12.CreateShaderResourceView(&res, Some(&srv(DXGI_FORMAT_R32_TYPELESS, (i % 1024) as u64 * 4, 4, 0, raw)), h(&cpu_a, i)));
+        time("driver alone: raw buffer view made in a shader-visible heap", &mut |i| dev12.CreateShaderResourceView(&res, Some(&srv(DXGI_FORMAT_R32_TYPELESS, (i % 1024) as u64 * 4, 4, 0, raw)), h(&vis, i)));
+        time("driver alone: descriptor copied, processor-only -> processor-only", &mut |i| dev12.CopyDescriptorsSimple(1, h(&cpu_b, i), h(&cpu_a, i), ty));
+        time("driver alone: descriptor copied, processor-only -> shader-visible", &mut |i| dev12.CopyDescriptorsSimple(1, h(&vis, i), h(&cpu_a, i), ty));
+    }
+    let _ = call!(b, 2, fn() -> u32,);
+    let _ = call!(dev, 2, fn() -> u32,);
+}
+
+/// Condvar wakeup in `wait_pipeline_pending` / `notify_pipeline_done`: verifies immediate
+/// cross-thread wakeup without lost wakeups across repeated concurrent completions.
+#[test]
+fn pipeline_pending_condvar_wakes_promptly_without_lost_wakeup() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let t0 = std::time::Instant::now();
+    for _ in 0..64 {
+        let pending = Arc::new(AtomicBool::new(true));
+        let p = pending.clone();
+        let h = std::thread::spawn(move || {
+            p.store(false, SeqCst);
+            notify_pipeline_done();
+        });
+        wait_pipeline_pending(&pending);
+        h.join().unwrap();
+    }
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2), "64 condvar handoffs took {:?}", t0.elapsed());
+}

@@ -46,6 +46,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 
 use windows::core::Interface;
@@ -92,6 +93,25 @@ struct Shape {
 }
 
 impl Shape {
+    #[inline]
+    fn pack(self) -> u32 {
+        if self.mips > 0 && self.mips < 64 && self.slices > 0 && self.slices < 8192 && self.planes > 0 && self.planes < 16 {
+            self.mips | (self.slices << 6) | (self.planes << 19)
+        } else {
+            0
+        }
+    }
+    #[inline]
+    fn unpack(v: u32) -> Option<Shape> {
+        if v == 0 {
+            return None;
+        }
+        Some(Shape {
+            mips: v & 0x3f,
+            slices: (v >> 6) & 0x1fff,
+            planes: (v >> 19) & 0xf,
+        })
+    }
     fn of(real: usize) -> Shape {
         let raw = real as *mut c_void;
         let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw) }) else { return Shape { mips: 1, slices: 1, planes: 1 } };
@@ -104,6 +124,7 @@ impl Shape {
     }
     /// The subresources a barrier's range words name (IndexOrFirstMipLevel | NumMipLevels << 32,
     /// FirstArraySlice | NumArraySlices << 32, FirstPlane | NumPlanes << 32).
+    #[allow(dead_code)]
     fn range(&self, w: [u64; 3]) -> Vec<usize> {
         let (first, mips_n) = (w[0] as u32, (w[0] >> 32) as u32);
         if first == u32::MAX {
@@ -140,8 +161,44 @@ static SUBMITTED: Mutex<Option<HashMap<usize, (Shape, Vec<u32>)>>> = Mutex::new(
 /// Per PC list: the textures it touched, per subresource (first expected, last left). A first of
 /// UNDEF is a discard (any layout). Stored behind `Arc` so `fixup()` and `executed()` share it
 /// without deep-cloning per-texture subresource vectors on every submit.
+/// Sharded 32 ways by PC command-list pointer so concurrent recording threads never contend.
 type ListRec = Vec<(usize, Vec<(Option<u32>, Option<u32>)>)>;
-static LISTS: Mutex<Option<HashMap<usize, Arc<ListRec>>>> = Mutex::new(None);
+const LIST_SHARDS: usize = 32;
+#[repr(align(64))]
+struct ListShard(Mutex<Option<HashMap<usize, Arc<ListRec>>>>);
+impl ListShard {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+static LISTS: [ListShard; LIST_SHARDS] = [const { ListShard::new() }; LIST_SHARDS];
+
+#[inline]
+fn list_shard(pc: usize) -> &'static Mutex<Option<HashMap<usize, Arc<ListRec>>>> {
+    let h = (pc as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59;
+    &LISTS[h as usize & (LIST_SHARDS - 1)].0
+}
+
+/// Zero-allocation result for [`note`] / [`note_with_shape`]: 99.9% of texture barriers stay a
+/// single range (`One`); only split subresources with mixed prior layouts allocate (`Many`).
+pub(crate) enum NoteResult {
+    One(([u64; 3], u32)),
+    Many(Vec<([u64; 3], u32)>),
+}
+
+impl NoteResult {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[([u64; 3], u32)] {
+        match self {
+            NoteResult::One(x) => std::slice::from_ref(x),
+            NoteResult::Many(v) => v.as_slice(),
+        }
+    }
+    #[inline]
+    pub(crate) fn to_vec(&self) -> Vec<([u64; 3], u32)> {
+        self.as_slice().to_vec()
+    }
+}
 
 fn entry<'a>(m: &'a mut HashMap<usize, (Shape, Vec<u32>)>, real: usize, made: u32) -> &'a mut (Shape, Vec<u32>) {
     m.entry(real).or_insert_with(|| {
@@ -196,7 +253,7 @@ pub(crate) fn begin(pc: *mut c_void) {
     if !on() {
         return;
     }
-    if let Some(m) = LISTS.lock().unwrap().as_mut() {
+    if let Some(m) = list_shard(pc as usize).lock().unwrap().as_mut() {
         m.remove(&(pc as usize));
     }
 }
@@ -205,44 +262,167 @@ pub(crate) fn begin(pc: *mut c_void) {
 /// in, for a texture not seen yet): the barrier's subresource words and before-layouts to send,
 /// one entry for the whole range or one per subresource where the list left them in different
 /// layouts.
-pub(crate) fn note(pc: *mut c_void, real: *mut c_void, made: u32, sub: [u64; 3], before: u32, after: u32) -> Vec<([u64; 3], u32)> {
+pub(crate) fn note(pc: *mut c_void, real: *mut c_void, made: u32, sub: [u64; 3], before: u32, after: u32) -> NoteResult {
+    note_with_shape(pc, real, made, sub, before, after, None)
+}
+
+/// Same as [`note`], optionally reusing a cached packed [`Shape`] on `ResourcePre::layout_shape`
+/// to avoid locking `SUBMITTED` on already-seen textures.
+pub(crate) fn note_with_shape(
+    pc: *mut c_void,
+    real: *mut c_void,
+    made: u32,
+    sub: [u64; 3],
+    before: u32,
+    after: u32,
+    shape_cache: Option<&AtomicU32>,
+) -> NoteResult {
     this_device();
-    let shape = {
-        let mut g = SUBMITTED.lock().unwrap();
-        entry(g.get_or_insert_with(Default::default), real as usize, made).0
+    let shape = match shape_cache.and_then(|c| Shape::unpack(c.load(Acquire))) {
+        Some(s) => s,
+        None => {
+            let s = {
+                let mut g = SUBMITTED.lock().unwrap();
+                entry(g.get_or_insert_with(Default::default), real as usize, made).0
+            };
+            if let Some(c) = shape_cache {
+                let packed = s.pack();
+                if packed != 0 {
+                    c.store(packed, Release);
+                }
+            }
+            s
+        }
     };
-    let idx = shape.range(sub);
-    let mut g = LISTS.lock().unwrap();
+    let count = shape.count();
+    let (first, mips_n) = (sub[0] as u32, (sub[0] >> 32) as u32);
+    let mut g = list_shard(pc as usize).lock().unwrap();
     let list = Arc::make_mut(g.get_or_insert_with(Default::default).entry(pc as usize).or_default());
     let k = match list.iter().position(|t| t.0 == real as usize) {
         Some(k) => k,
         None => {
-            list.push((real as usize, vec![(None, None); shape.count()]));
+            list.push((real as usize, vec![(None, None); count]));
             list.len() - 1
         }
     };
     let subs = &mut list[k].1;
-    // Where the list left each subresource, else the game's before (checked at submit).
-    let held: Vec<u32> = idx.iter().map(|&i| if before == UNDEF { UNDEF } else { subs[i].1.unwrap_or(before) }).collect();
-    for &i in &idx {
+    // Fast zero-allocation path for a single subresource (`first != u32::MAX && mips_n == 0`).
+    if first != u32::MAX && mips_n == 0 {
+        let i = first as usize;
+        if i >= subs.len() {
+            return NoteResult::One((sub, before));
+        }
+        let h = if before == UNDEF { UNDEF } else { subs[i].1.unwrap_or(before) };
         if subs[i].1.is_none() {
             subs[i].0 = Some(before);
         }
         subs[i].1 = Some(after);
+        if h != before {
+            LIST_BEFORE.hit();
+        }
+        return NoteResult::One((sub, h));
     }
-    match held.first() {
-        None => vec![(sub, before)],
-        Some(&h) if held.iter().all(|&x| x == h) => {
+    // Whole-texture or ranged barrier: check uniformity in place without allocating `idx`/`held`.
+    let mut uniform: Option<u32> = None;
+    let mut mixed = false;
+    if first == u32::MAX {
+        for s in subs.iter() {
+            let h = if before == UNDEF { UNDEF } else { s.1.unwrap_or(before) };
+            match uniform {
+                None => uniform = Some(h),
+                Some(u) if u != h => {
+                    mixed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !mixed {
+            for s in subs.iter_mut() {
+                if s.1.is_none() {
+                    s.0 = Some(before);
+                }
+                s.1 = Some(after);
+            }
+            let h = uniform.unwrap_or(before);
             if h != before {
                 LIST_BEFORE.hit();
             }
-            vec![(sub, h)]
+            return NoteResult::One((sub, h));
         }
-        _ => {
-            SPLIT.hit();
-            idx.iter().zip(held).map(|(&i, h)| ([i as u64, 0, 0], h)).collect()
+        SPLIT.hit();
+        let mut out = Vec::with_capacity(subs.len());
+        for (i, s) in subs.iter_mut().enumerate() {
+            let h = if before == UNDEF { UNDEF } else { s.1.unwrap_or(before) };
+            if s.1.is_none() {
+                s.0 = Some(before);
+            }
+            s.1 = Some(after);
+            out.push(([i as u64, 0, 0], h));
+        }
+        return NoteResult::Many(out);
+    }
+    let (fs, ns) = (sub[1] as u32, ((sub[1] >> 32) as u32).max(1));
+    let (fp, np) = (sub[2] as u32, ((sub[2] >> 32) as u32).max(1));
+    'scan: for p in fp..fp + np {
+        for sl in fs..fs + ns {
+            for m in first..first + mips_n {
+                let i = (m + sl * shape.mips + p * shape.mips * shape.slices) as usize;
+                if i >= subs.len() {
+                    continue;
+                }
+                let h = if before == UNDEF { UNDEF } else { subs[i].1.unwrap_or(before) };
+                match uniform {
+                    None => uniform = Some(h),
+                    Some(u) if u != h => {
+                        mixed = true;
+                        break 'scan;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
+    if !mixed {
+        for p in fp..fp + np {
+            for sl in fs..fs + ns {
+                for m in first..first + mips_n {
+                    let i = (m + sl * shape.mips + p * shape.mips * shape.slices) as usize;
+                    if i >= subs.len() {
+                        continue;
+                    }
+                    if subs[i].1.is_none() {
+                        subs[i].0 = Some(before);
+                    }
+                    subs[i].1 = Some(after);
+                }
+            }
+        }
+        let h = uniform.unwrap_or(before);
+        if h != before {
+            LIST_BEFORE.hit();
+        }
+        return NoteResult::One((sub, h));
+    }
+    SPLIT.hit();
+    let mut out = Vec::new();
+    for p in fp..fp + np {
+        for sl in fs..fs + ns {
+            for m in first..first + mips_n {
+                let i = (m + sl * shape.mips + p * shape.mips * shape.slices) as usize;
+                if i >= subs.len() {
+                    continue;
+                }
+                let h = if before == UNDEF { UNDEF } else { subs[i].1.unwrap_or(before) };
+                if subs[i].1.is_none() {
+                    subs[i].0 = Some(before);
+                }
+                subs[i].1 = Some(after);
+                out.push(([i as u64, 0, 0], h));
+            }
+        }
+    }
+    NoteResult::Many(out)
 }
 
 /// The layout texture `real` is in where game list `list` is now (its own last barrier on
@@ -261,7 +441,7 @@ pub(crate) fn own_at_sub(list: *mut c_void, real: *mut c_void, sub: u32) -> Opti
         return None;
     }
     let pc = crate::real_of(list) as usize;
-    LISTS
+    list_shard(pc)
         .lock()
         .unwrap()
         .as_ref()
@@ -442,7 +622,7 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
         return None;
     }
     this_device();
-    let rec = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(pc as usize)).cloned())?;
+    let rec = list_shard(pc as usize).lock().unwrap().as_ref().and_then(|m| m.get(&(pc as usize)).cloned())?;
     let qk = queue.as_raw() as usize;
     // `VICTORY_LAYOUT_FIXUPS=0`: the model still follows the layouts, but sends no fix-up and no
     // move (the game's own barriers alone, as before the model), for a card run to compare.
@@ -734,18 +914,33 @@ static ORDER: Mutex<()> = Mutex::new(());
 
 /// The device the model's lists, queue and fences belong to: when another is made (tests make one
 /// each), everything the model holds is dropped, so nothing of one device is used with another.
+/// Checked lock-free via `DEVICE_RAW` on the hot path (zero mutex lock or COM AddRef per barrier).
+static DEVICE_RAW: AtomicUsize = AtomicUsize::new(0);
 static DEVICE: Mutex<usize> = Mutex::new(0);
 
+#[inline]
 fn this_device() {
-    let now = crate::device().map_or(0, |d| d.as_raw() as usize);
+    let now = crate::device_raw();
+    if DEVICE_RAW.load(Acquire) == now {
+        return;
+    }
+    this_device_slow(now);
+}
+
+#[cold]
+fn this_device_slow(now: usize) {
     let mut g = DEVICE.lock().unwrap();
     if *g == now {
+        DEVICE_RAW.store(now, Release);
         return;
     }
     *g = now;
+    DEVICE_RAW.store(now, Release);
     drop(g);
     *SUBMITTED.lock().unwrap() = None;
-    *LISTS.lock().unwrap() = None;
+    for shard in &LISTS {
+        *shard.0.lock().unwrap() = None;
+    }
     *NOT_SURE.lock().unwrap() = None;
     *QUEUES.lock().unwrap() = None;
     *WAITS.lock().unwrap() = None;
@@ -862,4 +1057,44 @@ fn recording(ty: D3D12_COMMAND_LIST_TYPE, done: (&ID3D12Fence, u64)) -> Option<I
 #[cfg(test)]
 pub(crate) fn counts() -> [u64; 11] {
     [LIST_BEFORE.get(), SPLIT.get(), FIXED.get(), FIXUPS.get(), CANNOT.get(), ACROSS.get(), UNMOVED.get(), OWN.get(), UNSURE.get(), HELD.get(), ONE_QUEUE.get()]
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn shape_pack_unpack_roundtrips_and_rejects_out_of_range() {
+        for (mips, slices, planes) in [(1, 1, 1), (14, 1, 1), (12, 6, 2), (63, 8191, 15)] {
+            let s = Shape { mips, slices, planes };
+            let p = s.pack();
+            assert_ne!(p, 0);
+            let u = Shape::unpack(p).expect("packed shape unpacks");
+            assert_eq!((u.mips, u.slices, u.planes), (mips, slices, planes));
+        }
+        assert!(Shape::unpack(0).is_none());
+        assert_eq!(Shape { mips: 0, slices: 1, planes: 1 }.pack(), 0);
+        assert_eq!(Shape { mips: 64, slices: 1, planes: 1 }.pack(), 0);
+        assert_eq!(Shape { mips: 1, slices: 8192, planes: 1 }.pack(), 0);
+        assert_eq!(Shape { mips: 1, slices: 1, planes: 16 }.pack(), 0);
+    }
+
+    #[test]
+    fn note_result_exposes_slice_without_alloc_for_single_range() {
+        let one = NoteResult::One(([u32::MAX as u64, 0, 0], 7));
+        assert_eq!(one.as_slice(), &[([u32::MAX as u64, 0, 0], 7)]);
+        let many = NoteResult::Many(vec![([0, 0, 0], 1), ([1, 0, 0], 2)]);
+        assert_eq!(many.as_slice().len(), 2);
+        assert_eq!(many.as_slice()[1].1, 2);
+    }
+
+    #[test]
+    fn list_shards_spread_distinct_command_list_pointers() {
+        let mut shards = std::collections::HashSet::new();
+        for i in 0..128usize {
+            let ptr = list_shard(0x1000_0000 + i * 0x180) as *const _ as usize;
+            shards.insert(ptr);
+        }
+        assert!(shards.len() >= LIST_SHARDS / 2, "expected broad shard spread, got {} of {LIST_SHARDS}", shards.len());
+    }
 }

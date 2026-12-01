@@ -14,24 +14,62 @@
 //! first call's rcx rdx r8 r9 and rax), accepted, rejected, unjudged. Lane X's ANSWERS.tsv
 //! joins on (table, slot, caller).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// The most callers kept per (table, slot); the rest are counted.
 const CALLERS: usize = 32;
 
-#[derive(Clone, Copy, Default)]
-struct Caller {
-    ret: usize,
-    calls: u64,
+/// Lock-free per-caller slot: hot `before()`/`after()` paths scan `0..callers_len` and update
+/// counts/args/return values atomically without acquiring any mutex. `register` is only locked
+/// once per distinct caller return address (at most `CALLERS` times per site for the whole run).
+struct CallerSlot {
+    ret: AtomicUsize,
+    calls: AtomicU64,
     /// The frame of its first call (presents so far), -1 before the first present.
-    first_frame: i64,
-    first_args: [u64; 4],
-    first_ret: Option<u64>,
-    last_args: [u64; 4],
-    last_ret: Option<u64>,
-    accepted: u64,
-    rejected: u64,
+    first_frame: AtomicI64,
+    first_args: [AtomicU64; 4],
+    first_ret_set: AtomicBool,
+    first_ret: AtomicU64,
+    last_args: [AtomicU64; 4],
+    last_ret_set: AtomicBool,
+    last_ret: AtomicU64,
+    accepted: AtomicU64,
+    rejected: AtomicU64,
+}
+
+impl CallerSlot {
+    const fn new() -> Self {
+        Self {
+            ret: AtomicUsize::new(0),
+            calls: AtomicU64::new(0),
+            first_frame: AtomicI64::new(-1),
+            first_args: [const { AtomicU64::new(0) }; 4],
+            first_ret_set: AtomicBool::new(false),
+            first_ret: AtomicU64::new(0),
+            last_args: [const { AtomicU64::new(0) }; 4],
+            last_ret_set: AtomicBool::new(false),
+            last_ret: AtomicU64::new(0),
+            accepted: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+        }
+    }
+    #[inline]
+    fn first_args_val(&self) -> [u64; 4] {
+        std::array::from_fn(|i| self.first_args[i].load(Ordering::Relaxed))
+    }
+    #[inline]
+    fn last_args_val(&self) -> [u64; 4] {
+        std::array::from_fn(|i| self.last_args[i].load(Ordering::Relaxed))
+    }
+    #[inline]
+    fn first_ret_val(&self) -> Option<u64> {
+        self.first_ret_set.load(Ordering::Acquire).then(|| self.first_ret.load(Ordering::Relaxed))
+    }
+    #[inline]
+    fn last_ret_val(&self) -> Option<u64> {
+        self.last_ret_set.load(Ordering::Acquire).then(|| self.last_ret.load(Ordering::Relaxed))
+    }
 }
 
 pub(crate) struct Site {
@@ -40,7 +78,9 @@ pub(crate) struct Site {
     target: usize,
     order: AtomicU64,
     calls: AtomicU64,
-    callers: Mutex<Vec<Caller>>,
+    callers_len: AtomicUsize,
+    callers: Box<[CallerSlot; CALLERS]>,
+    register: Mutex<()>,
     overflow: AtomicU64,
 }
 
@@ -66,7 +106,17 @@ pub fn listen(table: &str, slot: u32, f: usize) -> usize {
     if let Some(&t) = made.get(&(table.to_string(), slot, f)) {
         return t;
     }
-    let s: &'static Site = Box::leak(Box::new(Site { table: table.to_string(), slot, target: f, order: AtomicU64::new(0), calls: AtomicU64::new(0), callers: Mutex::new(Vec::new()), overflow: AtomicU64::new(0) }));
+    let s: &'static Site = Box::leak(Box::new(Site {
+        table: table.to_string(),
+        slot,
+        target: f,
+        order: AtomicU64::new(0),
+        calls: AtomicU64::new(0),
+        callers_len: AtomicUsize::new(0),
+        callers: Box::new([const { CallerSlot::new() }; CALLERS]),
+        register: Mutex::new(()),
+        overflow: AtomicU64::new(0),
+    }));
     SITES.lock().unwrap_or_else(|e| e.into_inner()).push(s);
     let t = crate::bind::emit_thunk(s as *const Site as usize, victory_listen_common as *const () as usize);
     made.insert((table.to_string(), slot, f), t);
@@ -136,6 +186,38 @@ extern "system" {
     fn SetLastError(e: u32);
 }
 
+#[cold]
+fn register_caller(s: &Site, ret: usize, args: &[u64; 4]) -> u64 {
+    let _g = s.register.lock().unwrap_or_else(|e| e.into_inner());
+    let len = s.callers_len.load(Ordering::Relaxed);
+    for i in 0..len {
+        let slot = &s.callers[i];
+        if slot.ret.load(Ordering::Relaxed) == ret {
+            slot.calls.fetch_add(1, Ordering::Relaxed);
+            for (dst, &val) in slot.last_args.iter().zip(args.iter()) {
+                dst.store(val, Ordering::Relaxed);
+            }
+            return i as u64 + 1;
+        }
+    }
+    if len < CALLERS {
+        let p = crate::meter::presents();
+        let slot = &s.callers[len];
+        slot.ret.store(ret, Ordering::Relaxed);
+        slot.calls.store(1, Ordering::Relaxed);
+        slot.first_frame.store(if p == 0 { -1 } else { p as i64 }, Ordering::Relaxed);
+        for (i, &val) in args.iter().enumerate() {
+            slot.first_args[i].store(val, Ordering::Relaxed);
+            slot.last_args[i].store(val, Ordering::Relaxed);
+        }
+        s.callers_len.store(len + 1, Ordering::Release);
+        len as u64 + 1
+    } else {
+        s.overflow.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+}
+
 extern "C" fn before(s: &Site, ret: usize, args: &[u64; 4], idx: &mut u64) -> usize {
     let err = unsafe { GetLastError() };
     if s.order.load(Ordering::Relaxed) == 0 {
@@ -147,24 +229,24 @@ extern "C" fn before(s: &Site, ret: usize, args: &[u64; 4], idx: &mut u64) -> us
         }
     }
     s.calls.fetch_add(1, Ordering::Relaxed);
-    let mut c = s.callers.lock().unwrap_or_else(|e| e.into_inner());
-    *idx = match c.iter().position(|x| x.ret == ret) {
-        Some(i) => {
-            c[i].calls += 1;
-            c[i].last_args = *args;
-            i as u64 + 1
+    let len = s.callers_len.load(Ordering::Acquire);
+    let mut found = 0u64;
+    for i in 0..len {
+        let slot = &s.callers[i];
+        if slot.ret.load(Ordering::Relaxed) == ret {
+            slot.calls.fetch_add(1, Ordering::Relaxed);
+            for (dst, &val) in slot.last_args.iter().zip(args.iter()) {
+                dst.store(val, Ordering::Relaxed);
+            }
+            found = i as u64 + 1;
+            break;
         }
-        None if c.len() < CALLERS => {
-            let p = crate::meter::presents();
-            c.push(Caller { ret, calls: 1, first_frame: if p == 0 { -1 } else { p as i64 }, first_args: *args, last_args: *args, ..Default::default() });
-            c.len() as u64
-        }
-        None => {
-            s.overflow.fetch_add(1, Ordering::Relaxed);
-            0
-        }
+    }
+    *idx = if found != 0 {
+        found
+    } else {
+        register_caller(s, ret, args)
     };
-    drop(c);
     unsafe { SetLastError(err) };
     s.target
 }
@@ -173,23 +255,27 @@ extern "C" fn after(s: &Site, idx: u64, rax: u64) {
     if idx == 0 {
         return;
     }
-    let err = unsafe { GetLastError() };
-    let mut c = s.callers.lock().unwrap_or_else(|e| e.into_inner());
-    let x = &mut c[idx as usize - 1];
-    x.last_ret = Some(rax);
-    x.first_ret.get_or_insert(rax);
-    drop(c);
-    unsafe { SetLastError(err) };
+    let slot = &s.callers[idx as usize - 1];
+    slot.last_ret.store(rax, Ordering::Relaxed);
+    if !slot.last_ret_set.load(Ordering::Relaxed) {
+        slot.last_ret_set.store(true, Ordering::Release);
+    }
+    if !slot.first_ret_set.load(Ordering::Relaxed) {
+        slot.first_ret.store(rax, Ordering::Relaxed);
+        slot.first_ret_set.store(true, Ordering::Release);
+    }
 }
 
 /// The latest listened call from the game code that returns to `ret`: (table, slot, its
 /// arguments, what we returned), for the acceptance report.
-/// Blocking locks: a watched site is game code, never reached while its thread holds one.
 pub(crate) fn last_from(ret: usize) -> Option<(String, u32, [u64; 4], Option<u64>)> {
     let sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
     sites.iter().find_map(|s| {
-        let c = s.callers.lock().unwrap_or_else(|e| e.into_inner());
-        c.iter().find(|x| x.ret == ret).map(|x| (s.table.clone(), s.slot, x.last_args, x.last_ret))
+        let len = s.callers_len.load(Ordering::Acquire);
+        (0..len).find_map(|i| {
+            let x = &s.callers[i];
+            (x.ret.load(Ordering::Relaxed) == ret).then(|| (s.table.clone(), s.slot, x.last_args_val(), x.last_ret_val()))
+        })
     })
 }
 
@@ -197,14 +283,17 @@ pub(crate) fn last_from(ret: usize) -> Option<(String, u32, [u64; 4], Option<u64
 pub(crate) fn judged(ret: usize, accepted: bool) {
     let sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
     for s in sites.iter() {
-        let mut c = s.callers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(x) = c.iter_mut().find(|x| x.ret == ret) {
-            if accepted {
-                x.accepted += 1;
-            } else {
-                x.rejected += 1;
+        let len = s.callers_len.load(Ordering::Acquire);
+        for i in 0..len {
+            let x = &s.callers[i];
+            if x.ret.load(Ordering::Relaxed) == ret {
+                if accepted {
+                    x.accepted.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    x.rejected.fetch_add(1, Ordering::Relaxed);
+                }
+                return;
             }
-            return;
         }
     }
 }
@@ -220,11 +309,13 @@ fn totals_now() -> (u64, u64, u64) {
     let (mut j, mut r, mut all) = (0, 0, 0);
     for s in sites.iter() {
         all += s.calls.load(Ordering::Relaxed);
-        if let Ok(c) = s.callers.try_lock() {
-            for x in c.iter() {
-                j += x.accepted + x.rejected;
-                r += x.rejected;
-            }
+        let len = s.callers_len.load(Ordering::Acquire);
+        for i in 0..len {
+            let x = &s.callers[i];
+            let acc = x.accepted.load(Ordering::Relaxed);
+            let rej = x.rejected.load(Ordering::Relaxed);
+            j += acc + rej;
+            r += rej;
         }
     }
     (j, r, all.saturating_sub(j))
@@ -277,12 +368,26 @@ fn write_calls() {
             if order == 0 {
                 continue;
             }
-            let Ok(c) = s.callers.try_lock() else { continue };
-            for x in c.iter() {
-                let args = x.first_args.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(",");
-                let ret = x.first_ret.map_or("-".into(), |r| format!("{r:#x}"));
-                let unjudged = x.calls.saturating_sub(x.accepted + x.rejected);
-                rows.push((order, format!("{order}\t{}\t{}\t{}\t{}\t{}\t{args}\t{ret}\t{}\t{}\t{unjudged}", s.table, s.slot, crate::crash::place(x.ret), x.first_frame, x.calls, x.accepted, x.rejected)));
+            let len = s.callers_len.load(Ordering::Acquire);
+            for i in 0..len {
+                let x = &s.callers[i];
+                let first_args = x.first_args_val();
+                let args = first_args.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(",");
+                let ret = x.first_ret_val().map_or("-".into(), |r| format!("{r:#x}"));
+                let calls = x.calls.load(Ordering::Relaxed);
+                let accepted = x.accepted.load(Ordering::Relaxed);
+                let rejected = x.rejected.load(Ordering::Relaxed);
+                let unjudged = calls.saturating_sub(accepted + rejected);
+                rows.push((
+                    order,
+                    format!(
+                        "{order}\t{}\t{}\t{}\t{}\t{calls}\t{args}\t{ret}\t{accepted}\t{rejected}\t{unjudged}",
+                        s.table,
+                        s.slot,
+                        crate::crash::place(x.ret.load(Ordering::Relaxed)),
+                        x.first_frame.load(Ordering::Relaxed),
+                    ),
+                ));
             }
             let o = s.overflow.load(Ordering::Relaxed);
             if o > 0 {
@@ -913,13 +1018,84 @@ mod tests {
             assert_eq!(f(), 1, "an ok site, once judged, is gone");
             let sites = SITES.lock().unwrap();
             let s = sites.iter().find(|s| s.table == "check table").unwrap();
-            let c = s.callers.lock().unwrap();
-            assert_eq!((c[0].calls, c[0].accepted, c[0].rejected), (4, 1, 2));
-            assert_eq!(c[0].ret, ret);
+            assert_eq!(s.callers_len.load(Ordering::Acquire), 1);
+            let c0 = &s.callers[0];
+            assert_eq!(
+                (
+                    c0.calls.load(Ordering::Relaxed),
+                    c0.accepted.load(Ordering::Relaxed),
+                    c0.rejected.load(Ordering::Relaxed),
+                ),
+                (4, 1, 2)
+            );
+            assert_eq!(c0.ret.load(Ordering::Relaxed), ret);
             assert_eq!(label_at(code + 25).as_deref(), Some("check table:3_answer@ret=test"));
             // Two fail hits: one REJECTED line (the first), the count kept for the summary.
             let w = WATCHES.read().unwrap();
             assert_eq!(w.iter().find(|x| x.addr == code + 25).map(|x| x.hits.load(Ordering::Relaxed)), Some(2));
         }
+    }
+
+    /// Lock-free `before()`/`after()` across 8 concurrent threads and >CALLERS distinct return
+    /// addresses registers every slot up to CALLERS exactly once, counts every call accurately,
+    /// records first/last return values, and tallies overflow callers without contention or races.
+    #[test]
+    fn lock_free_callers_concurrent_registration_and_overflow() {
+        let site = std::sync::Arc::new(Site {
+            table: "concurrent table".into(),
+            slot: 99,
+            target: 0x1234_5678,
+            order: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+            callers_len: AtomicUsize::new(0),
+            callers: Box::new([const { CallerSlot::new() }; CALLERS]),
+            register: Mutex::new(()),
+            overflow: AtomicU64::new(0),
+        });
+        const THREADS: usize = 8;
+        const DISTINCT_RETS: usize = CALLERS + 8;
+        const ITERS_PER_RET: usize = 40;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let site = site.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for round in 0..ITERS_PER_RET {
+                        for r in 0..DISTINCT_RETS {
+                            let ret_addr = 0x7000_0000 + r * 16;
+                            let args = [t as u64, round as u64, r as u64, 0xaa];
+                            let mut idx = 0u64;
+                            let target = before(&site, ret_addr, &args, &mut idx);
+                            assert_eq!(target, 0x1234_5678);
+                            after(&site, idx, (r as u64) + 1000);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let expected_total = (THREADS * DISTINCT_RETS * ITERS_PER_RET) as u64;
+        assert_eq!(site.calls.load(Ordering::Relaxed), expected_total);
+        assert_eq!(site.callers_len.load(Ordering::Acquire), CALLERS);
+        let mut seen_rets = std::collections::HashSet::new();
+        let mut slot_calls = 0u64;
+        for i in 0..CALLERS {
+            let slot = &site.callers[i];
+            let r = slot.ret.load(Ordering::Relaxed);
+            assert!(seen_rets.insert(r), "duplicate caller slot for ret {r:#x}");
+            let c = slot.calls.load(Ordering::Relaxed);
+            assert_eq!(c, (THREADS * ITERS_PER_RET) as u64, "caller {r:#x} missed calls");
+            slot_calls += c;
+            let expected_ret = ((r - 0x7000_0000) / 16) as u64 + 1000;
+            assert_eq!(slot.first_ret_val(), Some(expected_ret));
+            assert_eq!(slot.last_ret_val(), Some(expected_ret));
+        }
+        let overflow = site.overflow.load(Ordering::Relaxed);
+        assert_eq!(overflow, (THREADS * (DISTINCT_RETS - CALLERS) * ITERS_PER_RET) as u64);
+        assert_eq!(slot_calls + overflow, expected_total);
     }
 }
