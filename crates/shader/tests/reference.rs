@@ -1280,6 +1280,7 @@ fn without_known(mut bad: Vec<String>, checked: Option<&std::collections::BTreeS
 /// driver. A pair the check cannot set up is counted with its reason; only a disagreement or
 /// the floor fails.
 #[test]
+#[ignore = "full extracted shader corpus sweep on WARP (requires shader-tool extract)"]
 fn lifted_pairs_agree_with_the_reference_executor() {
     let progs: std::collections::HashMap<String, shader::store::Program> = programs().into_iter().collect();
     let envs = envs();
@@ -1339,6 +1340,7 @@ fn lifted_pairs_agree_with_the_reference_executor() {
 /// cannot set up is counted with its reason and the run goes on; only a disagreement or a
 /// floor fails.
 #[test]
+#[ignore = "full extracted shader corpus sweep on WARP (requires shader-tool extract)"]
 fn lifted_programs_agree_with_the_reference_executor() {
     let progs = programs();
     let envs = envs();

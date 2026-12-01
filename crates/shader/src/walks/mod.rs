@@ -566,6 +566,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires external shader-census.tsv and extracted programs"]
     fn every_walk_site_has_its_mask() {
         let progs = walk_programs();
         assert_eq!(progs.len(), 64);

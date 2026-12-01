@@ -415,6 +415,7 @@ mod tests {
     /// The evidence for each opcode's meaning over all 64 walk programs, and against each rival
     /// (a load, a store, a two-slot store, an atomic, a store returning the previous value).
     #[test]
+    #[ignore = "requires external shader-census.tsv and extracted programs"]
     fn lds_opcode_meanings() {
         let progs = super::super::tests::walk_programs();
         assert_eq!(progs.len(), 64);

@@ -91,44 +91,39 @@ fn parse_flat_json(text: &str) -> HashMap<String, String> {
     map
 }
 
+fn is_workspace_root(dir: &Path) -> bool {
+    let manifest = dir.join("Cargo.toml");
+    manifest.is_file()
+        && std::fs::read_to_string(manifest)
+            .is_ok_and(|s| s.lines().any(|l| l.trim() == "[workspace]"))
+}
+
 fn find_repo_root() -> Option<PathBuf> {
-    if let Ok(exe) = env::current_exe() {
-        let mut cur: Option<&Path> = exe.parent();
-        for _ in 0..5 {
-            if let Some(dir) = cur {
-                if dir.join(LOCAL_CONFIG_NAME).is_file() || dir.join("Cargo.toml").is_file() {
-                    return Some(dir.to_path_buf());
-                }
-                cur = dir.parent();
-            } else {
-                break;
+    let mut fallback: Option<PathBuf> = None;
+    let starts = [env::current_dir().ok(), env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))];
+    for start in starts.into_iter().flatten() {
+        for dir in start.ancestors() {
+            if dir.join(LOCAL_CONFIG_NAME).is_file() {
+                return Some(dir.to_path_buf());
+            }
+            if fallback.is_none() && is_workspace_root(dir) {
+                fallback = Some(dir.to_path_buf());
             }
         }
     }
-    env::current_dir().ok()
+    fallback.or_else(|| env::current_dir().ok())
 }
 
 fn find_local_config() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    if let Ok(cwd) = env::current_dir() {
-        let p = cwd.join(LOCAL_CONFIG_NAME);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(exe) = env::current_exe() {
-        let mut cur: Option<&Path> = exe.parent();
-        for _ in 0..5 {
-            if let Some(dir) = cur {
-                let p = dir.join(LOCAL_CONFIG_NAME);
-                if p.is_file() {
-                    return Some(p);
-                }
-                cur = dir.parent();
-            } else {
-                break;
+    let starts = [env::current_dir().ok(), env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))];
+    for start in starts.into_iter().flatten() {
+        for dir in start.ancestors() {
+            let p = dir.join(LOCAL_CONFIG_NAME);
+            if p.is_file() {
+                return Some(p);
             }
         }
     }
@@ -280,5 +275,8 @@ mod tests {
         let root = default_work_root();
         assert!(root.ends_with(LOCAL_WORK_DIR_NAME));
         assert!(!root.to_string_lossy().contains("Victory 30FPS Playable"));
+        // Workspace root discovery finds the repo root (containing `[workspace]`), not a member crate.
+        let repo = find_repo_root().expect("repo root");
+        assert!(is_workspace_root(&repo), "expected workspace root, got {}", repo.display());
     }
 }

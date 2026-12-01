@@ -982,10 +982,25 @@ fn a_build_evicted_by_a_later_one_of_its_batch_is_not_recorded() {
     let _l = LOCK.lock().unwrap();
     let mut g = Gpu::new();
     let game = Game::new(&g);
-    let (d, _) = geometry(&mut g, &quad(0.));
+    // Use enough triangles that even a compact WARP BLAS exceeds 0x100 bytes so K + 0x100
+    // genuinely overlaps [K, K + span) on every D3D12 runtime.
+    let mut v = Vec::new();
+    let mut i = Vec::new();
+    for q in 0..16u32 {
+        let base = q * 4;
+        let x = q as f32 * 2.5;
+        v.extend_from_slice(&[[x, -1., 0.], [x + 1., -1., 0.], [x + 1., 1., 0.], [x, 1., 0.]]);
+        i.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    let mesh = Mesh { v, i: Some(i) };
+    let (d, _) = geometry(&mut g, &mesh);
     let d = [d];
+    let inputs = blas_inputs(&d, 0);
+    let mut prebuild = Default::default();
+    unsafe { g.dev.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild) };
+    assert!(prebuild.ResultDataMaxSizeInBytes > 0x100, "test mesh BLAS must exceed 0x100 bytes so K+0x100 overlaps (got {:#x})", prebuild.ResultDataMaxSizeInBytes);
     let before = count(NOT_RECORDED);
-    game.build(&g, &[batched(K, 0, blas_inputs(&d, 0), &[]), batched(K + 0x100, 0, blas_inputs(&d, 0), &[])]);
+    game.build(&g, &[batched(K, 0, inputs, &[]), batched(K + 0x100, 0, inputs, &[])]);
     g.submit();
     assert_eq!(count(NOT_RECORDED), before + 1);
     assert!(rt::structure(K).is_none() && rt::structure(K + 0x100).is_some(), "the evicted one is gone, the later one built");

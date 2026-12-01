@@ -2197,6 +2197,8 @@ mod opt_tests {
     /// locking an unmarked destination when `src` was a filter collision with no twin entry.
     #[test]
     fn twin_filter_tracks_collisions_and_removals() {
+        let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        crate::use_warp();
         let c = 0x9e37_79b9_7f4a_7c15u64;
         let mut inv = 1u64;
         for _ in 0..6 {
@@ -2309,6 +2311,7 @@ mod opt_tests {
     /// leaves the others, a handle never written reads zeros, and other handles are untouched.
     #[test]
     fn the_side_map_keeps_each_part_through_the_others_writes() {
+        let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
         let a = 0x7ffe_5678_0000usize + 11 * RECORD;
         let b = a + RECORD;
         assert_eq!(side_read(a), Side::default());
@@ -2326,6 +2329,7 @@ mod opt_tests {
     /// fall on every shard: every write is read back, none lost to another thread's.
     #[test]
     fn the_side_map_takes_writes_from_many_threads() {
+        let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
         let base = 0x7ffd_0000_0000usize;
         let threads: Vec<_> = (0..8usize)
             .map(|t| {
@@ -2357,6 +2361,8 @@ mod opt_tests {
     /// over handles of its own) lose nothing; the filter's count ends where it began.
     #[test]
     fn a_twin_is_carried_between_shards_from_many_threads() {
+        let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        crate::use_warp();
         let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::make_device().unwrap()).unwrap().join().unwrap();
         let res = crate::passes::tests::uav_buffer(&dev, 256);
         let base = 0x7ffc_0000_0000usize;
@@ -2434,6 +2440,8 @@ mod opt_tests {
     /// taken in `On` mode and zero shadow mismatches in `Shadow` mode.
     #[test]
     fn flat_side_and_twin_match_old_across_off_shadow_on() {
+        let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        crate::use_warp();
         let dev = std::thread::Builder::new()
             .stack_size(1 << 20)
             .spawn(|| crate::make_device().unwrap())

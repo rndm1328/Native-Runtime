@@ -53,6 +53,7 @@ impl Names {
 }
 
 #[test]
+#[ignore = "requires external mem.boot.txt trace in VICTORY_SITES"]
 fn the_boot_sequence_is_answered_without_a_stop() {
     let path = host::paths::sites_dir().join("mem.boot.txt");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
