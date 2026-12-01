@@ -8,7 +8,7 @@
 //! only when a list first binds it (`urge`, to the front); only what an earlier run bound is made
 //! ahead (`push`). A recorded one the game releases unbound is never made (`forget`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 pub(crate) fn on() -> bool {
@@ -37,7 +37,7 @@ fn sibling_total_cap() -> usize {
         std::env::var("VICTORY_PSO_SIBLING_CAP")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(1024)
+            .unwrap_or(2048)
     })
 }
 
@@ -58,16 +58,22 @@ struct Queue {
     jobs: HashMap<usize, Work>,
     order: VecDeque<usize>,
     urgent: VecDeque<usize>,
-    /// Low-priority background work (e.g. speculative fade forms for `bound_before` pipelines),
-    /// drained only after both `urgent` and `order` queues are empty so it never delays primary PSOs.
+    /// Low-priority background work (e.g. speculative fade forms), drained only when no urgent
+    /// primary pipeline is queued or actively compiling (`urgent_active == 0`).
     background: VecDeque<usize>,
-    /// Speculative exact-shader-combo state siblings, drained only when `urgent`, `order`, and
-    /// `background` are all empty and bounded to `sibling_concurrency()` workers.
+    /// Speculative exact-shader-combo state siblings, drained only when `urgent`, `urgent_active`,
+    /// `order`, and `background` are all clear and bounded to `sibling_concurrency()` workers.
     sibling: VecDeque<usize>,
     /// Parked ids indexed by exact shader-stage combo hash (`combo != 0`).
     by_combo: HashMap<u64, Vec<usize>>,
-    /// Reverse index for bounded cleanup on `forget` / `take` / pop.
-    id_combo: HashMap<usize, u64>,
+    /// Shader-stage combo hash for every queued job (`combo != 0`), kept across sibling/urgent
+    /// promotion until the job is popped, taken, or forgotten so same-combo compiles never race.
+    job_combo: HashMap<usize, u64>,
+    /// Non-zero shader-stage combos currently compiling inside a worker (single-flight per combo
+    /// so identical cold shaders populate the driver shader cache once instead of compiling N×).
+    active_combos: HashSet<u64>,
+    /// Number of workers currently compiling a `JobClass::Urgent` job.
+    urgent_active: usize,
     /// Number of background workers currently running a speculative sibling job.
     sibling_active: usize,
     /// Total speculative sibling jobs promoted this run.
@@ -79,57 +85,112 @@ struct Queue {
 }
 
 impl Queue {
-    fn remove_combo_id(&mut self, id: usize) {
-        if let Some(combo) = self.id_combo.remove(&id) {
-            if let Some(ids) = self.by_combo.get_mut(&combo) {
+    fn remove_from_by_combo(by_combo: &mut HashMap<u64, Vec<usize>>, job_combo: &mut HashMap<usize, u64>, id: usize) {
+        if let Some(combo) = job_combo.remove(&id) {
+            if let Some(ids) = by_combo.get_mut(&combo) {
                 if let Some(pos) = ids.iter().position(|&x| x == id) {
                     ids.swap_remove(pos);
                 }
                 if ids.is_empty() {
-                    self.by_combo.remove(&combo);
+                    by_combo.remove(&combo);
                 }
             }
         }
     }
 
-    fn pop_urgent(&mut self) -> Option<(usize, Work)> {
-        let pair = std::iter::from_fn(|| self.urgent.pop_front())
-            .find_map(|id| self.jobs.remove(&id).map(|w| (id, w)))?;
-        self.remove_combo_id(pair.0);
-        self.active_workers += 1;
-        self.idle_trimmed = false;
-        Some(pair)
+    fn remove_combo_id(&mut self, id: usize) {
+        Self::remove_from_by_combo(&mut self.by_combo, &mut self.job_combo, id);
     }
 
-    fn pop_bg(&mut self, sib_max: usize) -> Option<(usize, Work, JobClass)> {
-        if let Some((id, w)) = self.pop_urgent() {
-            return Some((id, w, JobClass::Urgent));
+    fn pop_from_deque(
+        dq: &mut VecDeque<usize>,
+        jobs: &mut HashMap<usize, Work>,
+        by_combo: &mut HashMap<u64, Vec<usize>>,
+        job_combo: &mut HashMap<usize, u64>,
+        active_combos: &mut HashSet<u64>,
+    ) -> Option<(usize, Work, u64)> {
+        let mut i = 0usize;
+        while i < dq.len() {
+            let id = dq[i];
+            if !jobs.contains_key(&id) {
+                dq.remove(i);
+                continue;
+            }
+            let combo = job_combo.get(&id).copied().unwrap_or(0);
+            if combo != 0 && active_combos.contains(&combo) {
+                COMBO_DEDUP_DEFERRED.hit();
+                i += 1;
+                continue;
+            }
+            dq.remove(i);
+            let w = jobs.remove(&id).unwrap();
+            Self::remove_from_by_combo(by_combo, job_combo, id);
+            if combo != 0 {
+                active_combos.insert(combo);
+            }
+            return Some((id, w, combo));
         }
-        if let Some((id, w)) = std::iter::from_fn(|| self.order.pop_front())
-            .find_map(|id| self.jobs.remove(&id).map(|w| (id, w)))
-        {
-            self.remove_combo_id(id);
+        None
+    }
+
+    fn pop_urgent(&mut self) -> Option<(usize, Work, u64)> {
+        let (id, w, combo) = Self::pop_from_deque(
+            &mut self.urgent,
+            &mut self.jobs,
+            &mut self.by_combo,
+            &mut self.job_combo,
+            &mut self.active_combos,
+        )?;
+        self.urgent_active += 1;
+        self.active_workers += 1;
+        self.idle_trimmed = false;
+        Some((id, w, combo))
+    }
+
+    fn pop_bg(&mut self, sib_max: usize) -> Option<(usize, Work, u64, JobClass)> {
+        if let Some((id, w, combo)) = self.pop_urgent() {
+            return Some((id, w, combo, JobClass::Urgent));
+        }
+        // Never start lower-priority or speculative compiles while a draw-blocking urgent compile
+        // is running (or waiting on a same-combo active compile): let the urgent compile finish
+        // uncontended and populate the driver shader cache first.
+        if self.urgent_active > 0 || !self.urgent.is_empty() {
+            return None;
+        }
+        if let Some((id, w, combo)) = Self::pop_from_deque(
+            &mut self.order,
+            &mut self.jobs,
+            &mut self.by_combo,
+            &mut self.job_combo,
+            &mut self.active_combos,
+        ) {
             self.active_workers += 1;
             self.idle_trimmed = false;
-            return Some((id, w, JobClass::Order));
+            return Some((id, w, combo, JobClass::Order));
         }
-        if let Some((id, w)) = std::iter::from_fn(|| self.background.pop_front())
-            .find_map(|id| self.jobs.remove(&id).map(|w| (id, w)))
-        {
-            self.remove_combo_id(id);
+        if let Some((id, w, combo)) = Self::pop_from_deque(
+            &mut self.background,
+            &mut self.jobs,
+            &mut self.by_combo,
+            &mut self.job_combo,
+            &mut self.active_combos,
+        ) {
             self.active_workers += 1;
             self.idle_trimmed = false;
-            return Some((id, w, JobClass::Background));
+            return Some((id, w, combo, JobClass::Background));
         }
         if self.sibling_active < sib_max {
-            if let Some((id, w)) = std::iter::from_fn(|| self.sibling.pop_front())
-                .find_map(|id| self.jobs.remove(&id).map(|w| (id, w)))
-            {
-                self.remove_combo_id(id);
+            if let Some((id, w, combo)) = Self::pop_from_deque(
+                &mut self.sibling,
+                &mut self.jobs,
+                &mut self.by_combo,
+                &mut self.job_combo,
+                &mut self.active_combos,
+            ) {
                 self.sibling_active += 1;
                 self.active_workers += 1;
                 self.idle_trimmed = false;
-                return Some((id, w, JobClass::Sibling));
+                return Some((id, w, combo, JobClass::Sibling));
             }
         }
         None
@@ -144,7 +205,6 @@ impl Queue {
         };
         let mut added = 0usize;
         for id in ids {
-            self.id_combo.remove(&id);
             if added >= per_combo_cap || self.siblings_promoted >= total_cap {
                 continue;
             }
@@ -171,6 +231,7 @@ static PARKED: host::Counter = host::Counter::new("gfx: pipeline descriptions re
 pub(crate) static FORGOTTEN: host::Counter = host::Counter::new("gfx: pipeline descriptions the game released before any bind (never made)");
 static SIBLINGS_PROMOTED: host::Counter = host::Counter::new("gfx: parked sibling pipelines queued in background (exact shader-stage match, VICTORY_PSO_SIBLING_WARM)");
 static SIBLINGS_WARMED: host::Counter = host::Counter::new("gfx: parked sibling pipelines compiled in background (exact shader-stage match)");
+static COMBO_DEDUP_DEFERRED: host::Counter = host::Counter::new("gfx: pipeline jobs deferred behind an active compile of the same shader combo");
 
 fn start() {
     static START: std::sync::Once = std::sync::Once::new();
@@ -247,7 +308,7 @@ pub(crate) fn park_with_combo(id: usize, combo: u64, work: Work) {
     q.jobs.insert(id, work);
     if combo != 0 {
         q.by_combo.entry(combo).or_default().push(id);
-        q.id_combo.insert(id, combo);
+        q.job_combo.insert(id, combo);
     }
 }
 
@@ -345,40 +406,47 @@ pub(crate) fn is_sibling_job() -> bool {
     SIBLING_JOB.get()
 }
 
-struct SiblingGuard;
-impl Drop for SiblingGuard {
-    fn drop(&mut self) {
-        let wake = {
-            let mut g = Q.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(q) = g.as_mut() {
-                q.sibling_active = q.sibling_active.saturating_sub(1);
-                !q.sibling.is_empty() && q.urgent.is_empty() && q.order.is_empty() && q.background.is_empty()
-            } else {
-                false
-            }
-        };
-        if wake {
-            BG_READY.notify_one();
-        }
-    }
+struct JobGuard {
+    urgent: bool,
+    sibling: bool,
+    combo: u64,
 }
 
-struct ActiveWorkerGuard {
-    wake_bg_for_trim: bool,
-}
-
-impl Drop for ActiveWorkerGuard {
+impl Drop for JobGuard {
     fn drop(&mut self) {
-        let wake = {
+        let (wake_urgent, wake_bg_all, wake_bg_one) = {
             let mut g = Q.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(q) = g.as_mut() {
                 q.active_workers = q.active_workers.saturating_sub(1);
-                self.wake_bg_for_trim && q.active_workers == 0 && !q.idle_trimmed
+                let freed_combo = self.combo != 0 && q.active_combos.remove(&self.combo);
+                let urgent_cleared = if self.urgent {
+                    q.urgent_active = q.urgent_active.saturating_sub(1);
+                    q.urgent_active == 0
+                } else {
+                    false
+                };
+                if self.sibling {
+                    q.sibling_active = q.sibling_active.saturating_sub(1);
+                }
+                let has_urgent = !q.urgent.is_empty();
+                let has_bg = !q.order.is_empty() || !q.background.is_empty() || !q.sibling.is_empty();
+                let wake_urgent = freed_combo && has_urgent;
+                let wake_bg_all = (urgent_cleared && (has_bg || has_urgent))
+                    || (freed_combo && (has_urgent || (q.urgent_active == 0 && has_bg)));
+                let wake_bg_one = !wake_bg_all
+                    && ((self.sibling && q.urgent_active == 0 && !q.sibling.is_empty())
+                        || (self.urgent && q.active_workers == 0 && !q.idle_trimmed));
+                (wake_urgent, wake_bg_all, wake_bg_one)
             } else {
-                false
+                (false, false, false)
             }
         };
-        if wake {
+        if wake_urgent {
+            URGENT_READY.notify_all();
+        }
+        if wake_bg_all {
+            BG_READY.notify_all();
+        } else if wake_bg_one {
             BG_READY.notify_one();
         }
     }
@@ -387,21 +455,21 @@ impl Drop for ActiveWorkerGuard {
 fn urgent_worker() {
     WORKER.set(true);
     loop {
-        let work = {
+        let (work, combo) = {
             let mut g = Q.lock().unwrap();
             loop {
                 let q = g.get_or_insert_with(Default::default);
                 match q.pop_urgent() {
-                    Some((_, w)) => break w,
+                    Some((_, w, combo)) => break (w, combo),
                     None => g = URGENT_READY.wait(g).unwrap(),
                 }
             }
         };
-        let _active = ActiveWorkerGuard { wake_bg_for_trim: true };
+        let _guard = JobGuard { urgent: true, sibling: false, combo };
         URGENT_JOB.set(true);
         work();
         URGENT_JOB.set(false);
-        drop(_active);
+        drop(_guard);
         crate::notify_pipeline_done();
     }
 }
@@ -414,12 +482,12 @@ fn bg_worker() {
     }
     let sib_max = sibling_concurrency();
     loop {
-        let (work, class) = {
+        let (work, combo, class) = {
             let mut g = Q.lock().unwrap();
             loop {
                 let q = g.get_or_insert_with(Default::default);
                 match q.pop_bg(sib_max) {
-                    Some((_, w, class)) => break (w, class),
+                    Some((_, w, combo, class)) => break (w, combo, class),
                     None if q.active_workers == 0 && !q.idle_trimmed => {
                         let (g2, res) = BG_READY.wait_timeout(g, std::time::Duration::from_secs(2)).unwrap();
                         g = g2;
@@ -444,8 +512,11 @@ fn bg_worker() {
                 }
             }
         };
-        let _active = ActiveWorkerGuard { wake_bg_for_trim: false };
-        let _sib_guard = matches!(class, JobClass::Sibling).then_some(SiblingGuard);
+        let _guard = JobGuard {
+            urgent: matches!(class, JobClass::Urgent),
+            sibling: matches!(class, JobClass::Sibling),
+            combo,
+        };
         match class {
             JobClass::Urgent => {
                 URGENT_JOB.set(true);
@@ -462,8 +533,7 @@ fn bg_worker() {
                 SIBLING_JOB.set(false);
             }
         }
-        drop(_sib_guard);
-        drop(_active);
+        drop(_guard);
         crate::notify_pipeline_done();
     }
 }
@@ -593,7 +663,7 @@ mod tests {
         for id in 1..=6usize {
             q.jobs.insert(id, Box::new(|| {}));
             q.by_combo.entry(combo).or_default().push(id);
-            q.id_combo.insert(id, combo);
+            q.job_combo.insert(id, combo);
         }
         // Removing id 2 before promotion cleans the combo index cleanly.
         q.remove_combo_id(2);
@@ -611,24 +681,40 @@ mod tests {
         q.jobs.insert(102, Box::new(|| {}));
         q.urgent.push_back(102);
 
-        let (id0, _, c0) = q.pop_bg(2).unwrap();
+        let (id0, _, _, c0) = q.pop_bg(2).unwrap();
         assert_eq!(id0, 102);
         assert!(matches!(c0, super::JobClass::Urgent));
-        let (id1, _, c1) = q.pop_bg(2).unwrap();
+        // While an urgent job is actively compiling (`urgent_active > 0`), lower-priority work waits.
+        assert!(q.pop_bg(2).is_none(), "background/order/sibling must pause while urgent_active > 0");
+        q.urgent_active = 0;
+
+        let (id1, _, _, c1) = q.pop_bg(2).unwrap();
         assert_eq!(id1, 100);
         assert!(matches!(c1, super::JobClass::Order));
-        let (id2, _, c2) = q.pop_bg(2).unwrap();
+        let (id2, _, _, c2) = q.pop_bg(2).unwrap();
         assert_eq!(id2, 101);
         assert!(matches!(c2, super::JobClass::Background));
-        // Concurrency cap `sib_max = 2`: two siblings pop, third waits while active == 2.
-        let (_, _, s1) = q.pop_bg(2).unwrap();
+        // Same-combo single-flight: first sibling claims `combo`, so second sibling of the same
+        // combo waits until `combo` finishes instead of double-compiling a cold shader.
+        let (_, _, sc1, s1) = q.pop_bg(2).unwrap();
         assert!(matches!(s1, super::JobClass::Sibling));
-        let (_, _, s2) = q.pop_bg(2).unwrap();
+        assert_eq!(sc1, combo);
+        assert_eq!(q.sibling_active, 1);
+        assert!(q.pop_bg(2).is_none(), "same-combo sibling must wait until active combo finishes");
+        // Different-combo sibling CAN run concurrently up to `sib_max = 2`.
+        let combo2 = 0xc0bb_9999u64;
+        q.jobs.insert(200, Box::new(|| {}));
+        q.job_combo.insert(200, combo2);
+        q.sibling.push_back(200);
+        let (id_c2, _, sc2, s2) = q.pop_bg(2).unwrap();
+        assert_eq!((id_c2, sc2), (200, combo2));
         assert!(matches!(s2, super::JobClass::Sibling));
         assert_eq!(q.sibling_active, 2);
         assert!(q.pop_bg(2).is_none(), "sibling concurrency cap must hold at 2");
+        q.active_combos.remove(&combo);
         q.sibling_active = 1;
-        let (_, _, s3) = q.pop_bg(2).unwrap();
+        let (_, _, sc3, s3) = q.pop_bg(2).unwrap();
+        assert_eq!(sc3, combo);
         assert!(matches!(s3, super::JobClass::Sibling));
     }
 
@@ -668,19 +754,106 @@ mod tests {
         // Promoting background id 3 to urgent makes it drain ahead of `order` (2) and `background` (1).
         q.urgent.push_back(3);
 
-        let (a, _, ca) = q.pop_bg(2).unwrap();
+        let (a, _, _, ca) = q.pop_bg(2).unwrap();
         assert_eq!(a, 4);
         assert!(matches!(ca, super::JobClass::Urgent));
-        let (b, _, cb) = q.pop_bg(2).unwrap();
+        let (b, _, _, cb) = q.pop_bg(2).unwrap();
         assert_eq!(b, 3);
         assert!(matches!(cb, super::JobClass::Urgent));
-        let (c, _, cc) = q.pop_bg(2).unwrap();
+        q.urgent_active = 0;
+        let (c, _, _, cc) = q.pop_bg(2).unwrap();
         assert_eq!(c, 2);
         assert!(matches!(cc, super::JobClass::Order));
-        let (d, _, cd) = q.pop_bg(2).unwrap();
+        let (d, _, _, cd) = q.pop_bg(2).unwrap();
         assert_eq!(d, 1);
         assert!(matches!(cd, super::JobClass::Background));
         // Duplicate stale entry for promoted id 3 in `background` is skipped cleanly.
         assert!(q.pop_bg(2).is_none());
+    }
+
+    #[test]
+    fn urgent_compile_pauses_siblings_and_serializes_same_combo_on_workers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        // Hold an urgent job with `combo` inside a gate, then enqueue a second urgent job of the
+        // SAME `combo`, a parked sibling of `combo`, and a speculative `background` job. Neither
+        // the second same-combo urgent job nor the sibling/background jobs may start until the
+        // first urgent job finishes, after which all three run promptly.
+        let combo = 0x5a3e_c0bb_0001u64;
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let first_started = Arc::new(AtomicBool::new(false));
+        let first_done = Arc::new(AtomicBool::new(false));
+        let second_saw_first_done = Arc::new(AtomicBool::new(false));
+        let sib_saw_first_done = Arc::new(AtomicBool::new(false));
+        let bg_saw_first_done = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let g1 = gate.clone();
+        let fs = first_started.clone();
+        let fd = first_done.clone();
+        let c1 = completed.clone();
+        super::park_with_combo(0xca01_0001, combo, Box::new(move || {
+            fs.store(true, SeqCst);
+            let mut open = g1.0.lock().unwrap();
+            while !*open {
+                open = g1.1.wait(open).unwrap();
+            }
+            fd.store(true, SeqCst);
+            c1.fetch_add(1, SeqCst);
+        }));
+
+        let fd2 = first_done.clone();
+        let s2 = second_saw_first_done.clone();
+        let c2 = completed.clone();
+        super::park_with_combo(0xca01_0002, combo, Box::new(move || {
+            s2.store(fd2.load(SeqCst), SeqCst);
+            c2.fetch_add(1, SeqCst);
+        }));
+
+        let fd3 = first_done.clone();
+        let ss = sib_saw_first_done.clone();
+        let c3 = completed.clone();
+        super::park_with_combo(0xca01_0003, combo, Box::new(move || {
+            ss.store(fd3.load(SeqCst), SeqCst);
+            c3.fetch_add(1, SeqCst);
+        }));
+
+        assert!(super::urge(0xca01_0001));
+        let t0 = std::time::Instant::now();
+        while !first_started.load(SeqCst) && t0.elapsed().as_secs() < 5 {
+            std::thread::yield_now();
+        }
+        assert!(first_started.load(SeqCst));
+
+        // Now urge the second same-combo pipeline, promote its sibling, and queue a background job.
+        assert!(super::urge(0xca01_0002));
+        super::urge_combo_siblings(combo);
+        let fd4 = first_done.clone();
+        let bs = bg_saw_first_done.clone();
+        let c4 = completed.clone();
+        super::push_bg(0xca01_0004, Box::new(move || {
+            bs.store(fd4.load(SeqCst), SeqCst);
+            c4.fetch_add(1, SeqCst);
+        }));
+
+        // Give workers time to prove none of the deferred jobs start while the first is active.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(completed.load(SeqCst), 0, "same-combo urgent, sibling, and bg jobs must wait for active urgent combo");
+
+        // Release the first urgent job: all 3 remaining jobs must complete cleanly right after.
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = true;
+            gate.1.notify_all();
+        }
+        let t1 = std::time::Instant::now();
+        while completed.load(SeqCst) < 4 && t1.elapsed().as_secs() < 5 {
+            std::thread::yield_now();
+        }
+        assert_eq!(completed.load(SeqCst), 4, "all deferred jobs must wake and finish once first urgent combo completes");
+        assert!(second_saw_first_done.load(SeqCst), "second same-combo urgent job must run after first finishes");
+        assert!(sib_saw_first_done.load(SeqCst), "sibling must run after urgent combo finishes");
+        assert!(bg_saw_first_done.load(SeqCst), "background job must run after urgent work clears");
     }
 }

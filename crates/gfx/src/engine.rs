@@ -1099,8 +1099,8 @@ impl Fade {
             f.make();
         }));
     }
-    /// Queue this fade form immediately on the urgent queue (dedicated urgent workers), used when
-    /// a cold primary pipeline is already bound/urged so solid + fade compile concurrently.
+    /// Queue this fade form immediately on the urgent queue (dedicated urgent workers).
+    #[allow(dead_code)]
     pub(crate) fn make_ahead_urgent(self: &Arc<Self>) {
         static ON: OnceLock<bool> = OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("VICTORY_FADE_AHEAD").as_deref() != Ok("0")) || !crate::later::on() {

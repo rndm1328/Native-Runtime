@@ -5036,9 +5036,10 @@ fn first_bind(p: *mut c_void) {
         pipelib::bound_now(k);
     }
     // Its fade form, if it is made already (a pipeline still being made hands it over when it
-    // is: `pipeline_made`), promoted to urgent so faded draws don't stall behind background work.
+    // is: `pipeline_made`), queued at background priority so speculative fade forms never race
+    // against draw-blocking urgent compiles.
     if let Some(f) = pp.made().and_then(|m| m.fade_form.as_ref()) {
-        f.make_ahead_urgent();
+        f.make_ahead_bg();
     }
     if pp.pending.load(Acquire) && later::urge(p as usize) {
         MADE_AT_BIND.hit();
@@ -5130,9 +5131,7 @@ fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>
         // (`background`) priority so it finishes before any faded draw without delaying primary PSOs.
         std::sync::atomic::fence(SeqCst);
         if let Some(f) = pp.made().and_then(|m| m.fade_form.as_ref()) {
-            if pp.bound.load(SeqCst) {
-                f.make_ahead_urgent();
-            } else if pp.ahead.load(Relaxed) {
+            if pp.bound.load(SeqCst) || pp.ahead.load(Relaxed) {
                 f.make_ahead_bg();
             }
         }
