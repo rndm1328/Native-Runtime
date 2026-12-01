@@ -79,29 +79,50 @@ pub fn write_log(args: fmt::Arguments) {
     }
 }
 
-/// Shards the meter's named counts are spread over by thread (`current_counter_shard`).
-const COUNTER_SHARDS: usize = 16;
 const COUNTER_EXACT_PREFIX: u64 = 64;
-
-static NEXT_COUNTER_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-thread_local! {
-    static COUNTER_SHARD: usize = NEXT_COUNTER_SHARD.fetch_add(1, Ordering::Relaxed) & (COUNTER_SHARDS - 1);
-}
-
-#[inline]
-pub(crate) fn current_counter_shard() -> usize {
-    COUNTER_SHARD.with(|&i| i)
-}
 
 /// Counters that get a cell in every thread's cells; a counter past these counts in its `spill`.
 const COUNTER_CELLS: usize = 4096;
+/// Meter slots that get a cell in every thread's cells (meter.rs's `METER_SLOTS`).
+pub(crate) const METER_CELLS: usize = 256;
 /// Threads' cell sets `Counter::get` can sum (a set is used again by a later thread once its
 /// thread has ended, so this is the most threads alive at once); a thread past these spills.
 const COUNTER_CELL_SETS: usize = 1024;
 
-/// One thread's counts, a cell a counter: written by that thread alone (a plain load and store),
-/// read by any thread. Never freed: a thread's counts outlive it.
-struct ThreadCells([AtomicU64; COUNTER_CELLS]);
+/// One thread's counts, a cell a counter and a cell a meter slot: written by that thread alone (a
+/// plain load and store), read by any thread. Never freed: a thread's counts outlive it.
+struct ThreadCells {
+    counters: [AtomicU64; COUNTER_CELLS],
+    /// The meter's named counts (meter.rs).
+    meter: [AtomicU64; METER_CELLS],
+}
+
+/// `n` more of meter slot `idx` in the calling thread's cells: a plain add, no locked instruction.
+/// False: the thread has no cells (it is ending, or is past `COUNTER_CELL_SETS`).
+#[inline]
+pub(crate) fn meter_cell_add(idx: usize, n: u64) -> bool {
+    MY_CELLS
+        .try_with(|c| {
+            // SAFETY: a set is never freed; this thread is its only writer.
+            let Some(cells) = (unsafe { c.0.as_ref() }) else { return false };
+            let cell = &cells.meter[idx];
+            cell.store(cell.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed);
+            true
+        })
+        .unwrap_or(false)
+}
+
+/// Meter slot `idx` summed over every thread's cells.
+pub(crate) fn meter_cells_sum(idx: usize) -> u64 {
+    let mut total = 0u64;
+    for set in &CELL_SETS[..CELL_SETS_LEN.load(Ordering::Relaxed).min(COUNTER_CELL_SETS)] {
+        // SAFETY: a published set is never freed.
+        if let Some(cells) = unsafe { set.load(Ordering::Acquire).as_ref() } {
+            total = total.wrapping_add(cells.meter[idx].load(Ordering::Relaxed));
+        }
+    }
+    total
+}
 
 static CELL_SETS: [std::sync::atomic::AtomicPtr<ThreadCells>; COUNTER_CELL_SETS] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; COUNTER_CELL_SETS];
 static CELL_SETS_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -178,7 +199,7 @@ impl Counter {
             if id.wrapping_sub(1) < COUNTER_CELLS {
                 let prev = MY_CELLS.try_with(|c| {
                     // SAFETY: a set is never freed; this thread is its only writer.
-                    let cell = unsafe { c.0.as_ref() }.map(|cells| &cells.0[id - 1])?;
+                    let cell = unsafe { c.0.as_ref() }.map(|cells| &cells.counters[id - 1])?;
                     let prev = cell.load(Ordering::Relaxed);
                     cell.store(prev.wrapping_add(by), Ordering::Relaxed);
                     Some(prev)
@@ -205,7 +226,7 @@ impl Counter {
             for set in &CELL_SETS[..CELL_SETS_LEN.load(Ordering::Relaxed).min(COUNTER_CELL_SETS)] {
                 // SAFETY: a published set is never freed.
                 if let Some(cells) = unsafe { set.load(Ordering::Acquire).as_ref() } {
-                    total = total.wrapping_add(cells.0[id - 1].load(Ordering::Relaxed));
+                    total = total.wrapping_add(cells.counters[id - 1].load(Ordering::Relaxed));
                 }
             }
         }

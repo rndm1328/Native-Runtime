@@ -268,53 +268,38 @@ pub fn present() {
     crate::stills::after_present(PRESENTS.fetch_add(1, Ordering::Relaxed) + 1);
 }
 
-/// Sharded, lock-free-increment named meter counters. Hot callers (`mem::card_reads`, `gfx` view
-/// and barrier hooks, `stream` wire-lock telemetry) hit `meter::count` tens of millions of times
-/// across all worker threads; open-addressed pointer hashing + 16 cache-line-aligned shards keep
-/// the hot path completely lock-free, allocation-free, and free of cross-core cache-line bouncing.
-const METER_SLOTS: usize = 256;
+/// Named meter counts. Hot callers (`mem::card_reads`, `gfx` view and barrier hooks, `stream`
+/// wire-lock telemetry) hit `meter::count` tens of millions of times across all worker threads:
+/// open-addressed pointer hashing finds the slot, and the count is a plain add to the calling
+/// thread's own cell for it (`crate::meter_cell_add`), with no locked instruction (a locked add
+/// makes the processor flush its write-combining buffers: see `Counter`). The per-second figure
+/// is the total less the total at the last reading.
+const METER_SLOTS: usize = crate::METER_CELLS;
 const METER_HASH_CAP: usize = 1024;
-const METER_SHARDS: usize = 16;
-
-#[repr(align(64))]
-struct MeterShard {
-    total: AtomicU64,
-    sec: AtomicU64,
-}
-
-impl MeterShard {
-    const fn new() -> Self {
-        Self { total: AtomicU64::new(0), sec: AtomicU64::new(0) }
-    }
-}
 
 struct MeterSlot {
-    shards: [MeterShard; METER_SHARDS],
+    /// Counts from threads with no cells of their own.
+    spill: AtomicU64,
+    /// The total at the last `take_sec`.
+    taken: AtomicU64,
 }
 
 impl MeterSlot {
     const fn new() -> Self {
-        Self { shards: [const { MeterShard::new() }; METER_SHARDS] }
+        Self { spill: AtomicU64::new(0), taken: AtomicU64::new(0) }
     }
     #[inline]
-    fn add(&self, n: u64) {
-        let s = &self.shards[crate::current_counter_shard()];
-        s.total.fetch_add(n, Ordering::Relaxed);
-        s.sec.fetch_add(n, Ordering::Relaxed);
-    }
-    fn total(&self) -> u64 {
-        let mut sum = 0u64;
-        for s in &self.shards {
-            sum += s.total.load(Ordering::Relaxed);
+    fn add(&self, idx: usize, n: u64) {
+        if !crate::meter_cell_add(idx, n) {
+            self.spill.fetch_add(n, Ordering::Relaxed);
         }
-        sum
     }
-    fn take_sec(&self) -> u64 {
-        let mut sum = 0u64;
-        for s in &self.shards {
-            sum += s.sec.swap(0, Ordering::Relaxed);
-        }
-        sum
+    fn total(&self, idx: usize) -> u64 {
+        self.spill.load(Ordering::Relaxed).wrapping_add(crate::meter_cells_sum(idx))
+    }
+    fn take_sec(&self, idx: usize) -> u64 {
+        let now = self.total(idx);
+        now.wrapping_sub(self.taken.swap(now, Ordering::Relaxed))
     }
 }
 
@@ -380,7 +365,7 @@ fn count_register_and_add(name: &'static str, n: u64, left_out: bool) {
         slot
     };
     if let Some(idx) = slot_opt {
-        METER_SLOTS_DATA[idx].add(n);
+        METER_SLOTS_DATA[idx].add(idx, n);
     } else {
         let mut ov = METER_OVERFLOW.lock().unwrap_or_else(|e| e.into_inner());
         match ov.iter_mut().find(|x| x.0 == name) {
@@ -412,7 +397,7 @@ pub fn count(name: &'static str, n: u64, left_out: bool) {
         let p = e.ptr.load(Ordering::Acquire);
         if p == ptr && e.len.load(Ordering::Relaxed) == len {
             let idx = e.slot.load(Ordering::Relaxed);
-            METER_SLOTS_DATA[idx].add(n);
+            METER_SLOTS_DATA[idx].add(idx, n);
             if left_out {
                 LEFT_OUT.fetch_add(n, Ordering::Relaxed);
             }
@@ -429,7 +414,7 @@ fn take_sec_counts() -> Vec<String> {
     let meta: Vec<&'static str> = METER_META.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| x.0).collect();
     let mut out = Vec::new();
     for (idx, name) in meta.into_iter().enumerate() {
-        let s = METER_SLOTS_DATA[idx].take_sec();
+        let s = METER_SLOTS_DATA[idx].take_sec(idx);
         if s > 0 {
             out.push(format!("{name} {s}"));
         }
@@ -446,7 +431,7 @@ fn snapshot_named_counts() -> Vec<(&'static str, u64, bool)> {
     let meta: Vec<(&'static str, bool)> = METER_META.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut out = Vec::with_capacity(meta.len());
     for (idx, (name, left_out)) in meta.into_iter().enumerate() {
-        out.push((name, METER_SLOTS_DATA[idx].total(), left_out));
+        out.push((name, METER_SLOTS_DATA[idx].total(idx), left_out));
     }
     for x in METER_OVERFLOW.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         out.push((x.0, x.1, x.3));

@@ -5510,14 +5510,16 @@ fn census(list: *mut c_void, what: std::fmt::Arguments) {
 }
 
 /// The frame's work (TOP10 a3): draws, dispatches, mesh dispatches, indirect executes and
-/// pipeline binds, an atomic add each, handed to the meter (per-second line) and the totals once
-/// a present.
+/// pipeline binds, each counted on its counter (a plain add to the calling thread's own cell: the
+/// five were locked adds on one line shared by every recording thread) and handed to the meter
+/// (per-second line) once a present, as the counter's rise since the present before.
 pub(crate) const DRAW: usize = 0;
 pub(crate) const DISPATCH: usize = 1;
 pub(crate) const MESH: usize = 2;
 pub(crate) const INDIRECT: usize = 3;
 const BIND: usize = 4;
-static TALLY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Each counter's value at the last present.
+static TALLY_SEEN: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 static TALLIED: [host::Counter; 5] = [
     host::Counter::new("gfx: draws"),
     host::Counter::new("gfx: dispatches"),
@@ -5528,14 +5530,14 @@ static TALLIED: [host::Counter; 5] = [
 
 #[inline]
 pub(crate) fn tally(k: usize) {
-    TALLY[k].fetch_add(1, Relaxed);
+    TALLIED[k].hit();
 }
 
 pub(crate) fn tallies_to_meter() {
-    for (t, c) in TALLY.iter().zip(&TALLIED) {
-        let n = t.swap(0, Relaxed);
+    for (seen, c) in TALLY_SEEN.iter().zip(&TALLIED) {
+        let total = c.get();
+        let n = total.wrapping_sub(seen.swap(total, Relaxed));
         if n != 0 {
-            c.add(n);
             host::meter::count(c.name, n, false);
         }
     }
