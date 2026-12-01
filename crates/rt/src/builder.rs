@@ -64,6 +64,8 @@ static EVICTED_UNMAPPED: host::Counter = host::Counter::new("rt: structures evic
 static TOP_SAMPLED: host::Counter = host::Counter::new("rt: top levels of 64 instances or more built");
 static EVICTED_PLANNED: host::Counter = host::Counter::new("rt: builds not recorded: a later description of the same batch was placed over their destination");
 static GROWTH: host::Counter = host::Counter::new("rt: buffer growth");
+static UPLOAD_GROWTH: host::Counter = host::Counter::new("rt: upload pool slab allocations (misses)");
+static READBACK_GROWTH: host::Counter = host::Counter::new("rt: readback pool buffer allocations (misses)");
 static POOL_CHUNKS: host::Counter = host::Counter::new("rt: structure pool chunks made");
 static TABLE_VERSIONS: host::Counter = host::Counter::new("rt: geometry table or key snapshot versions sent to the card");
 
@@ -163,8 +165,10 @@ struct Structure {
     geom: (u32, u32),
     /// Top level: the latest per-instance table buffer (for non-image walks) and its capacity.
     instance_table: Option<(ID3D12Resource, u64)>,
-    /// Read-back block and u64 slot holding our own copy of the compacted size.
-    compacted: Option<(std::sync::Arc<ReadbackBlock>, u32)>,
+    /// Compacted byte size cell populated on GPU fence completion (`cell`), plus a non-owning
+    /// `Weak<ReadbackBlock>` + `slot` fallback if `copy(COMPACT)` runs after GPU completion but
+    /// before the release callback has harvested the read-back buffer. Never pins `ReadbackBlock`.
+    compacted: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, std::sync::Weak<ReadbackBlock>, u32)>,
     /// The image whose fixed part is written at the key ([`images`]): its shape (a top level's
     /// instance count with bit 63, a bottom level's hash of its geometry), its bytes, and any
     /// side-pool allocation when the image lives outside `key`.
@@ -270,8 +274,8 @@ struct ScratchPool {
 }
 
 impl ScratchPool {
-    const MAX_BYTES: u64 = 64 << 20;
-    const MAX_BUFS: usize = 256;
+    const MAX_BYTES: u64 = 160 << 20;
+    const MAX_BUFS: usize = 512;
 
     fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self { free: std::sync::Mutex::new((Vec::new(), 0)) })
@@ -320,8 +324,8 @@ struct UploadPool {
 }
 
 impl UploadPool {
-    const MAX_BYTES: u64 = 48 << 20;
-    const MAX_SLABS: usize = 64;
+    const MAX_BYTES: u64 = 96 << 20;
+    const MAX_SLABS: usize = 96;
 
     fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self { free: std::sync::Mutex::new((Vec::new(), 0)) })
@@ -346,6 +350,7 @@ impl UploadPool {
         }
         let alloc = if need <= 4 << 20 { need.next_power_of_two().max(256 << 10) } else { need.next_multiple_of(4 << 20) };
         let buf = buffer_unzeroed(dev, &heap(D3D12_HEAP_TYPE_UPLOAD), alloc, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        UPLOAD_GROWTH.hit();
         let mut ptr = std::ptr::null_mut();
         if buf.Map(0, None, Some(&mut ptr)).is_err() || ptr.is_null() {
             return host::stop!("rt: a pooled upload slab could not be mapped", None);
@@ -439,7 +444,7 @@ struct ReadbackPool {
 
 impl ReadbackPool {
     const MAX_BYTES: u64 = 16 << 20;
-    const MAX_BUFS: usize = 64;
+    const MAX_BUFS: usize = 512;
 
     fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self { free: std::sync::Mutex::new((Vec::new(), 0)) })
@@ -464,6 +469,7 @@ impl ReadbackPool {
         }
         let alloc = need.next_power_of_two().max(4096);
         let m = mapped(dev, &heap(D3D12_HEAP_TYPE_READBACK), alloc, false, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        READBACK_GROWTH.hit();
         Some(std::sync::Arc::new(ReadbackBlock {
             buf: Some(m.buf),
             ptr: m.ptr,
@@ -513,6 +519,16 @@ impl ReadbackBlock {
     }
 }
 
+/// One per-call read-back block awaiting GPU fence completion. Owned exclusively by `Builder`
+/// (standalone tests) or the fence-completion callback (`drain_for_release`) so `Structure` never
+/// pins the underlying `ID3D12Resource`.
+struct PendingReadback {
+    rb: std::sync::Arc<ReadbackBlock>,
+    any_patch: bool,
+    misses_harvested: bool,
+    compacted: Vec<(u32, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
+}
+
 pub struct Builder {
     dev: ID3D12Device5,
     map: BTreeMap<u64, Structure>,
@@ -523,11 +539,11 @@ pub struct Builder {
     readback_pool: std::sync::Arc<ReadbackPool>,
     retired_uav: Vec<SendBuf>,
     retired_uploads: Vec<std::sync::Arc<UploadSlab>>,
-    retired_readbacks: Vec<std::sync::Arc<ReadbackBlock>>,
     retired: Vec<ID3D12Resource>,
-    /// Per-call miss read-backs awaiting GPU completion (`rt::release` hands them to
-    /// `gfx::release_after_recorded_then`; standalone tests harvest them on the next call).
-    pending_misses: Vec<std::sync::Arc<ReadbackBlock>>,
+    /// Per-call read-back blocks awaiting GPU completion (`rt::release` hands them to
+    /// `gfx::release_after_recorded_then` to harvest misses & compacted sizes and immediately
+    /// recycle the `ReadbackBlock`; standalone tests keep them alive and harvest lazily).
+    pending_readbacks: Vec<PendingReadback>,
     /// The per-geometry table: the processor's rows (free ranges reused), and the card's version,
     /// sub-allocated from a persistently-mapped upload slab (`GENERIC_READ`, immediately visible
     /// to every queue) and replaced on change.
@@ -1644,9 +1660,8 @@ impl Builder {
                 readback_pool: ReadbackPool::new(),
                 retired_uav: Vec::new(),
                 retired_uploads,
-                retired_readbacks: Vec::new(),
                 retired: Vec::new(),
-                pending_misses: Vec::new(),
+                pending_readbacks: Vec::new(),
                 rows: Vec::new(),
                 rows_free: Vec::new(),
                 rows_changed: false,
@@ -1690,10 +1705,10 @@ impl Builder {
                 windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
             );
             const SCRATCH_TIERS: &[(u64, usize)] = &[
-                (64 << 10, 6),
-                (256 << 10, 6),
-                (1 << 20, 4),
-                (4 << 20, 3),
+                (64 << 10, 64),
+                (256 << 10, 24),
+                (1 << 20, 12),
+                (4 << 20, 4),
                 (16 << 20, 1),
             ];
             for &(sz, count) in SCRATCH_TIERS {
@@ -1710,7 +1725,7 @@ impl Builder {
                     sp.give_back(vec![SendBuf { buf, size: sz }]);
                 }
             }
-            for &sz in &[4 << 20, 4 << 20, 256 << 10, 256 << 10] {
+            for &sz in &[16 << 20, 4 << 20, 4 << 20, 4 << 20, 4 << 20, 256 << 10, 256 << 10] {
                 if weak_upload.strong_count() == 0 {
                     return;
                 }
@@ -1726,7 +1741,7 @@ impl Builder {
                     up.give_back(SendUpload { buf, ptr: ptr as *mut u8, va, size: sz });
                 }
             }
-            for _ in 0..8 {
+            for _ in 0..64 {
                 if weak_readback.strong_count() == 0 {
                     return;
                 }
@@ -1854,34 +1869,41 @@ impl Builder {
         let mut out = std::mem::take(&mut self.retired);
         out.extend(self.retired_uav.drain(..).map(|b| b.buf));
         self.retired_uploads.clear();
-        self.retired_readbacks.clear();
+        self.pending_readbacks.clear();
         out
     }
     /// Live runtime release: retired one-shot buffers plus an optional fence-completion callback
-    /// that recycles per-call UAV buffers back to `scratch_pool`, returns upload slabs and read-back
-    /// blocks to `upload_pool`/`readback_pool` once their last `Arc` drops, returns freed
-    /// pool/side-image subranges to their coalescing free lists, clears emptied side-image homes,
-    /// and harvests per-call miss counts strictly after every list and queue referencing them has
-    /// finished.
+    /// that recycles per-call UAV buffers back to `scratch_pool`, harvests per-call miss counts
+    /// and compacted sizes into lightweight atomics before dropping `ReadbackBlock`s back to
+    /// `readback_pool`, returns upload slabs to `upload_pool`, returns freed pool/side-image
+    /// subranges to their coalescing free lists, and clears emptied side-image homes strictly
+    /// after every list and queue referencing them has finished.
     pub fn drain_for_release(&mut self) -> (Vec<ID3D12Resource>, Option<Box<dyn FnOnce() + Send>>) {
         let retired = std::mem::take(&mut self.retired);
         let uavs = std::mem::take(&mut self.retired_uav);
         let uploads = std::mem::take(&mut self.retired_uploads);
-        let readbacks = std::mem::take(&mut self.retired_readbacks);
-        let misses = std::mem::take(&mut self.pending_misses);
+        let readbacks = std::mem::take(&mut self.pending_readbacks);
         let p0 = self.pool[0].take_release_work();
         let p1 = self.pool[1].take_release_work();
         let ps = self.side_images.take_release_work();
-        if uavs.is_empty() && uploads.is_empty() && readbacks.is_empty() && misses.is_empty() && p0.1.is_empty() && p1.1.is_empty() && ps.1.is_empty() && ps.2.is_empty() {
+        if uavs.is_empty() && uploads.is_empty() && readbacks.is_empty() && p0.1.is_empty() && p1.1.is_empty() && ps.1.is_empty() && ps.2.is_empty() {
             return (retired, None);
         }
         let pool = self.scratch_pool.clone();
         let cb: Box<dyn FnOnce() + Send> = Box::new(move || {
-            for rb in misses {
-                INST_NOT_FOUND.add(unsafe { rb.read_misses() } as u64);
+            for pr in readbacks {
+                if pr.any_patch && !pr.misses_harvested {
+                    INST_NOT_FOUND.add(unsafe { pr.rb.read_misses() } as u64);
+                }
+                for (slot, cell) in pr.compacted {
+                    let sz = unsafe { pr.rb.read_u64(slot) };
+                    if sz != 0 {
+                        cell.store(sz, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                // `pr.rb` drops here (last strong `Arc`) and returns to `ReadbackPool` immediately.
             }
             drop(uploads);
-            drop(readbacks);
             pool.give_back(uavs);
             for (dst, ranges, clears) in [p0, p1, ps] {
                 if !ranges.is_empty() {
@@ -2018,8 +2040,17 @@ impl Builder {
     }
 
     unsafe fn harvest_misses(&mut self) {
-        for rb in self.pending_misses.drain(..) {
-            INST_NOT_FOUND.add(rb.read_misses() as u64);
+        // Only non-empty in standalone tests that do not call `drain_for_release`: harvest any
+        // non-zero GPU-written miss counts without dropping `rb` prematurely (a concurrently
+        // recorded list on another queue may not have been submitted yet).
+        for pr in &mut self.pending_readbacks {
+            if pr.any_patch && !pr.misses_harvested {
+                let m = pr.rb.read_misses();
+                if m != 0 {
+                    INST_NOT_FOUND.add(m as u64);
+                    pr.misses_harvested = true;
+                }
+            }
         }
     }
 
@@ -2482,6 +2513,7 @@ impl Builder {
         let mut emits = Vec::new();
         let mut images = Vec::new();
         let mut compacted = Vec::new();
+        let mut call_compacted = Vec::new();
         for mut p in plans {
             // A later description of this batch was placed over this one's range (`place` evicts
             // what a new structure overlaps): its structure is gone, so nothing of it is recorded.
@@ -2531,7 +2563,9 @@ impl Builder {
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                 });
                 if let Some((_, _, ref rb, _)) = call_post {
-                    self.map.get_mut(&p.key).unwrap().compacted = Some((rb.clone(), slot));
+                    let cell = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    call_compacted.push((slot, std::sync::Arc::clone(&cell)));
+                    self.map.get_mut(&p.key).unwrap().compacted = Some((cell, std::sync::Arc::downgrade(rb), slot));
                 }
                 Some(slot)
             } else {
@@ -2575,11 +2609,12 @@ impl Builder {
             list.CopyBufferRegion(post_rb.buf(), 0, &post_gpu, 0, post_bytes);
             transition(list, &post_gpu, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
             self.retired_uav.push(SendBuf { buf: post_gpu, size: post_cap });
-            if any_patch {
-                self.pending_misses.push(post_rb);
-            } else {
-                self.retired_readbacks.push(post_rb);
-            }
+            self.pending_readbacks.push(PendingReadback {
+                rb: post_rb,
+                any_patch,
+                misses_harvested: false,
+                compacted: call_compacted,
+            });
         }
         self.flush_rows();
         self.flush_registry();
@@ -2662,7 +2697,20 @@ impl Builder {
             return false;
         };
         let (va, mut size, span, tlas, geom, image, updatable) = (s.va, s.size, s.span, s.tlas, s.geom, s.image, s.updatable);
-        let compacted = if compact { s.compacted.as_ref().map_or(0, |(rb, i)| rb.read_u64(*i)) } else { 0 };
+        let compacted = if compact {
+            s.compacted.as_ref().map_or(0, |(cell, weak_rb, slot)| {
+                let v = cell.load(std::sync::atomic::Ordering::Acquire);
+                if v != 0 {
+                    v
+                } else if let Some(rb) = weak_rb.upgrade() {
+                    rb.read_u64(*slot)
+                } else {
+                    cell.load(std::sync::atomic::Ordering::Acquire)
+                }
+            })
+        } else {
+            0
+        };
         if compact && compacted == 0 {
             COMPACT_NOT_READY.hit();
         } else if compact {
@@ -3214,6 +3262,67 @@ mod index_tests {
             b.evict_unmapped(&[(0x5000_0000, 0x10000, false)]);
             assert!(b.structure(0x5000_0000).is_none(), "unmapped page-backed structure must be reclaimed");
             assert_eq!(super::EVICTED_UNMAPPED.get(), before + 1);
+        }
+    }
+
+    #[test]
+    fn compacted_size_recycles_readback_block_on_fence_without_pinning_structure() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device5};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+        let dev: ID3D12Device5 = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory1().expect("CreateDXGIFactory1");
+            let adapter: IDXGIAdapter1 = f.EnumWarpAdapter().expect("EnumWarpAdapter");
+            let mut d: Option<ID3D12Device5> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d).expect("D3D12CreateDevice WARP");
+            d.unwrap()
+        };
+        let Some(mut b) = super::Builder::new(dev.clone()) else { return };
+        unsafe {
+            // Isolate `readback_pool` from background prewarm so we observe exact 0 -> 1 recycling.
+            b.readback_pool = super::ReadbackPool::new();
+            let rb = b.readback_pool.take(&dev, 256).expect("readback block");
+            let rb_ptr = rb.ptr;
+            // Simulate GPU writing compacted size 0x4200 into slot 1.
+            std::ptr::write_volatile((rb.ptr as *mut u64).add(1), 0x4200);
+
+            let cell = Arc::new(AtomicU64::new(0));
+            let s = b.place(0x6000_0000, 0x8000, 0x8000, false, true).unwrap();
+            s.compacted = Some((Arc::clone(&cell), Arc::downgrade(&rb), 1));
+            b.pending_readbacks.push(super::PendingReadback {
+                rb,
+                any_patch: false,
+                misses_harvested: false,
+                compacted: vec![(1, Arc::clone(&cell))],
+            });
+
+            let (_, cb) = b.drain_for_release();
+            let cb = cb.expect("drain_for_release emits harvest/recycle callback");
+
+            // Before `cb` runs: `ReadbackBlock` is held by `cb`, and `Weak::upgrade` reads 0x4200.
+            assert!(b.readback_pool.free.lock().unwrap().0.is_empty(), "block stays live while cb awaits fence");
+            let (_, ref weak, slot) = b.map[&0x6000_0000].compacted.as_ref().unwrap();
+            assert_eq!(weak.upgrade().unwrap().read_u64(*slot), 0x4200);
+
+            // Simulate GPU fence completion: `cb` copies 0x4200 into `cell` and recycles `rb`
+            // immediately even though `Structure` at 0x6000_0000 remains live in `b.map`.
+            cb();
+            assert_eq!(cell.load(Ordering::Acquire), 0x4200, "fence callback harvested compacted size into cell");
+            assert_eq!(
+                b.readback_pool.free.lock().unwrap().0.len(),
+                1,
+                "live Structure must not pin ReadbackBlock after fence completion"
+            );
+
+            // Reusing and zeroing the recycled ReadbackBlock never corrupts the live Structure's compacted size.
+            let rb2 = b.readback_pool.take(&dev, 256).expect("reused readback block");
+            assert_eq!(rb2.ptr, rb_ptr, "ReadbackPool reused the exact recycled block");
+            assert_eq!(rb2.read_u64(1), 0, "reused block slot was zeroed");
+            let (ref live_cell, ref live_weak, _) = b.map[&0x6000_0000].compacted.as_ref().unwrap();
+            assert!(live_weak.upgrade().is_none(), "Weak ref dropped once fence callback recycled block");
+            assert_eq!(live_cell.load(Ordering::Acquire), 0x4200, "Structure retains exact compacted size");
         }
     }
 }
