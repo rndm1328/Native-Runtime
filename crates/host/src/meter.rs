@@ -50,6 +50,23 @@ pub fn flush_ours_local() {
     });
 }
 
+/// Add sampled working time (`ns` nanoseconds, already scaled by sample stride) to layer `l`
+/// through the thread-local batch accumulator. Used by high-frequency patched sites so
+/// `ours ms/frame` accounts for them without per-call clock overhead.
+#[inline]
+pub fn add_ours_ns(l: Layer, ns: u64) {
+    let idx = l as usize;
+    LOCAL_OURS.with(|a| {
+        let acc = a[idx].get().saturating_add(ns);
+        if acc >= 64_000 {
+            a[idx].set(0);
+            OURS[idx].fetch_add(acc, Ordering::Relaxed);
+        } else {
+            a[idx].set(acc);
+        }
+    });
+}
+
 /// Time inside our own functions, counted when the guard drops: our layer's working time,
 /// without the waits inside it (`waiting`).
 pub struct Ours(Layer, Instant, u64);

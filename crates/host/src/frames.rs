@@ -34,14 +34,25 @@ pub fn qpc() -> u64 {
     t as u64
 }
 
-/// Milliseconds per counter tick.
-pub fn ms_per_tick() -> f64 {
-    static F: OnceLock<f64> = OnceLock::new();
+/// Performance counter frequency in ticks per second.
+pub fn qpc_freq() -> u64 {
+    static F: OnceLock<u64> = OnceLock::new();
     *F.get_or_init(|| {
         let mut f = 0;
         unsafe { QueryPerformanceFrequency(&mut f) };
-        1000.0 / f.max(1) as f64
+        f.max(1) as u64
     })
+}
+
+/// Convert a performance counter tick delta to nanoseconds.
+#[inline]
+pub fn ticks_to_ns(ticks: u64) -> u64 {
+    ((ticks as u128).saturating_mul(1_000_000_000) / qpc_freq() as u128) as u64
+}
+
+/// Milliseconds per counter tick.
+pub fn ms_per_tick() -> f64 {
+    1000.0 / qpc_freq() as f64
 }
 
 /// One frame's moments (counter ticks; 0: not seen).

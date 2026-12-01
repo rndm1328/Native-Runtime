@@ -4771,6 +4771,60 @@ pub(crate) fn in_order(_q: *mut c_void, _hold: bool, f: impl FnOnce() + Send + '
 
 thread_local! {
     static IN_GFX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Per-thread stride counter for 1-in-64 sampled `ours` accounting on hot patched sites (I5).
+    static SAMPLED_OURS_N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Sampled `ours` stride (1 in 64 calls timed via QPC, elapsed scaled by 64).
+const OURS_SAMPLE_STRIDE: u64 = 64;
+
+/// Sampled `ours` guard for high-frequency patched entries (`copy_record`, `copy_descriptor`,
+/// `chunk_retired`): 63 of 64 calls pay only a thread-local counter bump; 1 in 64 times with QPC
+/// and reports `dt * 64` to `host::meter::add_ours_ns` (and `CALL_COSTS` when `VICTORY_CALL_COSTS=1`).
+pub(crate) struct SampledEntry {
+    t0: u64,
+    site: usize,
+    name: &'static str,
+}
+
+#[cfg(test)]
+impl SampledEntry {
+    pub(crate) fn is_timed(&self) -> bool {
+        self.t0 != 0
+    }
+}
+
+#[inline]
+pub(crate) fn ours_sampled(site: usize, name: &'static str) -> SampledEntry {
+    let n = SAMPLED_OURS_N.get();
+    SAMPLED_OURS_N.set(n.wrapping_add(1));
+    if (n & (OURS_SAMPLE_STRIDE as u32 - 1)) != 0 || IN_GFX.get() {
+        return SampledEntry { t0: 0, site: 0, name: "" };
+    }
+    IN_GFX.set(true);
+    SampledEntry { t0: host::frames::qpc().max(1), site, name }
+}
+
+impl Drop for SampledEntry {
+    #[inline]
+    fn drop(&mut self) {
+        if self.t0 == 0 {
+            return;
+        }
+        let dt = host::frames::qpc().saturating_sub(self.t0);
+        let ns = host::frames::ticks_to_ns(dt);
+        let scaled = ns.saturating_mul(OURS_SAMPLE_STRIDE);
+        host::meter::add_ours_ns(host::meter::Layer::Gfx, scaled);
+        if call_costs() {
+            let _ = CALL_NAMES[self.site].set(self.name);
+            CALL_COSTS[self.site].0.fetch_add(OURS_SAMPLE_STRIDE, Relaxed);
+            CALL_COSTS[self.site].1.fetch_add(scaled, Relaxed);
+            if ns > 50_000 {
+                CALL_SLOW[self.site].fetch_add(OURS_SAMPLE_STRIDE, Relaxed);
+            }
+        }
+        IN_GFX.set(false);
+    }
 }
 
 /// Time inside gfx on the calling thread (the game's), metered as our layer's (PLAN 17.2) at

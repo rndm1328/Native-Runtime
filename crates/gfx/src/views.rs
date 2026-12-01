@@ -951,9 +951,8 @@ fn chunk_start(h: usize) -> usize {
 /// meanwhile and end the walk early: such a chunk keeps its host chunk until the game takes it
 /// again (later, never too early).
 pub(crate) unsafe extern "system" fn chunk_retired(_returned: usize, _queue: usize, _held: usize, retired: usize, _token: usize) {
-    // On the game's render thread (X-715's retirements; run 16: FUN_1443c38a0's packets): its time
-    // is ours, counted with gfx's entries (VICTORY_CALL_COSTS=1 names it).
-    let _ours = crate::ours_at(118, "chunk_retired");
+    // On the game's render thread (X-715's retirements): 1-in-64 sampled `ours` accounting (I5).
+    let _ours = crate::ours_sampled(118, "chunk_retired");
     RETIRE_CALLS.hit();
     let Some(v) = get() else { return };
     let (Some(c), Some(&(a, b))) = (v.chunks.get(), v.ring.get()) else { return };
@@ -1242,6 +1241,7 @@ pub fn host_slot_of(game_slot: usize) -> Option<u32> {
 /// # Safety
 /// Both are addresses inside the game's view table.
 pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
+    let _ours = crate::ours_sampled(120, "copy_descriptor");
     let desc_outer = crate::descdiag::enter_copy(false);
     copy_descriptor_with_guard(dst, src, desc_outer);
 }
@@ -1581,6 +1581,7 @@ static RECORDS: host::Counter = host::Counter::new("gfx: inlined descriptor copi
 /// # Safety
 /// Called by the patched sites only, with the registers they name.
 pub(crate) unsafe extern "system" fn copy_record(src: usize, off: usize, base: usize, _: usize) {
+    let _ours = crate::ours_sampled(119, "copy_record");
     let desc_outer = crate::descdiag::enter_copy(true);
     let dst = base + off;
     RECORDS.hit();
@@ -1855,5 +1856,32 @@ mod opt_tests {
             t.join().unwrap();
         }
         assert!(TWIN_LOCKS.get() > 0);
+    }
+
+    /// I5: `ours_sampled` samples 1-in-64 calls cleanly, respects `IN_GFX` nesting without
+    /// double-counting, and flushes scaled nanoseconds through `host::meter::add_ours_ns`.
+    #[test]
+    fn ours_sampled_times_one_in_64_and_respects_reentrancy() {
+        std::thread::spawn(|| {
+            let mut timed = 0u32;
+            for _ in 0..256 {
+                let g = crate::ours_sampled(119, "copy_record");
+                if g.is_timed() {
+                    timed += 1;
+                }
+            }
+            assert_eq!(timed, 4, "256 calls at 1-in-64 must time exactly 4 samples");
+            // Next call (n = 256) is timed; while held, a nested call even on a multiple of 64 must skip.
+            let outer = crate::ours_sampled(119, "copy_record");
+            assert!(outer.is_timed());
+            for _ in 0..64 {
+                let inner = crate::ours_sampled(120, "copy_descriptor");
+                assert!(!inner.is_timed(), "nested ours_sampled must skip while IN_GFX is set");
+            }
+            drop(outer);
+            host::meter::flush_ours_local();
+        })
+        .join()
+        .unwrap();
     }
 }
