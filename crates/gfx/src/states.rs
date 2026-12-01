@@ -92,20 +92,36 @@ pub(crate) fn read(list: *mut c_void, real: *mut c_void, bits: i32) {
     if real.is_null() {
         return;
     }
-    let mut g = crate::pre_list(list).bufs.lock().unwrap();
-    let Some(b) = g.at(real) else { return };
+    let lp = crate::pre_list(list);
+    if lp.states_fast_read.0.load(std::sync::atomic::Ordering::Relaxed) == real as usize
+        && (lp.states_fast_read.1.load(std::sync::atomic::Ordering::Relaxed) & bits) == bits
+    {
+        return;
+    }
+    let mut g = lp.bufs.lock().unwrap();
+    let Some(b) = g.at(real) else {
+        lp.states_fast_read.0.store(real as usize, std::sync::atomic::Ordering::Relaxed);
+        lp.states_fast_read.1.store(-1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    };
     if b.now == 0 || !b.explicit && b.now & WRITES == 0 {
         // Promoted from COMMON, or adding to a promoted read.
         b.now |= bits;
+        lp.states_fast_read.0.store(real as usize, std::sync::atomic::Ordering::Relaxed);
+        lp.states_fast_read.1.store(b.now, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     if b.now & bits == bits && b.now & WRITES == 0 {
+        lp.states_fast_read.0.store(real as usize, std::sync::atomic::Ordering::Relaxed);
+        lp.states_fast_read.1.store(b.now, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     let after = if b.now & WRITES == 0 { b.now | bits } else { bits };
     READS_MOVED.hit();
     unsafe { transition(list, b.real, b.now, after) };
     (b.now, b.explicit, b.moved) = (after, true, true);
+    lp.states_fast_read.0.store(real as usize, std::sync::atomic::Ordering::Relaxed);
+    lp.states_fast_read.1.store(after, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Before a write of `real` (a buffer or not, null allowed) in write state `state` on game list `list`.
@@ -113,7 +129,10 @@ pub(crate) fn write(list: *mut c_void, real: *mut c_void, state: i32) {
     if real.is_null() {
         return;
     }
-    let mut g = crate::pre_list(list).bufs.lock().unwrap();
+    let lp = crate::pre_list(list);
+    lp.states_fast_read.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    lp.states_fast_read.1.store(0, std::sync::atomic::Ordering::Relaxed);
+    let mut g = lp.bufs.lock().unwrap();
     let Some(b) = g.at(real) else { return };
     if b.now == state {
         return;
@@ -137,7 +156,10 @@ pub(crate) fn holds(list: *mut c_void, real: *mut c_void) -> bool {
 /// from, `None` to leave it out (already there). A resource this model does not hold (a texture,
 /// an upload or read-back buffer) is `Some(game's)`, sent as given.
 pub(crate) fn game_transition(list: *mut c_void, real: *mut c_void, game_before: i32, after: i32) -> Option<i32> {
-    let mut g = crate::pre_list(list).bufs.lock().unwrap();
+    let lp = crate::pre_list(list);
+    lp.states_fast_read.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    lp.states_fast_read.1.store(0, std::sync::atomic::Ordering::Relaxed);
+    let mut g = lp.bufs.lock().unwrap();
     let Some(b) = g.at(real) else { return Some(game_before) };
     if b.now == after {
         GAME_SAME.hit();
@@ -161,7 +183,10 @@ pub(crate) fn read_carry() -> bool {
 /// At the close of `list`'s PC list (the game's, or a cut): every buffer it wrote or moved goes
 /// back to COMMON (one barrier call); those it only read stay, and are recorded for `joins`.
 pub(crate) fn close(list: *mut c_void) {
-    let mut g = crate::pre_list(list).bufs.lock().unwrap();
+    let lp = crate::pre_list(list);
+    lp.states_fast_read.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    lp.states_fast_read.1.store(0, std::sync::atomic::Ordering::Relaxed);
+    let mut g = lp.bufs.lock().unwrap();
     // Off (`VICTORY_READ_CARRY=0`): every buffer used goes back, as before.
     let on = read_carry();
     let only_read = |b: &Buf| on && !b.moved && b.now != 0 && b.now & WRITES == 0;
@@ -210,7 +235,10 @@ pub(crate) fn joins(pc: *mut c_void, left: &mut Vec<usize>) -> bool {
 
 /// At the game's reset of `list`.
 pub(crate) fn reset(list: *mut c_void) {
-    crate::pre_list(list).bufs.lock().unwrap().0.clear();
+    let lp = crate::pre_list(list);
+    lp.states_fast_read.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    lp.states_fast_read.1.store(0, std::sync::atomic::Ordering::Relaxed);
+    lp.bufs.lock().unwrap().0.clear();
 }
 
 /// Counters for the tests.

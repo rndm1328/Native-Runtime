@@ -269,7 +269,7 @@ pub(crate) fn check(list: usize, key: &str, param: u8, i: u32, game: usize, raw:
         }
     }
     // 3. The slot table the program indexes, and who owns the host slot.
-    let owner = v.by[hs as usize].load(Relaxed);
+    let owner = v.by_when[hs as usize].0.load(Relaxed);
     let entries = crate::engine::slot_entries(s);
     if owner != s as u32 + 1 || entries.is_some_and(|(own, tw)| own != hs || (raw && th.is_some_and(|t| tw != t))) {
         TABLE_OFF.hit();

@@ -97,9 +97,9 @@ pub(crate) struct Views {
     /// Host slots gfx has put a view in (a bit each): a copy from one it never wrote hands the
     /// card a stale or never-made descriptor.
     written: Box<[std::sync::atomic::AtomicU64]>,
-    /// Per host slot: the game slot whose view it holds + 1 (0: none or one of gfx's own). In a
-    /// folded ring a host slot another game slot wrote holds that slot's view, not this one's.
-    by: Box<[AtomicU32]>,
+    /// Per host slot: `(by, when)` co-located in one 8-byte pair so `publish_resolved_inner`
+    /// hits a single cacheline. `by` = game slot + 1 (0: none/gfx's own); `when` = present + 1.
+    by_when: Box<[(AtomicU32, AtomicU32)]>,
     /// Per host slot: the host slot of its raw twin + 1 (0: none yet), given at the first buffer
     /// view there that is not raw and kept with the slot (a twin changes when its slot does, so a
     /// list in flight never reads a twin another slot took).
@@ -112,16 +112,10 @@ pub(crate) struct Views {
     /// exact `tid` last materialized into `mirror_cpu[th]` (0 when released). Lazily allocated
     /// only in `Shadow` mode so `Off`/`On` pay zero memory.
     twin_shadow_tid: OnceLock<Box<[AtomicU32]>>,
-    /// Per host slot: the present count when gfx last put a view in it + 1 (0: never). With `by`,
-    /// which lap of the game's ring a table entry's view is from (the contract's unwritten line).
-    when: Box<[AtomicU32]>,
-    /// Per game slot (I1): interned 30-bit generation-tagged `twin_id` (`0`: none). Stored in its
-    /// own array (separate from `slot_pending_id`) so descriptor copies update it with plain
-    /// non-locked stores instead of `LOCK CMPXCHG`.
-    slot_twin: Box<[AtomicU32]>,
-    /// Per game slot: interned 32-bit `pending_id` (`0`: none; `pending.rs`). Descriptor copies
-    /// propagate it with a single atomic load/store (zero global locks).
-    slot_pending_id: Box<[AtomicU32]>,
+    /// Per game slot: `(twin_id, pending_id)` co-located in one 8-byte pair (two independent
+    /// `AtomicU32`s in the same cacheline: plain non-locked stores, zero `LOCK CMPXCHG`, half
+    /// the cacheline touches on `copy_record`).
+    slot_meta: Box<[(AtomicU32, AtomicU32)]>,
     /// Diag-only flat owner table per game slot: `(owner, dim + 1)` (`0` dim = unset). Replaces
     /// 278M+ `OWNERS` shard mutex locks on `copy_record` / view creation in diag builds.
     #[cfg(debug_assertions)]
@@ -195,13 +189,11 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         slot_table,
         slot_ptr: slot_ptr as usize,
         written: (0..host_slots().div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-        by: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
+        by_when: (0..host_slots()).map(|_| (AtomicU32::new(0), AtomicU32::new(0))).collect(),
         twins: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         twin_mirror_state: (0..host_slots()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         twin_shadow_tid: OnceLock::new(),
-        when: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
-        slot_twin: (0..slots).map(|_| AtomicU32::new(0)).collect(),
-        slot_pending_id: (0..slots).map(|_| AtomicU32::new(0)).collect(),
+        slot_meta: (0..slots).map(|_| (AtomicU32::new(0), AtomicU32::new(0))).collect(),
         #[cfg(debug_assertions)]
         slot_owners: (0..slots).map(|_| (std::sync::atomic::AtomicUsize::new(0), AtomicU32::new(0))).collect(),
         spare: Default::default(),
@@ -337,7 +329,7 @@ pub fn set_view_ring(lo: usize, bytes: usize) {
 }
 
 /// Switch mode for direct `persistent -> ring` twin descriptor copy (`VICTORY_DESC_TWIN_COPY=shadow|1|0`,
-/// default `0` until validated on a shadow + release run per descriptor plan).
+/// default `1` on; `0` disables direct copy and falls back to `materialize_twin`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum TwinCopyMode {
     Off = 0,
@@ -351,6 +343,23 @@ static TWIN_COPY_SHADOW_CHECKED: host::Counter = host::Counter::new("gfx: VICTOR
 static TWIN_COPY_SHADOW_MISMATCHES: host::Counter = host::Counter::new("gfx: VICTORY_DESC_TWIN_COPY=shadow semantic/ownership mismatches (must be 0)");
 static TWIN_COPY_RACES: host::Counter = host::Counter::new("gfx: VICTORY_DESC_TWIN_COPY concurrent source-change fallbacks to materialize_twin");
 
+/// Direct `src -> host_cpu[dhs]` single `CopyDescriptorsSimple` for transient ring destinations
+/// (skips the intermediate `mirror_cpu[dhs]` write when `!truth::on()`; opt-out `VICTORY_DESC_DIRECT_RING=0`).
+static DIRECT_RING_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static RING_DIRECT_COPIES: host::Counter = host::Counter::new("gfx: ring descriptor copies written directly to shader-visible host slot (single CopyDescriptorsSimple)");
+static RING_SRC_AFTER_DIRECT: host::Counter = host::Counter::new("gfx: descriptor copies reading from a ring slot while direct ring copy is active (must stay 0)");
+
+#[inline]
+fn direct_ring_copy() -> bool {
+    let v = DIRECT_RING_MODE.load(Relaxed);
+    if v != 0 {
+        return v == 2;
+    }
+    let on = !matches!(std::env::var("VICTORY_DESC_DIRECT_RING").ok().as_deref(), Some("0") | Some("off") | Some("false"));
+    DIRECT_RING_MODE.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 #[inline]
 fn twin_copy_mode() -> TwinCopyMode {
     let v = TWIN_COPY_MODE.load(Relaxed);
@@ -362,9 +371,9 @@ fn twin_copy_mode() -> TwinCopyMode {
         };
     }
     let m = match std::env::var("VICTORY_DESC_TWIN_COPY").ok().as_deref() {
-        Some("1") | Some("on") | Some("true") => TwinCopyMode::On,
+        Some("0") | Some("off") | Some("false") => TwinCopyMode::Off,
         Some("shadow") => TwinCopyMode::Shadow,
-        _ => TwinCopyMode::Off,
+        _ => TwinCopyMode::On,
     };
     let enc = match m {
         TwinCopyMode::Off => 1,
@@ -554,16 +563,20 @@ impl Views {
         }
     }
     #[inline]
-    pub(crate) fn slot_twin_slice(&self) -> &[AtomicU32] {
-        &self.slot_twin
+    pub(crate) fn slot_meta_slice(&self) -> &[(AtomicU32, AtomicU32)] {
+        &self.slot_meta
+    }
+    #[inline]
+    fn slot_twin_id(&self, s: usize) -> u32 {
+        self.slot_meta[s].0.load(Acquire)
     }
     #[inline]
     fn slot_pending_id(&self, s: usize) -> u32 {
-        self.slot_pending_id[s].load(Acquire)
+        self.slot_meta[s].1.load(Acquire)
     }
     #[inline]
     fn set_slot_pending_id(&self, s: usize, pid: u32) {
-        let slot = &self.slot_pending_id[s];
+        let slot = &self.slot_meta[s].1;
         if slot.load(Relaxed) != pid {
             slot.store(pid, Release);
             if pid != 0 && crate::pending::needs_check(pid) {
@@ -578,7 +591,7 @@ impl Views {
     pub(crate) fn publish(&self, dev: &ID3D12Device, game: usize) {
         if let Some(s) = self.slot_of(game) {
             let hs = self.host_slot(s);
-            self.publish_resolved_inner(dev, game, s, hs, None, None, None);
+            let _ = self.publish_resolved_inner(dev, game, s, hs, None, None, None, None);
         }
     }
     /// Publish using `self.dev` if `game` lies in the view table (returns `true` if handled).
@@ -586,16 +599,18 @@ impl Views {
     pub(crate) fn publish_own(&self, game: usize) -> bool {
         let Some(s) = self.slot_of(game) else { return false };
         let hs = self.host_slot(s);
-        self.publish_resolved_inner(&self.dev, game, s, hs, None, None, None);
+        let _ = self.publish_resolved_inner(&self.dev, game, s, hs, None, None, None, None);
         true
     }
     /// Same as `publish`, when game slot `s` and host slot `hs` are already resolved.
     #[inline]
     fn publish_resolved(&self, dev: &ID3D12Device, game: usize, s: usize, hs: u32) {
-        self.publish_resolved_inner(dev, game, s, hs, None, None, None);
+        let _ = self.publish_resolved_inner(dev, game, s, hs, None, None, None, None);
     }
-    /// Same as `publish_resolved`, passing already-loaded flat `twin_id`, `va`, and optional
-    /// persistent source `(ss, shs)` for direct twin descriptor copying (`VICTORY_DESC_TWIN_COPY`).
+    /// Same as `publish_resolved`, passing already-loaded flat `twin_id`, `va`, optional
+    /// persistent source `(ss, shs)` for direct twin descriptor copying (`VICTORY_DESC_TWIN_COPY`),
+    /// and optional direct CPU descriptor source handle (bypassing the intermediate mirror write).
+    /// Returns `true` when `by[hs]` was already owned by `s` (prior facts/stride on `s` match `hs`).
     #[inline]
     fn publish_resolved_with_twin(
         &self,
@@ -606,8 +621,9 @@ impl Views {
         twin_id: u32,
         va: u64,
         src_persistent: Option<(usize, u32)>,
-    ) {
-        self.publish_resolved_inner(dev, game, s, hs, Some(twin_id), Some(va), src_persistent);
+        direct_src: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ) -> bool {
+        self.publish_resolved_inner(dev, game, s, hs, Some(twin_id), Some(va), src_persistent, direct_src)
     }
     #[inline]
     fn publish_resolved_inner(
@@ -619,7 +635,8 @@ impl Views {
         known_twin_id: Option<u32>,
         known_va: Option<u64>,
         src_persistent: Option<(usize, u32)>,
-    ) {
+        direct_src: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ) -> bool {
         let diag = crate::descdiag::on();
         let sample = diag && crate::descdiag::sampling_copy_parts();
         if diag {
@@ -629,14 +646,23 @@ impl Views {
         let t_pub0 = sample.then(host::frames::qpc);
         self.chunk_written(s);
         self.mark(hs);
-        self.by[hs as usize].store(s as u32 + 1, Relaxed);
-        self.when[hs as usize].store(host::meter::presents() as u32 + 1, Relaxed);
+        let bw = &self.by_when[hs as usize];
+        let want_by = s as u32 + 1;
+        let by_unchanged = bw.0.load(Relaxed) == want_by;
+        if !by_unchanged {
+            bw.0.store(want_by, Relaxed);
+        }
+        let want_when = host::meter::presents() as u32 + 1;
+        if bw.1.load(Relaxed) != want_when {
+            bw.1.store(want_when, Relaxed);
+        }
         let t_tw0 = sample.then(host::frames::qpc);
         let twin = self.twin(dev, game, hs, s, known_twin_id, known_va, src_persistent);
         let t_tw1 = sample.then(host::frames::qpc);
         crate::engine::slot_mapped(s, hs, twin);
         let h = hs as usize * self.incr;
-        let (to, from) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
+        let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h };
+        let from = direct_src.unwrap_or(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
         unsafe { dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         truth::published(game, hs, twin);
         if let (Some(p0), Some(tw0), Some(tw1)) = (t_pub0, t_tw0, t_tw1) {
@@ -646,6 +672,7 @@ impl Views {
             crate::descdiag::record_sampled_ticks(crate::descdiag::Part::ViewsTwin, twin_dt);
             crate::descdiag::record_sampled_ticks(crate::descdiag::Part::PublishNoTwin, pub_dt);
         }
+        by_unchanged
     }
     /// Pure headroom predicate for [`retain_ring_twin`]: `ring_base` already excludes the host
     /// ring (`host_slots - host_ring`), and `next` already counts all allocated persistent and
@@ -733,7 +760,10 @@ impl Views {
             unsafe { dev.CopyDescriptorsSimple(1, to, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         }
         self.mark(th);
-        self.by[th as usize].store(s as u32 + 1, Relaxed);
+        let want_by = s as u32 + 1;
+        if self.by_when[th as usize].0.load(Relaxed) != want_by {
+            self.by_when[th as usize].0.store(want_by, Relaxed);
+        }
         if twin_copy_mode() == TwinCopyMode::Shadow && !direct_host {
             self.shadow_twin_tid()[th as usize].store(tid, Release);
         }
@@ -808,7 +838,10 @@ impl Views {
             crate::descdiag::d5_note_twin(th, td.res_raw, td.first, td.n, td.rem, td.uav);
         }
         self.mark(th);
-        self.by[th as usize].store(s as u32 + 1, Relaxed);
+        let want_by = s as u32 + 1;
+        if self.by_when[th as usize].0.load(Relaxed) != want_by {
+            self.by_when[th as usize].0.store(want_by, Relaxed);
+        }
         if let Some(r) = REMAINDERS.get() {
             r.write_rem(th as usize, td.rem);
             r.write_facts(th as usize, td.facts());
@@ -836,7 +869,7 @@ impl Views {
         let is_ring = self.is_ring_slot(s);
         match flat::mode() {
             flat::FlatMode::On => {
-                let tid = known_twin_id.unwrap_or_else(|| self.slot_twin[s].load(Acquire));
+                let tid = known_twin_id.unwrap_or_else(|| self.slot_twin_id(s));
                 if tid == 0 {
                     self.release_twin_slot(hs, is_ring);
                     return None;
@@ -867,7 +900,7 @@ impl Views {
                                 //    `host_cpu[dst_th]` already holds the standard `materialize_twin`
                                 //    output) so D3D12SDKLayers validates `src_at` as a live descriptor.
                                 let written = self.was_written(src_th);
-                                let owner = self.by[src_th as usize].load(Acquire);
+                                let owner = self.by_when[src_th as usize].0.load(Acquire);
                                 let actual_tid = self.shadow_twin_tid()[src_th as usize].load(Acquire);
                                 let actual_td = flat::get_twin(actual_tid);
                                 if is_ring {
@@ -897,7 +930,7 @@ impl Views {
                 self.materialize_twin(dev, hs, s, tid, td, known_va)
             }
             flat::FlatMode::Shadow => {
-                let flat_td = flat::get_twin(self.slot_twin[s].load(Acquire));
+                let flat_td = flat::get_twin(self.slot_twin_id(s));
                 let old_td = if twin_maybe(game) {
                     twin_shard(game).get(&game).map(TwinSrc::as_data)
                 } else {
@@ -942,10 +975,10 @@ impl Views {
         let th = self.twins[h as usize].load(Acquire).checked_sub(1)?;
         // A twin is the slot's only while the slot's view has one.
         let has_twin = match flat::mode() {
-            flat::FlatMode::On => flat::get_twin(self.slot_twin[s].load(Acquire)).is_some(),
+            flat::FlatMode::On => flat::get_twin(self.slot_twin_id(s)).is_some(),
             flat::FlatMode::Shadow => {
                 let old = twin_maybe(game) && twin_shard(game).contains_key(&game);
-                let new = flat::get_twin(self.slot_twin[s].load(Acquire)).is_some();
+                let new = flat::get_twin(self.slot_twin_id(s)).is_some();
                 if old != new {
                     flat::note_mismatch("twin_facts", game, || format!("old={old} flat={new}"));
                 }
@@ -1136,7 +1169,8 @@ pub(crate) fn flat_get_pending_id(game: usize) -> Option<u32> {
 fn flat_get_state(game: usize) -> Option<(u32, u32)> {
     if let Some(v) = get() {
         if let Some(s) = v.slot_of(game) {
-            return Some((v.slot_twin[s].load(Acquire), v.slot_pending_id(s)));
+            let m = &v.slot_meta[s];
+            return Some((m.0.load(Acquire), m.1.load(Acquire)));
         }
     }
     crate::heap_flat_record(game).map(|rec| (rec.read_twin_id(), rec.read_pending_id()))
@@ -1146,7 +1180,7 @@ fn flat_get_state(game: usize) -> Option<(u32, u32)> {
 fn flat_get_twin_id(game: usize) -> Option<u32> {
     if let Some(v) = get() {
         if let Some(s) = v.slot_of(game) {
-            return Some(v.slot_twin[s].load(Acquire));
+            return Some(v.slot_twin_id(s));
         }
     }
     crate::heap_flat_record(game).map(|rec| rec.read_twin_id())
@@ -1157,7 +1191,7 @@ fn flat_set_twin_id(game: usize, tid: u32) -> bool {
     let tid = tid & flat::TWIN_ID_MASK;
     if let Some(v) = get() {
         if let Some(s) = v.slot_of(game) {
-            let slot = &v.slot_twin[s];
+            let slot = &v.slot_meta[s].0;
             if slot.load(Relaxed) != tid {
                 slot.store(tid, Release);
             }
@@ -1356,7 +1390,7 @@ pub(crate) fn write_view_meta_fused(
                 crate::engine::slot_address(s, va);
             }
             if crate::engine::raw_twins() {
-                let slot = &v.slot_twin[s];
+                let slot = &v.slot_meta[s].0;
                 let tid = twin_id & flat::TWIN_ID_MASK;
                 if slot.load(Relaxed) != tid {
                     slot.store(tid, Release);
@@ -1851,13 +1885,13 @@ impl Views {
     /// game slot `s` and optional `unfolded_ring_geom()`.
     #[inline]
     pub(crate) fn slot_hole_check(&self, s: usize, unfolded: Option<(usize, usize, u32)>) -> (u32, bool) {
-        let pid = self.slot_pending_id[s].load(Acquire);
+        let pid = self.slot_pending_id(s);
         let h = match unfolded {
             Some((a, b, host_base)) if s >= a && s < b => Some(host_base + (s - a) as u32),
             Some(_) => self.map[s].load(Acquire).checked_sub(1),
             None => self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1)),
         };
-        let own = h.is_some_and(|h| self.was_written(h) && self.by[h as usize].load(Relaxed) == s as u32 + 1);
+        let own = h.is_some_and(|h| self.was_written(h) && self.by_when[h as usize].0.load(Relaxed) == s as u32 + 1);
         (pid, own)
     }
     /// Number of game slots in the view table.
@@ -1870,7 +1904,7 @@ impl Views {
     pub(crate) fn holds_own(&self, game: usize) -> Option<bool> {
         let s = self.slot_of(game)?;
         let h = self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1));
-        Some(h.is_some_and(|h| self.was_written(h) && self.by[h as usize].load(Relaxed) == s as u32 + 1))
+        Some(h.is_some_and(|h| self.was_written(h) && self.by_when[h as usize].0.load(Relaxed) == s as u32 + 1))
     }
 }
 
@@ -1887,7 +1921,7 @@ pub(crate) fn table_laps(base: usize, n: u32) -> String {
             continue;
         }
         let Some(h) = v.slot_of(game).and_then(|g| v.in_ring(g).or_else(|| v.map[g].load(Acquire).checked_sub(1))) else { continue };
-        let w = v.when[h as usize].load(Relaxed);
+        let w = v.by_when[h as usize].1.load(Relaxed);
         s += &format!("{}{i}@{}", if s.is_empty() { "" } else { " " }, w.saturating_sub(1));
     }
     format!("entries with a view of their own (entry@present written): [{s}], present now {}", host::meter::presents())
@@ -2027,26 +2061,43 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
             return host::stop!("gfx: a descriptor copy outside the view table (left out)", ());
         }
     };
-    let t_mir = crate::descdiag::copy_sub_begin(crate::descdiag::Part::CopyMirror);
-    unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-    crate::descdiag::copy_sub_end(crate::descdiag::Part::CopyMirror, t_mir);
-    crate::viewcache::live::copied(d.ptr, s.ptr);
+    let dst_is_ring = dst_res.is_some_and(|(ds, _)| v.is_ring_slot(ds));
+    let src_is_ring = src_res.is_some_and(|(ss, _)| v.is_ring_slot(ss));
+    let flat_on = flat::mode() == flat::FlatMode::On;
+    // Direct ring copy: transient ring slots are never read back as descriptor copy sources (0 of
+    // 139M live copies), so copy `s -> host_cpu[dhs]` in a single `CopyDescriptorsSimple` inside
+    // `publish_resolved_inner` instead of copying `s -> mirror_cpu[dhs] -> host_cpu[dhs]`.
+    let direct_ring = flat_on && dst_is_ring && !src_is_ring && !truth::on() && !crate::draw_facts_wanted() && direct_ring_copy();
+    if src_is_ring && direct_ring_copy() && RING_SRC_AFTER_DIRECT.hit() <= 8 {
+        host::log!("gfx: descriptor copy reading from ring slot {src:#x} -> {dst:#x} while direct ring copy is active");
+    }
+    if !direct_ring {
+        let t_mir = crate::descdiag::copy_sub_begin(crate::descdiag::Part::CopyMirror);
+        unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        crate::descdiag::copy_sub_end(crate::descdiag::Part::CopyMirror, t_mir);
+        crate::viewcache::live::copied(d.ptr, s.ptr);
+    } else {
+        RING_DIRECT_COPIES.hit();
+    }
 
     let rems = REMAINDERS.get();
     let eng = crate::engine::on();
-    if flat::mode() == flat::FlatMode::On {
-        // I1 fused single-pass flat copy: zero SIDE locks, zero TWIN_SRC locks, zero pending
-        // locks (plain-store 32-bit `slot_pending_id`), zero COM AddRef, zero LOCK CMPXCHG on
-        // ring destinations, and publishes before writing WC upload-heap tables so
-        // publish_no_twin never stalls on write-combining fill buffers.
+    if flat_on {
+        // I1 fused single-pass flat copy: zero SIDE locks, zero TWIN_SRC locks, co-located
+        // `(twin_id, pending_id)` pair in `slot_meta`, zero COM AddRef, zero LOCK CMPXCHG,
+        // and publishes before writing WC upload-heap tables so publish_no_twin never stalls on
+        // write-combining fill buffers.
         let (src_rem, src_facts, src_va, src_tid, src_pid) = match (src_res, src_heap) {
-            (Some((ss, shs)), _) => (
-                rems.map_or(0, |r| r.read_rem(shs as usize)),
-                rems.map_or([0; FACT_WORDS], |r| r.read_facts(shs as usize)),
-                if eng { crate::engine::slot_address_of(ss) } else { 0 },
-                v.slot_twin[ss].load(Acquire),
-                v.slot_pending_id(ss),
-            ),
+            (Some((ss, shs)), _) => {
+                let sm = &v.slot_meta[ss];
+                (
+                    rems.map_or(0, |r| r.read_rem(shs as usize)),
+                    rems.map_or([0; FACT_WORDS], |r| r.read_facts(shs as usize)),
+                    if eng { crate::engine::slot_address_of(ss) } else { 0 },
+                    sm.0.load(Acquire),
+                    sm.1.load(Acquire),
+                )
+            }
             (None, Some((_, src_rec))) => {
                 let t_sr = crate::descdiag::copy_sub_begin(crate::descdiag::Part::SideRead);
                 let snap = src_rec.read();
@@ -2058,26 +2109,36 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
         match (dst_res, dst_heap) {
             (Some((ds, dhs)), _) => {
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
-                v.set_slot_pending_id(ds, src_pid);
-                let slot = &v.slot_twin[ds];
-                if slot.load(Relaxed) != src_tid {
-                    slot.store(src_tid, Release);
+                let dm = &v.slot_meta[ds];
+                if dm.1.load(Relaxed) != src_pid {
+                    dm.1.store(src_pid, Release);
+                    if src_pid != 0 && crate::pending::needs_check(src_pid) {
+                        crate::pending::bump_change_epoch();
+                    }
+                }
+                if dm.0.load(Relaxed) != src_tid {
+                    dm.0.store(src_tid, Release);
                 }
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
-                let t_o3 = crate::descdiag::copy_sub_begin(crate::descdiag::Part::O3CarryView);
-                crate::o3::carry_view(dst, src);
-                crate::descdiag::copy_sub_end(crate::descdiag::Part::O3CarryView, t_o3);
+                if !dst_is_ring || !mem::o3::skip_ring_views() {
+                    let t_o3 = crate::descdiag::copy_sub_begin(crate::descdiag::Part::O3CarryView);
+                    crate::o3::carry_view(dst, src);
+                    crate::descdiag::copy_sub_end(crate::descdiag::Part::O3CarryView, t_o3);
+                }
 
                 truth::copied(dst, src);
                 let src_persistent = src_res.filter(|&(ss, _)| !v.is_ring_slot(ss));
-                v.publish_resolved_with_twin(dev, dst, ds, dhs, src_tid, src_va, src_persistent);
+                let direct_src = direct_ring.then_some(s);
+                let by_unchanged = v.publish_resolved_with_twin(dev, dst, ds, dhs, src_tid, src_va, src_persistent, direct_src);
 
                 match rems {
                     Some(r) => {
                         r.write_rem(dhs as usize, src_rem);
-                        crate::engine::slot_facts(ds, &src_facts);
-                        r.write_facts(dhs as usize, src_facts);
+                        let facts_changed = r.write_facts(dhs as usize, src_facts);
+                        if !by_unchanged || facts_changed {
+                            crate::engine::slot_facts(ds, &src_facts);
+                        }
                     }
                     None => crate::engine::slot_facts(ds, &[0; FACT_WORDS]),
                 }
@@ -2209,7 +2270,7 @@ impl Remainders {
         self.rem_shadow[h].load(Relaxed)
     }
     #[inline]
-    fn write_facts(&self, h: usize, f: [u32; FACT_WORDS]) {
+    fn write_facts(&self, h: usize, f: [u32; FACT_WORDS]) -> bool {
         // Facts hold a view's shape, not its address: a slot that takes a view of the shape it
         // held (the same pass's table, frame after frame) makes no store to the write-combined table.
         let s = &self.facts_shadow[h];
@@ -2221,9 +2282,10 @@ impl Remainders {
             }
         }
         if same {
-            return;
+            return false;
         }
         unsafe { *(self.facts_ptr as *mut [u32; FACT_WORDS]).add(h) = f };
+        true
     }
     #[inline]
     fn read_facts(&self, h: usize) -> [u32; FACT_WORDS] {

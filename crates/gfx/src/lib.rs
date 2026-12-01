@@ -12,7 +12,7 @@
 //! (ours) are replaced by the real objects they stand for.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::core::{Interface, BOOL, GUID, HRESULT, PCSTR, PCWSTR};
@@ -1111,10 +1111,15 @@ pub(crate) struct ListPre {
     targets: Mutex<Vec<Target>>,
     /// Lists: the buffers used so far and the state the debug layer holds for each (states.rs).
     pub(crate) bufs: Mutex<states::Bufs>,
+    /// Lists: 1-entry lock-free read-state cache `(real_buf, read_bits)` (`-1` = untracked),
+    /// invalidated by any write/transition/close/reset (`states.rs`).
+    pub(crate) states_fast_read: (AtomicUsize, AtomicI32),
     /// Lists in engine runs: the title's root arguments, kept for the draws (engine.rs).
     pub(crate) eng: Mutex<engine::ListState>,
     /// The same for compute.
     pub(crate) ceng: Mutex<engine::ListState>,
+    /// Lists: mirrors `ceng.bounded` lock-free so `engine_apply` takes `ceng` once per compute call.
+    ceng_bounded: AtomicBool,
     /// Lists (diag): the last binding and draw calls (trace.rs).
     pub(crate) trace: trace::Ring,
     /// Lists: the layout this recording's own last texture barrier left each `(game texture, mip)` in.
@@ -7939,7 +7944,7 @@ fn engine_apply(list: *mut c_void, compute: bool) {
     // D's quad-mask pixel programs), the plain one again after.
     // A DispatchX with a partial last group: the bounded form's root and layout (list_dispatch_x
     // set its pipeline).
-    let bounded = compute && lp.ceng.lock().unwrap().bounded;
+    let bounded = compute && lp.ceng_bounded.load(Relaxed);
     let (root, layout) = match bounded.then(|| made.bounded.as_ref().and_then(|b| b.pipeline())).flatten() {
         Some((_, r, l)) => (r, l),
         None => (root, layout),
@@ -8302,7 +8307,9 @@ unsafe extern "system" fn list_dispatch_x(this: *mut c_void, x: u32, y: u32, z: 
             c.threads = [x, y, z];
             c.bounded = form.is_some();
         }
+        lp.ceng_bounded.store(form.is_some(), Relaxed);
         unsafe { list_dispatch(this, g(x, size[0]), g(y, size[1]), g(z, size[2])) };
+        lp.ceng_bounded.store(false, Relaxed);
         {
             let mut c = lp.ceng.lock().unwrap();
             c.threads = [u32::MAX; 3];

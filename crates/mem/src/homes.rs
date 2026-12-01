@@ -490,10 +490,24 @@ static FAST_GH: std::sync::atomic::AtomicPtr<FastGraphicsHeap> = std::sync::atom
 static FAST_GH_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FAST_GH_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FAST_GH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOME_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static FAST_GH_PUB: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static FAST_GH_RETIRED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// Monotonic generation bumped on every home/mapping mutation so callers (such as `gfx` engine
+/// root-view caching) can reuse resolved `(gpu_va, limit)` pairs across draws while unchanged.
+#[inline]
+pub fn home_gen() -> u64 {
+    HOME_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+fn bump_home_gen() {
+    HOME_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 pub(crate) fn invalidate_fast_gh() {
+    bump_home_gen();
     FAST_GH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let old = FAST_GH.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
     FAST_GH_SIZE.store(0, std::sync::atomic::Ordering::Release);
@@ -507,6 +521,7 @@ pub(crate) fn invalidate_fast_gh_if_overlaps(va: usize, len: usize) {
     if len == 0 {
         return;
     }
+    bump_home_gen();
     let size = FAST_GH_SIZE.load(std::sync::atomic::Ordering::Acquire);
     if size == 0 {
         return;
@@ -913,6 +928,9 @@ pub fn on_homes_changed(f: fn(usize, usize)) {
 }
 
 fn changed(ranges: &[(usize, usize)]) {
+    if !ranges.is_empty() {
+        bump_home_gen();
+    }
     let l = CHANGED.read().unwrap().clone();
     for f in l {
         for &(va, len) in ranges {

@@ -619,8 +619,8 @@ fn run_twin_gc_pass(now: u64, do_mark: bool) {
                 }
             };
             if let Some(v) = super::get() {
-                for slot in v.slot_twin_slice() {
-                    let tid = slot.load(Relaxed);
+                for slot in v.slot_meta_slice() {
+                    let tid = slot.0.load(Relaxed);
                     if tid != 0 {
                         mark_tid(tid);
                     }

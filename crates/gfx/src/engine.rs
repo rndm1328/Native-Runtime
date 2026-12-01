@@ -1218,6 +1218,18 @@ pub(crate) struct Layout {
     pub binds: Vec<Arc<Bind>>,
     /// Precomputed bitmask of title parameters (< 64) read by this layout's user data or root views.
     pub reads_mask: u64,
+    /// Precomputed bitmasks for O(1) unchanged-state skipping in `before_draw_in_place` / `fill_holes`.
+    pub views_mask: u64,
+    pub views_has_uav: bool,
+    pub user_tables_mask: u64,
+    pub user_consts_mask: u64,
+    pub user_has_view_addr: bool,
+    pub user_has_root_limit: bool,
+    /// Dynamic user-data kinds present: bit 0 GroupBase, 1 QuadMask, 2 Fp16Targets,
+    /// 3 DispatchThreads, 4 MemoryBase.
+    pub user_has_dynamic: u8,
+    pub fill_params_mask: u64,
+    pub fill_params_overflow: bool,
     /// True if any stage's `Bind` has non-empty `fill_explicit` or `fill_ranges` (fast skip in
     /// `fill_holes` without duplicating per-pipeline flattened entry tables).
     pub has_fills: bool,
@@ -1350,6 +1362,53 @@ fn root_signature_inner(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBILITY, 
         .chain(layout.views.iter().map(|v| v.0))
         .filter(|&p| p < 64)
         .fold(0u64, |b, p| b | 1 << p);
+    for &(gp, kind, _) in &layout.views {
+        if gp < 64 {
+            layout.views_mask |= 1u64 << gp;
+        }
+        if kind == 2 {
+            layout.views_has_uav = true;
+        }
+    }
+    for (_, users, _) in &layout.user {
+        for u in users {
+            match u.kind {
+                UserKind::Table => {
+                    if u.param < 64 {
+                        layout.user_tables_mask |= 1u64 << u.param;
+                    }
+                }
+                UserKind::Constants => {
+                    if u.param < 64 {
+                        layout.user_consts_mask |= 1u64 << u.param;
+                    }
+                }
+                UserKind::ViewAddress { .. } => layout.user_has_view_addr = true,
+                UserKind::RootLimit => layout.user_has_root_limit = true,
+                UserKind::GroupBase => layout.user_has_dynamic |= 1 << 0,
+                UserKind::QuadMask { .. } => layout.user_has_dynamic |= 1 << 1,
+                UserKind::Fp16Targets => layout.user_has_dynamic |= 1 << 2,
+                UserKind::DispatchThreads => layout.user_has_dynamic |= 1 << 3,
+                UserKind::MemoryBase => layout.user_has_dynamic |= 1 << 4,
+            }
+        }
+    }
+    for b in &layout.binds {
+        for &(param, _, _, _) in &b.fill_explicit {
+            if param < 64 {
+                layout.fill_params_mask |= 1u64 << param;
+            } else {
+                layout.fill_params_overflow = true;
+            }
+        }
+        for &(param, _, _) in &b.fill_ranges {
+            if param < 64 {
+                layout.fill_params_mask |= 1u64 << param;
+            } else {
+                layout.fill_params_overflow = true;
+            }
+        }
+    }
     layout.has_fills = layout.binds.iter().any(|b| !b.fill_explicit.is_empty() || !b.fill_ranges.is_empty());
     if memory.is_some() && layout.memory.is_none() {
         return Err("a title-memory program without its directory and faults views".into());
@@ -1982,10 +2041,11 @@ pub(crate) struct ListState {
     pub views_buf: Vec<(u8, u32, u8, u64, u64, u32)>,
     /// The engine root signature on the PC list now (its pointer; 0: none).
     root: usize,
-    /// Last bound `(param, va)` for the immutable slot/remainder/RT tables under `root`.
+    /// Last bound `(param, va)` for the immutable slot/remainder/RT/memory tables under `root`.
     last_slots: Option<(u32, u64)>,
     last_remainders: Option<(u32, u64)>,
     last_rt: Option<(u32, u64)>,
+    last_memory: Option<(u32, u64, u32, u64)>,
     /// Last user-data constant payloads bound on the PC list under `root`, indexed by stage slot;
     /// bit `i` of `last_user_valid` is 1 while entry `i` matches what the PC list currently holds.
     last_user: Vec<(u32, Vec<u32>)>,
@@ -1994,11 +2054,23 @@ pub(crate) struct ListState {
     /// `last_views_valid` is 1 while entry `i` matches what the PC list currently holds.
     last_bound_views: Vec<(u32, u8, u64)>,
     last_views_valid: u64,
-    /// Fast O(1) `fill_holes` cache on unfolded rings: layout id and `pending::change_epoch()` of
-    /// the last clean scan, invalidated whenever a table/signature changes or list resets.
-    fill_clean_layout: u64,
-    fill_clean_epoch: u64,
-    fill_tables_dirty: bool,
+    /// O(1) unchanged-draw cache for `before_draw_in_place` when `layout.id == last_layout_id`.
+    last_layout_id: u64,
+    last_views_home_gen: u64,
+    last_views_all_aligned: bool,
+    last_group_base: u32,
+    last_quad_mask: u64,
+    last_fp16: u32,
+    last_threads: [u32; 3],
+    last_memory_views: u32,
+    last_program: u32,
+    /// Bitmasks of title root parameters (< 64) modified since the last draw on `last_layout_id`.
+    tables_dirty_since_draw: u64,
+    consts_dirty_since_draw: u64,
+    views_dirty_since_draw: u64,
+    /// Fast 8-entry inline `fill_holes` cache on unfolded rings: `(layout_id, fill_tables_hash, epoch)`.
+    fill_clean: [(u64, u64, u64); 8],
+    fill_clean_next: u8,
     /// The dispatch part's first group in x (UserKind::GroupBase).
     pub group_base: u32,
     /// The draw's screen-door mask (UserKind::QuadMask; all ones: none).
@@ -2051,10 +2123,15 @@ impl ListState {
         self.last_slots = None;
         self.last_remainders = None;
         self.last_rt = None;
+        self.last_memory = None;
         self.last_user_valid = 0;
         self.last_views_valid = 0;
-        self.fill_tables_dirty = true;
-        self.fill_clean_layout = 0;
+        self.last_layout_id = 0;
+        self.tables_dirty_since_draw = !0;
+        self.consts_dirty_since_draw = !0;
+        self.views_dirty_since_draw = !0;
+        self.fill_clean = [(0, 0, 0); 8];
+        self.fill_clean_next = 0;
     }
     /// Set{Compute,Graphics}RootSignature (eager map form, used by tests).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2076,7 +2153,6 @@ impl ListState {
             SIGNATURE_CHANGES.hit();
         }
         self.sig = s;
-        self.fill_tables_dirty = true;
         let had = std::mem::replace(&mut self.map, map()).is_some();
         (self.carried, self.other) = (0, 0);
         let Some(m) = self.map.clone() else { return };
@@ -2118,9 +2194,12 @@ impl ListState {
     /// The parameters of signature map `m`, read out of the user data by place.
     fn read_places(&mut self, m: &[Slot]) {
         let base_hi = crate::views::get().map_or(0, |v| (v.base() as u64 >> 32) as u32);
-        let Self { store, tables, views, consts, carried, other, .. } = self;
+        let Self { store, tables, views, consts, carried, other, tables_dirty_since_draw, consts_dirty_since_draw, views_dirty_since_draw, .. } = self;
         *tables = Params::default();
         *views = Params::default();
+        *tables_dirty_since_draw = !0;
+        *consts_dirty_since_draw = !0;
+        *views_dirty_since_draw = !0;
         consts.iter_mut().for_each(Vec::clear);
         let Some(st) = store else { return };
         for (q, sl) in m.iter().enumerate().take(64).filter(|(_, s)| s.kind != places::HEAP) {
@@ -2211,13 +2290,19 @@ impl ListState {
             last_user,
             last_bound_views,
             store,
-            fill_tables_dirty: true,
+            tables_dirty_since_draw: !0,
+            consts_dirty_since_draw: !0,
+            views_dirty_since_draw: !0,
             ..ListState::default()
         };
     }
     pub(crate) fn table(&mut self, param: u32, h: u64) {
         if get(&self.tables, param) != Some(h) {
-            self.fill_tables_dirty = true;
+            if param < 64 {
+                self.tables_dirty_since_draw |= 1u64 << param;
+            } else {
+                self.tables_dirty_since_draw = !0;
+            }
         }
         set(&mut self.tables, param, h);
         if let Some(at) = self.bound(param) {
@@ -2235,16 +2320,36 @@ impl ListState {
         }
         let v = &mut self.consts[p];
         let end = (off + n) as usize;
-        if v.len() < end {
-            v.resize(end, 0);
-        }
         let words = unsafe { std::slice::from_raw_parts(src, n as usize) };
-        v[off as usize..end].copy_from_slice(words);
+        let changed = if v.len() < end {
+            v.resize(end, 0);
+            v[off as usize..end].copy_from_slice(words);
+            true
+        } else if &v[off as usize..end] != words {
+            v[off as usize..end].copy_from_slice(words);
+            true
+        } else {
+            false
+        };
+        if changed {
+            if param < 64 {
+                self.consts_dirty_since_draw |= 1u64 << param;
+            } else {
+                self.consts_dirty_since_draw = !0;
+            }
+        }
         if let Some(at) = self.bound(param) {
             self.write(at + off as usize, words, places::CONSTANTS, 0);
         }
     }
     pub(crate) fn view(&mut self, param: u32, addr: u64) {
+        if get(&self.views, param) != Some(addr) {
+            if param < 64 {
+                self.views_dirty_since_draw |= 1u64 << param;
+            } else {
+                self.views_dirty_since_draw = !0;
+            }
+        }
         set(&mut self.views, param, addr);
         if let Some(at) = self.bound(param) {
             self.write(at, &[addr as u32, (addr >> 32) as u32], places::VIEW, 0);
@@ -2307,6 +2412,9 @@ pub(crate) struct ApplyInPlace {
     pub views_dirty: u64,
 }
 
+static ENGINE_VIEWS_CACHED: host::Counter = host::Counter::new("gfx: engine draws reusing cached root views (mem::home_gen unchanged)");
+static ENGINE_USER_CACHED: host::Counter = host::Counter::new("gfx: engine draws reusing cached user data (no inputs changed)");
+
 /// Populate `st.user_buf` and `st.views_buf` in place and return only the PC-list root bindings
 /// that changed since the previous draw under the active root signature.
 pub(crate) fn before_draw_in_place(st: &mut ListState, root: &ID3D12RootSignature, layout: &Layout) -> ApplyInPlace {
@@ -2321,116 +2429,188 @@ pub(crate) fn before_draw_in_place(st: &mut ListState, root: &ID3D12RootSignatur
         st.last_slots = None;
         st.last_remainders = None;
         st.last_rt = None;
+        st.last_memory = None;
         st.last_user_valid = 0;
         st.last_views_valid = 0;
     }
+    let same_layout = !new_root && layout.id != 0 && st.last_layout_id == layout.id;
+    let cur_home_gen = mem::home_gen();
+    let views_clean = same_layout
+        && st.last_views_all_aligned
+        && cur_home_gen == st.last_views_home_gen
+        && (st.views_dirty_since_draw & layout.views_mask) == 0
+        && layout.views.len() <= 64
+        && st.views_buf.len() == layout.views.len();
     // The root views first: their card addresses and the bytes behind each (RootLimit). One the
     // title had not bound is the sink buffer with 0 bytes (a program's read there gives 0).
     // (title parameter, our parameter, kind, title address, card address, bytes behind it)
     let mut views = std::mem::take(&mut st.views_buf);
-    views.clear();
     let mut views_dirty = 0u64;
-    if st.last_bound_views.len() < layout.views.len() {
-        st.last_bound_views.resize(layout.views.len(), (0, 0, 0));
-    }
-    for (vi, &(gp, kind, i)) in layout.views.iter().enumerate() {
-        let access = if kind == 2 { mem::Access::Write } else { mem::Access::Read };
-        let entry = match get(&st.views, gp as u32).filter(|&a| a != 0) {
-            Some(a) => {
-                let (gpu, limit) = crate::root_view(a, access);
-                if kind == 2 && limit != 0 {
-                    crate::bufwrites::record(a, limit as u64, crate::bufwrites::KIND_ROOT_UAV);
+    if views_clean {
+        if !layout.views.is_empty() {
+            ENGINE_VIEWS_CACHED.hit();
+            if layout.views_has_uav {
+                for &(_, _, kind, a, _, limit) in &views {
+                    if kind == 2 && a != 0 && limit != 0 {
+                        crate::bufwrites::record(a, limit as u64, crate::bufwrites::KIND_ROOT_UAV);
+                    }
                 }
-                (gp, i, kind, a, gpu, limit)
-            }
-            None => {
-                VIEWS_UNSET.hit();
-                (gp, i, kind, 0, crate::sink_va(), 0)
-            }
-        };
-        let key = (i, kind, entry.4);
-        let unchanged = !new_root
-            && vi < 64
-            && (st.last_views_valid >> vi) & 1 != 0
-            && st.last_bound_views[vi] == key
-            && !(kind == 0 && entry.4 % 256 != 0);
-        if !unchanged {
-            if vi < 64 {
-                st.last_bound_views[vi] = key;
-                st.last_views_valid |= 1u64 << vi;
-                views_dirty |= 1u64 << vi;
             }
         }
-        views.push(entry);
-    }
-    if layout.views.len() < 64 {
-        st.last_views_valid &= (1u64 << layout.views.len()) - 1;
-    }
-    let limit_of = |param: u8| views.iter().find(|v| v.0 == param).map_or(0, |v| v.5);
-    let mut user = std::mem::take(&mut st.user_buf);
-    user.resize_with(layout.user.len(), Default::default);
-    user.truncate(layout.user.len());
-    if st.last_user.len() < layout.user.len() {
-        st.last_user.resize_with(layout.user.len(), Default::default);
-    }
-    let mut user_dirty = 0u64;
-    for (ui, ((param, users, n), (p, vals))) in layout.user.iter().zip(user.iter_mut()).enumerate() {
-        *p = *param;
-        vals.clear();
-        vals.resize(*n as usize, 0);
-        for u in users {
-            let table = || get(&st.tables, u.param as u32).or_else(|| {
-                TABLES_UNSET.hit();
-                None
-            });
-            let v = match u.kind {
-                UserKind::Table => table().map_or(0, table_value),
-                UserKind::Constants => st.consts.get(u.param as usize).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0),
-                UserKind::GroupBase => st.group_base,
-                UserKind::QuadMask { high } => if high { (st.quad_mask >> 32) as u32 } else { st.quad_mask as u32 },
-                UserKind::Fp16Targets => st.fp16,
-                UserKind::DispatchThreads => st.threads.get(u.in_param as usize).copied().unwrap_or(u32::MAX),
-                UserKind::RootLimit => limit_of(u.param),
-                UserKind::MemoryBase => match u.in_param {
-                    0 => crate::memdir::BASE,
-                    1 => st.memory.map_or(0, |m| m.2),
-                    _ => st.program,
-                },
-                UserKind::ViewAddress { high } => {
-                    let a = table().map_or(0, |h| crate::views::address(h as usize + u.in_param as usize * 4));
-                    if high { (a >> 32) as u32 } else { a as u32 }
+    } else {
+        views.clear();
+        let mut all_aligned = true;
+        if st.last_bound_views.len() < layout.views.len() {
+            st.last_bound_views.resize(layout.views.len(), (0, 0, 0));
+        }
+        for (vi, &(gp, kind, i)) in layout.views.iter().enumerate() {
+            let access = if kind == 2 { mem::Access::Write } else { mem::Access::Read };
+            let entry = match get(&st.views, gp as u32).filter(|&a| a != 0) {
+                Some(a) => {
+                    let (gpu, limit) = crate::root_view(a, access);
+                    if kind == 2 && limit != 0 {
+                        crate::bufwrites::record(a, limit as u64, crate::bufwrites::KIND_ROOT_UAV);
+                    }
+                    (gp, i, kind, a, gpu, limit)
+                }
+                None => {
+                    VIEWS_UNSET.hit();
+                    (gp, i, kind, 0, crate::sink_va(), 0)
                 }
             };
-            if let Some(x) = vals.get_mut(u.dword as usize) {
-                *x = v;
+            let aligned = !(kind == 0 && entry.4 % 256 != 0);
+            all_aligned &= aligned;
+            let key = (i, kind, entry.4);
+            let unchanged = !new_root
+                && vi < 64
+                && (st.last_views_valid >> vi) & 1 != 0
+                && st.last_bound_views[vi] == key
+                && aligned;
+            if !unchanged {
+                if vi < 64 {
+                    st.last_bound_views[vi] = key;
+                    st.last_views_valid |= 1u64 << vi;
+                    views_dirty |= 1u64 << vi;
+                }
+            }
+            views.push(entry);
+        }
+        if layout.views.len() < 64 {
+            st.last_views_valid &= (1u64 << layout.views.len()) - 1;
+        }
+        st.last_views_home_gen = cur_home_gen;
+        st.last_views_all_aligned = all_aligned;
+    }
+    let cur_mem_views = st.memory.map_or(0, |m| m.2);
+    let dyn_mask = layout.user_has_dynamic;
+    let dyn_unchanged = (dyn_mask == 0)
+        || (((dyn_mask & (1 << 0)) == 0 || st.group_base == st.last_group_base)
+            && ((dyn_mask & (1 << 1)) == 0 || st.quad_mask == st.last_quad_mask)
+            && ((dyn_mask & (1 << 2)) == 0 || st.fp16 == st.last_fp16)
+            && ((dyn_mask & (1 << 3)) == 0 || st.threads == st.last_threads)
+            && ((dyn_mask & (1 << 4)) == 0
+                || (cur_mem_views == st.last_memory_views && st.program == st.last_program)));
+    let user_clean = same_layout
+        && !layout.user_has_view_addr
+        && (st.tables_dirty_since_draw & layout.user_tables_mask) == 0
+        && (st.consts_dirty_since_draw & layout.user_consts_mask) == 0
+        && (views_dirty == 0 || !layout.user_has_root_limit)
+        && dyn_unchanged
+        && layout.user.len() <= 64
+        && st.user_buf.len() == layout.user.len();
+    let mut user = std::mem::take(&mut st.user_buf);
+    let mut user_dirty = 0u64;
+    if user_clean {
+        if !layout.user.is_empty() {
+            ENGINE_USER_CACHED.hit();
+        }
+    } else {
+        let limit_of = |param: u8| views.iter().find(|v| v.0 == param).map_or(0, |v| v.5);
+        user.resize_with(layout.user.len(), Default::default);
+        user.truncate(layout.user.len());
+        if st.last_user.len() < layout.user.len() {
+            st.last_user.resize_with(layout.user.len(), Default::default);
+        }
+        for (ui, ((param, users, n), (p, vals))) in layout.user.iter().zip(user.iter_mut()).enumerate() {
+            *p = *param;
+            vals.clear();
+            vals.resize(*n as usize, 0);
+            for u in users {
+                let table = || get(&st.tables, u.param as u32).or_else(|| {
+                    TABLES_UNSET.hit();
+                    None
+                });
+                let v = match u.kind {
+                    UserKind::Table => table().map_or(0, table_value),
+                    UserKind::Constants => st.consts.get(u.param as usize).and_then(|c| c.get(u.in_param as usize)).copied().unwrap_or(0),
+                    UserKind::GroupBase => st.group_base,
+                    UserKind::QuadMask { high } => if high { (st.quad_mask >> 32) as u32 } else { st.quad_mask as u32 },
+                    UserKind::Fp16Targets => st.fp16,
+                    UserKind::DispatchThreads => st.threads.get(u.in_param as usize).copied().unwrap_or(u32::MAX),
+                    UserKind::RootLimit => limit_of(u.param),
+                    UserKind::MemoryBase => match u.in_param {
+                        0 => crate::memdir::BASE,
+                        1 => cur_mem_views,
+                        _ => st.program,
+                    },
+                    UserKind::ViewAddress { high } => {
+                        let a = table().map_or(0, |h| crate::views::address(h as usize + u.in_param as usize * 4));
+                        if high { (a >> 32) as u32 } else { a as u32 }
+                    }
+                };
+                if let Some(x) = vals.get_mut(u.dword as usize) {
+                    *x = v;
+                }
+            }
+            let unchanged = !new_root
+                && ui < 64
+                && (st.last_user_valid >> ui) & 1 != 0
+                && st.last_user[ui].0 == *p
+                && st.last_user[ui].1.as_slice() == vals.as_slice();
+            if !unchanged {
+                if ui < 64 {
+                    st.last_user[ui].0 = *p;
+                    st.last_user[ui].1.clear();
+                    st.last_user[ui].1.extend_from_slice(vals);
+                    st.last_user_valid |= 1u64 << ui;
+                    user_dirty |= 1u64 << ui;
+                }
             }
         }
-        let unchanged = !new_root
-            && ui < 64
-            && (st.last_user_valid >> ui) & 1 != 0
-            && st.last_user[ui].0 == *p
-            && st.last_user[ui].1.as_slice() == vals.as_slice();
-        if !unchanged {
-            if ui < 64 {
-                st.last_user[ui].0 = *p;
-                st.last_user[ui].1.clear();
-                st.last_user[ui].1.extend_from_slice(vals);
-                st.last_user_valid |= 1u64 << ui;
-                user_dirty |= 1u64 << ui;
-            }
+        if layout.user.len() < 64 {
+            st.last_user_valid &= (1u64 << layout.user.len()) - 1;
         }
     }
-    if layout.user.len() < 64 {
-        st.last_user_valid &= (1u64 << layout.user.len()) - 1;
+    if same_layout {
+        st.views_dirty_since_draw &= !layout.views_mask;
+        st.tables_dirty_since_draw &= !layout.user_tables_mask;
+        st.consts_dirty_since_draw &= !layout.user_consts_mask;
+    } else {
+        st.last_layout_id = layout.id;
+        st.views_dirty_since_draw = 0;
+        st.tables_dirty_since_draw = 0;
+        st.consts_dirty_since_draw = 0;
     }
+    st.last_group_base = st.group_base;
+    st.last_quad_mask = st.quad_mask;
+    st.last_fp16 = st.fp16;
+    st.last_threads = st.threads;
+    st.last_memory_views = cur_mem_views;
+    st.last_program = st.program;
     // Every root parameter the layout declares is bound (a root view has no bounds: one left
     // unset reads whatever the card finds at its address, a page fault and the device removed):
     // the real table, else zeros (a read-only zero buffer for what is read; the sink for the
     // faults buffer, written).
-    let memory = layout.memory.map(|(dp, fp)| match st.memory {
+    let memory_val = layout.memory.map(|(dp, fp)| match st.memory {
         Some((dv, fv, _)) => (dp, dv, fp, fv),
         None => (dp, zero_va(), fp, crate::sink_va()),
     });
+    let memory = if memory_val != st.last_memory {
+        st.last_memory = memory_val;
+        memory_val
+    } else {
+        None
+    };
     let rt_val = layout.rt.and_then(|i| match crate::memdir::rt_table() {
         0 => {
             RT_TABLE_UNSET.hit();
@@ -2497,6 +2677,7 @@ pub(crate) fn before_draw(st: &mut ListState, root: &ID3D12RootSignature, layout
     let meta = before_draw_in_place(st, root, layout);
     let user = std::mem::take(&mut st.user_buf);
     let views = std::mem::take(&mut st.views_buf);
+    st.last_layout_id = 0;
     Apply {
         root: (!meta.root_raw.is_null()).then(|| root.clone()),
         user,
@@ -2645,6 +2826,19 @@ fn fill_hole_entry(
     }
 }
 
+#[inline]
+fn fill_tables_hash(tables: &Params, mut mask: u64) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    while mask != 0 {
+        let p = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let val = if (tables.set >> p) & 1 != 0 { tables.v[p] } else { 0 };
+        h ^= ((p as u64) + 1) ^ val.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
 /// Every table entry the stages' bind files say their programs read (`view` lines and `table`
 /// counts) holds a view of its own; one that does not (never written, or its host slot since
 /// another slot's) is given a null view of the program's kind before the draw.
@@ -2655,16 +2849,16 @@ fn fill_holes(st: &mut ListState, layout: &Layout) {
     let Some(views) = crate::views::get() else { return };
     let unfolded = views.unfolded_ring_geom();
     let epoch = crate::pending::change_epoch();
+    let cacheable = unfolded.is_some() && !layout.fill_params_overflow && layout.id != 0;
+    let thash = if cacheable { fill_tables_hash(&st.tables, layout.fill_params_mask) } else { 0 };
     // On an unfolded 2M heap (`host_ring == game_ring`), `holds_own` transitions monotonically
-    // `false -> true` and never reverts. If this list already verified every table entry for
-    // `layout.id`, bound no new tables/signatures since, saw zero active pending views, and
-    // `pending::change_epoch()` has not advanced, skip the scan in O(1).
-    if unfolded.is_some()
-        && !st.fill_tables_dirty
-        && st.fill_clean_layout == layout.id
-        && st.fill_clean_epoch == epoch
-    {
-        return;
+    // `false -> true` and never reverts. Check the 8-entry inline `(layout_id, tables_hash, epoch)`
+    // cache so alternating pipelines with unchanged fill tables skip the scan in O(1).
+    if cacheable {
+        let key = (layout.id, thash, epoch);
+        if st.fill_clean.contains(&key) {
+            return;
+        }
     }
     let base = views.base();
     let slots = views.slots_len();
@@ -2673,8 +2867,14 @@ fn fill_holes(st: &mut ListState, layout: &Layout) {
     let mut any_active_pending = false;
     let now = host::meter::presents();
     for b in &layout.binds {
+        let mut last_param = u8::MAX;
+        let mut last_h: Option<u64> = None;
         for &(param, i, uav, dim) in &b.fill_explicit {
-            let Some(h) = get(&st.tables, param as u32) else { continue };
+            if param != last_param {
+                last_param = param;
+                last_h = get(&st.tables, param as u32);
+            }
+            let Some(h) = last_h else { continue };
             fill_hole_entry(views, unfolded, base, slots, &mut dev, &mut filled, &mut any_active_pending, now, h, param, i, uav, dim, &b.key);
         }
         for &(param, start, end) in &b.fill_ranges {
@@ -2687,12 +2887,10 @@ fn fill_holes(st: &mut ListState, layout: &Layout) {
     if filled {
         HOLES.hit();
     }
-    if unfolded.is_some() && !any_active_pending {
-        st.fill_clean_layout = layout.id;
-        st.fill_clean_epoch = epoch;
-        st.fill_tables_dirty = false;
-    } else {
-        st.fill_clean_layout = 0;
+    if cacheable && !any_active_pending {
+        let idx = st.fill_clean_next as usize & 7;
+        st.fill_clean[idx] = (layout.id, thash, epoch);
+        st.fill_clean_next = st.fill_clean_next.wrapping_add(1);
     }
 }
 
@@ -2986,23 +3184,48 @@ mod list_state_tests {
         // invalidates all per-PC-list D3D12 bindings while preserving title bindings.
         st.table(0, 0x7_0000_00a0);
         st.last_rt = Some((4, 0x1000));
+        st.last_memory = Some((5, 0x2000, 6, 0x3000));
         st.last_user_valid = 0b111;
         st.last_views_valid = 0b101;
-        st.fill_tables_dirty = false;
-        st.fill_clean_layout = 99;
-        st.fill_clean_epoch = 42;
+        st.last_layout_id = 99;
+        st.fill_clean[0] = (99, 1234, 42);
         st.new_pc_list();
         assert_eq!(st.table_of(0), Some(0x7_0000_00a0), "title table binding survives PC list cut");
         assert_eq!(st.last_rt, None);
+        assert_eq!(st.last_memory, None);
         assert_eq!(st.last_user_valid, 0);
         assert_eq!(st.last_views_valid, 0);
-        assert!(st.fill_tables_dirty);
-        assert_eq!(st.fill_clean_layout, 0);
+        assert_eq!(st.last_layout_id, 0);
+        assert_eq!(st.fill_clean[0], (0, 0, 0));
 
-        // Binding a table marks `fill_tables_dirty` again.
-        st.fill_tables_dirty = false;
+        // Binding a table sets its dirty bit only when the handle actually changes.
+        st.tables_dirty_since_draw = 0;
+        st.table(0, 0x7_0000_00a0);
+        assert_eq!(st.tables_dirty_since_draw, 0, "identical table rebind must not set dirty bit");
         st.table(0, 0x7_0000_00c0);
-        assert!(st.fill_tables_dirty);
+        assert_eq!(st.tables_dirty_since_draw, 1, "changed table handle sets its param dirty bit");
+
+        // Constants and views also track per-param changes cleanly.
+        let c1 = [1u32, 2, 3];
+        st.consts_dirty_since_draw = 0;
+        st.constants(2, 3, c1.as_ptr(), 0);
+        assert_eq!(st.consts_dirty_since_draw, 1 << 2);
+        st.consts_dirty_since_draw = 0;
+        st.constants(2, 3, c1.as_ptr(), 0);
+        assert_eq!(st.consts_dirty_since_draw, 0, "identical constants rebind must not set dirty bit");
+        st.views_dirty_since_draw = 0;
+        st.view(3, 0x1000_0000);
+        assert_eq!(st.views_dirty_since_draw, 1 << 3);
+        st.views_dirty_since_draw = 0;
+        st.view(3, 0x1000_0000);
+        assert_eq!(st.views_dirty_since_draw, 0, "identical view rebind must not set dirty bit");
+
+        // fill_tables_hash distinguishes distinct table bindings on masked params and ignores others.
+        let h1 = super::fill_tables_hash(&st.tables, 1 << 0);
+        st.table(5, 0x9_0000_0000);
+        assert_eq!(super::fill_tables_hash(&st.tables, 1 << 0), h1, "unmasked param must not alter hash");
+        st.table(0, 0x7_0000_00e0);
+        assert_ne!(super::fill_tables_hash(&st.tables, 1 << 0), h1, "masked param change must alter hash");
     }
 
     #[test]
