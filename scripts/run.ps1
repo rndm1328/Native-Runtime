@@ -36,7 +36,7 @@ param(
     # Working-set trim for streamed graphics pages and parked processor-window spans (VICTORY_POOL_RELEASE). "0" turns it off.
     [string]$PoolRelease = "trim",
     # On-demand slab size in MiB when opening large PC-memory pools as Direct3D 12 heaps (VICTORY_OPENED_SLAB_MB). 0 opens whole regions.
-    [int]$OpenedSlabMb = 16,
+    [int]$OpenedSlabMb = 2,
     # Thread affinity mode for game cores (VICTORY_CPU_AFFINITY): smt uses all logical threads, core pins 1 per physical core, none skips pinning.
     [ValidateSet("smt", "core", "none")]
     [string]$CpuAffinity = "smt",

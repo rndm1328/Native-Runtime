@@ -1915,19 +1915,20 @@ fn deferred_cpu_window_unmap_skips_vm_calls_reuses_same_page_and_splits_on_confl
 }
 
 /// Large PC-memory pools (`coherent pool`, `write-only pool`) backed by pagefile sections open
-/// lazily in `VICTORY_OPENED_SLAB_MB` (default 16 MiB) slabs instead of pinning the whole region:
-/// - touching one slab opens only that slab (`opened_bytes` +16 MiB instead of +64 MiB), drops our
-///   private slab view from the working set immediately, and leaves the game's view unpinned so
+/// lazily in fixed `VICTORY_OPENED_SLAB_MB` (default 2 MiB) slabs instead of pinning the whole region:
+/// - touching one slab opens only that slab (`opened_bytes` +`sb` instead of the whole region), drops
+///   our private slab view from the working set immediately, and leaves the game's view unpinned so
 ///   working-set trims still drop touched pages at the game's address;
-/// - GPU copies read the exact CPU-written bytes at non-zero slab offsets;
-/// - buffers registered across a slab boundary (`resources::buffer_made`) open one unified
-///   multi-slab heap from the start, and later cross-slab lookups widen cleanly;
+/// - GPU copies read the exact CPU-written bytes at non-zero slab offsets and across slab boundaries;
+/// - cross-slab spans open exact 64 KiB-aligned bridge heaps (512 KiB boundary collar for small
+///   single-boundary crossings) without ever merging, widening, or retiring existing slabs;
 /// - 12-byte `aligned_home` queries inside non-zero slabs (including the first 128 KiB of a slab)
 ///   yield `offset % 12 == 0` at the exact GPU virtual address;
 /// - `freed` + `VirtualFree(..., MEM_RELEASE)` succeeds cleanly even while slab resources remain live.
 #[test]
 fn large_pc_pools_open_lazily_by_slab_keep_game_view_trimmable_and_read_on_gpu() {
     let _serial = crate::serial();
+    use windows::core::Interface;
     use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::Common::DXGI_SAMPLE_DESC, Dxgi::*};
 
     let sb = homes::slab_bytes();
@@ -1955,7 +1956,7 @@ fn large_pc_pools_open_lazily_by_slab_keep_game_view_trimmable_and_read_on_gpu()
 
     for (tag, dev) in devices {
         attach_device(&dev);
-        let region_len = 4 * sb; // 64 MiB default (4 slabs of 16 MiB)
+        let region_len = (4 * sb).max(8 << 20); // >= 8 MiB (4 slabs of 2 MiB default)
         let base = va(region_len, 0x20003000, 0x183, 0x22004); // coherent pool
         assert_ne!(base, 0, "{tag}: allocated 4-slab coherent pool");
         assert!(bufguard::section_for(base).is_some(), "{tag}: large coherent pool is section-backed");
@@ -2051,25 +2052,98 @@ fn large_pc_pools_open_lazily_by_slab_keep_game_view_trimmable_and_read_on_gpu()
             assert_eq!(got, 0xdeca_fbad_55aa_1234, "{tag}: GPU read exact value from slab 2");
         }
 
-        // 3. Touching the pre-registered cross-slab buffer (`slab 0..=1`) opens one unified `2 * sb`
-        //    heap on the first ask with `contiguous >= 2 * PAGE`.
+        // 3. Touching the pre-registered cross-slab buffer (`slab 0..=1`, 128 KiB) opens ONLY a
+        //    512 KiB boundary-collar bridge (never full slabs 0..=1), and GPU copy reads exact
+        //    bytes from both sides of the slab boundary.
+        const COLLAR: u64 = 512 << 10;
+        unsafe {
+            std::ptr::write_volatile(straddle_va as *mut u64, 0x1122_3344_5566_7788);
+            std::ptr::write_volatile((straddle_va + PAGE) as *mut u64, 0x8877_6655_4433_2211);
+        }
         let h_straddle = home_covering(straddle_va as u64, (2 * PAGE) as u64, Access::Read)
-            .expect("pre-registered straddle buffer covered by unified multi-slab heap");
+            .expect("pre-registered straddle buffer covered by exact cross-slab bridge");
         assert!(h_straddle.contiguous >= (2 * PAGE) as u64);
-        assert_eq!(homes::opened_bytes() - opened_0, (3 * sb) as u64, "{tag}: slabs 0..=1 (2*sb) + slab 2 (sb)");
+        assert_eq!(
+            homes::opened_bytes() - opened_0,
+            sb as u64 + COLLAR,
+            "{tag}: slab 2 ({sb}) + 512 KiB boundary collar bridge"
+        );
+        // Verify GPU copy reads both halves across the slab boundary through the bridge.
+        unsafe {
+            let rb_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut rb: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &rb_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut rb,
+            )
+            .unwrap();
+            let rb = rb.unwrap();
+            let q: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let ca: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &ca, None).unwrap();
+            list.CopyBufferRegion(&rb, 0, &h_straddle.resource, h_straddle.offset, 8);
+            list.CopyBufferRegion(&rb, 8, &h_straddle.resource, h_straddle.offset + PAGE as u64, 8);
+            list.Close().unwrap();
+            q.ExecuteCommandLists(&[Some(list.into())]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap();
+            q.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, ev).unwrap();
+            windows::Win32::System::Threading::WaitForSingleObject(ev, u32::MAX);
+            let _ = windows::Win32::Foundation::CloseHandle(ev);
+            let mut mapped = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut mapped)).unwrap();
+            let lo_word = std::ptr::read_unaligned(mapped as *const u64);
+            let hi_word = std::ptr::read_unaligned((mapped as *const u64).add(1));
+            rb.Unmap(0, None);
+            assert_eq!(lo_word, 0x1122_3344_5566_7788, "{tag}: bridge read left side of boundary");
+            assert_eq!(hi_word, 0x8877_6655_4433_2211, "{tag}: bridge read right side of boundary");
+        }
 
-        // 4. Dynamic widening: a range spanning from slab 2 into slab 3 widens `2..=3` cleanly
-        //    and retires the narrower slab-2 entry so `opened_bytes` equals `4 * sb` (not `5 * sb`).
+        // 4. Cross-slab span between slab 2 and slab 3 opens a second 512 KiB bridge WITHOUT
+        //    retiring or replacing slab 2's fixed heap (no transitive snowball widening).
         let span_23_va = base + 3 * sb - PAGE;
         let h_wide = home_covering(span_23_va as u64, (2 * PAGE) as u64, Access::Read)
-            .expect("cross-slab lookup widened slabs 2..=3");
+            .expect("cross-slab lookup opened bridge across slabs 2..=3");
         assert!(h_wide.contiguous >= (2 * PAGE) as u64);
-        assert_eq!(homes::opened_bytes() - opened_0, (4 * sb) as u64, "{tag}: widened heap retired old slab 2");
+        assert_eq!(
+            homes::opened_bytes() - opened_0,
+            sb as u64 + 2 * COLLAR,
+            "{tag}: slab 2 + two 512 KiB boundary bridges (no widening)"
+        );
+        let h_s2_again = home_for(probe_va as u64, Access::Read).expect("slab 2 still live");
+        assert_eq!(
+            h_s2_again.resource.as_raw(),
+            h_s2.resource.as_raw(),
+            "{tag}: slab 2 fixed resource must never be retired or replaced by cross-slab bridges"
+        );
+        // Sequential unsized lookups inside the collar reuse the existing bridge (zero new opens).
+        let opened_before_unsized = homes::opened_bytes();
+        let h_tail = home_for((base + 3 * sb - 0x1000) as u64, Access::Read).expect("unsized tail hit bridge");
+        assert_eq!(h_tail.resource.as_raw(), h_wide.resource.as_raw(), "{tag}: unsized lookup reused boundary collar");
+        assert_eq!(homes::opened_bytes(), opened_before_unsized, "{tag}: zero extra opened bytes on collar hit");
 
         // 5. 12-byte `aligned_home` inside non-zero slabs (including within the first 128 KiB of
-        //    slab 2 at `2 * sb + 4` and past +128 KiB at `2 * sb + 0x20010` / `0x20020` / `0x20028`):
-        //    each placed phase alias has `offset % 12 == 0` and reads the exact 12 bytes written at
-        //    the game's address when copied on the GPU.
+        //    slab 2 at `2 * sb + 4` / `+8` via boundary collar and past +128 KiB at `2 * sb +
+        //    0x20010` / `0x20020` / `0x20028` directly on slab 2): each placed phase alias has
+        //    `offset % 12 == 0` and reads the exact 12 bytes written at the game's address on GPU.
+        let mut s2_aligned_bridges = 0usize;
+        let mut aligned_bridge_bytes = 0u64;
         for (i, delta) in [0usize, 4, 8, 0x20010, 0x20020, 0x20028].into_iter().enumerate() {
             let target_va = base + 2 * sb + delta;
             let expect_words = [0x1111_0000u32 + i as u32, 0x2222_0000 + i as u32, 0x3333_0000 + i as u32];
@@ -2077,6 +2151,29 @@ fn large_pc_pools_open_lazily_by_slab_keep_game_view_trimmable_and_read_on_gpu()
             let ah = aligned_home(target_va as u64, 12)
                 .unwrap_or_else(|| panic!("{tag}: aligned_home failed at delta {delta:#x}"));
             assert_eq!(ah.offset % 12, 0, "{tag}: delta {delta:#x} offset {:#x} not mod 12", ah.offset);
+            if delta == 4 {
+                assert_ne!(ah.resource.as_raw(), h_s2.resource.as_raw(), "{tag}: delta {delta:#x} uses boundary collar bridge");
+                aligned_bridge_bytes = homes::opened_bytes() - (opened_0 + sb as u64 + 2 * COLLAR);
+                assert!(
+                    aligned_bridge_bytes >= COLLAR && aligned_bridge_bytes <= (640 << 10),
+                    "{tag}: boundary alignment bridge stayed bounded (got {aligned_bridge_bytes} bytes)"
+                );
+                s2_aligned_bridges += 1;
+            } else if delta == 8 {
+                assert_ne!(ah.resource.as_raw(), h_s2.resource.as_raw(), "{tag}: delta {delta:#x} reuses boundary collar bridge");
+                assert_eq!(
+                    homes::opened_bytes() - opened_0,
+                    sb as u64 + 2 * COLLAR + aligned_bridge_bytes,
+                    "{tag}: delta 8 reused delta 4's boundary bridge with zero extra bytes"
+                );
+                s2_aligned_bridges += 1;
+            } else {
+                assert_eq!(
+                    homes::opened_bytes() - opened_0,
+                    if delta == 0 { sb as u64 + 2 * COLLAR } else { sb as u64 + 2 * COLLAR + aligned_bridge_bytes },
+                    "{tag}: delta {delta:#x} opens no extra bridge"
+                );
+            }
             unsafe {
                 let rb_desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -2120,6 +2217,28 @@ fn large_pc_pools_open_lazily_by_slab_keep_game_view_trimmable_and_read_on_gpu()
                 assert_eq!(got, expect_words, "{tag}: delta {delta:#x} phase alias read wrong bytes");
             }
         }
+        assert_eq!(s2_aligned_bridges, 2);
+        // 5b. Chained opening of remaining slabs 0, 1, 3 + a multi-slab 2*sb span across slabs 0..2
+        //     keeps every fixed slab alive and never snowballs into a 4*sb heap.
+        let h_s0 = home_for((base + 0x100) as u64, Access::Read).expect("slab 0 opened");
+        let h_s1 = home_for((base + sb + 0x100) as u64, Access::Read).expect("slab 1 opened");
+        let h_s3 = home_for((base + 3 * sb + 0x100) as u64, Access::Read).expect("slab 3 opened");
+        let total_collars = 2 * COLLAR + aligned_bridge_bytes;
+        assert_eq!(homes::opened_bytes() - opened_0, (4 * sb) as u64 + total_collars, "{tag}: 4 fixed slabs + 3 collars");
+        let multi_va = base + sb / 2;
+        let multi_len = 2 * sb; // spans slabs 0, 1, 2
+        let h_multi = home_covering(multi_va as u64, multi_len as u64, Access::Read)
+            .expect("multi-slab exact bridge");
+        assert!(h_multi.contiguous >= multi_len as u64);
+        assert_eq!(
+            homes::opened_bytes() - opened_0,
+            (4 * sb) as u64 + total_collars + multi_len as u64,
+            "{tag}: exact multi-slab bridge added only its own span"
+        );
+        assert_eq!(home_for((base + 0x100) as u64, Access::Read).unwrap().resource.as_raw(), h_s0.resource.as_raw());
+        assert_eq!(home_for((base + sb + 0x100) as u64, Access::Read).unwrap().resource.as_raw(), h_s1.resource.as_raw());
+        assert_eq!(home_for(probe_va as u64, Access::Read).unwrap().resource.as_raw(), h_s2.resource.as_raw());
+        assert_eq!(home_for((base + 3 * sb + 0x100) as u64, Access::Read).unwrap().resource.as_raw(), h_s3.resource.as_raw());
 
         // 6. `freed` + `VirtualFree(..., MEM_RELEASE)` succeeds immediately even while `h_s2` and
         //    `h_wide` resources are still held alive in scope.
@@ -2131,7 +2250,7 @@ fn large_pc_pools_open_lazily_by_slab_keep_game_view_trimmable_and_read_on_gpu()
                 "{tag}: VirtualFree on section-backed region succeeded while slab resources lived"
             );
         }
-        drop((h_s2, h_straddle, h_wide));
+        drop((h_s0, h_s1, h_s2, h_s3, h_straddle, h_wide, h_multi));
     }
     attach_device(&warp_dev);
 }

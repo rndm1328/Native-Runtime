@@ -195,37 +195,50 @@ impl Drop for OpenedHeap {
 }
 
 /// Per-region or per-section opened heap state: either one whole-region `OpenedHeap` (`slab_size == 0`)
-/// or lazy `slab_size`-byte slabs (`slots[s]` -> index into `heaps`, `u16::MAX` when unopened).
+/// or lazy fixed `slab_size`-byte slabs (`slots[s]` -> index into `heaps`, `u16::MAX` when unopened)
+/// plus exact 64 KiB-aligned cross-slab bridge heaps (`bridges`) for spans straddling slab boundaries.
+/// Fixed slabs are never widened, merged, or retired.
 struct OpenedEntry {
     total_size: u64,
     slab_size: u64,
     slots: Box<[u16]>,
-    groups: Vec<(u16, u16)>,
+    /// Exact cross-slab bridge heaps `(region_off, region_end, heap_idx)` covering spans that
+    /// straddle a slab boundary or need left-padding for `aligned_home` inside a slab's first 128 KiB.
+    bridges: Vec<(u64, u64, u16)>,
+    /// Pre-registered cross-slab buffer spans `(span_off, span_end)` (64 KiB-aligned, <= 16 MiB)
+    /// recorded via `note_buffer_span` and used non-transitively when opening a covering bridge.
+    registered_spans: Vec<(u64, u64)>,
     heaps: Vec<Option<OpenedHeap>>,
     /// Which of the parent region/section's 64 KiB pages the card has been given (`opened`).
     used: std::sync::Arc<crate::opened::Used>,
 }
 
 impl OpenedEntry {
+    /// Maximum pre-registered cross-slab buffer span used to size a bridge hint (larger spans are
+    /// still covered in full whenever a caller requests their actual `need_bytes`).
+    const MAX_REGISTERED_BRIDGE_HINT: u64 = 16 << 20;
+
     fn new_whole(heap_item: OpenedHeap) -> Self {
         let total_size = heap_item.size;
         Self {
             total_size,
             slab_size: 0,
             slots: Box::new([]),
-            groups: Vec::new(),
+            bridges: Vec::new(),
+            registered_spans: Vec::new(),
             heaps: vec![Some(heap_item)],
             used: std::sync::Arc::new(crate::opened::Used::new(total_size)),
         }
     }
 
-    fn new_slabbed(total_size: u64, slab_size: u64, groups: Vec<(u16, u16)>) -> Self {
+    fn new_slabbed(total_size: u64, slab_size: u64, registered_spans: Vec<(u64, u64)>) -> Self {
         let n = total_size.div_ceil(slab_size) as usize;
         Self {
             total_size,
             slab_size,
             slots: vec![u16::MAX; n].into_boxed_slice(),
-            groups,
+            bridges: Vec::new(),
+            registered_spans,
             heaps: Vec::new(),
             used: std::sync::Arc::new(crate::opened::Used::new(total_size)),
         }
@@ -236,60 +249,91 @@ impl OpenedEntry {
         if off >= self.total_size {
             return None;
         }
+        let end = off.saturating_add(need_bytes);
         if self.slab_size == 0 {
             let sh = self.heaps.first()?.as_ref()?;
-            return (off.saturating_add(need_bytes) <= sh.size).then_some((0, sh));
+            return (end <= sh.size).then_some((0, sh));
         }
         let s0 = (off / self.slab_size) as usize;
-        let idx = *self.slots.get(s0)?;
-        if idx == u16::MAX {
-            return None;
-        }
-        let sh = self.heaps.get(idx as usize)?.as_ref()?;
-        (off >= sh.region_off && off.saturating_add(need_bytes) <= sh.region_off + sh.size)
-            .then_some((idx, sh))
-    }
-
-    fn record_group(&mut self, lo: u16, hi: u16) {
-        if lo >= hi {
-            return;
-        }
-        if !self.groups.iter().any(|&(a, b)| a <= lo && b >= hi) {
-            self.groups.push((lo, hi));
-        }
-    }
-
-    /// Expand `[lo, hi]` transitively across pre-registered cross-slab buffer groups and any
-    /// already-opened multi-slab heaps so no existing span is ever split.
-    fn expand_group(&self, mut lo: usize, mut hi: usize) -> (usize, usize) {
-        let max_s = self.slots.len().saturating_sub(1);
-        lo = lo.min(max_s);
-        hi = hi.min(max_s);
-        loop {
-            let (prev_lo, prev_hi) = (lo, hi);
-            for &(g0, g1) in &self.groups {
-                let (g0, g1) = (g0 as usize, (g1 as usize).min(max_s));
-                if g0 <= hi && g1 >= lo {
-                    lo = lo.min(g0);
-                    hi = hi.max(g1);
-                }
-            }
-            for s in lo..=hi {
-                let idx = self.slots[s];
-                if idx != u16::MAX {
-                    if let Some(Some(sh)) = self.heaps.get(idx as usize) {
-                        let sh_lo = (sh.region_off / self.slab_size) as usize;
-                        let sh_hi = ((sh.region_off + sh.size - 1) / self.slab_size) as usize;
-                        lo = lo.min(sh_lo);
-                        hi = hi.max(sh_hi.min(max_s));
+        if let Some(&idx) = self.slots.get(s0) {
+            if idx != u16::MAX {
+                if let Some(sh) = self.heaps.get(idx as usize).and_then(|x| x.as_ref()) {
+                    if off >= sh.region_off && end <= sh.region_off + sh.size {
+                        return Some((idx, sh));
                     }
                 }
             }
-            if (lo, hi) == (prev_lo, prev_hi) {
-                break;
+        }
+        let mut best: Option<(u64, u16, &OpenedHeap)> = None;
+        for &(b_off, b_end, idx) in &self.bridges {
+            if off >= b_off && end <= b_end {
+                if let Some(sh) = self.heaps.get(idx as usize).and_then(|x| x.as_ref()) {
+                    if best.is_none_or(|(best_end, ..)| b_end > best_end) {
+                        best = Some((b_end, idx, sh));
+                    }
+                }
             }
         }
-        (lo, hi)
+        best.map(|(_, idx, sh)| (idx, sh))
+    }
+
+    #[inline]
+    fn aligned_phase(local_off: u64, elem: u64, sh_size: u64) -> Option<usize> {
+        const STEP: u64 = 64 << 10;
+        (0..=2usize).find(|&k| {
+            let shift = k as u64 * STEP;
+            local_off >= shift && sh_size > shift && (local_off - shift) % elem == 0
+        })
+    }
+
+    /// Find an opened slab or bridge covering `off` that can satisfy `(local_off - phase * 64 KiB) % elem == 0`
+    /// for some `phase` in `0..=2`. Checks the fixed slab first (O(1)) and falls back to bridges
+    /// (needed when `off` lies in the first 128 KiB of a non-zero slab).
+    #[inline]
+    fn heap_covering_aligned(&self, off: u64, elem: u64) -> Option<(u16, &OpenedHeap, usize)> {
+        if off >= self.total_size {
+            return None;
+        }
+        if self.slab_size == 0 {
+            let sh = self.heaps.first()?.as_ref()?;
+            return (off < sh.size)
+                .then(|| Self::aligned_phase(off, elem, sh.size).map(|p| (0, sh, p)))
+                .flatten();
+        }
+        let s0 = (off / self.slab_size) as usize;
+        if let Some(&idx) = self.slots.get(s0) {
+            if idx != u16::MAX {
+                if let Some(sh) = self.heaps.get(idx as usize).and_then(|x| x.as_ref()) {
+                    if off >= sh.region_off && off < sh.region_off + sh.size {
+                        if let Some(phase) = Self::aligned_phase(off - sh.region_off, elem, sh.size) {
+                            return Some((idx, sh, phase));
+                        }
+                    }
+                }
+            }
+        }
+        let mut best: Option<(u64, u16, &OpenedHeap, usize)> = None;
+        for &(b_off, b_end, idx) in &self.bridges {
+            if off >= b_off && off < b_end {
+                if let Some(sh) = self.heaps.get(idx as usize).and_then(|x| x.as_ref()) {
+                    if let Some(phase) = Self::aligned_phase(off - sh.region_off, elem, sh.size) {
+                        if best.is_none_or(|(best_end, ..)| b_end > best_end) {
+                            best = Some((b_end, idx, sh, phase));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, idx, sh, phase)| (idx, sh, phase))
+    }
+
+    fn record_span(&mut self, span_off: u64, span_end: u64) {
+        if span_end <= span_off || span_end - span_off > Self::MAX_REGISTERED_BRIDGE_HINT {
+            return;
+        }
+        if !self.registered_spans.iter().any(|&(a, b)| a == span_off && b == span_end) {
+            self.registered_spans.push((span_off, span_end));
+        }
     }
 
     fn opened_bytes(&self) -> u64 {
@@ -321,7 +365,7 @@ impl OpenedEntry {
 static VIEWS_TO_UNMAP: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 static SECTION_VIEWS: host::Counter = host::Counter::new("mem: sections opened for the card at a view of our own (their commit goes back when the process ends)");
 static SECTION_SLAB_VIEWS: host::Counter = host::Counter::new("mem: section slabs opened on demand for the card (VICTORY_OPENED_SLAB_MB)");
-static SECTION_SLAB_WIDENED: host::Counter = host::Counter::new("mem: opened section slabs widened to cover a later cross-slab span");
+static SECTION_SLAB_BRIDGES: host::Counter = host::Counter::new("mem: cross-slab bridge heaps opened on demand for the card (exact span, no slab widening)");
 static SECTION_BY_MAPPING: host::Counter = host::Counter::new("mem: sections opened for the card by their handle (Windows keeps their commit after the process ends, until a restart)");
 
 /// How a section is opened as a heap: at a view of our own unless `VICTORY_SECTION_HEAP=mapping`
@@ -400,9 +444,9 @@ struct Opened {
     regions: HashMap<usize, OpenedEntry>,
     /// Placeholder sections opened as heaps, by section id.
     sections: HashMap<usize, OpenedEntry>,
-    /// Pre-registered cross-slab buffer groups `(lo_slab, hi_slab)` recorded via `note_buffer_span`
+    /// Pre-registered cross-slab buffer spans `(span_off, span_end)` recorded via `note_buffer_span`
     /// before a region's `OpenedEntry` has been created.
-    pending_groups: HashMap<usize, Vec<(u16, u16)>>,
+    pending_spans: HashMap<usize, Vec<(u64, u64)>>,
     /// O(1) reverse index from placed buffer `ID3D12Resource` raw pointer -> `(is_section, key, heap_idx, phase)`
     /// so `given_in` never linearly scans every opened heap and phase.
     by_res: HashMap<usize, (bool, usize, u16, u8)>,
@@ -799,8 +843,8 @@ fn given_in(resource: &ID3D12Resource, offset: u64, bytes: u64) {
 }
 
 /// Record a game buffer `[off, off + len)` created in PC-memory region `base` (`region_size` bytes)
-/// so any buffer straddling a `VICTORY_OPENED_SLAB_MB` boundary opens as a single unified multi-slab
-/// heap on its first lookup rather than splitting or widening later.
+/// so if it straddles a `VICTORY_OPENED_SLAB_MB` boundary, its first cross-slab bridge sizes to
+/// cover the whole buffer (non-transitively, never merging adjacent slabs or other buffers).
 pub(crate) fn note_buffer_span(base: usize, region_size: usize, off: usize, len: usize) {
     let sb = slab_bytes();
     if sb == 0 || region_size <= sb || len == 0 || off >= region_size {
@@ -809,20 +853,25 @@ pub(crate) fn note_buffer_span(base: usize, region_size: usize, off: usize, len:
     let end = off.saturating_add(len).min(region_size);
     let s0 = off / sb;
     let s1 = (end - 1) / sb;
-    if s0 >= s1 || s1 > u16::MAX as usize {
+    if s0 >= s1 {
         return;
     }
-    let (lo, hi) = (s0 as u16, s1 as u16);
+    let page = crate::PAGE as u64;
+    let span_off = (off as u64) & !(page - 1);
+    let span_end = (end as u64).next_multiple_of(page).min(region_size as u64);
+    if span_end - span_off > OpenedEntry::MAX_REGISTERED_BRIDGE_HINT {
+        return;
+    }
     let mut g = OPENED_HEAPS.write().unwrap();
     let h = g.get_or_insert_with(Default::default);
     if let Some(e) = h.regions.get_mut(&base) {
         if e.slab_size != 0 {
-            e.record_group(lo, hi);
+            e.record_span(span_off, span_end);
         }
     } else {
-        let list = h.pending_groups.entry(base).or_default();
-        if !list.iter().any(|&(a, b)| a <= lo && b >= hi) {
-            list.push((lo, hi));
+        let list = h.pending_spans.entry(base).or_default();
+        if !list.iter().any(|&(a, b)| a == span_off && b == span_end) {
+            list.push((span_off, span_end));
         }
     }
 }
@@ -1029,7 +1078,7 @@ pub(crate) fn forget_range(va: usize, len: usize) -> usize {
         let mut g = OPENED_HEAPS.write().unwrap();
         match g.as_mut() {
             Some(h) => {
-                h.pending_groups.retain(|&b, _| b < va || b >= end);
+                h.pending_spans.retain(|&b, _| b < va || b >= end);
                 let keys: Vec<usize> = h.regions.keys().copied().filter(|&b| b >= va && b < end).collect();
                 keys.into_iter()
                     .filter_map(|b| {
@@ -1501,35 +1550,24 @@ pub fn aligned_home(game: u64, elem: u64) -> Option<GpuHome> {
             (true, sec, off, left as u64)
         }
     };
-    // If a slabbed region has not yet opened the slab at `base_off` (or `base_off` lies in the
-    // first 128 KiB of a non-zero slab and needs a 64/128 KiB shift), ensure it is opened/widened
-    // first so `local_off >= shift` holds cleanly.
+    // If a slabbed region has no opened slab/bridge that can satisfy `elem` alignment at `base_off`
+    // (including when `base_off` lies in the first 128 KiB of a non-zero slab and needs a 64/128 KiB
+    // shift), open the slab or a small boundary-collar bridge first so `local_off >= shift` holds.
     if !is_section {
-        let needs_open_or_prev = {
+        let needs_open_or_bridge = {
             let g = OPENED_HEAPS.read().unwrap();
             match g.as_ref().and_then(|h| h.regions.get(&key)) {
                 None => true,
-                Some(entry) => match entry.heap_covering(base_off, 0) {
-                    None => true,
-                    Some((_, sh)) => {
-                        let local_off = base_off - sh.region_off;
-                        local_off % elem != 0
-                            && sh.region_off != 0
-                            && !(1..=2usize).any(|k| {
-                                let shift = k as u64 * STEP;
-                                local_off >= shift && (local_off - shift) % elem == 0
-                            })
-                    }
-                },
+                Some(entry) => entry.heap_covering_aligned(base_off, elem).is_none(),
             }
         };
-        if needs_open_or_prev {
+        if needs_open_or_bridge {
             if let (Some(dev), Some(sec_h)) = (crate::card::device(), crate::bufguard::section_for(base)) {
                 let sb = slab_bytes();
                 if sb != 0 && size > sb && size >= (8 << 20) && section_by_view() {
                     let s0 = (base_off / sb as u64) as usize;
                     let anchor = if s0 > 0 && (base_off % sb as u64) < 2 * STEP {
-                        (s0 - 1) as u64 * sb as u64
+                        base_off.saturating_sub(2 * STEP) & !(STEP - 1)
                     } else {
                         base_off
                     };
@@ -1544,14 +1582,10 @@ pub fn aligned_home(game: u64, elem: u64) -> Option<GpuHome> {
         let g = OPENED_HEAPS.read().unwrap();
         g.as_ref().and_then(|h| {
             let entry = if is_section { h.sections.get(&key) } else { h.regions.get(&key) }?;
-            let (_, sh) = entry.heap_covering(base_off, 0)?;
+            let (_, sh, phase) = entry.heap_covering_aligned(base_off, elem)?;
             let local_off = base_off - sh.region_off;
             let sh_contig = sh.region_off + sh.size - base_off;
             entry.used.mark(base_off, 0, Access::Read);
-            let phase = (0..=2usize).find(|&k| {
-                let shift = k as u64 * STEP;
-                local_off >= shift && (local_off - shift) % elem == 0
-            })?;
             let shift = phase as u64 * STEP;
             (sh.size > shift)
                 .then(|| sh.phases[phase].as_ref().map(|(r, gpu)| (r.0.clone(), *gpu, local_off - shift, sh_contig)))
@@ -1567,14 +1601,10 @@ pub fn aligned_home(game: u64, elem: u64) -> Option<GpuHome> {
     let mut new_raw: Option<(usize, u16, u8)> = None;
     let (r, gpu, off, sh_contig) = {
         let entry = if is_section { h.sections.get_mut(&key) } else { h.regions.get_mut(&key) }?;
-        let (heap_idx, _) = entry.heap_covering(base_off, 0)?;
+        let (heap_idx, _, phase) = entry.heap_covering_aligned(base_off, elem)?;
         let sh = entry.heaps.get_mut(heap_idx as usize)?.as_mut()?;
         let local_off = base_off - sh.region_off;
         let sh_contig = sh.region_off + sh.size - base_off;
-        let phase = (0..=2usize).find(|&k| {
-            let shift = k as u64 * STEP;
-            local_off >= shift && (local_off - shift) % elem == 0
-        })?;
         let shift = phase as u64 * STEP;
         if sh.size <= shift {
             return None;
@@ -1676,8 +1706,10 @@ pub(crate) fn opened_views() -> Vec<(usize, usize)> {
     })
 }
 
-/// Open (or widen) the on-demand slab group covering `[off, off + need_bytes)` in section-backed
-/// region `base` (`total_size` bytes, `slab_size` bytes per slab).
+/// Open the fixed on-demand slab (when `[off, off + need_bytes)` stays inside one slab) or an
+/// exact 64 KiB-aligned cross-slab bridge heap (when it straddles a slab boundary) in section-backed
+/// region `base` (`total_size` bytes, `slab_size` bytes per slab). Fixed slabs are never widened,
+/// merged, or retired.
 fn opened_region_slab(
     base: usize,
     total_size: u64,
@@ -1691,14 +1723,17 @@ fn opened_region_slab(
         return false;
     }
     unmap_retired();
-    let end_off = off.saturating_add(need_bytes.max(1)).min(total_size) - 1;
+    let page = crate::PAGE as u64;
+    let need = need_bytes.max(1);
+    let end_off = off.saturating_add(need).min(total_size);
     let req_s0 = (off / slab_size) as usize;
-    let req_s1 = (end_off / slab_size) as usize;
+    let req_s1 = ((end_off - 1) / slab_size) as usize;
+    let is_bridge = req_s0 != req_s1;
 
-    let (lo, hi, region_off, group_len) = {
+    let (region_off, heap_len) = {
         let mut g = OPENED_HEAPS.write().unwrap();
         let h = g.get_or_insert_with(Default::default);
-        let pending = h.pending_groups.remove(&base).unwrap_or_default();
+        let pending = h.pending_spans.remove(&base).unwrap_or_default();
         let entry = h.regions.entry(base).or_insert_with(|| OpenedEntry::new_slabbed(total_size, slab_size, pending));
         if entry.heap_covering(off, need_bytes).is_some() {
             return true;
@@ -1706,14 +1741,39 @@ fn opened_region_slab(
         if entry.slab_size == 0 {
             return false;
         }
-        let (lo, hi) = entry.expand_group(req_s0, req_s1);
-        let region_off = lo as u64 * slab_size;
-        let group_len = ((hi + 1) as u64 * slab_size).min(total_size) - region_off;
-        (lo, hi, region_off, group_len)
+        if !is_bridge {
+            let r_off = req_s0 as u64 * slab_size;
+            let r_len = ((req_s0 + 1) as u64 * slab_size).min(total_size) - r_off;
+            (r_off, r_len)
+        } else {
+            let mut b_off = off & !(page - 1);
+            let mut b_end = end_off.next_multiple_of(page).min(total_size);
+            // If a single pre-registered cross-slab buffer contains `[off, end_off)`, size the
+            // bridge to cover that buffer whole (non-transitively: never merges adjacent slabs
+            // or other buffers).
+            if let Some(&(r_off, r_end)) = entry
+                .registered_spans
+                .iter()
+                .filter(|&&(a, b)| a <= off && b >= end_off)
+                .min_by_key(|&&(a, b)| b - a)
+            {
+                b_off = b_off.min(r_off);
+                b_end = b_end.max(r_end.min(total_size));
+            }
+            // For a single-boundary crossing, ensure at least a `2 * SLAB_UNSIZED_TAIL` (512 KiB)
+            // collar centered on the boundary so sequential unsized binds and `aligned_home` phase
+            // shifts near that boundary reuse one small bridge.
+            if req_s1 == req_s0 + 1 {
+                let boundary = req_s1 as u64 * slab_size;
+                b_off = b_off.min(boundary.saturating_sub(SLAB_UNSIZED_TAIL));
+                b_end = b_end.max(boundary.saturating_add(SLAB_UNSIZED_TAIL).min(total_size));
+            }
+            (b_off, b_end - b_off)
+        }
     };
 
-    let made = open_section_range(dev, handle, region_off, group_len as usize, total_size as usize)
-        .and_then(|(heap, view)| match buffer_over_at(dev, &heap, 0, group_len) {
+    let made = open_section_range(dev, handle, region_off, heap_len as usize, total_size as usize)
+        .and_then(|(heap, view)| match buffer_over_at(dev, &heap, 0, heap_len) {
             Ok(r) => {
                 let gpu = unsafe { r.GetGPUVirtualAddress() };
                 Ok((heap, view, r, gpu))
@@ -1731,19 +1791,20 @@ fn opened_region_slab(
         Ok(x) => x,
         Err(e) => {
             if OPEN_FAILED.hit() <= 16 {
-                host::log!("mem: {} MiB section slab at +{:#x} refused as a Direct3D 12 heap: {e}", group_len >> 20, region_off);
+                let kind = if is_bridge { "bridge" } else { "slab" };
+                host::log!("mem: {} KiB section {kind} at +{:#x} refused as a Direct3D 12 heap: {e}", heap_len >> 10, region_off);
             }
             return false;
         }
     };
 
-    let mut retired: Vec<OpenedHeap> = Vec::new();
-    let mut widened = false;
     let heap_raw = {
         let mut g = OPENED_HEAPS.write().unwrap();
         let h = g.get_or_insert_with(Default::default);
         let entry = h.regions.entry(base).or_insert_with(|| OpenedEntry::new_slabbed(total_size, slab_size, Vec::new()));
-        if entry.heap_covering(off, need_bytes).is_some() {
+        let already_covered = entry.heap_covering(off, need_bytes).is_some()
+            || (!is_bridge && entry.slots.get(req_s0).is_some_and(|&idx| idx != u16::MAX));
+        if already_covered {
             drop(g);
             drop(r);
             drop(heap);
@@ -1753,10 +1814,7 @@ fn opened_region_slab(
             unmap_retired();
             return true;
         }
-        // Re-check expansion in case a concurrent thread opened an adjacent overlapping group while
-        // we created the D3D12 heap outside `OPENED_HEAPS`.
-        let (cur_lo, cur_hi) = entry.expand_group(lo, hi);
-        if (cur_lo, cur_hi) != (lo, hi) {
+        let Some(new_idx) = u16::try_from(entry.heaps.len()).ok() else {
             drop(g);
             drop(r);
             drop(heap);
@@ -1764,21 +1822,6 @@ fn opened_region_slab(
                 VIEWS_TO_UNMAP.lock().unwrap_or_else(|e| e.into_inner()).push(view);
             }
             unmap_retired();
-            return opened_region_slab(base, total_size, slab_size, cur_lo as u64 * slab_size, ((cur_hi + 1) as u64 * slab_size).min(total_size) - cur_lo as u64 * slab_size, handle, dev);
-        }
-        for s in lo..=hi {
-            let old = entry.slots[s];
-            if old != u16::MAX {
-                widened = true;
-                if let Some(old_sh) = entry.heaps[old as usize].take() {
-                    for p in old_sh.phases.iter().flatten() {
-                        h.by_res.remove(&(p.0.0.as_raw() as usize));
-                    }
-                    retired.push(old_sh);
-                }
-            }
-        }
-        let Some(new_idx) = u16::try_from(entry.heaps.len()).ok() else {
             return false;
         };
         let heap_raw = heap.as_raw();
@@ -1786,31 +1829,30 @@ fn opened_region_slab(
         entry.heaps.push(Some(OpenedHeap {
             heap,
             region_off,
-            size: group_len,
+            size: heap_len,
             phases: [Some((Res(r), gpu)), None, None],
             view,
         }));
-        for s in lo..=hi {
-            entry.slots[s] = new_idx;
-        }
-        if lo < hi {
-            entry.record_group(lo as u16, hi as u16);
+        if !is_bridge {
+            entry.slots[req_s0] = new_idx;
+        } else {
+            entry.bridges.push((region_off, region_off + heap_len, new_idx));
         }
         h.by_res.insert(raw, (false, base, new_idx, 0));
         heap_raw
     };
     OPENED.hit();
-    if widened {
-        SECTION_SLAB_WIDENED.hit();
+    if is_bridge {
+        SECTION_SLAB_BRIDGES.hit();
     }
-    let had_retired = !retired.is_empty();
-    drop(retired);
     let slab_va = base + region_off as usize;
-    host::log!("mem: opened heap {:p} from a guarded section's slab view at VA {slab_va:#x}, {} MB ({group_len} bytes)", heap_raw, group_len >> 20);
-    crate::ownership::note_opened_region(slab_va, group_len as usize);
-    if had_retired {
-        changed(&[(slab_va, group_len as usize)]);
-    }
+    let kind = if is_bridge { "bridge" } else { "slab" };
+    host::log!(
+        "mem: opened heap {:p} from a guarded section's {kind} view at VA {slab_va:#x}, {} KiB ({heap_len} bytes)",
+        heap_raw,
+        heap_len >> 10
+    );
+    crate::ownership::note_opened_region(slab_va, heap_len as usize);
     true
 }
 
@@ -1856,7 +1898,7 @@ fn opened(
             }
             let raw = r.as_raw() as usize;
             if !is_section {
-                h.pending_groups.remove(&key);
+                h.pending_spans.remove(&key);
             }
             let m = if is_section { &mut h.sections } else { &mut h.regions };
             m.insert(key, OpenedEntry::new_whole(OpenedHeap { heap, region_off: 0, size, phases: [Some((Res(r.clone()), gpu)), None, None], view }));
