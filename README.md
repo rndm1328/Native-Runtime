@@ -40,6 +40,11 @@ For the complete step-by-step guide and troubleshooting checklist, see **[SETUP.
 
 Long-running preparation steps display lightweight progress popups (`Please wait — preparing shaders`, `Please wait — building pipelines`, etc.) that close automatically. Pass `-NoPopups` (or set `$env:VICTORY_NO_POPUPS="1"`) for headless or automated runs.
 
+In game, **F9** shows and hides a performance HUD over the window's top-left corner: native frame rate, frame time and
+1 % low, GPU and CPU load (system and game), VRAM against Windows' budget for the game, and RAM against the PC's.
+`VICTORY_HUD_KEY` picks another key (`F1`..`F24` or a virtual-key number), `VICTORY_HUD=1` starts with it shown,
+`VICTORY_HUD=0` turns it off, and `VICTORY_HUD_SIZE` sets its text height in pixels.
+
 ## Status
 
 The title is not yet playable.

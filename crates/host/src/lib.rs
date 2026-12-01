@@ -38,6 +38,7 @@ pub fn report_crashes() {
 }
 pub use listen::{listen, listen_table, on_write, run_name, set_describer};
 pub mod frames;
+pub mod hud;
 pub mod inflate;
 pub mod meter;
 pub mod paths;

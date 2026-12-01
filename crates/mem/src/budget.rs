@@ -161,6 +161,7 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
     // (lane I2) The card's own memory, beside which "card in use" is read: in use above it is
     // held off the card at times (Windows pages it per submission).
     if let Ok(d) = unsafe { adapter.GetDesc() } {
+        host::hud::card_total(d.DedicatedVideoMemory as u64);
         host::log!("mem: the card has {} MB of its own memory ({} MB of system memory dedicated, {} MB shared)", d.DedicatedVideoMemory >> 20, d.DedicatedSystemMemory >> 20, d.SharedSystemMemory >> 20);
     }
     let event: HANDLE = unsafe { CreateEventW(None, false, false, None) }.unwrap();
@@ -193,6 +194,7 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
         // and read-back heaps among them) and what Windows demoted from the card over its budget.
         let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let shared = unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared) }.is_ok().then_some(shared);
+        host::hud::card_memory(info.CurrentUsage, info.Budget, shared.as_ref().map_or(0, |s| s.CurrentUsage));
         if let Some(s) = &shared {
             for (name, v) in shared_gauges(s.CurrentUsage, crate::homes::opened_bytes()) {
                 host::meter::gauge(name, v);

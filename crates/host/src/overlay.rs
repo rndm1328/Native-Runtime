@@ -1,5 +1,6 @@
 //! An always-on-top panel (60 by 9 letter heights) with the meter's per-second line, for the owner watching a run.
-//! On with `VICTORY_RUN` unless `VICTORY_OVERLAY=0`. It never takes focus or clicks (they pass
+//! Off unless `VICTORY_OVERLAY=1` (the F9 HUD, `hud`, shows the player's figures; this panel is the
+//! meter's raw line, which the log has every second anyway). It never takes focus or clicks (they pass
 //! through to the game), repaints once a second, and stills leave it out.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -84,7 +85,7 @@ fn font_px() -> i32 {
 
 /// Start the overlay (once), if this run has one.
 pub(crate) fn start() {
-    if std::env::var_os("VICTORY_RUN").is_none() || std::env::var_os("VICTORY_OVERLAY").is_some_and(|v| v == "0") {
+    if std::env::var_os("VICTORY_OVERLAY").is_none_or(|v| v != "1") {
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -102,7 +103,7 @@ pub(crate) fn start() {
             }
             SetLayeredWindowAttributes(w, 0, 200, 2); // LWA_ALPHA
             WINDOW.store(w, Ordering::Release);
-            crate::log!("host: overlay on (VICTORY_OVERLAY=0 turns it off)");
+            crate::log!("host: overlay on (VICTORY_OVERLAY=1; unset turns it off)");
             let mut m = [0usize; 6];
             while GetMessageW(&mut m, 0, 0, 0) > 0 {
                 DispatchMessageW(&m);
@@ -127,6 +128,7 @@ pub(crate) fn show(line: &str) {
 /// is not stretched). Asynchronous: the window's own thread moves it when it next reads its
 /// messages, so the caller never waits on the game.
 pub fn place_game_window(w: usize) {
+    crate::hud::set_game_window(w);
     let v = std::env::var("VICTORY_WINDOW").unwrap_or_default();
     if w == 0 || v == "asis" {
         return;

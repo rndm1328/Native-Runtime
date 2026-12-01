@@ -311,6 +311,7 @@ fn frame(m: &mut Meter, now: Instant, present: u64) {
     m.rt = 0.0;
     if let Some(last) = m.last.replace(now) {
         f.ms = (now - last).as_secs_f64() * 1e3;
+        crate::hud::frame(f.ms);
         m.frames.push(f);
     }
 }
@@ -380,6 +381,7 @@ pub(crate) fn start() {
         return;
     }
     crate::overlay::start();
+    crate::hud::start();
     *meter() = Some(Meter { start: Instant::now(), last: None, card: 0.0, rt: 0.0, card_reports: 0, frames: Vec::new(), line_from: 0, cpu0: process_ms() });
     std::thread::spawn(|| {
         let mut sec = 0u64;

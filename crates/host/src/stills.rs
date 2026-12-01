@@ -151,6 +151,7 @@ fn window() -> Option<(usize, i32, i32)> {
             GetWindowThreadProcessId(w, &mut pid);
             if pid == GetCurrentProcessId()
                 && w != crate::overlay::WINDOW.load(std::sync::atomic::Ordering::Acquire)
+                && w != crate::hud::WINDOW.load(std::sync::atomic::Ordering::Acquire)
                 && w != crate::progress::WINDOW.load(std::sync::atomic::Ordering::Acquire)
                 && IsWindowVisible(w) != 0
                 && GetClientRect(w, &mut r) != 0

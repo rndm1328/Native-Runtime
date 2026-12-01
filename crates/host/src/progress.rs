@@ -46,6 +46,34 @@ extern "system" {
     fn SetWindowLongPtrW(w: usize, index: i32, val: isize) -> isize;
     fn GetWindowLongPtrW(w: usize, index: i32) -> isize;
     fn MessageBoxW(owner: usize, text: *const u16, caption: *const u16, flags: u32) -> i32;
+    fn ShowWindow(w: usize, cmd: i32) -> i32;
+    fn LoadIconW(inst: usize, name: usize) -> usize;
+    fn LoadCursorW(inst: usize, name: usize) -> usize;
+}
+
+#[link(name = "shell32", kind = "raw-dylib")]
+extern "system" {
+    fn Shell_NotifyIconW(message: u32, data: *const NotifyIconData) -> i32;
+}
+
+/// `NOTIFYICONDATAW` (x64, 976 bytes).
+#[repr(C)]
+struct NotifyIconData {
+    size: u32,
+    hwnd: usize,
+    id: u32,
+    flags: u32,
+    callback_message: u32,
+    icon: usize,
+    tip: [u16; 128],
+    state: u32,
+    state_mask: u32,
+    info: [u16; 256],
+    version: u32,
+    info_title: [u16; 64],
+    info_flags: u32,
+    guid: [u8; 16],
+    balloon_icon: usize,
 }
 
 #[link(name = "gdi32", kind = "raw-dylib")]
@@ -94,6 +122,14 @@ const WM_TIMER: u32 = 0x0113;
 const GWLP_USERDATA: i32 = -21;
 const SPI_GETWORKAREA: u32 = 0x0030;
 const TIMER_ID: usize = 1;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+/// The tray icon's messages (WM_APP + 1).
+const WM_TRAY: u32 = 0x8001;
+const TRAY_ID: u32 = 1;
+/// The collapse button's size and its margin from the top-right corner.
+const BUTTON: i32 = 24;
+const BUTTON_MARGIN: i32 = 10;
 
 // BGR colors (Win32 COLORREF is 0x00BBGGRR).
 const COL_BG: u32 = 0x0020_1A18; // #181A20 dark slate
@@ -144,6 +180,10 @@ struct PopupInner {
     closed: AtomicBool,
     tick: AtomicU64,
     last_paint_ms: AtomicU64,
+    /// Hidden, with a tray icon in its place.
+    in_tray: AtomicBool,
+    /// Timer ticks since the tray tooltip was last refreshed.
+    tray_ticks: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -154,6 +194,8 @@ impl PopupInner {
             closed: AtomicBool::new(false),
             tick: AtomicU64::new(0),
             last_paint_ms: AtomicU64::new(0),
+            in_tray: AtomicBool::new(false),
+            tray_ticks: AtomicU64::new(0),
             state: Mutex::new(State {
                 headline: headline.to_string(),
                 detail: detail.to_string(),
@@ -336,7 +378,7 @@ fn run_window(inner: Arc<PopupInner>) {
             extra: [0; 2],
             inst: 0,
             icon: 0,
-            cursor: 0,
+            cursor: LoadCursorW(0, 32512), // IDC_ARROW
             brush: 0,
             menu: std::ptr::null(),
             name: class_name.as_ptr(),
@@ -411,8 +453,195 @@ fn run_window(inner: Arc<PopupInner>) {
     inner.hwnd.store(0, Ordering::Release);
 }
 
+/// The collapse button's rectangle in a client area `width` wide.
+fn button_rect(width: i32) -> [i32; 4] {
+    [width - BUTTON_MARGIN - BUTTON, BUTTON_MARGIN, width - BUTTON_MARGIN, BUTTON_MARGIN + BUTTON]
+}
+
+/// The tray tooltip: the headline and progress, cut to the tooltip's 127 characters.
+fn tray_tip(headline: &str, detail: &str) -> [u16; 128] {
+    let text = if detail.is_empty() { headline.to_string() } else { format!("{headline}\n{detail}") };
+    let mut tip = [0u16; 128];
+    for (i, c) in text.encode_utf16().take(127).enumerate() {
+        tip[i] = c;
+    }
+    tip
+}
+
+fn tray_data(w: usize, tip: [u16; 128]) -> NotifyIconData {
+    NotifyIconData {
+        size: std::mem::size_of::<NotifyIconData>() as u32,
+        hwnd: w,
+        id: TRAY_ID,
+        flags: 1 | 2 | 4, // NIF_MESSAGE | NIF_ICON | NIF_TIP
+        callback_message: WM_TRAY,
+        icon: miami_icon(),
+        tip,
+        state: 0,
+        state_mask: 0,
+        info: [0; 256],
+        version: 0,
+        info_title: [0; 64],
+        info_flags: 0,
+        guid: [0; 16],
+        balloon_icon: 0,
+    }
+}
+
+fn current_tip(inner: &PopupInner) -> [u16; 128] {
+    let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    tray_tip(&st.headline, &st.detail)
+}
+
+/// Hide the popup and put its icon in the tray (the work goes on).
+unsafe fn collapse(w: usize, inner: &PopupInner) {
+    if inner.in_tray.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if Shell_NotifyIconW(0, &tray_data(w, current_tip(inner))) == 0 {
+        inner.in_tray.store(false, Ordering::Release); // no tray: stay on screen
+        return;
+    }
+    ShowWindow(w, 0); // SW_HIDE
+}
+
+/// Take the icon out of the tray and show the popup again.
+unsafe fn restore(w: usize, inner: &PopupInner) {
+    if !inner.in_tray.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    Shell_NotifyIconW(2, &tray_data(w, [0; 128])); // NIM_DELETE
+    ShowWindow(w, 4); // SW_SHOWNOACTIVATE
+    InvalidateRect(w, std::ptr::null(), 0);
+}
+
+/// The tray icon: a synthwave sun (gold to hot pink, cut by widening bands toward its base) over a
+/// cyan horizon, at the small-icon size. Made once.
+fn miami_icon() -> usize {
+    static ICON: AtomicUsize = AtomicUsize::new(0);
+    let made = ICON.load(Ordering::Acquire);
+    if made != 0 {
+        return made;
+    }
+    let size = unsafe { GetSystemMetrics(49) }.clamp(16, 64); // SM_CXSMICON
+    let pixels = miami_pixels(size);
+    let icon = unsafe {
+        let info = IconBitmapInfo { size: 40, width: size, height: -size, planes: 1, bits: 32, rest: [0; 6] };
+        let mut bits: *mut u32 = std::ptr::null_mut();
+        let color = CreateDIBSection(0, (&info as *const IconBitmapInfo).cast(), 0, &mut bits, 0, 0);
+        if color == 0 || bits.is_null() {
+            return LoadIconW(0, 32512); // IDI_APPLICATION
+        }
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits, pixels.len());
+        let mask_bits = vec![0u8; (size as usize).div_ceil(16) * 2 * size as usize];
+        let mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr());
+        let ii = IconInfo { is_icon: 1, hot_x: 0, hot_y: 0, mask, color };
+        let icon = CreateIconIndirect(&ii);
+        DeleteObject(color);
+        DeleteObject(mask);
+        if icon == 0 { LoadIconW(0, 32512) } else { icon }
+    };
+    ICON.store(icon, Ordering::Release);
+    icon
+}
+
+/// The icon's pixels, premultiplied 0xAARRGGBB, top row first.
+fn miami_pixels(size: i32) -> Vec<u32> {
+    let s = size as f64;
+    let (cx, cy, r) = (s / 2.0, s * 0.47, s * 0.40);
+    let horizon = (s * 0.84).round();
+    let line = (s / 16.0).max(1.0);
+    let lerp = |a: [f64; 3], b: [f64; 3], t: f64| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0));
+    let (gold, pink, cyan) = ([255.0, 209.0, 102.0], [255.0, 46.0, 151.0], [45.0, 226.0, 230.0]);
+    let mut out = Vec::with_capacity((size * size) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+            let mut a = 0.0;
+            let mut c = [0.0; 3];
+            // The sun: edge coverage from the distance to its circle; above the horizon only.
+            let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+            let cover = (r - d + 0.5).clamp(0.0, 1.0);
+            if cover > 0.0 && py < horizon - line {
+                // Bands in the lower half, wider toward the horizon.
+                // Four gaps across the lower half, each thicker than the last (at least a pixel).
+                let t = (py - cy) / r;
+                let cut = [(0.12, 0.06), (0.34, 0.09), (0.56, 0.12), (0.78, 0.15)]
+                    .iter()
+                    .any(|&(at, thick)| (t - at).abs() * r < (thick * r).max(1.0) / 2.0);
+                if !cut {
+                    a = cover;
+                    c = lerp(gold, pink, (py - (cy - r)) / (2.0 * r));
+                }
+            }
+            // The horizon line in cyan, full width.
+            if py >= horizon - line && py < horizon {
+                a = 1.0;
+                c = cyan;
+            }
+            let a8 = (a * 255.0).round() as u32;
+            let ch = |v: f64| ((v * a).round() as u32).min(255);
+            out.push(a8 << 24 | ch(c[0]) << 16 | ch(c[1]) << 8 | ch(c[2]));
+        }
+    }
+    out
+}
+
+#[repr(C)]
+struct IconBitmapInfo {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bits: u16,
+    rest: [u32; 6],
+}
+
+#[repr(C)]
+struct IconInfo {
+    is_icon: i32,
+    hot_x: u32,
+    hot_y: u32,
+    mask: usize,
+    color: usize,
+}
+
+#[link(name = "user32", kind = "raw-dylib")]
+extern "system" {
+    fn GetSystemMetrics(i: i32) -> i32;
+    fn CreateIconIndirect(ii: *const IconInfo) -> usize;
+}
+
+#[link(name = "gdi32", kind = "raw-dylib")]
+extern "system" {
+    fn CreateDIBSection(dc: usize, info: *const std::ffi::c_void, usage: u32, bits: *mut *mut u32, section: usize, offset: u32) -> usize;
+    fn CreateBitmap(w: i32, h: i32, planes: u32, bits: u32, data: *const u8) -> usize;
+}
+
 unsafe extern "system" fn wnd_proc(w: usize, m: u32, a: usize, b: isize) -> isize {
+    let inner_of = |w: usize| (GetWindowLongPtrW(w, GWLP_USERDATA) as *const PopupInner).as_ref();
     match m {
+        WM_LBUTTONUP => {
+            let (x, y) = ((b & 0xffff) as i16 as i32, ((b >> 16) & 0xffff) as i16 as i32);
+            let mut rc = [0i32; 4];
+            GetClientRect(w, &mut rc);
+            let r = button_rect(rc[2]);
+            if x >= r[0] && x < r[2] && y >= r[1] && y < r[3] {
+                if let Some(inner) = inner_of(w) {
+                    collapse(w, inner);
+                }
+            }
+            0
+        }
+        WM_TRAY => {
+            let event = (b & 0xffff) as u32;
+            if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                if let Some(inner) = inner_of(w) {
+                    restore(w, inner);
+                }
+            }
+            0
+        }
         WM_TIMER => {
             let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *const PopupInner;
             if !ptr.is_null() {
@@ -420,6 +649,15 @@ unsafe extern "system" fn wnd_proc(w: usize, m: u32, a: usize, b: isize) -> isiz
                 if inner.closed.load(Ordering::Acquire) {
                     KillTimer(w, TIMER_ID);
                     DestroyWindow(w);
+                    return 0;
+                }
+                // In the tray: the tooltip follows the progress once a second.
+                if inner.in_tray.load(Ordering::Acquire) {
+                    if inner.tray_ticks.fetch_add(1, Ordering::Relaxed) % 20 == 19 {
+                        let mut d = tray_data(w, current_tip(inner));
+                        d.flags = 4; // NIF_TIP
+                        Shell_NotifyIconW(1, &d); // NIM_MODIFY
+                    }
                     return 0;
                 }
                 let is_indeterminate = inner
@@ -444,6 +682,9 @@ unsafe extern "system" fn wnd_proc(w: usize, m: u32, a: usize, b: isize) -> isiz
             let ptr = SetWindowLongPtrW(w, GWLP_USERDATA, 0) as *const PopupInner;
             if !ptr.is_null() {
                 let inner = Arc::from_raw(ptr);
+                if inner.in_tray.swap(false, Ordering::AcqRel) {
+                    Shell_NotifyIconW(2, &tray_data(w, [0; 128])); // the icon leaves with the popup
+                }
                 inner.closed.store(true, Ordering::Release);
                 inner.hwnd.store(0, Ordering::Release);
             }
@@ -521,7 +762,7 @@ unsafe fn paint(w: usize, dc: usize) {
     let fh = FONT_HEAD.load(Ordering::Relaxed);
     SelectObject(dc, if fh != 0 { fh } else { fallback });
     SetTextColor(dc, COL_HEADLINE);
-    let mut head_rc = [20, 18, width - 20, 48];
+    let mut head_rc = [20, 18, width - 20 - BUTTON - BUTTON_MARGIN, 48];
     let head_u16: Vec<u16> = headline.encode_utf16().collect();
     DrawTextW(dc, head_u16.as_ptr(), head_u16.len() as i32, &mut head_rc, 0x8820); // DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
 
@@ -546,6 +787,15 @@ unsafe fn paint(w: usize, dc: usize) {
         FillRect(dc, &fill_rc, accent_brush);
     }
 
+    // The collapse button: a dash on the track color.
+    let br = button_rect(width);
+    FillRect(dc, &br, track_brush);
+    let dash_w = BUTTON / 2;
+    let dash = [br[0] + (BUTTON - dash_w) / 2, br[1] + BUTTON / 2 - 1, br[0] + (BUTTON + dash_w) / 2, br[1] + BUTTON / 2 + 1];
+    let dash_brush = CreateSolidBrush(COL_DETAIL);
+    FillRect(dc, &dash, dash_brush);
+    DeleteObject(dash_brush);
+
     // Subtle footer
     let ff = FONT_FOOT.load(Ordering::Relaxed);
     SelectObject(dc, if ff != 0 { ff } else { fallback });
@@ -553,9 +803,9 @@ unsafe fn paint(w: usize, dc: usize) {
     let mut foot_rc = [20, 118, width - 20, height - 10];
     let foot_txt = if total > 0 {
         let pct = ((done.min(total) as u128 * 100) / (total as u128)) as u64;
-        format!("Native-Runtime — {pct}% complete (closes automatically)")
+        format!("Native-Runtime — {pct}% complete (closes automatically; – sends it to the tray)")
     } else {
-        "Native-Runtime — working in background (closes automatically)".to_string()
+        "Native-Runtime — working (closes automatically; – sends it to the tray)".to_string()
     };
     let foot_u16: Vec<u16> = foot_txt.encode_utf16().collect();
     DrawTextW(dc, foot_u16.as_ptr(), foot_u16.len() as i32, &mut foot_rc, 0x8820);
@@ -578,6 +828,57 @@ mod tests {
         p.set_detail("Almost done");
         p.close();
         assert_eq!(WINDOW.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn the_tray_record_has_windows_size_and_a_cut_tip() {
+        assert_eq!(std::mem::size_of::<NotifyIconData>(), 976);
+        let tip = tray_tip(&"x".repeat(200), "");
+        assert_eq!((tip[126], tip[127]), (u16::from(b'x'), 0));
+        let tip = tray_tip("Please wait", "Packing");
+        assert_eq!(String::from_utf16_lossy(&tip[..19]), "Please wait\nPacking");
+    }
+
+    #[test]
+    fn the_icon_has_a_sun_a_horizon_and_clear_corners() {
+        for size in [16, 24, 32] {
+            let p = miami_pixels(size);
+            assert_eq!(p.len(), (size * size) as usize);
+            assert_eq!(p[0] >> 24, 0, "top-left corner is clear at {size}");
+            let mid = p[(size / 4 * size + size / 2) as usize];
+            assert_eq!(mid >> 24, 255, "the sun's upper middle is solid at {size}");
+            let horizon = (size as f64 * 0.84).round() as i32 - 1;
+            assert_eq!(p[(horizon * size) as usize] & 0x00ff_ffff, 0x2de2e6, "a cyan horizon at {size}");
+        }
+    }
+
+    /// Writes the icon, 8x enlarged over grey, to `miami-icon.bmp` in the temp folder.
+    #[test]
+    #[ignore]
+    fn write_the_icon_to_look_at() {
+        let (n, k) = (32, 8);
+        let p = miami_pixels(n);
+        let s = n * k;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(54 + (s * s * 4) as u32).to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&s.to_le_bytes());
+        out.extend_from_slice(&(-s).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&[0; 24]);
+        for y in 0..s {
+            for x in 0..s {
+                let c = p[((y / k) * n + x / k) as usize];
+                let a = c >> 24;
+                let ch = |sh: u32| ((c >> sh & 0xff) + 0x30 * (255 - a) / 255) as u8;
+                out.extend_from_slice(&[ch(0), ch(8), ch(16), 255]);
+            }
+        }
+        std::fs::write(std::env::temp_dir().join("miami-icon.bmp"), out).unwrap();
     }
 
     #[test]
