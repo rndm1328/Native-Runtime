@@ -177,11 +177,15 @@ impl Pool {
             .collect();
         spans.sort_unstable();
         let covered = spans.iter().fold(0, |c, &(a, b)| if a <= c { c.max(b) } else { c });
-        let wholly = covered >= TILE || card.window_holds(t);
+        let in_window = card.window_holds(t);
+        let wholly = covered >= TILE || in_window;
         self.sent_mark[tile.page as usize] = 1 + wholly as u8;
         self.marked[0] += 1;
         self.marked[1] += wholly as u64;
         mem::pool_page_wholly(tile.page, wholly);
+        // How the card holds it: in the window buffer (a bind may read the PC page again), or in
+        // sent textures only. mem's trim counts later touches of dropped pages by this.
+        mem::pool_page_in_window(tile.page, in_window);
         if wholly { SENT_WHOLLY.hit() } else { SENT_PARTLY.hit() };
     }
 
@@ -943,6 +947,48 @@ mod tests {
         assert_eq!(pool.sent_now(), (1, 1));
         pool.map(0, &[5], View::Gpu, &view, &mut card);
         assert_eq!(pool.sent_now(), (0, 0));
+    }
+
+    /// mem is told how the card holds each sent page: in its window buffer, or in sent textures only;
+    /// a bind that fills the window from a texture's page after it was sent moves it to the first.
+    #[test]
+    fn mem_is_told_whether_a_sent_page_is_in_the_window_buffer() {
+        #[derive(Default)]
+        struct Held(std::collections::HashSet<u32>);
+        impl Card for Held {
+            fn send(&mut self, _: u64, _: u64, _: &[u8]) {}
+            fn free(&mut self, _: u64) {}
+            fn is_texture(&self, range: u64) -> bool {
+                range >= 100
+            }
+            fn window_bytes(&mut self, tile: u32, _: u32, _: u64, _: u64) {
+                self.0.insert(tile);
+            }
+            fn window_out(&mut self, tile: u32) {
+                self.0.remove(&tile);
+            }
+            fn window_holds(&self, tile: u32) -> bool {
+                self.0.contains(&tile)
+            }
+        }
+        let base = 0x7_0000_0000u64;
+        let bytes = vec![0u8; 4 * TILE as usize];
+        let view = |gpu: u64| -> *const u8 { bytes[(gpu - base) as usize..].as_ptr() };
+        // Pages no other test names: mem's word of them is the process's.
+        let (tex, buf) = (5001, 5002);
+        let mut pool = Pool::new(base, 4 * TILE, 6000);
+        let mut card = Held::default();
+        pool.map(0, &[tex, buf], View::Gpu, &view, &mut card);
+        // Tile 0: a texture over all of it. Tile 1: nothing described, its bytes are the window buffer's.
+        pool.describe(100, base, TILE, &view, &mut card);
+        pool.arrived(&[tex], 0, TILE, &view, &mut card);
+        pool.arrived(&[buf], 0, TILE, &view, &mut card);
+        assert_eq!(pool.sent_now(), (2, 2), "both sent with every byte on the card");
+        assert!(!mem::pool_page_in_window_now(tex), "in the sent texture only");
+        assert!(mem::pool_page_in_window_now(buf), "in the window buffer");
+        // A buffer bind reads tile 0 through the window: filled from the PC page after it was sent.
+        assert!(pool.window_fill(base + 8, &mut card));
+        assert!(mem::pool_page_in_window_now(tex), "the window buffer holds it now");
     }
 
     /// Two ranges share a tile, a block apart; bytes for one do not make the other complete,

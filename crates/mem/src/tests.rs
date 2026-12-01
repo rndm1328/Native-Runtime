@@ -587,6 +587,27 @@ fn card_reads_of_pc_memory_are_counted_by_class() {
     card_reads(&h, 4096, Use::View);
     assert_eq!(gpu_at((c + 0x10) as u64, Access::Read, 256).map(|g| g.1), Some(((4 << 20) - 0x10) as u64));
     assert_eq!(homes::read_bytes(k), (before.0 + 256, before.1 + 4096), "the bind's size, not the home's width");
+    // The opened heap keeps which of its 64 KiB pages the card is given (`opened`): so far page 0,
+    // by the unsized lookup that opened it, the sized view and the sized bind.
+    let pages_of = |take: bool| {
+        let s = homes::opened_snapshot(take).into_iter().find(|h| !h.is_section && h.key == c).expect("the region's opened heap").used;
+        crate::opened::tally(&s, &[])
+    };
+    let t = pages_of(true);
+    assert_eq!((t.pages, t.given, t.sized, t.starts_only, t.asked_only, t.recent), (64, 1, 1, 0, 0, 1));
+    let p = PAGE as u64;
+    assert!(gpu_at(c as u64 + 5 * p + 0x10, Access::Read, 3 * p).is_some(), "a sized bind over pages 5..=8");
+    assert!(gpu_at(c as u64 + 20 * p, Access::Write, 0).is_some(), "an unsized bind: its first page");
+    assert!(home_covering(c as u64 + 30 * p, 2 * p, Access::Unknown).is_some(), "a lookup with no use stated");
+    assert!(home_covering(c as u64 + 40 * p + 8, p, Access::Read).is_some(), "a sized lookup of a whole range: pages 40, 41");
+    let far = home_for(c as u64 + 50 * p, Access::Read).unwrap();
+    card_reads(&far, 2 * p, Use::Bind);
+    let t = pages_of(true);
+    assert_eq!((t.given, t.sized, t.starts_only, t.asked_only), (10, 9, 1, 2), "page 0, 5..=8, 20, 40, 41, 50, 51; asked only: 30, 31");
+    assert_eq!(t.recent, 9, "since the last taking: all but page 0");
+    assert_eq!(pages_of(false).recent, 0, "taken: the recent set starts again");
+    assert_eq!(t.pieces, [64, 64, 64], "every 1 MiB piece of the 4 MiB holds a given page");
+    let before = (before.0 + 5 * p, before.1); // the two sized binds above (3 and 2 pages) are counted too
     // Registered homes: an upload heap's buffer is PC memory, a default heap's is the card's.
     let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 16, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
     let make = |ty, state| {
@@ -1782,6 +1803,193 @@ fn deferred_cpu_window_unmap_skips_vm_calls_reuses_same_page_and_splits_on_confl
     freed(gpu, 8 * PAGE, MEM_RELEASE.0);
     unsafe {
         free_physical_pages(4, p.as_ptr());
+        assert!(VirtualFree(cpu as _, 0, MEM_RELEASE).is_ok(), "VirtualFree on drained CPU window must succeed");
+        assert!(VirtualFree(gpu as _, 0, MEM_RELEASE).is_ok(), "VirtualFree on GPU window must succeed");
+    }
+}
+
+/// The parked spans are the parts of the processor window's Windows views no logical view covers.
+#[test]
+fn parked_spans_are_the_windows_views_no_logical_view_covers() {
+    let p = PAGE;
+    // Two Windows views: 4 pages at 16p (section 7 from page 10) and 2 pages at 32p (section 7 from page 0).
+    let kernel = [(16 * p, 4 * p, 7usize, 10 * p as u64), (32 * p, 2 * p, 7, 0)];
+    // Nothing logical: both are parked whole.
+    assert_eq!(crate::pages::parked_spans(&kernel, &[]), kernel.to_vec());
+    // The game still has the second page of the first view and the whole second view; views of
+    // other regions before, between and after change nothing.
+    let logical = [(2 * p, p, 3usize, 0u64), (17 * p, p, 7, 11 * p as u64), (24 * p, 2 * p, 4, 0), (32 * p, 2 * p, 7, 0), (40 * p, p, 3, 0)];
+    assert_eq!(crate::pages::parked_spans(&kernel, &logical), [(16 * p, p, 7, 10 * p as u64), (18 * p, 2 * p, 7, 12 * p as u64)]);
+    // One logical view over all of both: nothing is parked.
+    assert!(crate::pages::parked_spans(&kernel, &[(16 * p, 18 * p, 7, 10 * p as u64)]).is_empty());
+    assert!(crate::pages::parked_spans(&[], &logical).is_empty());
+}
+
+/// The pool trim under the deferred unmap (`VICTORY_POOL_RELEASE=trim`, its steps called without
+/// the switch): a parked address still holds its page in the working set, and the trim drops it
+/// with no `UnmapViewOfFile2`; a parked address that shows a page again is left alone; a sent
+/// graphics page leaves at its processor-window address and at mem's own view; a system page and a
+/// page whose turn was pushed back are never dropped; the bytes are the same when read again; and
+/// a run of addresses over two Windows views and a place with no view drops every page it can.
+#[test]
+fn the_pool_trim_drops_parked_and_own_addresses_with_no_unmap_and_leaves_live_pages() {
+    use crate::release::steps;
+    use std::time::{Duration, Instant};
+    let _serial = crate::serial();
+    let cpu = va(8 * PAGE, 0x2040_2000, 0x21, 0x04);
+    let gpu = va(8 * PAGE, 0x2040_2000, 0x03, 0x801);
+    assert!(cpu != 0 && gpu != 0);
+    let mut count = 7u64;
+    let mut p = [0u64; 7];
+    assert_eq!(unsafe { allocate_physical_pages(0x380, &mut count, p.as_mut_ptr()) }, 1);
+    let index: Vec<u32> = p.iter().map(|&pg| pool_page(pg).expect("a page of the pool")).collect();
+    let own: Vec<usize> = p.iter().map(|&pg| page_bytes(pg).expect("mem's own view") as usize).collect();
+    let held = |at: usize| in_working_set(&(at..at + PAGE).step_by(4096).collect::<Vec<_>>()).iter().all(|&r| r);
+    let gone = |at: usize| in_working_set(&(at..at + PAGE).step_by(4096).collect::<Vec<_>>()).iter().all(|&r| !r);
+    let read = |at: usize, seed: u8| {
+        for i in (0..PAGE).step_by(4096) {
+            assert_eq!(unsafe { std::ptr::read_volatile((at + i) as *const u8) }, seed.wrapping_add((i / 4096) as u8), "byte {i:#x} at {at:#x}");
+        }
+    };
+    // Every 4 KiB written through mem's own view (as an arrival does), then read through the
+    // processor window: each page is held at both.
+    for (k, &at) in own.iter().enumerate() {
+        for i in (0..PAGE).step_by(4096) {
+            unsafe { std::ptr::write_volatile((at + i) as *mut u8, (k as u8 * 40).wrapping_add((i / 4096) as u8)) };
+        }
+    }
+    assert_eq!(map(cpu, &p[..4]), cpu);
+    // Pages 1 and 2 are graphics pages (in the card's window too); 0 and 3 are system pages.
+    assert_eq!(map(gpu, &p[1..3]), gpu);
+    // Page 6: a graphics page too (tile 4 of the processor window, tile 2 of the card's), never
+    // read through the processor window.
+    assert_eq!(map(cpu + 4 * PAGE, &p[6..7]), cpu + 4 * PAGE);
+    assert_eq!(map(gpu + 2 * PAGE, &p[6..7]), gpu + 2 * PAGE);
+    for k in 0..4 {
+        read(cpu + k * PAGE, k as u8 * 40);
+        assert!(held(cpu + k * PAGE) && held(own[k]), "page {k} held at both addresses");
+    }
+
+    // 1) Page 0's unmap is deferred: no page shows at its address, Windows still holds it there.
+    let unmaps = crate::pages::UNMAP_VIEW_CALLS.get();
+    assert_eq!(unsafe { map_physical_pages(cpu, 1, std::ptr::null()) }, cpu);
+    assert_eq!(page_at(cpu), None);
+    assert!(held(cpu), "a parked address keeps its page in the working set");
+    let parked = crate::pages::parked_spans(&state().pages.kernel_views(), &crate::pages::views_snapshot());
+    assert!(parked.iter().any(|s| s.0 <= cpu && cpu + PAGE <= s.0 + s.1 && s.2 == page_of(p[0]).unwrap().0), "the census sees the parked address: {parked:x?}");
+    assert!(!parked.iter().any(|s| s.0 < cpu + 2 * PAGE && cpu + PAGE < s.0 + s.1), "a live address is not parked: {parked:x?}");
+    let before = steps::counts();
+    steps::park(cpu, PAGE);
+    let at = steps::parked_due();
+    assert_eq!(at, [cpu]);
+    assert_eq!(steps::drop_all(at), 0);
+    assert!(gone(cpu), "the parked address left the working set");
+    assert!(held(cpu + PAGE) && held(own[0]), "its neighbour, and its page at mem's own view, stay");
+    assert_eq!(crate::pages::UNMAP_VIEW_CALLS.get(), unmaps, "no view was unmapped for it");
+    read(own[0], 0);
+
+    // 2) Page 3 parked and mapped again where it was before the trim's pass: left alone.
+    assert_eq!(unsafe { map_physical_pages(cpu + 3 * PAGE, 1, std::ptr::null()) }, cpu + 3 * PAGE);
+    assert_eq!(map(cpu + 3 * PAGE, &p[3..4]), cpu + 3 * PAGE);
+    steps::park(cpu + 3 * PAGE, PAGE);
+    assert!(steps::parked_due().is_empty());
+    let after = steps::counts();
+    assert_eq!((after[0] - before[0], after[1] - before[1]), (1, 1), "one parked address asked, one left alone");
+    assert!(held(cpu + 3 * PAGE));
+
+    // 3) Stream's word: pages 1, 2, 3 and 6 sent two seconds ago with every byte on the card
+    // (pages 1 and 6 in sent textures only, page 2 in the window buffer); page 2 read by a window
+    // fill just now. Pages 1 and 6 are due: page 3 is a system page (not in the card's window),
+    // page 2 waits for its later turn.
+    let now = Instant::now();
+    let old = now.checked_sub(Duration::from_secs(2)).expect("two seconds ago");
+    let (watched, unjudged) = steps::watch_counts();
+    for k in [1, 2, 3, 6] {
+        crate::resident::page_sent(index[k]);
+        pool_page_wholly(index[k], true);
+        pool_page_in_window(index[k], k == 2);
+        steps::queue(index[k], old);
+    }
+    steps::queue(index[2], now);
+    let mut at = steps::sent_due(now, Duration::from_secs(1));
+    at.sort_unstable();
+    let mut want = vec![cpu + PAGE, own[1], cpu + 4 * PAGE, own[6]];
+    want.sort_unstable();
+    assert_eq!(at, want, "pages 1 and 6 at the processor window and at mem's own view; the card window has no Windows view");
+    assert_eq!(steps::counts()[2], after[2] + 1, "the system page was left alone");
+    assert_eq!(steps::drop_all(at), 0);
+    assert!(gone(cpu + PAGE) && gone(own[1]) && gone(own[6]), "the sent pages left the working set at their addresses");
+    assert!(held(cpu + 2 * PAGE) && held(own[2]) && held(cpu + 3 * PAGE) && held(own[3]), "the waiting page and the system page stay");
+    assert_eq!(crate::pages::UNMAP_VIEW_CALLS.get(), unmaps, "no view was unmapped for the trim");
+    // Read again: the same bytes, and held again where it was read.
+    read(cpu + PAGE, 40);
+    read(own[1], 40);
+    assert!(held(cpu + PAGE) && held(own[1]));
+    // Page 2's later turn comes.
+    let mut at = steps::sent_due(now + Duration::from_secs(2), Duration::from_secs(1));
+    at.sort_unstable();
+    let mut want = vec![cpu + 2 * PAGE, own[2]];
+    want.sort_unstable();
+    assert_eq!(at, want);
+    assert_eq!(steps::drop_all(at), 0);
+    read(cpu + 2 * PAGE, 80);
+
+    // 3b) The dropped pages, asked about 10 s after their drops. Page 1 (textures) was read at both
+    // addresses, page 2 (window buffer) through the processor window only, page 6 (textures) not
+    // at all: each back where it was touched, counted by its kind, once.
+    steps::watch_check(now + Duration::from_secs(13));
+    let (w1, u1) = steps::watch_counts();
+    let d = |a: [u64; 4], b: [u64; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+    assert_eq!(d(w1[0], watched[0]), [2, 0, 1, 1], "texture pages: two checked, page 1 back at both addresses");
+    assert_eq!(d(w1[1], watched[1]), [1, 0, 1, 0], "window-buffer pages: page 2 back at the processor window's address only");
+    assert_eq!(u1, unjudged);
+    steps::watch_check(now + Duration::from_secs(14));
+    assert_eq!(steps::watch_counts().0, w1, "a page is counted once; one still out waits for its second check");
+    // Page 6, still out a minute later: checked again, then watched no more.
+    steps::watch_check(now + Duration::from_secs(61));
+    let (w2, _) = steps::watch_counts();
+    assert_eq!(d(w2[0], w1[0]), [0, 1, 0, 0]);
+    steps::watch_check(now + Duration::from_secs(200));
+    assert_eq!(steps::watch_counts().0, w2);
+    // Dropped again, then given new bytes before its check: not judged (a touch is its new use).
+    steps::queue(index[6], old);
+    assert_eq!(steps::sent_due(now + Duration::from_secs(201), Duration::from_secs(1)).len(), 2);
+    pool_page_wholly(index[6], false);
+    steps::watch_check(now + Duration::from_secs(300));
+    assert_eq!(steps::watch_counts(), (w2, unjudged + 1));
+
+    // 4) Windows' rule for a run: pages 5 and 4 at tiles 5 and 6 are two Windows views side by
+    // side, tile 7 has none. One run over the two views, then one over all three places.
+    assert_eq!(map(cpu + 5 * PAGE, &p[5..6]), cpu + 5 * PAGE);
+    assert_eq!(map(cpu + 6 * PAGE, &p[4..5]), cpu + 6 * PAGE);
+    read(cpu + 5 * PAGE, 200);
+    read(cpu + 6 * PAGE, 160);
+    let splits = steps::counts()[3];
+    assert_eq!(steps::drop_all(vec![cpu + 5 * PAGE, cpu + 6 * PAGE]), 0);
+    assert!(gone(cpu + 5 * PAGE) && gone(cpu + 6 * PAGE), "both views' pages left");
+    let across_views = steps::counts()[3] - splits;
+    read(cpu + 5 * PAGE, 200);
+    read(cpu + 6 * PAGE, 160);
+    let refused = steps::drop_all(vec![cpu + 5 * PAGE, cpu + 6 * PAGE, cpu + 7 * PAGE]);
+    assert!(gone(cpu + 5 * PAGE) && gone(cpu + 6 * PAGE), "a place with no view costs its neighbours nothing");
+    assert!(refused <= 1, "at most the place with no view is refused: {refused}");
+    println!(
+        "pool trim, Windows' rule: one call over two views side by side was asked again in halves {across_views} times; a run with a place with no view: {refused} page refused, asked again in halves {} times",
+        steps::counts()[3] - splits - across_views
+    );
+    read(cpu + 5 * PAGE, 200);
+    read(cpu + 6 * PAGE, 160);
+
+    // Every page out of both windows, as the game leaves them before it frees a window.
+    assert_eq!(unsafe { map_physical_pages(cpu, 8, std::ptr::null()) }, cpu);
+    assert_eq!(unsafe { map_physical_pages(gpu, 8, std::ptr::null()) }, gpu);
+    for k in 0..8 {
+        assert_eq!((page_at(cpu + k * PAGE), page_at(gpu + k * PAGE)), (None, None));
+    }
+    freed(cpu, 8 * PAGE, MEM_RELEASE.0);
+    freed(gpu, 8 * PAGE, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(7, p.as_ptr());
         assert!(VirtualFree(cpu as _, 0, MEM_RELEASE).is_ok(), "VirtualFree on drained CPU window must succeed");
         assert!(VirtualFree(gpu as _, 0, MEM_RELEASE).is_ok(), "VirtualFree on GPU window must succeed");
     }

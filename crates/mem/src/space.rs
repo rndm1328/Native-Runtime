@@ -220,11 +220,14 @@ fn heaps() -> Vec<usize> {
     h.into_iter().map(|h| h.0 as usize).collect()
 }
 
-/// mem's own ranges: the regions it made, the views of its sections, and its own views of them.
+/// mem's own ranges: the regions it made, the views of its sections, its own views of them, and
+/// the views of its own that sections are opened at for the card (`opened::report` gives those
+/// their own figure: before, the census listed them as page-file sections of some other holder).
 fn mine() -> Vec<(usize, usize)> {
     let mut r: Vec<(usize, usize)> = crate::regions().iter().map(|r| (r.base, r.base + r.size)).collect();
     r.extend(crate::pages::views_snapshot().into_iter().map(|(va, len, _, _)| (va, va + len)));
     r.extend(crate::state().pages.own_views().into_iter().map(|(_, va, pages)| (va, va + pages as usize * crate::PAGE)));
+    r.extend(crate::homes::opened_views().into_iter().map(|(va, len)| (va, va + len)));
     merged(r)
 }
 
@@ -287,6 +290,7 @@ pub(crate) fn census(round: u64) {
             host::log!("mem space: private group shapes: {}", shapes.join("; "));
         }
     }
+    crate::opened::report();
 }
 
 #[cfg(test)]

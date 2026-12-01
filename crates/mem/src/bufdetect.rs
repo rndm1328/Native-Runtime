@@ -910,6 +910,157 @@ mod tests {
         probe_opened_heaps(false);
     }
 
+    /// Hardware probe: whether the pages of a section opened as a heap at a view of our own are held
+    /// in physical memory by the open itself, or only by the working-set entries of its views.
+    /// Windows' available and modified-list bytes are read at each step: a page that leaves every
+    /// working set and is free to go shows in one of the two; a page held by the kernel shows in
+    /// neither until the heap is let go (the control step).
+    #[test]
+    #[ignore]
+    fn card_opened_section_view_trim_physical_memory() {
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let _serial = crate::serial();
+        let dev0 = crate::card::probe::device(false);
+        let dev: ID3D12Device3 = dev0.cast().unwrap();
+        let luid = unsafe { dev0.GetAdapterLuid() };
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
+        let adapter: IDXGIAdapter3 = unsafe { factory.EnumAdapterByLuid(luid) }.unwrap();
+        let size: usize = 2 << 30;
+        let touched = size / 4;
+        let mb = |b: u64| (b >> 20) as i64;
+
+        let sec = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE | SEC_COMMIT, (size as u64 >> 32) as u32, size as u32, None) }.unwrap();
+        let game = unsafe { MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, size) }.Value as usize;
+        assert_ne!(game, 0);
+        // The game's view: the first quarter written (each 4 KiB page its number), the rest never touched.
+        for i in 0..touched / SYS_PAGE {
+            unsafe { std::ptr::write_volatile((game + i * SYS_PAGE) as *mut u64, 0xa500_0000_0000_0000 | i as u64) };
+        }
+        unsafe { std::slice::from_raw_parts_mut((game + 2 * PAGE) as *mut u8, SYS_PAGE) }.fill(0xc3);
+
+        let resident = |va: usize| -> i64 {
+            if va == 0 {
+                return -1;
+            }
+            let addrs: Vec<usize> = (va..va + size).step_by(16 * SYS_PAGE).collect();
+            let n = crate::in_working_set(&addrs).iter().filter(|&&b| b).count();
+            (n * 100 / addrs.len()) as i64
+        };
+        let drop_all = |va: usize| -> bool {
+            let mut ok = true;
+            for at in (va..va + size).step_by(32 << 20) {
+                ok &= crate::drop_from_working_set(at, (32 << 20).min(va + size - at));
+            }
+            ok
+        };
+        let mut base: Option<i64> = None;
+        let mut measure = |label: &str, view: usize| -> i64 {
+            std::thread::sleep(Duration::from_millis(400));
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", "$m = Get-CimInstance Win32_PerfRawData_PerfOS_Memory; \"$($m.AvailableBytes) $($m.ModifiedPageListBytes)\""])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            let v: Vec<u64> = text.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            assert_eq!(v.len(), 2, "counters read: {text:?}");
+            let mut pmc = PROCESS_MEMORY_COUNTERS::default();
+            let _ = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, size_of::<PROCESS_MEMORY_COUNTERS>() as u32) };
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut info) }.unwrap();
+            let sum = mb(v[0]) + mb(v[1]);
+            let b = *base.get_or_insert(sum);
+            println!(
+                "{label:<46} available {:>6} MB, modified {:>5} MB, sum vs start {:>+6} MB | process working set {:>5} MB, card shared segment {:>5} MB | resident: game view {:>3}%, our view {:>3}%",
+                mb(v[0]),
+                mb(v[1]),
+                sum - b,
+                mb(pmc.WorkingSetSize as u64),
+                mb(info.CurrentUsage),
+                resident(game),
+                resident(view),
+            );
+            sum - b
+        };
+
+        let s0 = measure("0 section made, a quarter written", 0);
+        let v = unsafe { MapViewOfFile3(sec, Some(GetCurrentProcess()), None, 0, 0, VIRTUAL_ALLOCATION_TYPE(0), PAGE_READWRITE.0, None) };
+        let view = v.Value as usize;
+        assert_ne!(view, 0);
+        let s0b = measure("1 our view mapped (not opened)", view);
+        let heap: ID3D12Heap = unsafe { dev.OpenExistingHeapFromAddress(v.Value) }.unwrap();
+        let buf = placed_uav_buffer(&dev0, &heap, size as u64);
+        let s1 = measure("2 opened as a heap at our view, buffer placed", view);
+        let ok_view = drop_all(view);
+        let s2 = measure("3 our view dropped from the working set", view);
+        let ok_game = drop_all(game);
+        let s3 = measure("4 the game's view dropped too", view);
+
+        // The card reads the page the processor wrote, and writes one, with no view holding either.
+        let got = unsafe {
+            let d = &dev0;
+            let queue: ID3D12CommandQueue = d.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let alloc: ID3D12CommandAllocator = d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = d.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: SYS_PAGE as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut back: Option<ID3D12Resource> = None;
+            d.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back).unwrap();
+            let back = back.unwrap();
+            list.CopyBufferRegion(&back, 0, &buf, 2 * PAGE as u64, SYS_PAGE as u64);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            let fence: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).unwrap();
+            let got = std::slice::from_raw_parts(p as *const u8, SYS_PAGE).to_vec();
+            back.Unmap(0, None);
+            got
+        };
+        gpu_write_page1(&dev0, &buf);
+        let card_read_ok = got.iter().all(|&b| b == 0xc3);
+        let s4 = measure("5 card read one page and wrote one", view);
+        let (game_after_card, view_after_card) = (resident(game), resident(view));
+
+        drop(buf);
+        drop(heap);
+        std::thread::sleep(Duration::from_millis(1500));
+        let s5 = measure("6 buffer and heap let go (control)", view);
+        let card_write_seen = unsafe { std::ptr::read_volatile((game + PAGE) as *const u8) } == 0x5a;
+        let bytes_kept = (0..touched / SYS_PAGE).step_by(97).filter(|i| !(PAGE / SYS_PAGE..PAGE / SYS_PAGE + 1).contains(i) && *i != 2 * PAGE / SYS_PAGE).all(|i| unsafe { std::ptr::read_volatile((game + i * SYS_PAGE) as *const u64) } == 0xa500_0000_0000_0000 | i as u64);
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as _ }) }.unwrap();
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: game as _ }) }.unwrap();
+        unsafe { CloseHandle(sec) }.unwrap();
+        let s6 = measure("7 views unmapped, section closed", 0);
+        println!(
+            "drops accepted: our view {ok_view}, game view {ok_game}; card read the processor's bytes: {card_read_ok}; processor read the card's write: {card_write_seen}; other bytes kept: {bytes_kept}; resident after the card's work: game view {game_after_card}%, our view {view_after_card}%"
+        );
+        println!(
+            "sum (available + modified) vs start, MB: mapped {:+}, opened {:+}, our view dropped {:+}, both dropped {:+}, after card work {:+}, heap let go {:+}, closed {:+}",
+            s0b - s0,
+            s1 - s0,
+            s2 - s0,
+            s3 - s0,
+            s4 - s0,
+            s5 - s0,
+            s6 - s0
+        );
+        assert!(card_read_ok && card_write_seen && bytes_kept);
+    }
+
     #[test]
     fn detector_separates_untouched_and_cpu_touched_buffers_after_startup() {
         let _serial = crate::serial();

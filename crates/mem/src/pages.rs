@@ -410,6 +410,42 @@ pub(crate) fn view_at_cached(va: usize) -> Option<(usize, u64, usize)> {
     Some((sec, off, end - va))
 }
 
+/// Whether a page shows at `va` for the game now, from the mirror (no `STATE` mutex).
+pub(crate) fn shows_a_page(va: usize) -> bool {
+    VIEWS_CACHE.read().unwrap_or_else(|e| e.into_inner()).range(..=va).next_back().is_some_and(|(&b, v)| va < b + v.len)
+}
+
+/// The parts of `kernel` (the Windows views really mapped in the processor window, in address
+/// order) where no view of `logical` (every view the game has, in address order) shows a page:
+/// the parked spans, whose unmap was deferred. Each as (address, length, section, offset).
+pub(crate) fn parked_spans(kernel: &[(usize, usize, usize, u64)], logical: &[(usize, usize, usize, u64)]) -> Vec<(usize, usize, usize, u64)> {
+    let mut out = Vec::new();
+    let mut l = 0;
+    for &(kb, klen, sec, off) in kernel {
+        let kend = kb + klen;
+        while l < logical.len() && logical[l].0 + logical[l].1 <= kb {
+            l += 1;
+        }
+        let mut at = kb;
+        let mut i = l;
+        while at < kend {
+            let next = logical.get(i).filter(|v| v.0 < kend).map(|v| (v.0.max(kb), (v.0 + v.1).min(kend)));
+            let gap_end = next.map_or(kend, |n| n.0);
+            if gap_end > at {
+                out.push((at, gap_end - at, sec, off + (at - kb) as u64));
+            }
+            match next {
+                Some((_, end)) => {
+                    at = end.max(at);
+                    i += 1;
+                }
+                None => break,
+            }
+        }
+    }
+    out
+}
+
 /// Every view now: (address, length, section, offset), from the mirror (no `STATE` mutex).
 pub(crate) fn views_snapshot() -> Vec<(usize, usize, usize, u64)> {
     VIEWS_CACHE.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&va, v)| (va, v.len, v.section, v.offset)).collect()
@@ -1008,6 +1044,12 @@ impl Pages {
         Some((s.own + off as usize) as *mut u8)
     }
 
+    /// The Windows views really mapped in the processor window under the deferred unmap, in
+    /// address order: (address, length, section, offset). Those no logical view covers are parked.
+    pub(crate) fn kernel_views(&self) -> Vec<(usize, usize, usize, u64)> {
+        self.cpu_kernel_views.iter().map(|(&va, v)| (va, v.len, v.section, v.offset)).collect()
+    }
+
     /// mem's own view of each section that has one: (section, address, pages).
     pub(crate) fn own_views(&self) -> Vec<(usize, usize, u64)> {
         self.sections.iter().enumerate().filter_map(|(id, s)| s.as_ref().filter(|s| s.own != 0).map(|s| (id, s.own, s.pages))).collect()
@@ -1019,6 +1061,7 @@ impl Pages {
 
     /// Live page bytes by the kind of the region each section shows in (`kind_at(va)`, 1..=4),
     /// and the live bytes of sections shown nowhere.
+    #[cfg(test)]
     pub(crate) fn bytes_by_kind(&self, kind_at: impl Fn(usize) -> Option<usize>) -> ([usize; 4], usize) {
         let mut kind = vec![0usize; self.sections.len()];
         for (&va, v) in &self.views {
@@ -1467,6 +1510,8 @@ impl Pages {
                     }
                 }
                 CPU_UNMAP_DEFERRED.add(((hi - lo) / PAGE) as u64);
+                // The Windows view stays, and with it the page in the working set at this address.
+                crate::release::parked(lo, hi - lo);
                 PAGES_UNMAPPED.add(((hi - lo) / PAGE) as u64);
                 ev.push(MapEvent::Unmapped { va: lo, len: hi - lo });
                 continue;

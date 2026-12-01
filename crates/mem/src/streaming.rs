@@ -71,7 +71,9 @@ static POOL_EVENTS: host::Counter = host::Counter::new("mem: streaming pool even
 /// unmaps update logical mappings and notify `stream` immediately while leaving the OS section
 /// view parked until a conflicting remap, section close, or region release (avoiding synchronous
 /// cross-core TLB shootdowns during streaming bursts). On by default; set
-/// `VICTORY_MEM_DEFER_CPU_UNMAP=0` to restore eager `UnmapViewOfFile2` on `w.cpu`.
+/// `VICTORY_MEM_DEFER_CPU_UNMAP=0` to restore eager `UnmapViewOfFile2` on `w.cpu`. It stays on
+/// under `VICTORY_POOL_RELEASE=trim`: the trim is told of each parked span (`release::parked`) and
+/// drops it from the working set on its own thread, with no unmap.
 pub(crate) fn defer_cpu_unmap_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_MEM_DEFER_CPU_UNMAP").as_deref() != Ok("0"))
@@ -81,7 +83,7 @@ pub(crate) fn defer_cpu_unmap_on() -> bool {
 /// deferred `UnmapViewOfFile2` active (lock-free).
 #[inline]
 pub(crate) fn is_deferred_cpu_window(va: usize, len: usize) -> bool {
-    if !defer_cpu_unmap_on() || crate::bufguard::on() || crate::residue::is_active() || crate::release::trim_on() {
+    if !defer_cpu_unmap_on() || crate::bufguard::on() || crate::residue::is_active() {
         return false;
     }
     let base = CPU_WIN_BASE.load(Ordering::Acquire);
@@ -177,6 +179,13 @@ pub(crate) fn invalidate_pool_cache(section: usize) {
     if POOL_CACHE_OWN.load(Ordering::Acquire) != 0 && POOL_CACHE_SEC.load(Ordering::Relaxed) == section {
         POOL_CACHE_OWN.store(0, Ordering::Release);
     }
+}
+
+/// The base of mem's own view of the pool's section `section`, without the state lock: known once
+/// `pool_page_bytes` has read a page of it (a section in one piece, its own view mapped).
+pub(crate) fn pool_own_view(section: usize) -> Option<usize> {
+    let own = POOL_CACHE_OWN.load(Ordering::Acquire);
+    (own != 0 && POOL_CACHE_SEC.load(Ordering::Relaxed) == section).then_some(own)
 }
 
 /// Called for every region mem makes.

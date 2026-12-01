@@ -8,6 +8,19 @@
 //! page file, and a later touch brings it back with no help from us. Commit does not fall; RAM in
 //! use does. A page mapped anew before its turn is left alone. Off by default.
 //!
+//! The drops are made by a thread of the trim's own, never by the thread that reports a send (a
+//! game thread or a stream worker): that thread only queues the page. The processor window's
+//! deferred unmaps stay on under the trim: an address whose unmap was deferred ("parked": no page
+//! shows there for the game, the Windows view is still mapped) keeps its page in the working set,
+//! and a pool page can be parked at several addresses, so every parked address is asked to leave
+//! at the trim's next pass, whatever its page is (`VICTORY_POOL_RELEASE_PARKED=0`: left alone).
+//! No view is unmapped for it.
+//!
+//! `VICTORY_POOL_RELEASE_WATCH=1` adds an audit, off by default: 10 s and 60 s after a page is
+//! dropped Windows is asked whether it is back in the working set and at which address (the
+//! processor window's or mem's own view's), counted for texture pages and window-buffer pages
+//! apart: the measure of who still reads a page whose bytes are on the card.
+//!
 //! The two Windows rules this rests on are tests here: an address of a section view that is not
 //! locked leaves the working set when unlocked (the call reports "not locked" and drops it), page
 //! by page and address by address, with its bytes intact; and the same holds for a section a
@@ -52,10 +65,10 @@ static LEFT_GPU: host::Counter = host::Counter::new("mem: pool release: sent pag
 static NOT_WHOLLY: host::Counter = host::Counter::new("mem: pool release: sent pages with bytes not wholly on the card (left alone)");
 static WINDOW_DELAYED: host::Counter = host::Counter::new("mem: pool release: sent pages read by a window fill, their trim delayed");
 static NOWHERE: host::Counter = host::Counter::new("mem: pool release: sent pages shown at no address mem knows (nothing to drop)");
-
-pub(crate) fn trim_on() -> bool {
-    trim()
-}
+static OWN_TRIMMED: host::Counter = host::Counter::new("mem: pool release: addresses of mem's own view of the pool asked to leave the working set (pages)");
+static PARKED_TRIMMED: host::Counter = host::Counter::new("mem: pool release: parked processor-window addresses (unmap deferred) asked to leave the working set (pages)");
+static PARKED_STALE: host::Counter = host::Counter::new("mem: pool release: parked processor-window addresses showing a page again at their turn (left alone)");
+static SPLIT: host::Counter = host::Counter::new("mem: pool release: runs of addresses Windows refused whole, asked again in halves");
 
 fn trim() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -92,8 +105,174 @@ static QUEUE: Mutex<VecDeque<(Instant, u32)>> = Mutex::new(VecDeque::new());
 /// has ever reported a `wholly` bit (`true` once running under `stream`).
 static WHOLLY: Mutex<(bool, Vec<u64>)> = Mutex::new((false, Vec::new()));
 
+/// By pool page: the card's window buffer holds its tile (stream's word, `pool_page_in_window`).
+static WINDOW: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Stream's word of how the card holds sent pool page `index`: `true` when the window buffer holds
+/// its tile (bytes a buffer bind reads; a later bind may have it copied again from the PC page),
+/// `false` when every byte of it lies in sent textures only. The trim's later check of dropped
+/// pages (`watch_check`) is counted by this.
+pub fn pool_page_in_window(index: u32, window: bool) {
+    let mut g = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let w = index as usize / 64;
+    if window {
+        if g.len() <= w {
+            g.resize(w + 1, 0);
+        }
+        g[w] |= 1u64 << (index % 64);
+    } else if let Some(slot) = g.get_mut(w) {
+        *slot &= !(1u64 << (index % 64));
+    }
+}
+
+/// What stream last said of pool page `index` with `pool_page_in_window` (stream's tests read it back).
+#[doc(hidden)]
+pub fn pool_page_in_window_now(index: u32) -> bool {
+    in_window(index)
+}
+
+fn in_window(index: u32) -> bool {
+    WINDOW.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize / 64).is_some_and(|&w| w >> (index % 64) & 1 != 0)
+}
+
+/// A pool page the trim dropped, watched for a later touch: when it was dropped, its address in
+/// the processor window and in mem's own view (0: none was dropped), whether the window buffer
+/// held it, and the checks made so far.
+#[derive(Clone, Copy)]
+struct Dropped {
+    at: Instant,
+    cpu: usize,
+    own: usize,
+    window: bool,
+    checks: u8,
+}
+
+static WATCH: Mutex<Option<std::collections::HashMap<u32, Dropped>>> = Mutex::new(None);
+/// Set once a page is watched: `forget` costs nothing before.
+static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A dropped page is checked this long after its drop, and once more after the second span.
+const FIRST_CHECK: Duration = Duration::from_secs(10);
+const SECOND_CHECK: Duration = Duration::from_secs(60);
+
+static CHECKED: [host::Counter; 2] = [
+    host::Counter::new("mem: pool release: dropped texture pages (every byte in sent textures) checked 10 s later for a touch"),
+    host::Counter::new("mem: pool release: dropped window-buffer pages checked 10 s later for a touch"),
+];
+static CHECKED_AGAIN: [host::Counter; 2] = [
+    host::Counter::new("mem: pool release: dropped texture pages still out at 10 s, checked again at 60 s"),
+    host::Counter::new("mem: pool release: dropped window-buffer pages still out at 10 s, checked again at 60 s"),
+];
+static BACK_AT_WINDOW: [host::Counter; 2] = [
+    host::Counter::new("mem: pool release: dropped texture pages found back in the working set at the processor window's address (read or written through the game's window)"),
+    host::Counter::new("mem: pool release: dropped window-buffer pages found back in the working set at the processor window's address (read or written through the game's window)"),
+];
+static BACK_AT_OWN: [host::Counter; 2] = [
+    host::Counter::new("mem: pool release: dropped texture pages found back in the working set at mem's own view (read by stream, or written by an arrival)"),
+    host::Counter::new("mem: pool release: dropped window-buffer pages found back in the working set at mem's own view (read by stream, or written by an arrival)"),
+];
+static UNJUDGED: host::Counter = host::Counter::new("mem: pool release: dropped pages that got new bytes, another tile or left the card's window before their first check (not judged)");
+
+/// `VICTORY_POOL_RELEASE_WATCH=1`: the trim's audit of dropped pages (`watch_check`). Off by
+/// default: it keeps a record of each dropped page and asks Windows about 32 addresses for it, about
+/// 30 ms of the trim thread a pass at most, which a run that is not measuring touches need not pay.
+/// With it off no page is watched, so `forget` and `watch_check` do nothing.
+fn watch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(test) || *ON.get_or_init(|| std::env::var("VICTORY_POOL_RELEASE_WATCH").as_deref() == Ok("1"))
+}
+
+fn watch(index: u32, d: Dropped) {
+    if !watch_on() {
+        return;
+    }
+    WATCH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(index, d);
+    WATCHING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Pool page `index` is no longer sent as it was (new bytes, another tile, out of the card's
+/// window): a touch of it from now on is its new use, so it is watched no more. Called under
+/// stream's lock: a map removal, no system call.
+fn forget(index: u32) {
+    if !WATCHING.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let gone = WATCH.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&index));
+    if gone.is_some_and(|d| d.checks == 0) {
+        UNJUDGED.hit();
+    }
+}
+
+/// (`VICTORY_POOL_RELEASE_WATCH=1` only.)
+/// The trim's question to Windows about the pages it dropped: is any 4 KiB of a page back in the
+/// working set, and at which address? A page left alone stays out; one read or written since is
+/// back at the address it was touched through: the processor window's (the game, or a reader of
+/// ours through that window) or mem's own view's (stream's readers; an arrival's writes end the
+/// watch before, in `forget`). Each page is asked `FIRST_CHECK` after its drop and, if still out,
+/// once more at `SECOND_CHECK`; a page found back is counted once and watched no more. At most
+/// `most` pages a pass. No lock is held while Windows is asked.
+fn watch_check(now: Instant, most: usize) {
+    if !WATCHING.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let due: Vec<(u32, Dropped)> = {
+        let g = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = g.as_ref() else { return };
+        m.iter()
+            .filter(|(_, d)| {
+                let age = now.saturating_duration_since(d.at);
+                (d.checks == 0 && age >= FIRST_CHECK) || (d.checks == 1 && age >= SECOND_CHECK)
+            })
+            .take(most)
+            .map(|(&i, &d)| (i, d))
+            .collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    const PARTS: usize = PAGE / 4096;
+    let mut addrs = Vec::with_capacity(due.len() * 2 * PARTS);
+    for (_, d) in &due {
+        for a in [d.cpu, d.own] {
+            if a != 0 {
+                addrs.extend((0..PARTS).map(|k| a + k * 4096));
+            }
+        }
+    }
+    let held = crate::resident::in_working_set(&addrs);
+    let mut g = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = g.as_mut() else { return };
+    let mut i = 0;
+    for (index, d) in due {
+        let mut back = [false; 2];
+        for (w, a) in [d.cpu, d.own].into_iter().enumerate() {
+            if a != 0 {
+                back[w] = held[i..i + PARTS].iter().any(|&h| h);
+                i += PARTS;
+            }
+        }
+        // Forgotten or dropped anew while Windows was asked: that answer is another page's.
+        let Some(e) = m.get_mut(&index).filter(|e| e.at == d.at && e.checks == d.checks) else { continue };
+        let kind = d.window as usize;
+        if d.checks == 0 { CHECKED[kind].hit() } else { CHECKED_AGAIN[kind].hit() };
+        if back[0] {
+            BACK_AT_WINDOW[kind].hit();
+        }
+        if back[1] {
+            BACK_AT_OWN[kind].hit();
+        }
+        if back[0] || back[1] || d.checks >= 1 {
+            m.remove(&index);
+        } else {
+            e.checks = 1;
+        }
+    }
+}
+
 /// Stream's mark of whether pool page `index` has every byte on the card (`SENT_WHOLLY`).
 pub fn pool_page_wholly(index: u32, wholly: bool) {
+    if !wholly {
+        forget(index);
+    }
     let mut g = WHOLLY.lock().unwrap_or_else(|e| e.into_inner());
     g.0 = true;
     let w = index as usize / 64;
@@ -115,6 +294,8 @@ fn is_wholly(index: u32) -> bool {
 /// Stream's word that a window fill just read pool page `index` after it was sent: push its turn
 /// back by `settle()` so the copy finishes before any trim.
 pub fn pool_page_window_filled(index: u32) {
+    // The window buffer holds its tile from now on.
+    pool_page_in_window(index, true);
     if !trim() {
         return;
     }
@@ -183,13 +364,95 @@ pub fn drop_from_working_set(va: usize, len: usize) -> bool {
 }
 
 /// Stream's word that pool page `index` is on the card: its turn to leave the working set comes
-/// after `SETTLE`. Pages whose turn has come go now.
+/// after `SETTLE`. Only queued here: the caller is a game thread or a stream worker, and the drops
+/// are the trim thread's.
 pub(crate) fn page_sent(index: u32) {
     if !trim() {
         return;
     }
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back((Instant::now(), index));
-    due();
+    start();
+}
+
+/// The trim's own thread, started at the first page queued: a pass every `cadence()`.
+fn start() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::Builder::new()
+            .name("mem pool release".into())
+            .spawn(|| loop {
+                std::thread::sleep(cadence());
+                due();
+            })
+            .expect("the mem pool release thread");
+    });
+}
+
+/// `VICTORY_POOL_RELEASE_PARKED=0`: parked processor-window addresses are left in the working set.
+fn parked_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_POOL_RELEASE_PARKED").as_deref() != Ok("0"))
+}
+
+/// Processor-window spans whose unmap was deferred since the last pass: (address, bytes).
+static PARKED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// mem's word (under its state lock) that `[va, va + len)` of the processor window no longer shows
+/// a page while its Windows view stays mapped. Only queued.
+pub(crate) fn parked(va: usize, len: usize) {
+    if !trim() || !parked_on() {
+        return;
+    }
+    park(va, len);
+    start();
+}
+
+fn park(va: usize, len: usize) {
+    PARKED.lock().unwrap_or_else(|e| e.into_inner()).push((va, len));
+}
+
+/// The parked addresses queued since the last pass, a page each, less those where `shows` a page
+/// again (mapped anew since: the game reads there, so it is left alone).
+fn parked_due(shows: impl Fn(usize) -> bool) -> Vec<usize> {
+    let spans = std::mem::take(&mut *PARKED.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut at = Vec::new();
+    for (va, len) in spans {
+        for a in (va..va + len).step_by(PAGE) {
+            if shows(a) {
+                PARKED_STALE.hit();
+            } else {
+                PARKED_TRIMMED.hit();
+                at.push(a);
+            }
+        }
+    }
+    at
+}
+
+/// Ask Windows to drop `n` pages from `va`; a run it refuses whole is asked again in halves, so one
+/// address it will not take (no view there any more) costs the others nothing. Returns the pages
+/// refused.
+fn drop_run(va: usize, n: usize) -> usize {
+    ASKED.hit();
+    if drop_from_working_set(va, n * PAGE) {
+        return 0;
+    }
+    if n == 1 {
+        return 1;
+    }
+    SPLIT.hit();
+    let half = n / 2;
+    drop_run(va, half) + drop_run(va + half * PAGE, n - half)
+}
+
+/// Drop every address of `at`, neighbours in one call. Returns the pages Windows refused.
+fn drop_all(at: Vec<usize>) -> usize {
+    let mut refused = 0;
+    for (va, n) in runs_of(at, 512) {
+        refused += drop_run(va, n);
+    }
+    REFUSED.add(refused as u64);
+    refused
 }
 
 /// Sorted page addresses as runs of neighbours: (first address, pages), no run over `most` pages.
@@ -206,29 +469,34 @@ pub(crate) fn runs_of(mut at: Vec<usize>, most: usize) -> Vec<(usize, usize)> {
     runs
 }
 
-/// Drop every queued page whose turn has come (from `page_sent`, and from the resident census's
-/// thread so the last pages of a burst are not left waiting for the next send). At most twice a
-/// second, each page once however often it was sent meanwhile, and neighbouring addresses in one
-/// call: a drop costs a system call and a word to every processor that the mapping is gone.
+/// One pass of the trim (its own thread, every `cadence()`): every queued page whose turn has
+/// come and every address parked since the last pass, each page once however often it was sent
+/// meanwhile, and neighbouring addresses in one call: a drop costs a system call and a word to
+/// every processor that the mapping is gone.
 pub(crate) fn due() {
     if !trim() {
         return;
     }
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let now = Instant::now();
-    let cad = cadence();
-    let wait = settle();
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|l| now.duration_since(l) < cad) {
-            return;
-        }
-        *last = Some(now);
+    let mut at = sent_due(now, settle());
+    at.extend(parked_due(crate::pages::shows_a_page));
+    if !at.is_empty() {
+        drop_all(at);
     }
+    // Pages dropped in earlier passes: back in the working set since? Only with
+    // VICTORY_POOL_RELEASE_WATCH=1 (no page is watched otherwise); 4,096 pages a pass: about 30 ms.
+    watch_check(now, 4096);
+}
+
+/// The addresses of the queued sent pages whose turn has come (`wait` after their last send or
+/// window fill): the processor window's, the card window's when it is really mapped, and mem's own
+/// view's. A page mapped anew since, one that left the GPU window (a system page now) and one
+/// with bytes the card does not hold give none.
+fn sent_due(now: Instant, wait: Duration) -> Vec<usize> {
     let mut ready = Vec::new();
     {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        while q.front().is_some_and(|&(t, _)| now.duration_since(t) >= wait) {
+        while q.front().is_some_and(|&(t, _)| now.saturating_duration_since(t) >= wait) {
             ready.push(q.pop_front().unwrap().1);
         }
         // A page sent again (or delayed by a window fill) since is dropped at that later turn, once.
@@ -238,47 +506,94 @@ pub(crate) fn due() {
     ready.sort_unstable();
     ready.dedup();
     if ready.is_empty() {
-        return;
+        return Vec::new();
     }
-    let Some(w) = crate::streaming::pool_windows() else { return };
-    let own = crate::state().pages.own_views().into_iter().find(|v| v.0 == w.section).map(|v| v.1);
+    let Some(w) = crate::streaming::pool_windows() else { return Vec::new() };
+    // mem's own view of the pool: published without the state lock once stream has read a page.
+    let own = crate::streaming::pool_own_view(w.section).or_else(|| crate::state().pages.own_views().into_iter().find(|v| v.0 == w.section).map(|v| v.1));
     let mut at: Vec<usize> = Vec::with_capacity(ready.len() * 3);
-    {
-        let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-        for index in ready {
-            if !crate::resident::still_sent(index) {
-                STALE.hit();
-                continue;
-            }
-            let tiles = shown.tiles_of(index);
-            // A page that left the GPU window is now a processor-only system page (or unmapped):
-            // never trim active system pages.
-            if tiles[1].is_none() {
-                LEFT_GPU.hit();
-                continue;
-            }
-            if !is_wholly(index) {
-                NOT_WHOLLY.hit();
-                continue;
-            }
-            let before = at.len();
-            at.extend(tiles[0].map(|t| w.cpu + t as usize * PAGE));
-            if !crate::streaming::gpu_window_virtual_only_active() {
-                at.extend(tiles[1].map(|t| w.gpu + t as usize * PAGE));
-            }
-            at.extend(own.map(|o| o + index as usize * PAGE));
-            if at.len() == before {
-                NOWHERE.hit();
-            } else {
-                DROPPED.hit();
-            }
+    let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    for index in ready {
+        if !crate::resident::still_sent(index) {
+            STALE.hit();
+            continue;
+        }
+        let tiles = shown.tiles_of(index);
+        // A page that left the GPU window is now a processor-only system page (or unmapped):
+        // never trim active system pages.
+        if tiles[1].is_none() {
+            LEFT_GPU.hit();
+            continue;
+        }
+        if !is_wholly(index) {
+            NOT_WHOLLY.hit();
+            continue;
+        }
+        let before = at.len();
+        let cpu = tiles[0].map_or(0, |t| w.cpu + t as usize * PAGE);
+        let own_at = own.map_or(0, |o| o + index as usize * PAGE);
+        if cpu != 0 {
+            at.push(cpu);
+        }
+        if !crate::streaming::gpu_window_virtual_only_active() {
+            at.extend(tiles[1].map(|t| w.gpu + t as usize * PAGE));
+        }
+        if own_at != 0 {
+            OWN_TRIMMED.hit();
+            at.push(own_at);
+        }
+        if at.len() == before {
+            NOWHERE.hit();
+        } else {
+            DROPPED.hit();
+            watch(index, Dropped { at: now, cpu, own: own_at, window: in_window(index), checks: 0 });
         }
     }
-    for (va, n) in runs_of(at, 512) {
-        ASKED.hit();
-        if !drop_from_working_set(va, n * PAGE) {
-            REFUSED.hit();
-        }
+    at
+}
+
+/// The trim's own steps for the tests of the whole path (`crate::tests`), without the
+/// `VICTORY_POOL_RELEASE` gate: (park a span, the parked addresses due, queue a sent page, the sent
+/// pages' addresses due, drop them).
+#[cfg(test)]
+pub(crate) mod steps {
+    use super::*;
+
+    pub(crate) fn park(va: usize, len: usize) {
+        super::park(va, len);
+    }
+
+    pub(crate) fn parked_due() -> Vec<usize> {
+        super::parked_due(crate::pages::shows_a_page)
+    }
+
+    pub(crate) fn queue(index: u32, sent: Instant) {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back((sent, index));
+    }
+
+    pub(crate) fn sent_due(now: Instant, wait: Duration) -> Vec<usize> {
+        super::sent_due(now, wait)
+    }
+
+    pub(crate) fn drop_all(at: Vec<usize>) -> usize {
+        super::drop_all(at)
+    }
+
+    /// (parked addresses asked, parked addresses left alone, sent pages left for having left the
+    /// GPU window, runs asked again in halves)
+    pub(crate) fn counts() -> [u64; 4] {
+        [PARKED_TRIMMED.get(), PARKED_STALE.get(), LEFT_GPU.get(), SPLIT.get()]
+    }
+
+    pub(crate) fn watch_check(now: Instant) {
+        super::watch_check(now, usize::MAX);
+    }
+
+    /// By kind (0 texture pages, 1 window-buffer pages): (checked at 10 s, checked again at 60 s,
+    /// back at the processor window's address, back at mem's own view); then the pages not judged.
+    pub(crate) fn watch_counts() -> ([[u64; 4]; 2], u64) {
+        let of = |k: usize| [CHECKED[k].get(), CHECKED_AGAIN[k].get(), BACK_AT_WINDOW[k].get(), BACK_AT_OWN[k].get()];
+        ([of(0), of(1)], UNJUDGED.get())
     }
 }
 
