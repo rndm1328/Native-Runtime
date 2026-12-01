@@ -230,6 +230,7 @@ fn recording(ty: D3D12_COMMAND_LIST_TYPE, alloc: usize, pipeline: *mut c_void) -
             host::log!("gfx: a pooled PC list's reset failed: {e}");
             return host::stop!("gfx: a pooled PC list could not be reset", None);
         }
+        OPENED.hit();
         crate::layouts::begin(raw);
         return Some(l);
     }
@@ -241,6 +242,7 @@ fn recording(ty: D3D12_COMMAND_LIST_TYPE, alloc: usize, pipeline: *mut c_void) -
             if let Ok(o) = l.cast::<ID3D12Object>() {
                 crate::name_object(&o, &format!("cut list {} type {}", MADE.fetch_add(1, Relaxed), ty.0));
             }
+            OPENED.hit();
             let raw = l.into_raw();
             crate::layouts::begin(raw);
             Some(raw as usize)
@@ -296,9 +298,51 @@ pub(crate) fn close(l: *mut c_void) {
     }
 }
 
+pub(crate) static OPENED: host::Counter = host::Counter::new("gfx: PC lists gfx opened on a game allocator itself (reset or made recording there: the part after a cut)");
+pub(crate) static CLOSED_MADE: host::Counter = host::Counter::new("gfx: PC lists made closed for a reset (no pooled list of the type had ended its last run)");
+
+/// A closed PC list of type `ty` that records nowhere: a pooled one whose last run ended (the
+/// pool's lists are closed), or a new one made closed.
+pub(crate) fn closed(ty: D3D12_COMMAND_LIST_TYPE) -> Option<usize> {
+    let pooled = {
+        let mut pool = POOL.lock().unwrap();
+        pool.iter().position(|&(t, l)| t == ty.0 && done(l)).map(|i| pool.swap_remove(i).1)
+    };
+    if pooled.is_some() {
+        return pooled;
+    }
+    let made: windows::core::Result<List> = match crate::device() {
+        Some(dev) => dev.cast::<ID3D12Device4>().and_then(|dev| unsafe { dev.CreateCommandList1(0, ty, D3D12_COMMAND_LIST_FLAG_NONE) }),
+        None => Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)),
+    };
+    match made {
+        Ok(l) => {
+            CLOSED_MADE.hit();
+            if let Ok(o) = l.cast::<ID3D12Object>() {
+                crate::name_object(&o, &format!("reset list {} type {}", CLOSED_MADE.get(), ty.0));
+            }
+            Some(l.into_raw() as usize)
+        }
+        Err(e) => {
+            host::log!("gfx: a closed PC list for a reset could not be made: {e}");
+            // The game's reset goes to the list still on the card: Direct3D takes it, and the
+            // list's next submission waits for that run (ran_before), as a list is run once at a time.
+            host::stop!("gfx: no PC list to swap in at a reset while the list's last run is on the card (reset as it is: its next submission waits for that run)", None)
+        }
+    }
+}
+
 /// The game list `l` was made or reset on `alloc`: a new recording. Its earlier PC lists go to
 /// the pool; a PC list whose last run has not ended is swapped for one that has, so the new
 /// recording never waits for the card (Direct3D lets a list reset while it runs, not run twice).
+///
+/// The list swapped in is taken closed and is not reset here: the game's reset, which follows,
+/// is its one reset on the allocator. (It was reset on the allocator and closed at once here,
+/// and then reset again by the game's reset: valid Direct3D 12, but an empty recording that is
+/// never submitted between two resets on one allocator. Measured on one card and driver, an
+/// RX 6900 XT on 32.0.21045.29003: with that pair at most resets, the process's CPU-visible
+/// video memory grew about 1 MiB a reset until it could not be reserved and the device was
+/// removed; without it, it stays level. A card that runs behind takes this path at most resets.)
 pub(crate) unsafe fn reset(l: *mut c_void, alloc: *mut c_void) {
     let p = crate::pre_list(l);
     p.sched_state.store(SCHED_CLEAN, Relaxed);
@@ -315,12 +359,7 @@ pub(crate) unsafe fn reset(l: *mut c_void, alloc: *mut c_void) {
     if now != 0 && !done(now) {
         let raw = now as *mut c_void;
         let ty = unsafe { List::from_raw_borrowed(&raw).unwrap().GetType() };
-        // A closed PC list for the game's reset: a pooled one, or a new one closed at once.
-        let other = recording(ty, s.alloc, std::ptr::null_mut()).filter(|&x| {
-            let raw = x as *mut c_void;
-            unsafe { List::from_raw_borrowed(&raw).unwrap().Close() }.is_ok()
-        });
-        if let Some(x) = other {
+        if let Some(x) = closed(ty) {
             set_real(l, x);
             give_back(now);
             SWAPS.hit();
