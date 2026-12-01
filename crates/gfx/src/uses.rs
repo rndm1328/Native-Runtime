@@ -49,8 +49,8 @@ fn chunk(c: usize) -> &'static [Row; CHUNK] {
 
 /// A game list call with the list's current pipeline (null: none bound, row 0).
 pub(crate) fn count(list: *mut std::ffi::c_void, what: Use) {
-    let p = crate::pre(list).pipeline.load(Relaxed);
-    let n = if p.is_null() { 0 } else { crate::pre(p).number.load(Relaxed) } as usize;
+    let p = crate::pre_list(list).pipeline.load(Relaxed);
+    let n = if p.is_null() { 0 } else { crate::pre_pipeline(p).number.load(Relaxed) } as usize;
     if n >= CHUNK * CHUNKS {
         PAST.hit();
         return;

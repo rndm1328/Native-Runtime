@@ -442,7 +442,7 @@ fn try_upgrade_obj(obj_ptr: usize) -> Option<*mut Obj> {
 }
 
 fn swap_obj_to_card(o: *mut Obj, new_res: &ID3D12Resource) {
-    let p = crate::pre(o as *mut c_void);
+    let p = crate::pre_resource(o as *mut c_void);
     let mut deferred: Vec<windows::core::IUnknown> = Vec::new();
     if let Some(old_parts) = p.take_parts() {
         for part in old_parts.iter() {
@@ -462,7 +462,7 @@ fn swap_obj_to_pc(o: *mut Obj, parts: Vec<Part>) {
     let Some(first_res) = parts.first().map(|p| p.res.clone()) else {
         return;
     };
-    let p = crate::pre(o as *mut c_void);
+    let p = crate::pre_resource(o as *mut c_void);
     let mut deferred: Vec<windows::core::IUnknown> = Vec::new();
     if let Some(old_parts) = p.take_parts() {
         for part in old_parts.iter() {
@@ -758,7 +758,7 @@ pub(crate) fn map_buffer(this: *mut c_void, range: *const D3D12_RANGE, out: *mut
     if !mem::o3::any_on() {
         return None;
     }
-    let va = crate::pre(this).at.load(Relaxed);
+    let va = crate::pre_resource(this).at.load(Relaxed);
     if va == 0 {
         return None;
     }
@@ -780,7 +780,7 @@ pub(crate) fn unmap_buffer(this: *mut c_void) -> bool {
     if !mem::o3::any_on() {
         return false;
     }
-    let va = crate::pre(this).at.load(Relaxed);
+    let va = crate::pre_resource(this).at.load(Relaxed);
     if va == 0 {
         return false;
     }

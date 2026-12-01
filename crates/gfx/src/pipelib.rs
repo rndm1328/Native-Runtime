@@ -36,10 +36,19 @@
 //!     `ID3D12PipelineLibrary1` is used. `auto` bypasses the library (and its `ONE_AT_A_TIME`
 //!     mutex) on AMD (`0x1002`) adapters reporting `D3D12_SHADER_CACHE_SUPPORT_DRIVER_MANAGED_CACHE`,
 //!     creating pipelines directly in parallel against the driver's disk cache.
-//!   - `VICTORY_PIPELINE_WARMUP=0`: disables the background warm-up thread at device creation.
+//!   - `VICTORY_PIPELINE_WARMUP=0|1|auto` (default `auto` = ON): controls background warm-up and
+//!     `warm-bound.tsv` / `programs/*.bin` retention. `auto` keeps warm-up ON (including on AMD
+//!     driver-managed cache bypass, where warming ~2k bound rows takes <1 s and cuts world-entry
+//!     pipeline waits 3–4×); `0`/`off` disables warm-up and routes AMD bypass onto the zero-retention
+//!     fast path.
+//!   - `VICTORY_WARMUP_DRAIN_PRESENTS=<N>` (default `2400`) / `VICTORY_WARMUP_RETAIN=1`: when
+//!     warm-up is active, drains unclaimed warm-up PSOs from `MAP` once `warm_up` finishes and
+//!     `presents >= N` (2400 presents lets both title screen and world entry claim warmed PSOs
+//!     before reclaiming any leftover unused rows).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -73,6 +82,129 @@ static MADE: host::Counter = host::Counter::new("gfx: pipelines made and stored 
 static UNKEYED: host::Counter = host::Counter::new("gfx: pipelines with a root signature pipelib was not told of (made directly, not stored)");
 static WARMED: host::Counter = host::Counter::new("gfx: pipelines rebuilt by the warm-up");
 static STALE: host::Counter = host::Counter::new("gfx: warm-list rows dropped as stale (root or program file gone, or the rebuild refused)");
+static WARM_SKIPPED_BYPASS: host::Counter = host::Counter::new("gfx: pipeline creates on AMD driver-managed cache fast path (zero WARM/MAP/programs/*.bin retention)");
+static WARM_MAP_DRAINED: host::Counter = host::Counter::new("gfx: unclaimed warm-up PSOs drained from MAP after boot window (VICTORY_WARMUP_DRAIN_PRESENTS)");
+
+static WARM_ENABLED: AtomicBool = AtomicBool::new(true);
+static WARMUP_DONE: AtomicBool = AtomicBool::new(false);
+static WARM_MAP_DRAINED_ONCE: AtomicBool = AtomicBool::new(false);
+static WARM_MAP_LIVE: AtomicUsize = AtomicUsize::new(0);
+static WARM_ROWS_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_WARM_OVERRIDE: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Pure predicate for whether `pipelib` warm-up / `warm-bound.tsv` / `programs/*.bin` retention
+/// runs:
+/// - Explicit `VICTORY_PIPELINE_WARMUP=1|on|true` forces warm-up on.
+/// - Explicit `VICTORY_PIPELINE_WARMUP=0|off|false` forces warm-up off (enabling the zero-retention
+///   AMD bypass fast path when `LIB_BYPASSED` is true).
+/// - Unset / `auto`: ON by default (paired A/B showed warming ~2k bound rows takes <1 s on AMD
+///   `DxcCache` and cuts world-entry pipeline waits 3–4×, while `drain_unclaimed_warm` reclaims
+///   any unused PSOs after world entry).
+fn warm_policy_for(override_val: Option<&str>, _bypassed: bool) -> bool {
+    if let Some(v) = override_val {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" => return true,
+            "0" | "off" | "false" => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Pure threshold parser for [`drain_unclaimed_warm`]:
+/// - `VICTORY_WARMUP_RETAIN=1|on|true` disables draining (returns `None`).
+/// - `VICTORY_WARMUP_DRAIN_PRESENTS=0|off|never` disables draining (returns `None`).
+/// - Default (unset / empty): `Some(2400)` presents (~80 s total / ~40 s into the world at 30 fps,
+///   after both title screen and world entry have claimed warmed PSOs).
+fn warm_drain_threshold(retain_env: Option<&str>, drain_env: Option<&str>) -> Option<u64> {
+    if let Some(v) = retain_env {
+        if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true") {
+            return None;
+        }
+    }
+    match drain_env.map(str::trim) {
+        None | Some("") => Some(2400),
+        Some(s) if matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "never" | "false") => None,
+        Some(s) => s.parse::<u64>().ok().filter(|&n| n > 0).or(Some(2400)),
+    }
+}
+
+fn warm_active() -> bool {
+    if !files_on() {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        if let Some(v) = *TEST_WARM_OVERRIDE.lock().unwrap() {
+            return v;
+        }
+        return true;
+    }
+    #[cfg(not(test))]
+    WARM_ENABLED.load(Relaxed)
+}
+
+/// Fast path when `ID3D12PipelineLibrary1` is bypassed, warm-up is off, and we are not running
+/// `--prebuild`: bypasses `graphics_key`/`compute_key` DXIL hashing, `WARM`, `MAP`, `ROOTS`,
+/// and `programs/*.bin` / `roots/*.bin` writes completely.
+fn bypass_warm_fast_path() -> bool {
+    LIB_BYPASSED.load(Relaxed) && !warm_active() && !prebuilding()
+}
+
+/// Publish pipelib live-retention gauges to the per-second performance meter (`tallies_to_meter`).
+pub(crate) fn metrics_to_meter() {
+    host::meter::gauge("gfx: pipelib warm map live PSOs", WARM_MAP_LIVE.load(Relaxed) as f64);
+    host::meter::gauge("gfx: pipelib WARM rows held", WARM_ROWS_LIVE.load(Relaxed) as f64);
+}
+
+fn drain_map_now() -> usize {
+    let mut g = MAP.lock().unwrap();
+    let n = g.as_ref().map_or(0, HashMap::len);
+    if let Some(m) = g.as_mut() {
+        m.clear();
+        m.shrink_to_fit();
+    }
+    WARM_MAP_LIVE.store(0, Relaxed);
+    if n > 0 {
+        WARM_MAP_DRAINED.add(n as u64);
+    }
+    n
+}
+
+/// Called once per present (`present.rs`): when warm-up is active and has finished rebuilding its
+/// list, drains any remaining unclaimed PSOs out of `MAP` once `presents` crosses the configured
+/// threshold (`VICTORY_WARMUP_DRAIN_PRESENTS`, default 600; disabled by `VICTORY_WARMUP_RETAIN=1`),
+/// returning VRAM/commit from unused warm-up PSOs to the OS and driver.
+pub(crate) fn drain_unclaimed_warm(presents: u64) {
+    if WARM_MAP_DRAINED_ONCE.load(Relaxed) || WARM_MAP_LIVE.load(Relaxed) == 0 || !WARMUP_DONE.load(Relaxed) {
+        return;
+    }
+    #[cfg(test)]
+    let thresh = warm_drain_threshold(
+        std::env::var("VICTORY_WARMUP_RETAIN").ok().as_deref(),
+        std::env::var("VICTORY_WARMUP_DRAIN_PRESENTS").ok().as_deref(),
+    );
+    #[cfg(not(test))]
+    let thresh = {
+        static THRESH: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        *THRESH.get_or_init(|| {
+            warm_drain_threshold(
+                std::env::var("VICTORY_WARMUP_RETAIN").ok().as_deref(),
+                std::env::var("VICTORY_WARMUP_DRAIN_PRESENTS").ok().as_deref(),
+            )
+        })
+    };
+    let Some(thresh) = thresh else { return };
+    if presents < thresh || WARM_MAP_DRAINED_ONCE.swap(true, Relaxed) {
+        return;
+    }
+    let drained = drain_map_now();
+    if drained > 0 {
+        host::log!("gfx: drained {drained} unclaimed warm-up PSOs from MAP at present {presents} (threshold {thresh}; set VICTORY_WARMUP_RETAIN=1 to keep)");
+    }
+}
 
 /// Files in use (the switch). Tests use files only in their own folder (`TEST_DIR`).
 fn files_on() -> bool {
@@ -108,10 +240,7 @@ pub(crate) fn scoped_dir(cache_root: &Path, engine_cache_root: &Path, engine_on:
     } else {
         cache_root.join("shader").join("index.tsv")
     };
-    let marker = std::fs::read_to_string(index)
-        .ok()
-        .and_then(|t| t.lines().next().map(str::to_string))
-        .unwrap_or_default();
+    let marker = crate::engine::first_line(&index);
     let scope = if engine_on {
         cache_scope(&marker)
     } else {
@@ -176,14 +305,14 @@ fn hex(k: u128) -> String {
 static ROOTS: Mutex<Option<HashMap<usize, u128>>> = Mutex::new(None);
 
 /// A root signature was made from `blob`: remember its content by the real object's address,
-/// and keep the blob for the warm-up.
+/// and keep the blob for the warm-up (skipped on the AMD driver-cache bypass fast path).
 pub(crate) fn root_made(real: usize, blob: &[u8]) -> u128 {
     let k = hash(blob);
-    if !files_on() {
+    if !files_on() || bypass_warm_fast_path() {
         return k;
     }
     ROOTS.lock().unwrap().get_or_insert_with(HashMap::new).insert(real, k);
-    if files_on() {
+    if warm_active() {
         write_once(&dir().join("roots").join(format!("{}.bin", hex(k))), blob);
     }
     k
@@ -222,15 +351,16 @@ struct Row {
     stream: Vec<u8>,
 }
 
-/// A graphics stream's key and row, with the programs to keep. `None`: the root is unknown.
-fn graphics_key(s: &[u8]) -> Option<(u128, Row, Vec<(u128, Vec<u8>)>)> {
+/// A graphics stream's key and row, with borrowed `(hash, ptr, len)` spans for the programs
+/// to keep on first sight (zero DXIL `Vec<u8>` clones). `None`: the root is unknown.
+fn graphics_key(s: &[u8]) -> Option<(u128, Row, Vec<(u128, usize, usize)>)> {
     let root = root_of(word(s, ROOT_PTR) as usize)?;
     Some(keyed(s, root, &hash, true))
 }
 
-/// A stream's key with its root's key `root`, each program named by `ident`; its programs kept
-/// when `keep`.
-fn keyed(s: &[u8], root: u128, ident: &dyn Fn(&[u8]) -> u128, keep: bool) -> (u128, Row, Vec<(u128, Vec<u8>)>) {
+/// A stream's key with its root's key `root`, each program named by `ident`; its program spans
+/// returned when `keep` without copying DXIL bytes.
+fn keyed(s: &[u8], root: u128, ident: &dyn Fn(&[u8]) -> u128, keep: bool) -> (u128, Row, Vec<(u128, usize, usize)>) {
     let mut canon = s.to_vec();
     canon[ROOT_PTR..ROOT_PTR + 8].fill(0);
     if canon.len() >= 0x2b0 {
@@ -252,7 +382,7 @@ fn keyed(s: &[u8], root: u128, ident: &dyn Fn(&[u8]) -> u128, keep: bool) -> (u1
             h.feed(&k.to_le_bytes());
             stages.push((f, k));
             if keep {
-                programs.push((k, b.to_vec()));
+                programs.push((k, p, len));
             }
         }
     }
@@ -318,12 +448,12 @@ const WARM_FILE: &str = "warm-bound.tsv";
 const WARM_MARKER_FILE: &str = "warm-marker.txt";
 
 fn current_shader_marker() -> Option<String> {
-    let (mode, index) = if crate::engine::on() {
-        ("engine", crate::engine::dir().join("index.tsv"))
+    let (mode, first) = if crate::engine::on() {
+        ("engine", crate::engine::index_header().trim().to_string())
     } else {
-        ("lifter", host::paths::cache_dir().join("shader").join("index.tsv"))
+        let index = host::paths::cache_dir().join("shader").join("index.tsv");
+        ("lifter", crate::engine::first_line(&index).trim().to_string())
     };
-    let first = std::fs::read_to_string(index).ok()?.lines().next()?.trim().to_string();
     (!first.is_empty()).then(|| format!("{mode}\t{first}"))
 }
 
@@ -418,8 +548,11 @@ struct Warm {
 static WARM: Mutex<Option<Warm>> = Mutex::new(None);
 static PROGRAMS_KEPT: Mutex<Option<HashSet<u128>>> = Mutex::new(None);
 
-fn asked(key: u128, row: &Row, programs: &[(u128, Vec<u8>)]) {
+fn asked(key: u128, row: &Row, programs: &[(u128, &[u8])]) {
     ASKED.hit();
+    if !warm_active() {
+        return;
+    }
     let mut g = WARM.lock().unwrap();
     let w = g.get_or_insert_with(Default::default);
     let e = w.rows.entry(key).or_insert_with(|| {
@@ -435,21 +568,26 @@ fn asked(key: u128, row: &Row, programs: &[(u128, Vec<u8>)]) {
         REPEATS.hit();
     }
     w.dirty = true;
+    WARM_ROWS_LIVE.store(w.rows.len(), Relaxed);
     drop(g);
-    if files_on() {
-        let mut kept = PROGRAMS_KEPT.lock().unwrap();
-        let kept = kept.get_or_insert_with(HashSet::new);
-        for (k, b) in programs {
-            if kept.insert(*k) {
-                write_once(&dir().join("programs").join(format!("{}.bin", hex(*k))), b);
-            }
+    let mut kept = PROGRAMS_KEPT.lock().unwrap();
+    let kept = kept.get_or_insert_with(HashSet::new);
+    for (k, b) in programs {
+        if kept.insert(*k) {
+            write_once(&dir().join("programs").join(format!("{}.bin", hex(*k))), b);
         }
     }
 }
 
 /// The warm-up's pipeline for `key`, taken out of the map (the game holds it from here).
 fn take(key: u128) -> Option<ID3D12PipelineState> {
-    MAP.lock().unwrap().as_mut()?.remove(&key)
+    let mut g = MAP.lock().unwrap();
+    let m = g.as_mut()?;
+    let removed = m.remove(&key);
+    if removed.is_some() {
+        WARM_MAP_LIVE.store(m.len(), Relaxed);
+    }
+    removed
 }
 
 /// A warm-up pipeline into the map, unless the game asked for `key` already this run (it made
@@ -460,7 +598,9 @@ fn keep_warmed(key: u128, p: &ID3D12PipelineState) {
     if WARM.lock().unwrap().as_ref().is_some_and(|w| w.rows.get(&key).is_some_and(|r| r.2 > 0)) {
         return;
     }
-    m.get_or_insert_with(HashMap::new).insert(key, p.clone());
+    let map = m.get_or_insert_with(HashMap::new);
+    map.insert(key, p.clone());
+    WARM_MAP_LIVE.store(map.len(), Relaxed);
 }
 
 // ---- the library ----
@@ -630,18 +770,19 @@ fn load<T>(key: u128, f: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows
     r
 }
 
-/// Pipelines inside Direct3D's create call now: key, since when, the thread, said already.
-static MAKING: Mutex<Vec<(u128, std::time::Instant, u32, bool)>> = Mutex::new(Vec::new());
+/// Pipelines inside Direct3D's create call now: (unique id, key, since when, the thread, said already).
+static MAKING: Mutex<Vec<(u64, u128, std::time::Instant, u32, bool)>> = Mutex::new(Vec::new());
+static NEXT_MAKING_ID: AtomicU64 = AtomicU64::new(1);
 static LONG_MAKES: host::Counter = host::Counter::new("gfx: pipelines over 5 s inside the driver's compiler (each logged with its key and the worker's stack)");
 
 /// A make from its start to its end (dropped): the watcher names one that stays over 5 s.
-struct Making(u128);
+struct Making(u64);
 fn making(key: u128) -> Making {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         std::thread::spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            for (key, since, tid, said) in MAKING.lock().unwrap().iter_mut() {
+            for (_, key, since, tid, said) in MAKING.lock().unwrap().iter_mut() {
                 if !*said && since.elapsed().as_secs() >= 5 {
                     *said = true;
                     LONG_MAKES.hit();
@@ -650,14 +791,15 @@ fn making(key: u128) -> Making {
             }
         });
     });
-    MAKING.lock().unwrap().push((key, std::time::Instant::now(), unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, false));
-    Making(key)
+    let id = NEXT_MAKING_ID.fetch_add(1, Relaxed);
+    MAKING.lock().unwrap().push((id, key, std::time::Instant::now(), unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, false));
+    Making(id)
 }
 impl Drop for Making {
     fn drop(&mut self) {
         let mut g = MAKING.lock().unwrap();
         if let Some(i) = g.iter().position(|m| m.0 == self.0) {
-            let (key, since, _, said) = g.swap_remove(i);
+            let (_, key, since, _, said) = g.swap_remove(i);
             if said {
                 host::log!("gfx: pipeline {} left the driver's compiler after {:.1} s", hex(key), since.elapsed().as_secs_f64());
             }
@@ -761,24 +903,44 @@ impl Drop for Normal {
 /// A graphics pipeline from gfx's stream (the game's layout, X-160, with the real root signature
 /// and the converted programs in place): from the map, the library, or `make` (then stored).
 pub(crate) fn graphics(stream: &mut [u8], make: impl FnOnce(&D3D12_PIPELINE_STATE_STREAM_DESC) -> windows::core::Result<ID3D12PipelineState>) -> windows::core::Result<ID3D12PipelineState> {
-    let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.len(), pPipelineStateSubobjectStream: stream.as_mut_ptr() as *mut _ };
-    if !files_on() {
-        return make(&desc);
-    }
-    let Some((key, row, programs)) = graphics_key(stream) else {
-        UNKEYED.hit();
-        return make(&desc);
-    };
-    // The bytes no field owns, zeroed in what Direct3D 12 sees too: a library compares the whole
-    // stream at a load, so one pipeline stored with one stack's leftovers refused every later
-    // stream of the same key (2,636 of gate4b's descriptions were such twins).
+    // The bytes no field owns, zeroed in what Direct3D 12 sees too: both a pipeline library and
+    // the driver's own disk shader cache hash/compare the stream, so stack leftovers in padding
+    // gaps would miss otherwise identical pipelines.
     if stream.len() >= 0x2b0 {
         for r in padding() {
             stream[r].fill(0);
         }
     }
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.len(), pPipelineStateSubobjectStream: stream.as_mut_ptr() as *mut _ };
+    if !files_on() {
+        return make(&desc);
+    }
+    if bypass_warm_fast_path() {
+        ASKED.hit();
+        WARM_SKIPPED_BYPASS.hit();
+        let t0 = std::time::Instant::now();
+        let p = {
+            let _m = making(0);
+            make(&desc)?
+        };
+        spent("make", 0, std::time::Duration::ZERO, t0.elapsed());
+        MADE.hit();
+        return Ok(p);
+    }
+    let Some((key, row, prog_spans)) = graphics_key(stream) else {
+        UNKEYED.hit();
+        return make(&desc);
+    };
     if !prebuilding() {
-        asked(key, &row, &programs);
+        if warm_active() {
+            let progs: Vec<(u128, &[u8])> = prog_spans
+                .iter()
+                .map(|&(k, p, len)| (k, unsafe { std::slice::from_raw_parts(p as *const u8, len) }))
+                .collect();
+            asked(key, &row, &progs);
+        } else {
+            ASKED.hit();
+        }
     }
     if let Some(p) = take(key) {
         MAP_HITS.hit();
@@ -811,6 +973,18 @@ pub(crate) fn compute(desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, cs: &[u8], make:
     if !files_on() {
         return make(desc);
     }
+    if bypass_warm_fast_path() {
+        ASKED.hit();
+        WARM_SKIPPED_BYPASS.hit();
+        let t0 = std::time::Instant::now();
+        let p = {
+            let _m = making(0);
+            make(desc)?
+        };
+        spent("make", 0, std::time::Duration::ZERO, t0.elapsed());
+        MADE.hit();
+        return Ok(p);
+    }
     let real = desc.pRootSignature.as_ref().map_or(0, |r| r.as_raw() as usize);
     let Some(root) = root_of(real) else {
         UNKEYED.hit();
@@ -818,7 +992,11 @@ pub(crate) fn compute(desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, cs: &[u8], make:
     };
     let (key, row) = compute_key(root, cs);
     if !prebuilding() {
-        asked(key, &row, &[(row.stages[0].1, cs.to_vec())]);
+        if warm_active() {
+            asked(key, &row, &[(row.stages[0].1, cs)]);
+        } else {
+            ASKED.hit();
+        }
     }
     if let Some(p) = take(key) {
         MAP_HITS.hit();
@@ -847,38 +1025,67 @@ pub(crate) fn compute(desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, cs: &[u8], make:
 
 // ---- writing ----
 
-fn warm_text(w: &Warm) -> String {
-    let mut t = String::from("key\tkind\tfirst_present\tasked\troot\tstages\tlayout\tstream\n");
+/// Stream `warm-bound.tsv` directly through a `BufWriter` to avoid multi-megabyte monolithic
+/// `String` spikes during periodic flushes.
+fn write_warm_tsv(path: &Path, w: &Warm) -> std::io::Result<()> {
+    use std::fmt::Write as _;
+    use std::io::Write;
+    let tmp = path.with_extension("tsv.tmp");
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    f.write_all(b"key\tkind\tfirst_present\tasked\troot\tstages\tlayout\tstream\n")?;
+    let mut hex_buf = String::new();
     for k in &w.order {
         let (r, first, n) = &w.rows[k];
-        let stages = r.stages.iter().map(|(o, h)| format!("{o:#x}:{}", hex(*h))).collect::<Vec<_>>().join(";");
-        let layout = r.layout.iter().map(|(n, f)| format!("{n},{}", f.map(|x| x.to_string()).join(","))).collect::<Vec<_>>().join(";");
-        let stream: String = r.stream.iter().map(|b| format!("{b:02x}")).collect();
-        t += &format!("{}\t{}\t{first}\t{n}\t{}\t{stages}\t{layout}\t{stream}\n", hex(*k), if r.compute { "compute" } else { "graphics" }, hex(r.root));
+        write!(f, "{:032x}\t{}\t{first}\t{n}\t{:032x}\t", k, if r.compute { "compute" } else { "graphics" }, r.root)?;
+        for (i, (o, h)) in r.stages.iter().enumerate() {
+            if i > 0 {
+                f.write_all(b";")?;
+            }
+            write!(f, "{o:#x}:{h:032x}")?;
+        }
+        f.write_all(b"\t")?;
+        for (i, (name, fields)) in r.layout.iter().enumerate() {
+            if i > 0 {
+                f.write_all(b";")?;
+            }
+            write!(f, "{name},{},{},{},{},{},{}", fields[0], fields[1], fields[2], fields[3], fields[4], fields[5])?;
+        }
+        f.write_all(b"\t")?;
+        hex_buf.clear();
+        for &b in &r.stream {
+            let _ = write!(hex_buf, "{b:02x}");
+        }
+        f.write_all(hex_buf.as_bytes())?;
+        f.write_all(b"\n")?;
     }
-    t
+    f.flush()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
-/// Write the warm list and serialize the library, each when something changed.
+/// Write the warm list, bound list, and serialize the library, each when something changed.
 pub(crate) fn flush() {
     if !files_on() {
         return;
     }
     let d = dir();
     let _ = std::fs::create_dir_all(&d);
-    let text = WARM.try_lock().ok().and_then(|mut g| g.as_mut().filter(|w| w.dirty).map(|w| {
-        w.dirty = false;
-        warm_text(w)
-    }));
-    for (name, t) in [(WARM_FILE, text), ("bound.tsv", bound_text())] {
-        if let Some(t) = t {
-            let tmp = d.join(name).with_extension("tsv.tmp");
-            if std::fs::write(&tmp, t).is_ok() {
-                let _ = std::fs::rename(&tmp, d.join(name));
+    if let Ok(mut g) = WARM.try_lock() {
+        if let Some(w) = g.as_mut().filter(|w| w.dirty) {
+            if write_warm_tsv(&d.join(WARM_FILE), w).is_ok() {
+                w.dirty = false;
             }
         }
     }
-    if !LIB_BYPASSED.load(std::sync::atomic::Ordering::Relaxed) {
+    if let Some(t) = bound_text() {
+        let path = d.join("bound.tsv");
+        let tmp = path.with_extension("tsv.tmp");
+        if std::fs::write(&tmp, t).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    if !LIB_BYPASSED.load(Relaxed) {
         if let Ok(mut g) = LIB.try_lock() {
             let _normal = Normal::now();
             if let Some(l) = g.as_mut() {
@@ -911,7 +1118,8 @@ pub(crate) fn flush() {
 
 // ---- the start and the warm-up ----
 
-/// At device creation: open the library, start the flusher, and warm up from the last run's list.
+/// At device creation: open the library, start the flusher, and warm up from the last run's list
+/// when warm-up is enabled.
 pub(crate) fn start(dev: &ID3D12Device) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let mut first = false;
@@ -922,6 +1130,7 @@ pub(crate) fn start(dev: &ID3D12Device) {
         return;
     }
     if !files_on() {
+        WARM_ENABLED.store(false, Relaxed);
         host::log!("gfx: pipeline library off (VICTORY_PIPELINE_CACHE=off): no files, no warm-up");
         return;
     }
@@ -930,22 +1139,26 @@ pub(crate) fn start(dev: &ID3D12Device) {
             host::log!("gfx: pipeline warm-up list ({WARM_FILE}) cleared (shader cache marker changed; will refill this run)");
         }
     }
-    let rows = read_warm(&dir().join(WARM_FILE));
-    seed(&rows);
     *LIB.lock().unwrap() = open(dev);
     host::on_write(flush);
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(30));
         flush();
     });
-    // VICTORY_PIPELINE_WARMUP=0: no warm-up. With a prebuilt library its list is every pipeline
-    // of the game (154,414 rows in gate4s), all made and held on the card until the game asks:
-    // about 5 GB of card budget at the idle start screen, and the world load then went over the
-    // budget. The library still answers each pipeline the game asks for, on the workers.
-    if std::env::var("VICTORY_PIPELINE_WARMUP").as_deref() == Ok("0") {
-        host::log!("gfx: pipeline warm-up off (VICTORY_PIPELINE_WARMUP=0): {} rows left to the library", rows.len());
+    let bypassed = LIB_BYPASSED.load(Relaxed);
+    let warmup_env = std::env::var("VICTORY_PIPELINE_WARMUP").ok();
+    let warm = warm_policy_for(warmup_env.as_deref(), bypassed);
+    WARM_ENABLED.store(warm, Relaxed);
+    if !warm {
+        if bypassed && warmup_env.is_none() {
+            host::log!("gfx: pipeline warm-up off by default (driver-managed shader cache active; zero WARM/MAP/programs/*.bin retention; set VICTORY_PIPELINE_WARMUP=1 to force)");
+        } else {
+            host::log!("gfx: pipeline warm-up off (VICTORY_PIPELINE_WARMUP={:?})", warmup_env.as_deref().unwrap_or("0"));
+        }
         return;
     }
+    let rows = read_warm(&dir().join(WARM_FILE));
+    seed(&rows);
     let n = rows.len();
     let dev = dev.clone();
     std::thread::spawn(move || {
@@ -994,15 +1207,17 @@ fn seed(rows: &[(u128, Row)]) {
             w.rows.insert(*k, (r.clone(), 0, 0));
         }
     }
+    WARM_ROWS_LIVE.store(w.rows.len(), Relaxed);
 }
 
 /// Rebuild each row on worker threads at idle priority, into the map: (rebuilt, stale; stale
 /// rows not asked this run leave the list).
 fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    WARMUP_DONE.store(false, Relaxed);
+    WARM_MAP_DRAINED_ONCE.store(false, Relaxed);
     let (warmed, stale) = (AtomicU64::new(0), AtomicU64::new(0));
     let gone = Mutex::new(Vec::new());
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next = AtomicUsize::new(0);
     let roots: Mutex<HashMap<u128, Option<ID3D12RootSignature>>> = Mutex::new(HashMap::new());
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(2).max(1);
     std::thread::scope(|sc| {
@@ -1013,7 +1228,7 @@ fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
                 }
                 loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let i = next.fetch_add(1, Relaxed);
                     let Some((key, row)) = rows.get(i) else { break };
                     // A refused rebuild is a stale row, not a debug-layer stop.
                     match crate::errors_expected(|| rebuild(dev, &roots, *key, row)) {
@@ -1039,8 +1254,10 @@ fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
             let rows = &w.rows;
             w.order.retain(|k| rows.contains_key(k));
             w.dirty = true;
+            WARM_ROWS_LIVE.store(w.rows.len(), Relaxed);
         }
     }
+    WARMUP_DONE.store(true, Relaxed);
     (warmed.into_inner(), stale.into_inner())
 }
 

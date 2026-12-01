@@ -92,7 +92,7 @@ pub(crate) fn read(list: *mut c_void, real: *mut c_void, bits: i32) {
     if real.is_null() {
         return;
     }
-    let mut g = crate::pre(list).bufs.lock().unwrap();
+    let mut g = crate::pre_list(list).bufs.lock().unwrap();
     let Some(b) = g.at(real) else { return };
     if b.now == 0 || !b.explicit && b.now & WRITES == 0 {
         // Promoted from COMMON, or adding to a promoted read.
@@ -113,7 +113,7 @@ pub(crate) fn write(list: *mut c_void, real: *mut c_void, state: i32) {
     if real.is_null() {
         return;
     }
-    let mut g = crate::pre(list).bufs.lock().unwrap();
+    let mut g = crate::pre_list(list).bufs.lock().unwrap();
     let Some(b) = g.at(real) else { return };
     if b.now == state {
         return;
@@ -130,14 +130,14 @@ pub(crate) fn write(list: *mut c_void, real: *mut c_void, state: i32) {
 
 /// Whether the model holds a state for `real` (a buffer not on an upload or read-back heap).
 pub(crate) fn holds(list: *mut c_void, real: *mut c_void) -> bool {
-    crate::pre(list).bufs.lock().unwrap().at(real).is_some()
+    crate::pre_list(list).bufs.lock().unwrap().at(real).is_some()
 }
 
 /// The game's legacy transition of buffer `real` to `after` (slot 26): `Some(before)` to send it
 /// from, `None` to leave it out (already there). A resource this model does not hold (a texture,
 /// an upload or read-back buffer) is `Some(game's)`, sent as given.
 pub(crate) fn game_transition(list: *mut c_void, real: *mut c_void, game_before: i32, after: i32) -> Option<i32> {
-    let mut g = crate::pre(list).bufs.lock().unwrap();
+    let mut g = crate::pre_list(list).bufs.lock().unwrap();
     let Some(b) = g.at(real) else { return Some(game_before) };
     if b.now == after {
         GAME_SAME.hit();
@@ -161,7 +161,7 @@ pub(crate) fn read_carry() -> bool {
 /// At the close of `list`'s PC list (the game's, or a cut): every buffer it wrote or moved goes
 /// back to COMMON (one barrier call); those it only read stay, and are recorded for `joins`.
 pub(crate) fn close(list: *mut c_void) {
-    let mut g = crate::pre(list).bufs.lock().unwrap();
+    let mut g = crate::pre_list(list).bufs.lock().unwrap();
     // Off (`VICTORY_READ_CARRY=0`): every buffer used goes back, as before.
     let on = read_carry();
     let only_read = |b: &Buf| on && !b.moved && b.now != 0 && b.now & WRITES == 0;
@@ -210,7 +210,7 @@ pub(crate) fn joins(pc: *mut c_void, left: &mut Vec<usize>) -> bool {
 
 /// At the game's reset of `list`.
 pub(crate) fn reset(list: *mut c_void) {
-    crate::pre(list).bufs.lock().unwrap().0.clear();
+    crate::pre_list(list).bufs.lock().unwrap().0.clear();
 }
 
 /// Counters for the tests.

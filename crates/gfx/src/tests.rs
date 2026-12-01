@@ -218,7 +218,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert_eq!(pc_desc1(&tex1).Layout, D3D12_TEXTURE_LAYOUT_UNKNOWN);
     let mut streamed: P = std::ptr::null_mut();
     assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, sva, &tex1, -1, std::ptr::null(), &NO_IID, &mut streamed).is_ok());
-    assert!(real_resource(streamed) == real_resource(surface) && pre(streamed).streamed.load(Relaxed));
+    assert!(real_resource(streamed) == real_resource(surface) && pre_resource(streamed).streamed.load(Relaxed));
     let pitch = w as u64 * 4;
     let buf = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: pitch * h as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
@@ -341,7 +341,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob2 = blob2.unwrap();
     let mut root_table: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob2.GetBufferPointer(), blob2.GetBufferSize(), &NO_IID, &mut root_table).is_ok());
-    assert_eq!(pre(root_table).root.get(), Some(&roots::RootInfo { draw: Some(2), fade: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(1), table: vec![Some(0), None, None, None, None, None, None] }), "the remainder table follows the game's one parameter");
+    assert_eq!(pre_root(root_table).root.get(), Some(&roots::RootInfo { draw: Some(2), fade: Some(3), remainder: Some(4), facts: Some(5), slots: Some(6), starts: Some(1), table: vec![Some(0), None, None, None, None, None, None] }), "the remainder table follows the game's one parameter");
     // A constant buffer 4 bytes off the 16-byte line: a raw view, its remainder in the table, carried by a copy.
     let fake = 0x5000_0000_0000usize;
     let cbuf = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -488,7 +488,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let blob3 = blob3.unwrap();
     let mut root_cbvs: P = std::ptr::null_mut();
     assert!(call!(dev, 16, fn(u32, *const c_void, usize, *const GUID, *mut P) -> HRESULT, 0, blob3.GetBufferPointer(), blob3.GetBufferSize(), &NO_IID, &mut root_cbvs).is_ok());
-    assert_eq!(pre(root_cbvs).root.get(), Some(&roots::RootInfo { draw: Some(3), fade: Some(4), remainder: Some(5), facts: Some(6), slots: Some(7), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None, None] }));
+    assert_eq!(pre_root(root_cbvs).root.get(), Some(&roots::RootInfo { draw: Some(3), fade: Some(4), remainder: Some(5), facts: Some(6), slots: Some(7), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None, None] }));
     let b3 = unsafe { std::slice::from_raw_parts(blob3.GetBufferPointer() as *const u8, blob3.GetBufferSize()) };
     assert_eq!(roots::info(b3), roots::RootInfo { draw: Some(3), fade: Some(4), remainder: Some(5), facts: Some(6), slots: Some(7), starts: Some(2), table: vec![Some(0), None, None, None, None, None, None, None] });
 
@@ -498,8 +498,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     let parts: Vec<ID3D12Resource> = (0..2).map(|_| real_resource(committed(dev, D3D12_HEAP_TYPE_DEFAULT, &half, D3D12_RESOURCE_STATE_COMMON)).unwrap()).collect();
     let split_va = 0x5100_0000_0000u64;
     let split = wrap(Kind::Resource, parts[0].clone()) as P;
-    pre(split).at.store(split_va, Relaxed);
-    pre(split).set_parts(parts.iter().enumerate().map(|(i, r)| Part { offset: i as u64 * 4096, len: 4096, res: r.clone(), res_off: 0, card: true }).collect());
+    pre_resource(split).at.store(split_va, Relaxed);
+    pre_resource(split).set_parts(parts.iter().enumerate().map(|(i, r)| Part { offset: i as u64 * 4096, len: 4096, res: r.clone(), res_off: 0, card: true }).collect());
     assert_eq!(call!(split, 11, fn() -> u64,), split_va, "a resource at a game address answers that address");
     let mut mapped: *mut c_void = std::ptr::null_mut();
     assert!(call!(split, 8, fn(u32, *const D3D12_RANGE, *mut *mut c_void) -> HRESULT, 0, std::ptr::null(), &mut mapped).is_ok());
@@ -525,8 +525,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert_eq!(raw_span(4100, 4092, 64, 0), (1024, 17, 4));
     // A resource over two in-place parts (lane B from acd8b66: every graphics-heap part in place).
     let made_inplace = wrap(Kind::Resource, parts[0].clone()) as P;
-    pre(made_inplace).at.store(0x5300_0000_0000, Relaxed);
-    pre(made_inplace).set_parts(parts.iter().enumerate().map(|(i, r)| Part { offset: i as u64 * 4096, len: 4096, res: r.clone(), res_off: 0, card: false }).collect());
+    pre_resource(made_inplace).at.store(0x5300_0000_0000, Relaxed);
+    pre_resource(made_inplace).set_parts(parts.iter().enumerate().map(|(i, r)| Part { offset: i as u64 * 4096, len: 4096, res: r.clone(), res_off: 0, card: false }).collect());
     // make_parts as slot 133 calls it: a card part registered as its span's home, an in-place
     // part on its home's buffer at the home's offset; the card home goes with the resource.
     let made_va = 0x5200_0000_0000u64;
@@ -538,8 +538,8 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(ps[1].card && unsafe { ps[1].res.GetDesc() }.Width == 8192);
     assert_eq!(mem::home(made_va + 4096).map(|h| (h.resource.as_raw(), h.offset)), Some((ps[1].res.as_raw(), 0)));
     let made = wrap(Kind::Resource, ps[0].res.clone()) as P;
-    pre(made).at.store(made_va, Relaxed);
-    pre(made).set_parts(ps);
+    pre_resource(made).at.store(made_va, Relaxed);
+    pre_resource(made).set_parts(ps);
     call!(made, 2, fn() -> u32,);
     assert!(mem::home(made_va + 4096).is_none(), "a card part's home goes with its resource");
     mem::clear_home(made_va as usize, 4096);
@@ -559,7 +559,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(call!(dev, 86, fn(*const [u64; 2], *const GUID, *mut P) -> HRESULT, &sdesc, &NO_IID, &mut lacking_pipe).is_ok());
     // Recorded (later.rs): the game's object is back at once, made only at its first bind.
     std::thread::sleep(std::time::Duration::from_millis(100));
-    assert!(pre(lacking_pipe).pending.load(Acquire), "not made before a list binds it");
+    assert!(pre_pipeline(lacking_pipe).pending.load(Acquire), "not made before a list binds it");
     assert_eq!(programs::MISSING_PIPELINES.get(), 0);
     // The same description released unbound: never made.
     let mut unbound: P = std::ptr::null_mut();
@@ -586,11 +586,11 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             call!(list, 25, fn(P), lacking_pipe);
             call!(list, 25, fn(P), std::ptr::null_mut());
             let t = std::time::Instant::now();
-            while pre(lacking_pipe).pending.load(Acquire) {
+            while pre_pipeline(lacking_pipe).pending.load(Acquire) {
                 assert!(t.elapsed().as_secs() < 30, "a pipeline still being made 30 s after its bind");
                 std::thread::yield_now();
             }
-            assert!(real_of(lacking_pipe).is_null() && pre(lacking_pipe).lacks.get().is_some());
+            assert!(real_of(lacking_pipe).is_null() && pre_pipeline(lacking_pipe).made().and_then(|m| m.lacks.as_ref()).is_some());
             assert_eq!(programs::MISSING_PIPELINES.get(), 1, "the unbound one was never made");
             assert_eq!(MADE_AT_BIND.get(), 1);
         }
@@ -601,7 +601,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             // (b1 space 900) with a raw view of the buffer it lives in.
             let vbv = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: (fake + 0x100) as u64, SizeInBytes: 64, StrideInBytes: 16 };
             call!(list, 48, fn(u32, u32, *const D3D12_VERTEX_BUFFER_VIEW), 0, 1, &vbv);
-            assert!(pre(list).draw.lock().unwrap().vbs[0].size == 64);
+            assert!(pre_list(list).draw.lock().unwrap().vbs[0].size == 64);
             let counts = (draw::DRAW_CONSTANTS.get(), draw::OWN_VIEWS.get());
             draw_constants(list, 7, 7);
             assert_eq!((draw::DRAW_CONSTANTS.get(), draw::OWN_VIEWS.get()), (counts.0 + 1, counts.1 + 1));
@@ -620,12 +620,12 @@ fn the_game_start_runs_through_our_tables_on_warp() {
             (s2[3], s2[4]) = (c2.as_ptr() as u64, c2.len() as u64);
             let mut cold: P = std::ptr::null_mut();
             assert!(call!(dev, 86, fn(*const [u64; 2], *const GUID, *mut P) -> HRESULT, &[0x2b0u64, s2.as_ptr() as u64], &NO_IID, &mut cold).is_ok());
-            assert!(pre(cold).pending.load(Acquire));
+            assert!(pre_pipeline(cold).pending.load(Acquire));
             let counts = (WAITED.get(), MADE_HERE.get());
-            pre(list).pipeline.store(cold, Relaxed);
+            pre_list(list).pipeline.store(cold, Relaxed);
             call!(list, 12, fn(u32, u32, u32, u32), 3, 1, 0, 0);
-            pre(list).pipeline.store(std::ptr::null_mut(), Relaxed);
-            assert!(!pre(cold).pending.load(Acquire), "made before the draw went on");
+            pre_list(list).pipeline.store(std::ptr::null_mut(), Relaxed);
+            assert!(!pre_pipeline(cold).pending.load(Acquire), "made before the draw went on");
             assert_eq!((WAITED.get(), MADE_HERE.get()), (counts.0 + 1, counts.1 + 1));
         }
         if frame == 2 {
@@ -1917,7 +1917,7 @@ fn world(timing: bool) {
     // Its group size as pipeline_made keeps it (DispatchX in threads, slot 80).
     let [tx, ty, tz] = shader::container::chunk(&cs, b"PSV0").and_then(shader::sig::psv_numthreads).unwrap();
     assert_eq!([tx, ty, tz], [4, 1, 1]);
-    pre(cpipe).threads.store(tx as u64 | (ty as u64) << 21 | (tz as u64) << 42, Relaxed);
+    pre_pipeline(cpipe).threads.store(tx as u64 | (ty as u64) << 21 | (tz as u64) << 42, Relaxed);
     let mut blend = D3D12_BLEND_DESC::default();
     for t in &mut blend.RenderTarget {
         *t = D3D12_RENDER_TARGET_BLEND_DESC { SrcBlend: D3D12_BLEND_ONE, DestBlend: D3D12_BLEND_ZERO, BlendOp: D3D12_BLEND_OP_ADD, SrcBlendAlpha: D3D12_BLEND_ONE, DestBlendAlpha: D3D12_BLEND_ZERO, BlendOpAlpha: D3D12_BLEND_OP_ADD, LogicOp: D3D12_LOGIC_OP_NOOP, RenderTargetWriteMask: 0xf, ..Default::default() };
@@ -2316,7 +2316,7 @@ fn world(timing: bool) {
     submit(5);
     wait(5);
     // The target's last writer is this submission (writers.rs): its barriers and clears.
-    let q = pre(queue);
+    let q = pre_queue(queue);
     let (wf, wv) = last_write(&real_resource(rt).unwrap()).expect("the target's last writing submission");
     assert_eq!((wf.as_raw(), wv), (q.fence.get().unwrap().as_raw(), q.signalled.load(Relaxed)), "the queue's own fence and the value after it");
     let e_u1 = debug_errors();
@@ -2391,8 +2391,8 @@ fn world(timing: bool) {
     on_texture_read_back(pattern_read_back);
     let mut game_mem = vec![0u8; 4096];
     let mut dst_mem = vec![0u8; 256];
-    let (tva, at0) = (game_mem.as_mut_ptr() as u64, pre(rt).at.load(Relaxed));
-    pre(rt).at.store(tva, Relaxed);
+    let (tva, at0) = (game_mem.as_mut_ptr() as u64, pre_resource(rt).at.load(Relaxed));
+    pre_resource(rt).at.store(tva, Relaxed);
     TEXTURES_AT.write().unwrap().insert(tva, (rt as usize, 4096));
     mem::set_home(tva as usize, 4096, &real_resource(rt).unwrap(), 0);
     let outs = COPIES_OUT.get();
@@ -2404,7 +2404,7 @@ fn world(timing: bool) {
     assert!(dst_mem.iter().enumerate().all(|(i, &b)| b == (i + 256) as u8 ^ 0x5a), "the texture's bytes read back before the signal passed");
     mem::clear_home(tva as usize, 4096);
     TEXTURES_AT.write().unwrap().remove(&tva);
-    pre(rt).at.store(at0, Relaxed);
+    pre_resource(rt).at.store(at0, Relaxed);
 
     if timing {
         // Each family N times through gfx's table, then the same call on the PC objects.
@@ -3403,7 +3403,7 @@ fn states_on_homes(k: StatesKit) {
         let mut o: P = std::ptr::null_mut();
         assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, home2_va as u64, &d1, -1, std::ptr::null(), &NO_IID, &mut o).is_ok());
         assert_eq!(real_of(o), home2.as_raw(), "the record over both pages: the home's one buffer");
-        assert_eq!(pre(o).parts_arc().map_or(1, |p| p.len()), 1, "one part, not one per page");
+        assert_eq!(pre_resource(o).parts_arc().map_or(1, |p| p.len()), 1, "one part, not one per page");
         o
     };
     let at = 0x10010u64;
@@ -3450,8 +3450,10 @@ fn a_programs_second_form_is_decided_at_its_first_ask() {
     empty.extend(32u32.to_le_bytes());
     empty.extend(0u32.to_le_bytes());
     let b = engine::Bounded::raw(&empty, engine::Bind::default());
+    assert!(b.has_build_inputs(), "unmade bounded form holds build inputs before first partial dispatch");
     let _ = b.pipeline();
     assert!(b.decided(), "the form is decided before the dispatch goes on, not queued");
+    assert!(!b.has_build_inputs(), "bounded build inputs must be released immediately after decision");
 }
 
 /// A pipeline's fade form is handed to the workers at the pipeline's first bind, once, and is
@@ -3483,6 +3485,7 @@ fn a_fade_form_is_made_by_a_worker_from_the_first_bind() {
     empty.extend(32u32.to_le_bytes());
     empty.extend(0u32.to_le_bytes());
     let fade = std::sync::Arc::new(engine::Fade::new(&[0u8; 0x400], &[], (root, std::sync::Arc::new(engine::Layout::default()), empty.into())));
+    assert!(fade.has_build_inputs(), "unmade fade form holds build inputs before decision");
     let (ahead0, at_draw0) = engine::Fade::counts();
     fade.make_ahead();
     fade.make_ahead();
@@ -3492,6 +3495,7 @@ fn a_fade_form_is_made_by_a_worker_from_the_first_bind() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(fade.decided(), "a worker decided the form with no faded draw");
+    assert!(!fade.has_build_inputs(), "fade build inputs must be released immediately after decision");
     let _ = fade.pipeline();
     assert_eq!(engine::Fade::counts().1, at_draw0, "the first faded draw found it decided: nothing made on the drawing thread");
 }
@@ -4307,16 +4311,16 @@ fn card_view_heap_sizes() {
 fn a_draw_waits_for_its_pipeline_however_long_and_is_never_skipped() {
     let list = wrap_raw(Kind::List, std::ptr::null_mut()) as *mut c_void;
     let p = later_pipeline();
-    let _ = pre(p).game_key.set(0x1234);
+    pre_pipeline(p).set_game_key(0x1234);
     let at = p as usize;
     later::park(at, Box::new(move || {
         std::thread::sleep(std::time::Duration::from_millis(40));
-        pre(at as *mut c_void).pending.store(false, Release);
+        pre_pipeline(at as *mut c_void).pending.store(false, Release);
     }));
-    pre(list).pipeline.store(p, Relaxed);
+    pre_list(list).pipeline.store(p, Relaxed);
     let (w0, ms0) = (WAITED.get(), WAIT_MS.get());
     assert!(ready(list), "the draw goes once its pipeline is made");
-    assert!(!pre(p).pending.load(Acquire));
+    assert!(!pre_pipeline(p).pending.load(Acquire));
     assert_eq!(WAITED.get(), w0 + 1);
     assert!(WAIT_MS.get() >= ms0 + 30, "the wait's size is kept: {} ms", WAIT_MS.get() - ms0);
     assert!(WAIT_MAX.get() >= 30);
@@ -4549,7 +4553,7 @@ fn a_release_waits_only_for_lists_that_recorded() {
     release_after_recorded(vec![r.clone()]);
     assert_eq!(refs(&r), before, "let go at once: no list has recorded");
     assert!(card_mark().passed(), "a card mark passes at once");
-    assert!(lists.iter().all(|&l| pre(l).held.lock().unwrap().is_empty()), "nothing pushed into an idle list");
+    assert!(lists.iter().all(|&l| pre_list(l).held.lock().unwrap().is_empty()), "nothing pushed into an idle list");
 
     // One list records a use: a UAV barrier on a buffer of the game's (slot 26).
     let buf = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 4096, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() }, D3D12_RESOURCE_STATE_COMMON);
@@ -4560,14 +4564,14 @@ fn a_release_waits_only_for_lists_that_recorded() {
     let mark = card_mark();
     assert_eq!(refs(&r), before + 1, "held by the list that recorded");
     assert!(!mark.passed());
-    assert!(lists.iter().filter(|&&x| x != l).all(|&x| pre(x).held.lock().unwrap().is_empty()), "the idle lists still hold nothing");
+    assert!(lists.iter().filter(|&&x| x != l).all(|&x| pre_list(x).held.lock().unwrap().is_empty()), "the idle lists still hold nothing");
 
     // Its submission, run to the end; the next drain lets both go.
     assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
     call!(queue, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
     assert_eq!(holders(), 0, "a list submitted once holds nothing (its holds are the queue's)");
-    assert!(pre(l).held.lock().unwrap().is_empty(), "what it held went with the run");
-    let q = pre(queue);
+    assert!(pre_list(l).held.lock().unwrap().is_empty(), "what it held went with the run");
+    let q = pre_queue(queue);
     let ran = || {
         while unsafe { q.fence.get().unwrap().GetCompletedValue() } < q.signalled.load(Acquire) {
             std::thread::yield_now();
@@ -4616,11 +4620,11 @@ fn a_release_waits_only_for_lists_that_recorded() {
     // makes the list a holder (lists[10]: reset and idle), so a buffer a build names stays until
     // the list ran.
     let built = lists[10];
-    assert!(pre(built).held.lock().unwrap().is_empty());
+    assert!(pre_list(built).held.lock().unwrap().is_empty());
     assert!(real_list4(built).is_some());
     assert_eq!(holders(), 2, "a list rt records on holds as from a recorded call");
     release_after_recorded(vec![r.clone()]);
-    assert_eq!(pre(built).held.lock().unwrap().len(), 1, "it holds the release until its submission");
+    assert_eq!(pre_list(built).held.lock().unwrap().len(), 1, "it holds the release until its submission");
     // A list released while holding leaves the holders (release_later must never reach it).
     for &x in &lists {
         assert_eq!(call!(x, 2, fn() -> u32,), 0);
@@ -5653,4 +5657,56 @@ fn viewcache_i2_bypass_off_shadow_and_on_on_warp() {
     viewcache::test_set_bypass_mode(prev_mode);
     call!(buf, 2, fn() -> u32,);
     assert_eq!(debug_errors(), errors_before, "I2 bypass WARP test produced D3D12 debug errors");
+}
+
+/// Deterministic regression test for the compact `Pre` split, lazy `PipelineMade` allocation,
+/// and `OBJECT_NAMES` cleanup on object release.
+#[test]
+fn pre_layout_is_compact_and_cleans_object_names_on_release() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    assert!(std::mem::size_of::<Pre>() <= 128, "Pre grew past 128 B: {}", std::mem::size_of::<Pre>());
+    assert_eq!(std::mem::align_of::<Pre>(), 16, "Pre must be 16-byte aligned for COM wrapper layout");
+    assert_eq!(std::mem::offset_of!(Pre, holder), 0, "Pre.holder must sit at offset 0 for victory_list_record");
+
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+
+    // Create a wrapped fence, name it via SetName (slot 6), and verify OBJECT_NAMES + gauge
+    // clean up on final Release (slot 2).
+    let mut fence: P = std::ptr::null_mut();
+    let hr = call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut fence);
+    assert!(hr.is_ok() && !fence.is_null());
+
+    let real_fence = real_of(fence);
+    let names_before = OBJECT_NAMES_LEN.load(Relaxed);
+    let real_obj = unsafe { ID3D12Object::from_raw_borrowed(&real_fence) }.expect("wrapped fence real object");
+    name_object(real_obj, "test-cleanup-fence");
+    assert_eq!(OBJECT_NAMES_LEN.load(Relaxed), names_before + 1, "name_object must record entry in OBJECT_NAMES");
+    assert_eq!(object_name(real_fence), "test-cleanup-fence");
+
+    assert_eq!(call!(fence, 2, fn() -> u32,), 0, "final release of fence");
+    assert_eq!(OBJECT_NAMES_LEN.load(Relaxed), names_before, "Release must remove entry from OBJECT_NAMES");
+    assert_eq!(object_name(real_fence), format!("{real_fence:p}"), "released object's name must not leak in OBJECT_NAMES");
+
+    // Verify a parked PipelinePre increments LIVE_PIPELINES without allocating PipelineMade.
+    let (pipes0, made0) = (LIVE_PIPELINES.load(Relaxed), LIVE_PIPELINES_MADE.load(Relaxed));
+    let parked = wrap_raw(Kind::Pipeline, std::ptr::null_mut()) as P;
+    assert_eq!(LIVE_PIPELINES.load(Relaxed), pipes0 + 1);
+    assert_eq!(LIVE_PIPELINES_MADE.load(Relaxed), made0, "parked pipeline must not allocate PipelineMade");
+    assert_eq!(call!(parked, 2, fn() -> u32,), 0);
+    assert_eq!(LIVE_PIPELINES.load(Relaxed), pipes0, "releasing parked pipeline decrements LIVE_PIPELINES");
+    println!(
+        "Pre layout sizes: Pre={} PipelinePre={} PipelineMade={} ResourcePre={} ListPre={} QueuePre={} RootSigPre={}",
+        std::mem::size_of::<Pre>(),
+        std::mem::size_of::<PipelinePre>(),
+        std::mem::size_of::<PipelineMade>(),
+        std::mem::size_of::<ResourcePre>(),
+        std::mem::size_of::<ListPre>(),
+        std::mem::size_of::<QueuePre>(),
+        std::mem::size_of::<RootSigPre>(),
+    );
 }

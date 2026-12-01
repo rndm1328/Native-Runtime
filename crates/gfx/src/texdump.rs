@@ -432,13 +432,13 @@ pub(crate) fn on_draw(list: *mut c_void, pipe: u64, user: &[(u32, Vec<u32>)]) {
         return;
     }
     let Some(v) = crate::views::get() else { return };
-    let rts = *crate::pre(list).rt_formats.lock().unwrap_or_else(|e| e.into_inner());
+    let rts = crate::pre_list(list).rt_formats();
     let rt_count = rts.iter().filter(|&&f| f != 0).count() as u8;
     // Only record color-producing passes (skip shadow/depth-only draws to keep frame table focused).
     if rt_count == 0 {
         return;
     }
-    let tables: [u64; 8] = std::array::from_fn(|i| crate::pre(list).tables[i].load(Relaxed));
+    let tables: [u64; 8] = std::array::from_fn(|i| crate::pre_list(list).tables[i].load(Relaxed));
 
     // Collect candidate (slot, source, is_walk) outside SRV_MAP lock where possible.
     let mut walk_hits: Vec<(usize, String)> = Vec::new();

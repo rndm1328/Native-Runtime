@@ -380,7 +380,7 @@ mod tests {
     //! every dispatch runs, and no Direct3D error follows.
     use super::*;
     use crate::passes::tests::{compute, game_pipeline, uav_buffer};
-    use crate::{pre, wrap, Kind, List};
+    use crate::{pre_list, pre_queue, wrap, Kind, List};
 
     /// As the game calls it: through the table from one wrapper (exe: X-448), so the key's two
     /// places are one site and one caller each (a direct call here would be inlined, and a loop
@@ -400,7 +400,7 @@ mod tests {
         let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }) }.unwrap();
         let f: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         let qo = wrap(Kind::Queue, q.clone()) as *mut c_void;
-        let _ = pre(qo).fence.set(f.clone());
+        let _ = pre_queue(qo).fence.set(f.clone());
         let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(ty) }.unwrap();
 
         let (wrs, writer) = compute(dev, "RWByteAddressBuffer b : register(u0);\n[numthreads(1,1,1)] void main() { b.Store3(0, uint3(2, 1, 1)); }");
@@ -484,7 +484,7 @@ mod tests {
             t(&counter, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             real.SetComputeRootSignature(&crs);
             real.SetComputeRootUnorderedAccessView(0, counter.GetGPUVirtualAddress());
-            pre(list).pipeline.store(counting, Relaxed);
+            pre_list(list).pipeline.store(counting, Relaxed);
             wrapper(list, sig, o_card, 1);
             wrapper(list, sig, o_copied, 1);
             wrapper(list, sig, o_upload, std::hint::black_box(9));

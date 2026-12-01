@@ -60,7 +60,7 @@ use windows::core::HRESULT;
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{device, part_at, pc, pre, real_of, typed, List};
+use super::{device, part_at, pc, pre_resource, real_of, typed, List};
 
 static COPIES: host::Counter = host::Counter::new("gfx: texture copies (list slot 85, CopyTextureRegion + 1)");
 static WHOLE: host::Counter = host::Counter::new("gfx: whole-resource copies (list slot 86, CopyResource + 1)");
@@ -216,8 +216,8 @@ pub fn on_texture_read_back(f: ReadBack) {
 /// Stream's read-back of game texture `o` (its card bytes into the game's memory at its address,
 /// in the console layout); false with none registered or a failed one.
 pub(crate) fn read_back(o: *mut c_void) -> bool {
-    let p = pre(o);
-    let (at, Some(d)) = (p.at.load(Relaxed), p.game_desc.get().map(|g| g.0)) else { return false };
+    let p = pre_resource(o);
+    let (at, Some(d)) = (p.at.load(Relaxed), p.game_desc().map(|g| g.0)) else { return false };
     let l = crate::texture_layout(o).unwrap_or(0);
     let r = unsafe { typed::<ID3D12Resource>(o) };
     READ_BACK.get().is_some_and(|f| f(at, r, &d, l, 1))
@@ -249,9 +249,9 @@ fn scratch(this: *mut c_void) -> usize {
 
 pub(crate) unsafe fn map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE, out: *mut *mut c_void) -> HRESULT {
     TEXTURE_MAPS.hit();
-    let p = pre(this);
+    let p = pre_resource(this);
     let at = p.at.load(Relaxed);
-    let Some(d) = p.game_desc.get().map(|g| g.0).filter(|_| at != 0) else {
+    let Some(d) = p.game_desc().map(|g| g.0).filter(|_| at != 0) else {
         host::log!("gfx: the processor maps a texture (subresource {sub}) made with no game address");
         return host::stop!("gfx: the processor maps a texture with no game address (no console bytes to point at; memory of its own)", {
             if !out.is_null() {
@@ -305,16 +305,17 @@ pub(crate) unsafe fn map(this: *mut c_void, sub: u32, range: *const D3D12_RANGE,
 /// after it, which the once-a-frame conversion takes.
 pub(crate) unsafe fn unmap(this: *mut c_void, _sub: u32, _range: *const D3D12_RANGE) {
     TEXTURE_UNMAPS.hit();
-    if let Some(d) = pre(this).game_desc.get().map(|g| g.0).filter(|d| d.Flags.0 & 7 != 0) {
+    let p = pre_resource(this);
+    if let Some(d) = p.game_desc().map(|g| g.0).filter(|d| d.Flags.0 & 7 != 0) {
         // Read back at its map; what the map wrote goes back to the card (stream knows the
         // map's mode).
         if let Some(f) = WRITE_BACK.get() {
-            f(pre(this).at.load(Relaxed), unsafe { typed::<ID3D12Resource>(this) }, &d, crate::texture_layout(this).unwrap_or(u32::MAX));
+            f(p.at.load(Relaxed), unsafe { typed::<ID3D12Resource>(this) }, &d, crate::texture_layout(this).unwrap_or(u32::MAX));
         }
         return;
     }
     if let Some((_, f)) = PROCESSOR_TEXTURES.get() {
-        f(Some(pre(this).at.load(Relaxed)));
+        f(Some(p.at.load(Relaxed)));
     }
 }
 
@@ -393,8 +394,8 @@ mod tests {
         unsafe { dev.CreateCommittedResource3(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, None, &mut res) }.unwrap();
         let o = super::super::wrap(super::super::Kind::Resource, res.unwrap()) as *mut c_void;
         let at = 0x1f90710000u64;
-        pre(o).at.store(at, Relaxed);
-        let _ = pre(o).game_desc.set(super::super::GameDesc::of1(&D3D12_RESOURCE_DESC1 { Layout: D3D12_TEXTURE_LAYOUT(0x100), Flags: D3D12_RESOURCE_FLAGS(0x300000), ..desc }));
+        pre_resource(o).at.store(at, Relaxed);
+        pre_resource(o).set_game_desc(super::super::GameDesc::of1(&D3D12_RESOURCE_DESC1 { Layout: D3D12_TEXTURE_LAYOUT(0x100), Flags: D3D12_RESOURCE_FLAGS(0x300000), ..desc }));
         let mut out = std::ptr::null_mut();
         assert_eq!(unsafe { map(o, 0, &D3D12_RANGE { Begin: 1024, End: 2048 }, &mut out) }, S_OK);
         assert_eq!(out as u64, at, "byte 0: the game adds the offset");

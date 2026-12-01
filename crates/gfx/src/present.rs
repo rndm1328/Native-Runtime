@@ -426,6 +426,7 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         crate::frames::shown(k, &pr.swap);
         crate::tallies_to_meter();
         host::meter::present();
+        crate::pipelib::drain_unclaimed_warm(host::meter::presents());
         // Diag: the watched programs' last inputs every 300 presents, not only in a stall report
         // (a run with no stall printed none).
         if !crate::watch::keys().is_empty() && host::meter::presents() % 300 == 0 {

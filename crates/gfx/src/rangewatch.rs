@@ -397,8 +397,8 @@ fn snap(list: *mut c_void, what: &'static str) {
         return;
     }
     let Ok(l7) = unsafe { crate::typed::<crate::List>(list) }.cast::<ID3D12GraphicsCommandList7>() else { return };
-    let p = crate::pre(list).pipeline.load(Relaxed);
-    let pipeline = if p.is_null() { 0 } else { crate::pre(p).number.load(Relaxed) };
+    let p = crate::pre_list(list).pipeline.load(Relaxed);
+    let pipeline = if p.is_null() { 0 } else { crate::pre_pipeline(p).number.load(Relaxed) };
     let name = crate::object_name(crate::real_of(list));
     let ty = ty_of(list).0;
     // A buffer is written only as an unordered-access view or a copy destination (query resolves

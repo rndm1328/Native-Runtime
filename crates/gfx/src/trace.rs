@@ -54,7 +54,7 @@ fn on() -> bool {
 }
 
 fn ring<'a>(list: *mut c_void) -> &'a Ring {
-    &crate::pre(list).trace
+    &crate::pre_list(list).trace
 }
 
 /// A call on game list `list`. A reset clears the ring first.

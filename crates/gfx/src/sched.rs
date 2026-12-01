@@ -242,7 +242,7 @@ fn recording(ty: D3D12_COMMAND_LIST_TYPE, alloc: usize, pipeline: *mut c_void) -
 /// the pool; a PC list whose last run has not ended is swapped for one that has, so the new
 /// recording never waits for the card (Direct3D lets a list reset while it runs, not run twice).
 pub(crate) unsafe fn reset(l: *mut c_void, alloc: *mut c_void) {
-    let mut s = crate::pre(l).sched.lock().unwrap();
+    let mut s = crate::pre_list(l).sched.lock().unwrap();
     for g in s.segs.drain(..) {
         give_back(g.list);
     }
@@ -279,14 +279,14 @@ fn set_real(l: *mut c_void, x: usize) {
 /// before the rest.
 pub(crate) unsafe fn wait(l: *mut c_void, at: usize, value: u64) {
     if unsafe { cut(l) } {
-        crate::pre(l).sched.lock().unwrap().waits.push((at, value));
+        crate::pre_list(l).sched.lock().unwrap().waits.push((at, value));
         crate::passes::gate(l, at, value, true); // lane I2 (diag): the gate's cell
     }
 }
 
 /// List slot 72 (flags 0) at its place: the value is the cell's after the work before it.
 pub(crate) unsafe fn write(l: *mut c_void, at: usize, value: u64) {
-    crate::pre(l).sched.lock().unwrap().writes.push((at, value));
+    crate::pre_list(l).sched.lock().unwrap().writes.push((at, value));
     if unsafe { cut(l) } {
         crate::passes::gate(l, at, value, false); // lane I2 (diag): the gate's cell
     }
@@ -296,7 +296,7 @@ pub(crate) unsafe fn write(l: *mut c_void, at: usize, value: u64) {
 // write and a wait); a count of work since the last cut would save that list.
 /// End the game list's PC list here and record on a new one with the same state.
 unsafe fn cut(l: *mut c_void) -> bool {
-    let p = crate::pre(l);
+    let p = crate::pre_list(l);
     let (v, r) = unsafe { crate::pc::<List>(l) };
     let ty = unsafe { (v.base__.GetType)(r) };
     let (alloc, open) = {
@@ -365,7 +365,7 @@ pub(crate) struct Part {
 /// The game list's PC lists in order, with their waits and writes (the same each time a closed
 /// list runs again).
 pub(crate) fn parts(l: *mut c_void) -> Vec<Part> {
-    let s = crate::pre(l).sched.lock().unwrap();
+    let s = crate::pre_list(l).sched.lock().unwrap();
     let mut v: Vec<Part> = s.segs.iter().map(|g| Part { waits: g.waits.clone(), list: g.list as *mut c_void, writes: g.writes.clone() }).collect();
     v.push(Part { waits: s.waits.clone(), list: crate::real_of(l), writes: s.writes.clone() });
     v
@@ -421,7 +421,7 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
     let mut left: Vec<usize> = Vec::new();
     // Texture layouts (layouts.rs): a fix-up list before a list whose first barriers expect a
     // texture elsewhere than the lists submitted before it left it.
-    let (ty, done) = if on { (unsafe { queue.GetDesc() }.Type, crate::pre(q).fence.get().map(|f| (f, crate::pre(q).signalled.load(Relaxed) + 1))) } else { (D3D12_COMMAND_LIST_TYPE(0), None) };
+    let (ty, done) = if on { (unsafe { queue.GetDesc() }.Type, crate::pre_queue(q).fence.get().map(|f| (f, crate::pre_queue(q).signalled.load(Relaxed) + 1))) } else { (D3D12_COMMAND_LIST_TYPE(0), None) };
     let flush = |batch: &mut Vec<*mut c_void>, left: &mut Vec<usize>, layout_ticks: &mut u64, exec_ticks: &mut u64| {
         if run && !batch.is_empty() {
             let (ex, lay) = unsafe { execute(q, queue, batch) };
@@ -504,7 +504,7 @@ unsafe fn execute(_q: *mut c_void, queue: &ID3D12CommandQueue, lists: &[*mut c_v
     let te1 = host::frames::qpc();
     crate::layouts::executed(queue);
     let te2 = host::frames::qpc();
-    crate::rangewatch::executed(queue, crate::pre(_q).signalled.load(Relaxed) + 1, lists); // lane I2 (diag)
+    crate::rangewatch::executed(queue, crate::pre_queue(_q).signalled.load(Relaxed) + 1, lists); // lane I2 (diag)
     (te1.saturating_sub(te0), te2.saturating_sub(te1))
 }
 
@@ -697,7 +697,7 @@ fn orig<F: Copy>(slot: usize) -> F {
 /// A state call kept: the last per (slot, key); a root signature that changes drops the
 /// arguments bound under the old one (Direct3D's rule).
 fn keep(l: *mut c_void, slot: usize, key: u64, a: Args) {
-    let mut s = crate::pre(l).sched.lock().unwrap();
+    let mut s = crate::pre_list(l).sched.lock().unwrap();
     let k = &mut s.keep;
     match (slot, &a) {
         // The same root signature again keeps its place, ahead of its arguments.
@@ -840,13 +840,13 @@ fn brackets(ty: i32) -> bool {
 }
 unsafe extern "system" fn k28(l: P, heap: P, ty: i32, i: u32) {
     if brackets(ty) {
-        crate::pre(l).sched.lock().unwrap().open_queries += 1;
+        crate::pre_list(l).sched.lock().unwrap().open_queries += 1;
     }
     unsafe { orig::<unsafe extern "system" fn(P, P, i32, u32)>(28)(l, heap, ty, i) }
 }
 unsafe extern "system" fn k29(l: P, heap: P, ty: i32, i: u32) {
     if brackets(ty) {
-        let mut s = crate::pre(l).sched.lock().unwrap();
+        let mut s = crate::pre_list(l).sched.lock().unwrap();
         s.open_queries = (s.open_queries - 1).max(0);
     }
     unsafe { orig::<unsafe extern "system" fn(P, P, i32, u32)>(29)(l, heap, ty, i) }

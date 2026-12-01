@@ -17,7 +17,7 @@
 //! draws on one timeline, with the gates' cells and each queue's idle time.
 
 use crate::uses::Use;
-use crate::{pre, real_of, List};
+use crate::{pre_list, pre_pipeline, real_of, List};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -410,8 +410,8 @@ pub(crate) fn call(list: *mut c_void, what: Use, indirect: bool) {
     if !matches!(what, Use::Dispatch) && census_on() {
         crate::argcensus::draw_seen();
     }
-    let p = pre(list).pipeline.load(Relaxed);
-    let n = if p.is_null() { 0 } else { pre(p).number.load(Relaxed) };
+    let p = pre_list(list).pipeline.load(Relaxed);
+    let n = if p.is_null() { 0 } else { pre_pipeline(p).number.load(Relaxed) };
     let named = with_open(list, |rec| {
         if !rec.times {
             return false;
@@ -436,7 +436,7 @@ pub(crate) fn call(list: *mut c_void, what: Use, indirect: bool) {
     });
     if named == Some(true) && !p.is_null() {
         let mut g = NAMES.lock().unwrap();
-        g.get_or_insert_with(Default::default).entry(n).or_insert_with(|| pre(p).programs.get().cloned().unwrap_or_default());
+        g.get_or_insert_with(Default::default).entry(n).or_insert_with(|| pre_pipeline(p).made().and_then(|m| m.programs.clone()).unwrap_or_default());
     }
 }
 
@@ -739,7 +739,7 @@ pub(crate) mod tests {
     /// A game pipeline object of ours over `pso`, numbered `n`.
     pub(crate) fn game_pipeline(pso: &ID3D12PipelineState, n: u64) -> *mut c_void {
         let p = wrap(Kind::Pipeline, pso.clone()) as *mut c_void;
-        pre(p).number.store(n, Relaxed);
+        pre_pipeline(p).number.store(n, Relaxed);
         p
     }
 
@@ -786,7 +786,7 @@ pub(crate) mod tests {
                     real.SetComputeRootSignature(rs);
                     real.SetPipelineState(pso);
                     real.SetComputeRootUnorderedAccessView(0, uav.GetGPUVirtualAddress());
-                    pre(list).pipeline.store(game[k], Relaxed);
+                    pre_list(list).pipeline.store(game[k], Relaxed);
                     call(list, Use::Dispatch, false);
                     real.Dispatch(64, 1, 1);
                 }
@@ -857,7 +857,7 @@ pub(crate) mod tests {
                     real.SetComputeRootSignature(rs);
                     real.SetPipelineState(pso);
                     real.SetComputeRootUnorderedAccessView(0, uav.GetGPUVirtualAddress());
-                    pre(list).pipeline.store(g, Relaxed);
+                    pre_list(list).pipeline.store(g, Relaxed);
                     for j in 0..=k {
                         call(list, Use::Dispatch, k == 2);
                         if k == 2 {
@@ -900,7 +900,7 @@ pub(crate) mod tests {
         let real2: List = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
         let list2 = wrap(Kind::List, real2.clone()) as *mut c_void;
         opened(list2);
-        pre(list2).pipeline.store(game[0], Relaxed);
+        pre_list(list2).pipeline.store(game[0], Relaxed);
         call(list2, Use::Dispatch, false);
         closing(list2);
         assert!(!LISTS.lock().unwrap().as_ref().unwrap().contains_key(&(list2 as usize)), "switch off: no record");

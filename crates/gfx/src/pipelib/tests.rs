@@ -335,19 +335,55 @@ fn bypass_library_predicate_handles_vendor_flag_and_overrides() {
     assert!(bypass_library_for(Some("auto"), 0x1002, true), "explicit auto uses default heuristic");
 }
 
-/// When `ID3D12PipelineLibrary1` is bypassed (e.g. AMD driver-managed shader cache), pipelines
-/// are created directly in parallel without touching `ONE_AT_A_TIME` or writing a library file,
-/// while `warm-bound.tsv` and `warm_up` still operate normally.
+#[test]
+fn warm_policy_and_drain_threshold_predicates() {
+    assert!(warm_policy_for(None, true), "AMD bypass defaults warm-up ON (paired A/B: <1 s warm-up, 3-4x fewer waits)");
+    assert!(warm_policy_for(Some("auto"), true), "explicit auto on AMD bypass keeps warm-up ON");
+    assert!(warm_policy_for(None, false), "library mode defaults warm-up ON");
+    assert!(warm_policy_for(Some("auto"), false), "explicit auto in library mode keeps warm-up ON");
+    assert!(warm_policy_for(Some("1"), true), "explicit 1 forces warm-up ON in bypass");
+    assert!(warm_policy_for(Some("on"), true), "explicit on forces warm-up ON in bypass");
+    assert!(warm_policy_for(Some("true"), true), "explicit true forces warm-up ON in bypass");
+    assert!(!warm_policy_for(Some("0"), true), "explicit 0 disables warm-up in bypass (zero-retention fast path)");
+    assert!(!warm_policy_for(Some("0"), false), "explicit 0 forces warm-up OFF in library mode");
+    assert!(!warm_policy_for(Some("off"), false), "explicit off forces warm-up OFF in library mode");
+    assert!(!warm_policy_for(Some("false"), false), "explicit false forces warm-up OFF in library mode");
+
+    assert_eq!(warm_drain_threshold(None, None), Some(2400));
+    assert_eq!(warm_drain_threshold(None, Some("")), Some(2400));
+    assert_eq!(warm_drain_threshold(None, Some("120")), Some(120));
+    assert_eq!(warm_drain_threshold(None, Some("0")), None);
+    assert_eq!(warm_drain_threshold(None, Some("off")), None);
+    assert_eq!(warm_drain_threshold(None, Some("never")), None);
+    assert_eq!(warm_drain_threshold(Some("1"), Some("120")), None);
+    assert_eq!(warm_drain_threshold(Some("true"), None), None);
+}
+
+/// When `ID3D12PipelineLibrary1` is bypassed (e.g. AMD driver-managed shader cache):
+/// 1. With `VICTORY_PIPELINE_WARMUP=0` (`warm_active() == false`), pipelines are created directly
+///    in parallel without acquiring `ONE_AT_A_TIME`, with ZERO `WARM` / `MAP` / `programs/*.bin` /
+///    `roots/*.bin` retention, while `bound.tsv` still flushes normally.
+/// 2. With default warm-up (`warm_active() == true`), `warm-bound.tsv` streams via `write_warm_tsv`,
+///    `warm_up` populates `MAP`, and `drain_unclaimed_warm` deterministically reclaims unclaimed
+///    PSOs once presents pass the drain threshold (`2400`).
 #[test]
 fn driver_cache_bypass_runs_parallel_without_library_lock() {
     let _guard = PIPELIB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _b = BOUND_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let d = std::env::temp_dir().join(format!("pipelib-bypass-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     *TEST_DIR.lock().unwrap() = Some(d.clone());
+    *TEST_WARM_OVERRIDE.lock().unwrap() = Some(false);
     *LIB.lock().unwrap() = None;
     *MAP.lock().unwrap() = None;
     *WARM.lock().unwrap() = None;
+    *ROOTS.lock().unwrap() = None;
+    *BOUND.lock().unwrap() = None;
     *PROGRAMS_KEPT.lock().unwrap() = None;
+    WARM_MAP_LIVE.store(0, Relaxed);
+    WARM_ROWS_LIVE.store(0, Relaxed);
+    WARMUP_DONE.store(false, Relaxed);
+    WARM_MAP_DRAINED_ONCE.store(false, Relaxed);
     PENDING.lock().unwrap().clear();
 
     let dev = warp();
@@ -355,8 +391,9 @@ fn driver_cache_bypass_runs_parallel_without_library_lock() {
     let warp_vendor = u32::from_le_bytes(h[8..12].try_into().unwrap());
     assert!(!bypass_library_for(None, warp_vendor, true), "WARP must keep using ID3D12PipelineLibrary1 by default");
 
-    // Simulate driver-managed cache bypass mode.
-    LIB_BYPASSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Part 1: AMD driver-managed cache bypass mode with warm-up OFF (VICTORY_PIPELINE_WARMUP=0).
+    LIB_BYPASSED.store(true, Relaxed);
+    assert!(!warm_active(), "explicit warm-up OFF selects zero-retention fast path");
     let rs_desc = D3D12_ROOT_SIGNATURE_DESC { Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, ..Default::default() };
     let mut rs_blob: Option<ID3DBlob> = None;
     unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, None) }.unwrap();
@@ -365,12 +402,14 @@ fn driver_cache_bypass_runs_parallel_without_library_lock() {
     let root: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, &rs_bytes) }.unwrap();
     root_made(root.as_raw() as usize, &rs_bytes);
     let cs = std::sync::Arc::new(compile("[numthreads(1,1,1)] void main() {}", windows::core::s!("cs_5_1")));
+    let kb = game_compute_key(&cs, 42);
+    bound_now(kb);
 
     // Hold ONE_AT_A_TIME on this thread while 4 worker threads create pipelines through pipelib
     // under a bounded timeout: fails cleanly instead of hanging if a regression acquires the lock.
     {
         let _hold_one = ONE_AT_A_TIME.lock().unwrap();
-        let loaded0 = LOADED.get();
+        let (loaded0, skipped0) = (LOADED.get(), WARM_SKIPPED_BYPASS.get());
         let (tx, rx) = std::sync::mpsc::channel();
         for _ in 0..4 {
             let (dev_c, root_c, cs_c, tx_c) = (dev.clone(), root.clone(), cs.clone(), tx.clone());
@@ -392,26 +431,64 @@ fn driver_cache_bypass_runs_parallel_without_library_lock() {
             assert!(ok, "direct compute create must succeed while ONE_AT_A_TIME is held");
         }
         assert_eq!(LOADED.get(), loaded0, "bypass mode must not load from ID3D12PipelineLibrary1");
+        assert_eq!(WARM_SKIPPED_BYPASS.get() - skipped0, 4, "all 4 creates must take the bypass fast path");
         assert!(PENDING.lock().unwrap().is_empty(), "bypass mode must not queue PENDING stores");
         flush();
     }
 
-    assert!(d.join(WARM_FILE).exists(), "warm-bound.tsv must still flush when library is bypassed");
+    assert!(WARM.lock().unwrap().as_ref().is_none_or(|w| w.rows.is_empty()), "warm-up OFF bypass holds zero WARM rows");
+    assert!(MAP.lock().unwrap().as_ref().is_none_or(|m| m.is_empty()), "warm-up OFF bypass holds zero MAP PSOs");
+    assert_eq!((WARM_MAP_LIVE.load(Relaxed), WARM_ROWS_LIVE.load(Relaxed)), (0, 0));
+    assert!(!d.join(WARM_FILE).exists(), "warm-up OFF bypass must not write warm-bound.tsv");
+    assert!(!d.join("programs").exists(), "warm-up OFF bypass must not duplicate programs/*.bin");
+    assert!(!d.join("roots").exists(), "warm-up OFF bypass must not write roots/*.bin");
     assert!(!lib_file(&h).exists(), "library-*.bin must not be written when library is bypassed");
+    assert!(d.join("bound.tsv").exists(), "bound.tsv must still flush in warm-up OFF bypass mode");
 
-    // Reset state and verify warm_up rebuilds cleanly in bypass mode.
+    // Part 2: Default warm-up ON in bypass mode + deterministic MAP drain at present 2400.
+    *TEST_WARM_OVERRIDE.lock().unwrap() = None;
+    assert!(warm_active());
+    root_made(root.as_raw() as usize, &rs_bytes);
+    let cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const _, BytecodeLength: cs.len() },
+        ..Default::default()
+    };
+    assert!(compute(&cdesc, &cs, |desc| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(desc) }).is_ok());
+    let _ = std::mem::ManuallyDrop::into_inner(cdesc.pRootSignature);
+    flush();
+    assert!(d.join(WARM_FILE).exists(), "default warm-up must stream warm-bound.tsv");
+
     *WARM.lock().unwrap() = None;
     *MAP.lock().unwrap() = None;
+    WARM_MAP_LIVE.store(0, Relaxed);
     let rows = read_warm(&d.join(WARM_FILE));
     assert_eq!(rows.len(), 1);
     let (warmed, stale) = warm_up(&dev, rows.clone());
     assert_eq!((warmed, stale), (1, 0), "warm_up must rebuild compute row in bypass mode");
-    assert!(take(rows[0].0).is_some(), "warmed pipeline must land in MAP");
+    assert_eq!(WARM_MAP_LIVE.load(Relaxed), 1, "warmed PSO counted in live gauge");
+    assert!(WARMUP_DONE.load(Relaxed), "warm_up marks completion for drain gating");
 
-    LIB_BYPASSED.store(false, std::sync::atomic::Ordering::Relaxed);
+    // Below threshold: PSO stays in MAP; at threshold (2400): unclaimed PSO drains deterministically.
+    let drained0 = WARM_MAP_DRAINED.get();
+    drain_unclaimed_warm(2399);
+    assert_eq!(WARM_MAP_LIVE.load(Relaxed), 1, "below threshold MAP must not drain yet");
+    drain_unclaimed_warm(2400);
+    assert_eq!(WARM_MAP_LIVE.load(Relaxed), 0, "at threshold unclaimed MAP PSOs must drain");
+    assert_eq!(WARM_MAP_DRAINED.get(), drained0 + 1, "drained PSO count recorded");
+    assert!(take(rows[0].0).is_none(), "drained PSO is no longer retained in MAP");
+
+    *TEST_WARM_OVERRIDE.lock().unwrap() = None;
+    LIB_BYPASSED.store(false, Relaxed);
     *WARM.lock().unwrap() = None;
     *MAP.lock().unwrap() = None;
+    *ROOTS.lock().unwrap() = None;
+    *BOUND.lock().unwrap() = None;
     *PROGRAMS_KEPT.lock().unwrap() = None;
+    WARM_MAP_LIVE.store(0, Relaxed);
+    WARM_ROWS_LIVE.store(0, Relaxed);
+    WARMUP_DONE.store(false, Relaxed);
+    WARM_MAP_DRAINED_ONCE.store(false, Relaxed);
     *TEST_DIR.lock().unwrap() = None;
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -18,9 +18,10 @@
 
 pub(crate) mod contract;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use crate::places::{self, Slot, DWORDS};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -32,7 +33,6 @@ static PACKED_PAIRED: host::Counter = host::Counter::new("gfx: pipelines refused
 static MESH_FORM: host::Counter = host::Counter::new("gfx: pipelines skipped: an engine program whose form is not its place's (vertex, mesh, pixel)");
 static OVERRIDES_USED: host::Counter = host::Counter::new("gfx: engine programs taken from the override folder");
 
-/// `VICTORY_SHADERS=engine`.
 #[cfg(test)]
 thread_local! {
     /// Tests: this thread runs as an engine run with the cache's raw twins (`raw_views`), whatever
@@ -40,6 +40,7 @@ thread_local! {
     pub(crate) static TEST_ENGINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// `VICTORY_SHADERS=engine`.
 pub(crate) fn on() -> bool {
     #[cfg(test)]
     {
@@ -62,15 +63,25 @@ pub(crate) fn on() -> bool {
     }
 }
 
-/// The engine cache's shader folder (`host::paths::engine_cache_dir()\shader`).
-/// Its `index.tsv` line 1 MUST carry `engine=container`, `slot_remap=1`,
-/// `runtime=native-runtime-amd`, and the matching `xlate=<version>` so caches from legacy/other
-/// Victory projects can never cross-pollinate this fork.
-pub(crate) fn dir() -> std::path::PathBuf {
-    static D: OnceLock<std::path::PathBuf> = OnceLock::new();
+/// Read only the first line of a text file without reading the entire file into memory
+/// (e.g. a 20+ MiB `index.tsv` whose settings header sits on line 1).
+pub(crate) fn first_line(path: &std::path::Path) -> String {
+    use std::io::BufRead;
+    let Ok(f) = std::fs::File::open(path) else { return String::new() };
+    let mut line = String::new();
+    let _ = std::io::BufReader::new(f).read_line(&mut line);
+    while line.ends_with(['\n', '\r']) {
+        line.pop();
+    }
+    line
+}
+
+/// The engine cache's shader folder and cached line 1 of its `index.tsv`.
+fn dir_and_header() -> &'static (std::path::PathBuf, String) {
+    static D: OnceLock<(std::path::PathBuf, String)> = OnceLock::new();
     D.get_or_init(|| {
         let d = host::paths::engine_cache_dir().join("shader");
-        let first = std::fs::read_to_string(d.join("index.tsv")).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default();
+        let first = first_line(&d.join("index.tsv"));
         let has = |w: &str| first.split('\t').any(|x| x == w);
         let req_runtime = format!("runtime={}", xlate::RUNTIME_ID);
         let req_ver = format!("xlate={}", xlate::TRANSLATOR_VERSION);
@@ -82,9 +93,21 @@ pub(crate) fn dir() -> std::path::PathBuf {
             );
             host::stop!("gfx: incompatible or legacy engine shader cache (rebuild with scripts/build-cache.ps1)");
         }
-        d
+        (d, first)
     })
-    .clone()
+}
+
+/// The engine cache's shader folder (`host::paths::engine_cache_dir()\shader`).
+/// Its `index.tsv` line 1 MUST carry `engine=container`, `slot_remap=1`,
+/// `runtime=native-runtime-amd`, and the matching `xlate=<version>` so caches from legacy/other
+/// Victory projects can never cross-pollinate this fork.
+pub(crate) fn dir() -> std::path::PathBuf {
+    dir_and_header().0.clone()
+}
+
+/// Cached line 1 of the engine shader cache's `index.tsv` (read once via `first_line`).
+pub(crate) fn index_header() -> &'static str {
+    &dir_and_header().1
 }
 
 /// Renderer port 5 (the cache's marker `port_cbv=1`, lane D): programs read constant buffers as
@@ -94,9 +117,7 @@ pub(crate) fn dir() -> std::path::PathBuf {
 /// own host slot.
 pub(crate) fn port_cbv() -> bool {
     static P: OnceLock<bool> = OnceLock::new();
-    *P.get_or_init(|| {
-        on() && std::fs::read_to_string(dir().join("index.tsv")).ok().and_then(|t| t.lines().next().map(|l| l.split('\t').any(|x| x == "port_cbv=1"))).unwrap_or(false)
-    })
+    *P.get_or_init(|| on() && index_header().split('\t').any(|x| x == "port_cbv=1"))
 }
 
 /// The cache's raw twins (its marker `raw_views=2097152`, xlate `raw_twin`): a program reads every
@@ -111,7 +132,8 @@ pub(crate) fn raw_twins() -> bool {
     }
     static R: OnceLock<bool> = OnceLock::new();
     *R.get_or_init(|| {
-        on() && std::fs::read_to_string(dir().join("index.tsv")).ok().and_then(|t| t.lines().next().map(|l| l.split('\t').any(|x| x == format!("raw_views={ENTRIES}")))).unwrap_or(false)
+        let needle = format!("raw_views={ENTRIES}");
+        on() && index_header().split('\t').any(|x| x == needle)
     })
 }
 
@@ -243,12 +265,22 @@ fn expect(w: &[&str], line: &str) -> Result<Expect, String> {
 /// A program's `.bind`.
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Bind {
+    /// Monotonic non-zero identity assigned by `parse()` (0 for `Bind::default()`). Combined
+    /// with per-stage shader visibility, this uniquely identifies an immutable `Arc<Bind>` tuple
+    /// for `Layout` deduplication without risking false collisions between shaders that serialize
+    /// to identical root-signature bytes with different `User` meanings.
+    pub id: u64,
     /// The program's container digest (its cache key), for the contract check's lines.
     pub key: String,
     /// What the program reads through each binding (`view` lines; empty in caches before them).
     pub expects: Vec<Expect>,
     /// Descriptor tables' reachable entries (`table <param> <count>`; 0 unknown).
     pub tables: Vec<(u8, u32)>,
+    /// Precomputed explicit table entries from `expects`: `(param, entry_idx, uav, dim)`.
+    pub fill_explicit: Vec<(u8, u32, bool, u32)>,
+    /// Precomputed contiguous uncovered ranges from `tables` (clamped to 4,096):
+    /// `(param, start, end)` half-open, each filled as a raw SRV (`uav = false, dim = 1`).
+    pub fill_ranges: Vec<(u8, u32, u32)>,
     pub stage: String,
     pub user_dwords: u32,
     pub user: Vec<User>,
@@ -266,6 +298,56 @@ pub(crate) struct Bind {
     pub memory: Option<(u8, u8)>,
 }
 
+impl Bind {
+    /// Precompute compact per-bind `fill_holes` descriptors (`fill_explicit` + uncovered
+    /// contiguous `fill_ranges`, clamped to 4,096 entries per table), shared across every
+    /// pipeline referencing this `Arc<Bind>`.
+    pub(crate) fn compute_fills(&mut self) {
+        self.fill_explicit.clear();
+        self.fill_ranges.clear();
+        for e in &self.expects {
+            if let Entry::Table(i) = e.entry {
+                self.fill_explicit.push((e.param, i, e.access == Access::Uav, e.dim));
+            }
+        }
+        let mut covered = Vec::new();
+        for &(param, n) in &self.tables {
+            // The first 4,096 entries (bindless ranges are heap-indexed); a raw SRV where no
+            // `view` line names the entry's kind.
+            let limit = n.min(4096);
+            if limit == 0 {
+                continue;
+            }
+            covered.clear();
+            for e in &self.expects {
+                if e.param == param {
+                    if let Entry::Table(i) = e.entry {
+                        if i < limit {
+                            covered.push(i);
+                        }
+                    }
+                }
+            }
+            covered.sort_unstable();
+            covered.dedup();
+            let mut cur = 0u32;
+            for &c in &covered {
+                if cur < c {
+                    self.fill_ranges.push((param, cur, c));
+                }
+                cur = c + 1;
+            }
+            if cur < limit {
+                self.fill_ranges.push((param, cur, limit));
+            }
+        }
+        self.fill_explicit.shrink_to_fit();
+        self.fill_ranges.shrink_to_fit();
+    }
+}
+
+static NEXT_BIND_ID: AtomicU64 = AtomicU64::new(1);
+
 /// The slot table's root SRV register (the old translator's SLOT_STRIDES).
 pub(crate) const SLOT_TABLE: u8 = 255;
 /// Native ray tracing's registry's root SRV register (the engine's SLOT_RT_TABLE; rt's table).
@@ -276,7 +358,7 @@ pub(crate) const RT_TABLE: u8 = 249;
 pub(crate) const REMAINDERS: u8 = 244;
 
 pub(crate) fn parse(text: &str) -> Result<Bind, String> {
-    let mut b = Bind::default();
+    let mut b = Bind { id: NEXT_BIND_ID.fetch_add(1, Relaxed), ..Bind::default() };
     for line in text.lines() {
         let w: Vec<&str> = line.split('\t').collect();
         let n = |i: usize| w.get(i).and_then(|x| x.parse::<u32>().ok()).ok_or_else(|| format!("bad line {line:?}"));
@@ -340,66 +422,303 @@ pub(crate) fn parse(text: &str) -> Result<Bind, String> {
         }
     }
     b.writes_views |= b.expects.is_empty() || b.expects.iter().any(|e| e.access == Access::Uav);
+    b.compute_fills();
     Ok(b)
 }
 
-/// An engine program: its DXIL and what it binds.
+/// Reference to a stage's DXIL bytecode without pinning it permanently in RAM: cache-backed
+/// shaders store only their short relative path inside `shader.pack` and resolve through the
+/// bounded hot DXIL cache (`DxilHotCache`); overrides, lifter stages, and tests hold inline bytes.
+#[derive(Clone)]
+pub(crate) enum DxilRef {
+    CacheRel(String),
+    Inline(Arc<[u8]>),
+}
+
+impl From<Vec<u8>> for DxilRef {
+    fn from(v: Vec<u8>) -> Self {
+        DxilRef::Inline(v.into())
+    }
+}
+
+impl From<Arc<[u8]>> for DxilRef {
+    fn from(a: Arc<[u8]>) -> Self {
+        DxilRef::Inline(a)
+    }
+}
+
+impl From<&[u8]> for DxilRef {
+    fn from(s: &[u8]) -> Self {
+        DxilRef::Inline(s.into())
+    }
+}
+
+impl DxilRef {
+    pub(crate) fn resolve(&self) -> Option<Arc<[u8]>> {
+        match self {
+            DxilRef::Inline(b) => Some(b.clone()),
+            DxilRef::CacheRel(rel) => load_dxil_cached(rel),
+        }
+    }
+    pub(crate) fn is_cache_rel(&self) -> bool {
+        matches!(self, DxilRef::CacheRel(_))
+    }
+}
+
+static DXIL_CACHE_HITS: host::Counter = host::Counter::new("gfx: engine DXIL hot cache hits (served without reloading from shader.pack)");
+static DXIL_CACHE_LOADS: host::Counter = host::Counter::new("gfx: engine DXIL hot cache first loads from shader.pack / loose files");
+static DXIL_CACHE_RELOADS: host::Counter = host::Counter::new("gfx: engine DXIL hot cache reloads after bounded eviction");
+static DXIL_CACHE_EVICTIONS: host::Counter = host::Counter::new("gfx: engine DXIL hot cache evictions (VICTORY_DXIL_CACHE_MB)");
+static DXIL_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static DXIL_CACHE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+fn hash_rel(rel: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    rel.hash(&mut h);
+    h.finish()
+}
+
+fn parse_dxil_cache_budget(val: Option<&str>) -> usize {
+    const DEFAULT_MB: usize = 32;
+    match val.map(str::trim) {
+        None | Some("") => DEFAULT_MB * 1024 * 1024,
+        Some(s) if s.eq_ignore_ascii_case("unbounded") || s.eq_ignore_ascii_case("inf") || s.eq_ignore_ascii_case("unlimited") => usize::MAX,
+        Some(s) => match s.parse::<usize>() {
+            Ok(0) => 0,
+            Ok(mb) => mb.saturating_mul(1024 * 1024),
+            Err(_) => DEFAULT_MB * 1024 * 1024,
+        },
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CacheLoadKind {
+    Hit,
+    FirstLoad,
+    Reload,
+}
+
+/// Bounded hot DXIL cache with `Weak<[u8]>` deduplication for in-flight references.
+/// Keeps at most `budget` bytes pinned strongly in FIFO order; evicted shaders reload
+/// transparently from `shader.pack` (or loose files) if ever needed again (e.g. a deferred
+/// `Fade`, `Variants`, or `Bounded` compilation).
+struct DxilHotCache {
+    budget: usize,
+    bytes: usize,
+    hot: HashMap<String, Arc<[u8]>>,
+    order: VecDeque<String>,
+    weak: HashMap<String, Weak<[u8]>>,
+    ever_loaded: HashSet<u64>,
+}
+
+impl DxilHotCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            bytes: 0,
+            hot: HashMap::new(),
+            order: VecDeque::new(),
+            weak: HashMap::new(),
+            ever_loaded: HashSet::new(),
+        }
+    }
+
+    /// Fast lookup under the lock without doing I/O.
+    fn get_hit(&mut self, rel: &str) -> Option<Arc<[u8]>> {
+        if let Some(a) = self.hot.get(rel) {
+            return Some(a.clone());
+        }
+        if let Some(a) = self.weak.get(rel).and_then(Weak::upgrade) {
+            self.pin_if_fits(rel, &a);
+            return Some(a);
+        }
+        None
+    }
+
+    fn pin_if_fits(&mut self, rel: &str, arc: &Arc<[u8]>) -> u64 {
+        let len = arc.len();
+        if self.budget == 0 || len > self.budget || self.hot.contains_key(rel) {
+            return 0;
+        }
+        let mut evicted = 0u64;
+        while self.bytes.saturating_add(len) > self.budget {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(old_arc) = self.hot.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(old_arc.len());
+                drop(old_arc);
+                evicted += 1;
+                if self.weak.get(&old).is_some_and(|w| w.strong_count() == 0) {
+                    self.weak.remove(&old);
+                }
+            }
+        }
+        self.hot.insert(rel.to_string(), arc.clone());
+        self.order.push_back(rel.to_string());
+        self.bytes = self.bytes.saturating_add(len);
+        evicted
+    }
+
+    /// Insert freshly loaded bytes, deduplicating against any concurrent loader.
+    fn insert_loaded(&mut self, rel: &str, bytes: Vec<u8>) -> (Arc<[u8]>, CacheLoadKind, u64) {
+        if let Some(existing) = self.get_hit(rel) {
+            return (existing, CacheLoadKind::Hit, 0);
+        }
+        let arc: Arc<[u8]> = bytes.into();
+        let reloaded = !self.ever_loaded.insert(hash_rel(rel));
+        self.weak.insert(rel.to_string(), Arc::downgrade(&arc));
+        let evicted = self.pin_if_fits(rel, &arc);
+        if self.weak.len() > self.hot.len().saturating_add(4096) {
+            self.weak.retain(|_, w| w.strong_count() > 0);
+        }
+        let kind = if reloaded { CacheLoadKind::Reload } else { CacheLoadKind::FirstLoad };
+        (arc, kind, evicted)
+    }
+
+    /// Load `rel` using `loader` outside the lock when `self` is behind a mutex.
+    fn load_with<F>(mutex: &Mutex<Self>, rel: &str, loader: F) -> Option<(Arc<[u8]>, CacheLoadKind, u64, usize, usize)>
+    where
+        F: FnOnce(&str) -> Option<Vec<u8>>,
+    {
+        {
+            let mut g = mutex.lock().unwrap();
+            if let Some(a) = g.get_hit(rel) {
+                let (bytes, entries) = (g.bytes, g.hot.len());
+                return Some((a, CacheLoadKind::Hit, 0, bytes, entries));
+            }
+        }
+        let raw = loader(rel)?;
+        let mut g = mutex.lock().unwrap();
+        let (arc, kind, evicted) = g.insert_loaded(rel, raw);
+        let (bytes, entries) = (g.bytes, g.hot.len());
+        Some((arc, kind, evicted, bytes, entries))
+    }
+}
+
+fn dxil_cache() -> &'static Mutex<DxilHotCache> {
+    static CACHE: OnceLock<Mutex<DxilHotCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_DXIL_CACHE_MB").ok();
+        let budget = parse_dxil_cache_budget(raw.as_deref());
+        if !cfg!(test) {
+            if budget == usize::MAX {
+                host::log!("gfx: engine DXIL hot cache budget: unbounded (VICTORY_DXIL_CACHE_MB)");
+            } else {
+                host::log!("gfx: engine DXIL hot cache budget: {} MiB (VICTORY_DXIL_CACHE_MB)", budget >> 20);
+            }
+        }
+        Mutex::new(DxilHotCache::new(budget))
+    })
+}
+
+fn load_dxil_cached(rel: &str) -> Option<Arc<[u8]>> {
+    let (arc, kind, evicted, bytes, entries) = DxilHotCache::load_with(dxil_cache(), rel, cache_read_rel)?;
+    match kind {
+        CacheLoadKind::Hit => {
+            DXIL_CACHE_HITS.hit();
+        }
+        CacheLoadKind::FirstLoad => {
+            DXIL_CACHE_LOADS.hit();
+        }
+        CacheLoadKind::Reload => {
+            DXIL_CACHE_RELOADS.hit();
+        }
+    }
+    if evicted > 0 {
+        DXIL_CACHE_EVICTIONS.add(evicted);
+    }
+    DXIL_CACHE_BYTES.store(bytes, Relaxed);
+    DXIL_CACHE_ENTRIES.store(entries, Relaxed);
+    Some(arc)
+}
+
+/// An engine program: its resolved DXIL, its reloadable DXIL reference, and what it binds.
 #[derive(Clone)]
 pub(crate) struct Program {
     pub dxil: Arc<[u8]>,
+    pub dxil_ref: DxilRef,
     pub bind: Arc<Bind>,
     pub key: String,
+}
+
+/// What the permanent program maps keep per container/path: metadata + reloadable `DxilRef`
+/// (no permanent strong `Arc<[u8]>` for `shader.pack` shaders).
+#[derive(Clone)]
+struct CachedProgram {
+    dxil: DxilRef,
+    bind: Arc<Bind>,
+    key: String,
+}
+
+impl CachedProgram {
+    fn resolve(&self) -> Result<Program, String> {
+        let dxil = self.dxil.resolve().ok_or_else(|| format!("engine program {}: DXIL missing from cache", self.key))?;
+        Ok(Program { dxil, dxil_ref: self.dxil.clone(), bind: self.bind.clone(), key: self.key.clone() })
+    }
 }
 
 /// The engine program for a game container (None: not translated, or a `.bind` gfx cannot bind,
 /// logged once).
 pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
     let key = shader::overrides::digest(container).ok_or("not a program container")?;
-    static C: Mutex<Option<HashMap<String, Result<Program, String>>>> = Mutex::new(None);
-    if let Some(p) = C.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
-        return p.clone();
+    static C: Mutex<Option<HashMap<String, Result<CachedProgram, String>>>> = Mutex::new(None);
+    let cached = C.lock().unwrap().get_or_insert_with(HashMap::new).get(&key).cloned();
+    if let Some(p) = cached {
+        return p.and_then(|cp| cp.resolve());
     }
     let profile = match shader::container::kind(container).map(|k| k.0) {
         Some(k) => format!("{k}_6_6"),
         None => String::new(),
     };
-    let dir = dir().join("dxil");
-    let cached_bind = || cache_read(&dir.join(format!("{key}.bind")));
-    let (dxil, bind): (Option<Arc<[u8]>>, Option<Vec<u8>>) = match shader::overrides::find(&key, &profile) {
+    let dxil_rel = format!("dxil/{key}.dxil");
+    let bind_rel = format!("dxil/{key}.bind");
+    let cached_bind = || cache_read_rel(&bind_rel);
+    let (dxil, bind): (Option<(Arc<[u8]>, DxilRef)>, Option<Vec<u8>>) = match shader::overrides::find(&key, &profile) {
         Some(o) => {
             OVERRIDES_USED.hit();
-            (Some(o.dxil), o.bind.map(|b| b.to_vec()).or_else(cached_bind))
+            let d = o.dxil;
+            (Some((d.clone(), DxilRef::Inline(d))), o.bind.map(|b| b.to_vec()).or_else(cached_bind))
         }
-        None => (cache_read(&dir.join(format!("{key}.dxil"))).map(Into::into), cached_bind()),
+        None => (load_dxil_cached(&dxil_rel).map(|d| (d, DxilRef::CacheRel(dxil_rel.clone()))), cached_bind()),
     };
     // Not in the offline cache: translated here, on a pipeline worker, and written into it.
     let (dxil, bind) = match (dxil, bind) {
         (None, _) | (_, None) if crate::later::on_worker() && !pair_forms_only(&key) && translate_here(container, &key) => {
-            (cache_read(&dir.join(format!("{key}.dxil"))).map(Into::into), cached_bind())
+            (load_dxil_cached(&dxil_rel).map(|d| (d, DxilRef::CacheRel(dxil_rel.clone()))), cached_bind())
         }
         x => x,
     };
-    let p = match (dxil, bind) {
-        (Some(dxil), Some(b)) => match parse(&String::from_utf8_lossy(&b)) {
-            Ok(bind) => Ok(Program { dxil, bind: Arc::new(Bind { key: key.clone(), ..bind }), key: key.clone() }),
+    let (entry, out): (Result<CachedProgram, String>, Result<Program, String>) = match (dxil, bind) {
+        (Some((dxil, dxil_ref)), Some(b)) => match parse(&String::from_utf8_lossy(&b)) {
+            Ok(bind) => {
+                let bind = Arc::new(Bind { key: key.clone(), ..bind });
+                let cp = CachedProgram { dxil: dxil_ref.clone(), bind: bind.clone(), key: key.clone() };
+                let p = Program { dxil, dxil_ref, bind, key: key.clone() };
+                (Ok(cp), Ok(p))
+            }
             Err(e) => {
                 host::log!("gfx: engine program {key}: {e}");
                 BIND_REFUSED.hit();
-                Err(format!("engine program {key}: its binding refused: {e}"))
+                let err = format!("engine program {key}: its binding refused: {e}");
+                (Err(err.clone()), Err(err))
             }
         },
-        _ if pair_forms_only(&key) => Err(format!("mesh program {key} has pair or packed forms only (index: {})", result(&key).unwrap_or_default())),
+        _ if pair_forms_only(&key) => {
+            let err = format!("mesh program {key} has pair or packed forms only (index: {})", result(&key).unwrap_or_default());
+            (Err(err.clone()), Err(err))
+        }
         _ => {
             ENGINE_MISSING.hit();
             // Its bytes for the next offline build, kept strictly inside this fork's exclusive engine cache root.
             let d = host::paths::engine_cache_dir().join("extra-containers");
             let written = std::fs::create_dir_all(&d).is_ok() && std::fs::write(d.join(format!("{key}.dxbc")), container).is_ok();
             host::log!("gfx: container {key} ({} bytes, profile {profile:?}, pipeline {}) has no engine program; its bytes written for the offline build: {written}", container.len(), crate::programs::last_number());
-            Err(format!("no engine program for container {key}"))
+            let err = format!("no engine program for container {key}");
+            (Err(err.clone()), Err(err))
         }
     };
-    C.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, p.clone());
-    p
+    C.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, entry);
+    out
 }
 
 static TRANSLATED_HERE: host::Counter = host::Counter::new("gfx: programs translated at run time: not in the offline cache (0 after one run)");
@@ -413,8 +732,7 @@ fn translate_here(container: &[u8], key: &str) -> bool {
     if !*ON.get_or_init(|| std::env::var("VICTORY_TRANSLATE_MISSES").as_deref() != Ok("0")) {
         return false;
     }
-    static MARKER: OnceLock<String> = OnceLock::new();
-    let marker = MARKER.get_or_init(|| std::fs::read_to_string(dir().join("index.tsv")).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default());
+    let marker = index_header();
     let t = std::time::Instant::now();
     match xlate::cache_files(container, marker) {
         Ok(files) => {
@@ -443,40 +761,49 @@ fn translate_here(container: &[u8], key: &str) -> bool {
     }
 }
 
-/// A file of the shader cache: from its pack (lane D's cachepack, opened once) or, where the
-/// cache has none, the loose file.
-fn cache_read(p: &std::path::Path) -> Option<Vec<u8>> {
-    let d = dir();
-    match p.strip_prefix(&d) {
-        Ok(rel) => xlate::cachepack::read(&d, &rel.to_string_lossy().replace('\\', "/")),
-        Err(_) => std::fs::read(p).ok(),
-    }
+/// A file of the shader cache by cache-relative forward-slash path: from its pack (opened once)
+/// or, where the cache has none, the loose file.
+fn cache_read_rel(rel: &str) -> Option<Vec<u8>> {
+    xlate::cachepack::read(&dir(), rel)
 }
 
-/// A program from the files `<base>.dxil` and `<base>.bind` (None: not there), cached by base.
-fn files(base: std::path::PathBuf, key: &str) -> Option<Result<Program, String>> {
-    static C: Mutex<Option<HashMap<std::path::PathBuf, Option<Result<Program, String>>>>> = Mutex::new(None);
-    if let Some(p) = C.lock().unwrap().get_or_insert_with(HashMap::new).get(&base) {
+/// Cached metadata (`CachedProgram`) for `<rel_base>.dxil` and `<rel_base>.bind` (None: not
+/// present in the cache). Does not pin DXIL bytes permanently.
+fn files_cached(rel_base: &str, key: &str) -> Option<Result<CachedProgram, String>> {
+    static C: Mutex<Option<HashMap<String, Option<Result<CachedProgram, String>>>>> = Mutex::new(None);
+    if let Some(p) = C.lock().unwrap().get_or_insert_with(HashMap::new).get(rel_base) {
         return p.clone();
     }
-    let with = |ext: &str| cache_read(std::path::Path::new(&format!("{}.{ext}", base.display())));
-    let p = with("dxil").zip(with("bind")).map(|(dxil, b)| {
-        parse(&String::from_utf8_lossy(&b)).map(|bind| Program { dxil: dxil.into(), bind: Arc::new(Bind { key: key.to_string(), ..bind }), key: key.to_string() }).map_err(|e| {
-            host::log!("gfx: engine program {}: {e}", base.display());
+    let bind_rel = format!("{rel_base}.bind");
+    let dxil_rel = format!("{rel_base}.dxil");
+    // Read `.bind` first (~1 KiB); absent `.qm` / `.ps` pairs bail before touching `.dxil`.
+    let p = cache_read_rel(&bind_rel).and_then(|b| {
+        load_dxil_cached(&dxil_rel)?;
+        Some(parse(&String::from_utf8_lossy(&b)).map(|bind| CachedProgram {
+            dxil: DxilRef::CacheRel(dxil_rel),
+            bind: Arc::new(Bind { key: key.to_string(), ..bind }),
+            key: key.to_string(),
+        }).map_err(|e| {
+            host::log!("gfx: engine program {rel_base}: {e}");
             BIND_REFUSED.hit();
-            format!("engine program {}: its binding refused: {e}", base.display())
-        })
+            format!("engine program {rel_base}: its binding refused: {e}")
+        }))
     });
-    C.lock().unwrap().get_or_insert_with(HashMap::new).insert(base, p.clone());
+    C.lock().unwrap().get_or_insert_with(HashMap::new).insert(rel_base.to_string(), p.clone());
     p
+}
+
+/// A program from the cache files `<rel_base>.dxil` and `<rel_base>.bind` (None: not there),
+/// resolved through the bounded hot DXIL cache.
+fn files(rel_base: &str, key: &str) -> Option<Result<Program, String>> {
+    files_cached(rel_base, key).map(|r| r.and_then(|cp| cp.resolve()))
 }
 
 /// Lane G's mesh-pixel pairs (index result `pairs N`): mesh program `m` for pixel program `p`,
 /// and the pixel program that replaces `p` for that pipeline alone, if there is one.
 fn pair(m: &str, p: &str) -> Option<(Result<Program, String>, Option<Result<Program, String>>)> {
-    let base = dir().join("meshpairs");
-    let ms = files(base.join(format!("{m}.{p}.ms")), m)?;
-    Some((ms, files(base.join(format!("{m}.{p}.ps")), p)))
+    let ms = files(&format!("meshpairs/{m}.{p}.ms"), m)?;
+    Some((ms, files(&format!("meshpairs/{m}.{p}.ps"), p)))
 }
 
 /// Whether the index gives a program only as lane G's pairs or packed form (no plain one).
@@ -486,24 +813,38 @@ fn pair_forms_only(key: &str) -> bool {
 
 static NO_PAIR: host::Counter = host::Counter::new("gfx: pipelines whose pairs-only mesh program has no pair for their pixel program (refused: a miss to report)");
 
-/// The index's result column by key (`ok`, `pairs N`, `packed`, ...).
+/// The index's result column for pair/packed programs (`pairs N`, `packed`). Streamed once via
+/// `BufReader::lines()` without holding the 20+ MiB `index.tsv` or ~74k `"ok"` rows in RAM.
 fn result(key: &str) -> Option<String> {
     static R: OnceLock<HashMap<String, String>> = OnceLock::new();
     R.get_or_init(|| {
-        std::fs::read_to_string(dir().join("index.tsv")).unwrap_or_default().lines().skip(2).filter_map(|l| {
-            let c: Vec<&str> = l.split('\t').collect();
-            (c.len() >= 7).then(|| (c[0].to_string(), c[6].to_string()))
-        }).collect()
+        use std::io::BufRead;
+        let mut out = HashMap::new();
+        let Ok(f) = std::fs::File::open(dir().join("index.tsv")) else { return out };
+        for line in std::io::BufReader::new(f).lines().skip(2).flatten() {
+            let mut cols = line.split('\t');
+            let Some(k) = cols.next() else { continue };
+            let Some(res) = cols.nth(5) else { continue };
+            if res.starts_with("pairs") || res == "packed" {
+                out.insert(k.to_string(), res.to_string());
+            }
+        }
+        out
     }).get(key).cloned()
+}
+
+struct FadeBuild {
+    stream: Vec<u8>,
+    stages: Vec<(usize, DxilRef)>,
+    _names: Vec<std::ffi::CString>,
+    _elements: Vec<u8>,
 }
 
 /// A pipeline's fade form (lane D's quad-mask pixel programs, `<key>.qm`): the stream with the
 /// fade program and its root signature in place, made into a pipeline at the first faded draw.
+/// Build inputs (`FadeBuild`) are dropped immediately once `make()` decides the pipeline.
 pub(crate) struct Fade {
-    stream: Vec<u8>,
-    _keep: Vec<Arc<[u8]>>,
-    _names: Vec<std::ffi::CString>,
-    _elements: Vec<u8>,
+    build: Mutex<Option<FadeBuild>>,
     pub root: ID3D12RootSignature,
     pub layout: Arc<Layout>,
     made: OnceLock<Option<ID3D12PipelineState>>,
@@ -536,9 +877,11 @@ fn owned_stream(s: &[u8]) -> (Vec<u8>, Vec<std::ffi::CString>, Vec<u8>) {
 /// A graphics pipeline's variants in other colour target formats (the old layer's row 83): the
 /// console draws into targets of formats its pipeline does not name (an R10G10B10A2 pipeline
 /// into R11G11B10); the PC needs them named (error 613). Made at the first draw that needs one.
+/// Stores lightweight `DxilRef` stage handles (no permanent per-pipeline DXIL pinning) and
+/// resolves bytecode through `DxilHotCache` only when a variant is actually compiled.
 pub(crate) struct Variants {
     stream: Vec<u8>,
-    _keep: Vec<Arc<[u8]>>,
+    stages: Vec<(usize, DxilRef)>,
     _names: Vec<std::ffi::CString>,
     _elements: Vec<u8>,
     /// The root signature the stream names, held (the game may let go of it first).
@@ -550,13 +893,21 @@ unsafe impl Sync for Variants {}
 
 static VARIANTS_MADE: host::Counter = host::Counter::new("gfx: pipeline variants in the target formats a draw binds (made at its first draw)");
 static VARIANTS_REFUSED: host::Counter = host::Counter::new("gfx: pipeline variants in bound target formats Direct3D 12 refused (those draws in the pipeline's own)");
+static VARIANTS_DXIL_RELOADS: host::Counter = host::Counter::new("gfx: pipeline variant builds that resolved DXIL on demand (no permanent per-pipeline DXIL copy)");
 
 impl Variants {
-    pub(crate) fn new(s: &[u8], keep: &[Arc<[u8]>]) -> Variants {
-        let (stream, names, elements) = owned_stream(s);
+    pub(crate) fn new(s: &[u8], stages: Vec<(usize, DxilRef)>) -> Variants {
+        let (mut stream, names, elements) = owned_stream(s);
+        // Zero shader bytecode pointers so `stream` never carries stale raw addresses after
+        // transient DXIL buffers drop; `get()` re-hydrates pointers from `stages` on demand.
+        for &(off, _) in &stages {
+            if off + 8 <= stream.len() {
+                stream[off..off + 8].fill(0);
+            }
+        }
         let root = u64::from_le_bytes(stream[8..16].try_into().unwrap()) as *mut std::ffi::c_void;
         let root = unsafe { ID3D12RootSignature::from_raw_borrowed(&root) }.cloned();
-        Variants { stream, _keep: keep.to_vec(), _names: names, _elements: elements, _root: root, made: Default::default() }
+        Variants { stream, stages, _names: names, _elements: elements, _root: root, made: Default::default() }
     }
     /// The pipeline with colour target formats `formats` (the PC's numbers; 0 keeps the
     /// pipeline's own), made at the first ask.
@@ -568,6 +919,23 @@ impl Variants {
             return p.clone();
         }
         let mut s = self.stream.clone();
+        let mut keep: Vec<Arc<[u8]>> = Vec::with_capacity(self.stages.len());
+        let mut used_cache_rel = false;
+        for (off, dxil_ref) in &self.stages {
+            let Some(bytes) = dxil_ref.resolve() else {
+                m.push((formats, None));
+                return None;
+            };
+            used_cache_rel |= dxil_ref.is_cache_rel();
+            if *off + 16 <= s.len() {
+                s[*off..*off + 8].copy_from_slice(&(bytes.as_ptr() as u64).to_le_bytes());
+                s[*off + 8..*off + 16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            }
+            keep.push(bytes);
+        }
+        if used_cache_rel {
+            VARIANTS_DXIL_RELOADS.hit();
+        }
         let n = u32::from_le_bytes(s[0x2a4..0x2a8].try_into().unwrap()).min(8) as usize;
         for (i, &f) in formats.iter().enumerate().take(n) {
             if f != 0 {
@@ -588,32 +956,47 @@ impl Variants {
                 }
             }
         });
+        drop(keep);
         m.push((formats, made.clone()));
         made
     }
 }
 
 /// What `stream` gives for a pipeline whose pixel program has a fade form.
-pub(crate) type FadePlan = (ID3D12RootSignature, Arc<Layout>, Arc<[u8]>);
+pub(crate) type FadePlan = (ID3D12RootSignature, Arc<Layout>, DxilRef);
 
 static FADE_FORMS: host::Counter = host::Counter::new("gfx: fade forms of pipelines made (by a worker from the first bind, or at their first faded draw)");
 static FADE_REFUSED: host::Counter = host::Counter::new("gfx: fade forms of pipelines Direct3D 12 refused (those faded draws drawn solid)");
 static FADE_AHEAD: host::Counter = host::Counter::new("gfx: fade forms handed to the workers at their pipeline's first bind (VICTORY_FADE_AHEAD=0: none)");
 static FADE_AT_DRAW: host::Counter = host::Counter::new("gfx: faded draws that found their fade form not made yet (made it, or waited for the worker making it)");
 static FADE_AT_DRAW_MS: host::Counter = host::Counter::new("gfx: milliseconds faded draws spent making or waiting for their fade form (on the drawing thread)");
+static FADE_BUILD_DROPPED: host::Counter = host::Counter::new("gfx: fade build inputs (stream, input layout, stage refs) released after decision");
 
 impl Fade {
-    /// From the made pipeline's final stream (X-160 offsets): a copy with the fade program and
-    /// root, and the input layout copied out of the game's memory (it may not outlive the call).
-    pub(crate) fn new(s: &[u8], keep: &[Arc<[u8]>], plan: FadePlan) -> Fade {
+    /// From the made pipeline's final stream (X-160 offsets): a copy with the fade program ref
+    /// and root, and the input layout copied out of the game's memory (it may not outlive the call).
+    pub(crate) fn new(s: &[u8], stages: &[(usize, DxilRef)], plan: FadePlan) -> Fade {
         let (root, layout, dxil) = plan;
         let (mut stream, names, elements) = owned_stream(s);
         stream[8..16].copy_from_slice(&(root.as_raw() as u64).to_le_bytes());
-        stream[0x30..0x38].copy_from_slice(&(dxil.as_ptr() as u64).to_le_bytes());
-        stream[0x38..0x40].copy_from_slice(&(dxil.len() as u64).to_le_bytes());
-        let mut keep = keep.to_vec();
-        keep.push(dxil);
-        Fade { stream, _keep: keep, _names: names, _elements: elements, root, layout, made: OnceLock::new(), ahead: std::sync::atomic::AtomicBool::new(false) }
+        let mut fade_stages: Vec<(usize, DxilRef)> = stages.to_vec();
+        if let Some(ps) = fade_stages.iter_mut().find(|(off, _)| *off == 0x30) {
+            ps.1 = dxil;
+        } else {
+            fade_stages.push((0x30, dxil));
+        }
+        for &(off, _) in &fade_stages {
+            if off + 8 <= stream.len() {
+                stream[off..off + 8].fill(0);
+            }
+        }
+        Fade {
+            build: Mutex::new(Some(FadeBuild { stream, stages: fade_stages, _names: names, _elements: elements })),
+            root,
+            layout,
+            made: OnceLock::new(),
+            ahead: std::sync::atomic::AtomicBool::new(false),
+        }
     }
     /// The fade pipeline, for a faded draw, which waits for it (None: refused, counted). A faded
     /// draw is never drawn solid while its form is being made (run 16: 139 such draws, every one
@@ -653,6 +1036,11 @@ impl Fade {
     pub(crate) fn decided(&self) -> bool {
         self.made.get().is_some()
     }
+    /// Tests: whether build inputs are still held (false immediately after `make()`).
+    #[cfg(test)]
+    pub(crate) fn has_build_inputs(&self) -> bool {
+        self.build.lock().unwrap().is_some()
+    }
     /// Tests: (forms handed to the workers, faded draws that found theirs not made).
     #[cfg(test)]
     pub(crate) fn counts() -> (u64, u64) {
@@ -660,9 +1048,20 @@ impl Fade {
     }
     fn make(&self) -> Option<&ID3D12PipelineState> {
         self.made.get_or_init(|| {
+            let b = self.build.lock().unwrap().take()?;
+            FADE_BUILD_DROPPED.hit();
             let dev2: ID3D12Device2 = crate::device()?.cast().ok()?;
-            let mut s = self.stream.clone();
-            match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
+            let FadeBuild { mut stream, stages, _names, _elements } = b;
+            let mut keep: Vec<Arc<[u8]>> = Vec::with_capacity(stages.len());
+            for (off, dxil_ref) in &stages {
+                let bytes = dxil_ref.resolve()?;
+                if *off + 16 <= stream.len() {
+                    stream[*off..*off + 8].copy_from_slice(&(bytes.as_ptr() as u64).to_le_bytes());
+                    stream[*off + 8..*off + 16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+                }
+                keep.push(bytes);
+            }
+            let res = match crate::errors_expected(|| crate::pipelib::graphics(&mut stream, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
                 Ok(p) => {
                     FADE_FORMS.hit();
                     Some(p)
@@ -673,7 +1072,11 @@ impl Fade {
                     }
                     None
                 }
-            }
+            };
+            drop(keep);
+            drop(_elements);
+            drop(_names);
+            res
         }).as_ref()
     }
 }
@@ -693,28 +1096,85 @@ pub(crate) struct Layout {
     pub rt: Option<u32>,
     /// The remainder table: our root parameter.
     pub remainders: Option<u32>,
-    /// The stages' bindings, for the contract check.
+    /// The stages' bindings, shared across pipelines via `Arc<Bind>`, for the contract check
+    /// and compact per-bind `fill_holes` (`fill_explicit` + `fill_ranges`).
     pub binds: Vec<Arc<Bind>>,
     /// Precomputed bitmask of title parameters (< 64) read by this layout's user data or root views.
     pub reads_mask: u64,
-    /// Precomputed flat list of `(param, entry_idx, uav, dim, key_idx)` table entries checked in
-    /// `fill_holes` (flattens `expects` + `tables` once at layout creation instead of O(n*expects)
-    /// per draw).
-    pub fill_entries: Vec<(u8, u32, bool, u32, u16)>,
+    /// True if any stage's `Bind` has non-empty `fill_explicit` or `fill_ranges` (fast skip in
+    /// `fill_holes` without duplicating per-pipeline flattened entry tables).
+    pub has_fills: bool,
     /// A number no other layout of the process has (the contract's shape: a freed layout's
     /// address is taken again by another).
     pub id: u64,
 }
 
-/// The engine root signature for a pipeline's stages (visibility, bind), made once per distinct
-/// set of needs.
+static LAYOUT_CACHE_HITS: host::Counter = host::Counter::new("gfx: engine Layout cache hits (shared Arc<Layout> across identical stage binds)");
+static LAYOUT_CACHE_MISSES: host::Counter = host::Counter::new("gfx: engine Layout cache misses (new Layout built)");
+static UNIQUE_LAYOUTS: AtomicUsize = AtomicUsize::new(0);
+static UNIQUE_ROOTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Publish engine cache sizes to the per-second performance meter (`tallies_to_meter`).
+pub(crate) fn metrics_to_meter() {
+    host::meter::gauge("gfx: engine DXIL hot cache MB", DXIL_CACHE_BYTES.load(Relaxed) as f64 / (1024.0 * 1024.0));
+    host::meter::gauge("gfx: engine DXIL hot cache entries", DXIL_CACHE_ENTRIES.load(Relaxed) as f64);
+    host::meter::gauge("gfx: engine unique Layouts cached", UNIQUE_LAYOUTS.load(Relaxed) as f64);
+    host::meter::gauge("gfx: engine unique RootSignatures cached", UNIQUE_ROOTS.load(Relaxed) as f64);
+}
+
+/// The engine root signature for a pipeline's stages `(visibility, &Bind)`. Convenience wrapper
+/// for tests; production pipelines call `root_signature_arc` to avoid cloning `Bind` and to
+/// deduplicate `Arc<Layout>` across pipelines sharing identical stages.
+#[cfg(test)]
 pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBILITY, &Bind)]) -> Result<(ID3D12RootSignature, Arc<Layout>), String> {
+    let owned: Vec<(D3D12_SHADER_VISIBILITY, Arc<Bind>)> = stages
+        .iter()
+        .map(|&(vis, b)| {
+            let mut copy = b.clone();
+            if copy.fill_explicit.is_empty() && copy.fill_ranges.is_empty() && (!copy.expects.is_empty() || !copy.tables.is_empty()) {
+                copy.compute_fills();
+            }
+            (vis, Arc::new(copy))
+        })
+        .collect();
+    root_signature_inner(dev, &owned, false)
+}
+
+/// The engine root signature and shared `Arc<Layout>` for immutable cached stage `Arc<Bind>`s.
+/// Deduplicates `Arc<Layout>` via `Weak<Layout>` keyed on `(dev, [(vis, bind.id), ...])`, so
+/// two distinct shaders with identical serialized root-signature bytes but different `User`
+/// meanings NEVER collide, while pipelines sharing identical stages share one `Arc<Layout>`
+/// without cloning `Bind` or re-serializing the root signature.
+pub(crate) fn root_signature_arc(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBILITY, Arc<Bind>)]) -> Result<(ID3D12RootSignature, Arc<Layout>), String> {
+    root_signature_inner(dev, stages, true)
+}
+
+fn root_signature_inner(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBILITY, Arc<Bind>)], cache_layout: bool) -> Result<(ID3D12RootSignature, Arc<Layout>), String> {
+    type LayoutKey = (usize, Vec<(i32, u64)>);
+    static LAYOUTS: Mutex<Option<HashMap<LayoutKey, (ID3D12RootSignature, Weak<Layout>)>>> = Mutex::new(None);
+    static LAYOUT_INSERTS: AtomicUsize = AtomicUsize::new(0);
+    let dev_key = dev.as_raw() as usize;
+    let layout_key = (cache_layout && !stages.is_empty() && stages.iter().all(|(_, b)| b.id != 0)).then(|| {
+        (dev_key, stages.iter().map(|(vis, b)| (vis.0, b.id)).collect::<Vec<_>>())
+    });
+    if let Some(ref k) = layout_key {
+        let mut g = LAYOUTS.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        if let Some((r, w)) = m.get(k) {
+            if let Some(l) = w.upgrade() {
+                LAYOUT_CACHE_HITS.hit();
+                return Ok((r.clone(), l));
+            }
+        }
+    }
+
     let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
     let mut statics: Vec<D3D12_STATIC_SAMPLER_DESC> = Vec::new();
-    static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let mut layout = Layout { id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Layout::default() };
+    static IDS: AtomicU64 = AtomicU64::new(1);
+    let mut layout = Layout { id: IDS.fetch_add(1, Relaxed), ..Layout::default() };
     let mut dwords = 0;
-    for &(vis, b) in stages {
+    for (vis, b) in stages {
+        let vis = *vis;
         if b.user_dwords > 0 {
             layout.user.push((params.len() as u32, b.user.clone(), b.user_dwords));
             dwords += b.user_dwords;
@@ -729,7 +1189,7 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
         }
     }
     let mut views: Vec<(u8, u8)> = Vec::new();
-    for &(_, b) in stages {
+    for (_, b) in stages {
         for (kind, list) in [(0u8, &b.root_cbv), (1, &b.root_srv), (2, &b.root_uav)] {
             for &i in list.iter() {
                 if !views.contains(&(i, kind)) {
@@ -763,7 +1223,7 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
         });
     }
     layout.memory = dir_p.zip(faults_p);
-    layout.binds = stages.iter().map(|(_, b)| Arc::new((*b).clone())).collect();
+    layout.binds = stages.iter().map(|(_, b)| b.clone()).collect();
     layout.reads_mask = layout
         .user
         .iter()
@@ -773,23 +1233,7 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
         .chain(layout.views.iter().map(|v| v.0))
         .filter(|&p| p < 64)
         .fold(0u64, |b, p| b | 1 << p);
-    for (bi, b) in layout.binds.iter().enumerate() {
-        let bi = bi as u16;
-        for e in &b.expects {
-            if let Entry::Table(i) = e.entry {
-                layout.fill_entries.push((e.param, i, e.access == Access::Uav, e.dim, bi));
-            }
-        }
-        for &(param, n) in &b.tables {
-            // ponytail: the first 4,096 entries (bindless ranges are heap-indexed); a raw SRV
-            // where no `view` line names the entry's kind.
-            for i in 0..n.min(4096) {
-                if !b.expects.iter().any(|e| e.param == param && e.entry == Entry::Table(i)) {
-                    layout.fill_entries.push((param, i, false, 1, bi));
-                }
-            }
-        }
-    }
+    layout.has_fills = layout.binds.iter().any(|b| !b.fill_explicit.is_empty() || !b.fill_ranges.is_empty());
     if memory.is_some() && layout.memory.is_none() {
         return Err("a title-memory program without its directory and faults views".into());
     }
@@ -817,25 +1261,51 @@ pub(crate) fn root_signature(dev: &ID3D12Device, stages: &[(D3D12_SHADER_VISIBIL
     }
     let blob = blob.ok_or("no root signature blob")?;
     let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
-    // The root signature is shared by its bytes; the layout is the caller's own: the user words'
-    // kinds and places (which dword holds a table's offset, a constant, a root view's limit) do
-    // not change the bytes, so a shared layout gave a later program the first one's user data.
-    static MADE: Mutex<Option<HashMap<Vec<u8>, ID3D12RootSignature>>> = Mutex::new(None);
-    let mut g = MADE.lock().unwrap();
-    let m = g.get_or_insert_with(HashMap::new);
-    if let Some(r) = m.get(bytes) {
-        return Ok((r.clone(), Arc::new(layout)));
+    // The root signature is shared by (device, serialized bytes); distinct `Bind`s with identical
+    // bytes never share a `Layout` (the layout key includes every stage's unique `Bind.id`).
+    static MADE: Mutex<Option<HashMap<(usize, Vec<u8>), ID3D12RootSignature>>> = Mutex::new(None);
+    let r = {
+        let mut g = MADE.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        if let Some(r) = m.get(&(dev_key, bytes.to_vec())) {
+            r.clone()
+        } else {
+            let r: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, bytes) }.map_err(|e| format!("the engine root signature: {e}"))?;
+            crate::pipelib::root_made(r.as_raw() as usize, bytes);
+            m.insert((dev_key, bytes.to_vec()), r.clone());
+            UNIQUE_ROOTS.store(m.len(), Relaxed);
+            r
+        }
+    };
+    LAYOUT_CACHE_MISSES.hit();
+    let arc_layout = Arc::new(layout);
+    if let Some(k) = layout_key {
+        let mut g = LAYOUTS.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        if let Some((existing_r, w)) = m.get(&k) {
+            if let Some(existing_l) = w.upgrade() {
+                return Ok((existing_r.clone(), existing_l));
+            }
+        }
+        m.insert(k, (r.clone(), Arc::downgrade(&arc_layout)));
+        if LAYOUT_INSERTS.fetch_add(1, Relaxed).is_multiple_of(256) {
+            m.retain(|_, (_, w)| w.strong_count() > 0);
+        }
+        UNIQUE_LAYOUTS.store(m.len(), Relaxed);
     }
-    let r: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, bytes) }.map_err(|e| format!("the engine root signature: {e}"))?;
-    crate::pipelib::root_made(r.as_raw() as usize, bytes);
-    m.insert(bytes.to_vec(), r.clone());
-    Ok((r, Arc::new(layout)))
+    Ok((r, arc_layout))
 }
 
 /// A pipeline from engine programs: the stream with each stage's engine DXIL and the engine root
 /// signature in place (X-160 offsets), the rect geometry program for a rect pipeline. Err names
 /// why there is none (counted).
-pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'static str, &[u8])], keep: &mut Vec<Arc<[u8]>>) -> Result<(ID3D12RootSignature, Arc<Layout>, Option<FadePlan>), String> {
+pub(crate) fn stream(
+    dev: &ID3D12Device,
+    s: &mut [u8],
+    stages: &[(usize, &'static str, &[u8])],
+    keep: &mut Vec<Arc<[u8]>>,
+    stage_refs: &mut Vec<(usize, DxilRef)>,
+) -> Result<(ID3D12RootSignature, Arc<Layout>, Option<FadePlan>), String> {
     let mut progs = Vec::new();
     let pixel = stages.iter().find(|x| x.0 == 0x28).and_then(|x| shader::overrides::digest(x.2));
     let mut pair_ps = None;
@@ -915,19 +1385,29 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
         0x17 | 0x18 => D3D12_SHADER_VISIBILITY_AMPLIFICATION,
         _ => D3D12_SHADER_VISIBILITY_GEOMETRY,
     };
-    let binds: Vec<(D3D12_SHADER_VISIBILITY, &Bind)> = progs.iter().map(|(off, _, p)| (vis(*off), &*p.bind)).collect();
-    let (root, layout) = root_signature(dev, &binds)?;
+    let binds: Vec<(D3D12_SHADER_VISIBILITY, Arc<Bind>)> = progs.iter().map(|(off, _, p)| (vis(*off), p.bind.clone())).collect();
+    let (root, layout) = root_signature_arc(dev, &binds)?;
     // Lane D's fade form of the pixel program (`<key>.qm`), with its own root signature: made
     // into a pipeline at the first draw with a screen-door mask. A pair's own pixel program has
-    // none.
-    let fade = progs.iter().find(|x| x.0 == 0x28).filter(|_| !paired).and_then(|(_, _, p)| files(dir().join("dxil").join(format!("{}.qm", p.key)), &p.key)).and_then(|q| q.ok()).and_then(|q| {
-        let binds: Vec<(D3D12_SHADER_VISIBILITY, &Bind)> = progs.iter().map(|(off, _, p)| (vis(*off), if *off == 0x28 { &*q.bind } else { &*p.bind })).collect();
-        root_signature(dev, &binds).ok().map(|(r, l)| (r, l, q.dxil.clone()))
-    });
+    // none. Uses `files_cached` so `.qm` DXIL is never pinned permanently.
+    let fade = progs
+        .iter()
+        .find(|x| x.0 == 0x28)
+        .filter(|_| !paired)
+        .and_then(|(_, _, p)| files_cached(&format!("dxil/{}.qm", p.key), &p.key))
+        .and_then(|q| q.ok())
+        .and_then(|q| {
+            let binds: Vec<(D3D12_SHADER_VISIBILITY, Arc<Bind>)> = progs
+                .iter()
+                .map(|(off, _, p)| (vis(*off), if *off == 0x28 { q.bind.clone() } else { p.bind.clone() }))
+                .collect();
+            root_signature_arc(dev, &binds).ok().map(|(r, l)| (r, l, q.dxil))
+        });
     for (off, _, p) in &progs {
         s[off + 8..off + 16].copy_from_slice(&(p.dxil.as_ptr() as u64).to_le_bytes());
         s[off + 16..off + 24].copy_from_slice(&(p.dxil.len() as u64).to_le_bytes());
         keep.push(p.dxil.clone());
+        stage_refs.push((off + 8, p.dxil_ref.clone()));
     }
     s[8..16].copy_from_slice(&(root.as_raw() as u64).to_le_bytes());
     ENGINE_PIPELINES.hit();
@@ -943,20 +1423,21 @@ pub(crate) fn compute(dev: &ID3D12Device, cs: &[u8]) -> Result<(ID3D12RootSignat
         MESH_FORM.hit();
         return Err(format!("CS: an engine program in {} form", p.bind.stage));
     }
-    let (root, layout) = root_signature(dev, &[(D3D12_SHADER_VISIBILITY_ALL, &*p.bind)])?;
+    let (root, layout) = root_signature_arc(dev, &[(D3D12_SHADER_VISIBILITY_ALL, p.bind.clone())])?;
     ENGINE_COMPUTE.hit();
-    Ok((root, layout, p.dxil.clone()))
+    Ok((root, layout, p.dxil))
 }
 
 static BOUNDED_FORMS: host::Counter = host::Counter::new("gfx: bounded (.tc) forms of compute pipelines made (DispatchX in threads with a partial last group)");
 static BOUNDED_REFUSED: host::Counter = host::Counter::new("gfx: bounded (.tc) forms refused (those dispatches run their last group whole)");
+static BOUNDED_BUILD_DROPPED: host::Counter = host::Counter::new("gfx: bounded compute build inputs (stage ref, bind) released after decision");
 
 /// Lane D's bounded form of a compute program (`<key>.tc.dxil` and `.tc.bind`: the DispatchX
 /// thread counts as user data, `Other(271)`, and threads past them do nothing, as the console
-/// masks them): made at its first partial dispatch, on a worker.
+/// masks them): made at its first partial dispatch, on a worker. Build inputs (`DxilRef`,
+/// `Arc<Bind>`) are dropped immediately once `make()` decides the pipeline.
 pub(crate) struct Bounded {
-    dxil: Arc<[u8]>,
-    bind: Bind,
+    build: Mutex<Option<(DxilRef, Arc<Bind>)>>,
     made: OnceLock<Option<(ID3D12PipelineState, ID3D12RootSignature, Arc<Layout>)>>,
 }
 unsafe impl Send for Bounded {}
@@ -972,16 +1453,53 @@ impl Bounded {
         Self::files(key, ".tc")
     }
     /// `key`'s program with `form` (".tc": bounded; "": the plain one, for comparison).
+    /// Cached with negative misses (so absent `.tc` forms don't re-probe disk) and `Weak<Bounded>`
+    /// deduplication across pipelines sharing the same compute shader.
     pub(crate) fn files(key: &str, form: &str) -> Option<Arc<Bounded>> {
-        let d = dir().join("dxil");
-        let dxil = cache_read(&d.join(format!("{key}{form}.dxil")))?;
-        let bind = parse(&String::from_utf8_lossy(&cache_read(&d.join(format!("{key}{form}.bind")))?)).ok()?;
-        Some(Arc::new(Bounded { dxil: dxil.into(), bind, made: OnceLock::new() }))
+        static CACHE: Mutex<Option<HashMap<(String, String), Option<Weak<Bounded>>>>> = Mutex::new(None);
+        let ck = (key.to_string(), form.to_string());
+        {
+            let mut g = CACHE.lock().unwrap();
+            let m = g.get_or_insert_with(HashMap::new);
+            if let Some(entry) = m.get(&ck) {
+                match entry {
+                    None => return None,
+                    Some(w) => {
+                        if let Some(a) = w.upgrade() {
+                            return Some(a);
+                        }
+                    }
+                }
+            }
+        }
+        let bind_rel = format!("dxil/{key}{form}.bind");
+        let dxil_rel = format!("dxil/{key}{form}.dxil");
+        let built = cache_read_rel(&bind_rel).and_then(|b| {
+            load_dxil_cached(&dxil_rel)?;
+            let bind = parse(&String::from_utf8_lossy(&b)).ok()?;
+            let bind = Arc::new(Bind { key: key.to_string(), ..bind });
+            Some(Arc::new(Bounded {
+                build: Mutex::new(Some((DxilRef::CacheRel(dxil_rel), bind))),
+                made: OnceLock::new(),
+            }))
+        });
+        let mut g = CACHE.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        if let Some(Some(w)) = m.get(&ck) {
+            if let Some(a) = w.upgrade() {
+                return Some(a);
+            }
+        }
+        m.insert(ck, built.as_ref().map(Arc::downgrade));
+        built
     }
     /// Tests: a bounded form of `dxil` with binding `bind`.
     #[cfg(test)]
     pub(crate) fn raw(dxil: &[u8], bind: Bind) -> Arc<Bounded> {
-        Arc::new(Bounded { dxil: dxil.into(), bind, made: OnceLock::new() })
+        Arc::new(Bounded {
+            build: Mutex::new(Some((DxilRef::Inline(dxil.into()), Arc::new(bind)))),
+            made: OnceLock::new(),
+        })
     }
     /// Its pipeline, root and layout, made at the first partial dispatch, which waits for it
     /// (None: refused, counted). A partial dispatch never runs the plain form, whose threads past
@@ -994,23 +1512,32 @@ impl Bounded {
     pub(crate) fn decided(&self) -> bool {
         self.made.get().is_some()
     }
+    /// Tests: whether build inputs are still held (false immediately after `make()`).
+    #[cfg(test)]
+    pub(crate) fn has_build_inputs(&self) -> bool {
+        self.build.lock().unwrap().is_some()
+    }
     #[cfg(test)]
     pub(crate) fn made_now(&self) -> bool {
         self.make().is_some()
     }
     fn make(&self) -> Option<&(ID3D12PipelineState, ID3D12RootSignature, Arc<Layout>)> {
         self.made.get_or_init(|| {
+            let (dxil_ref, bind) = self.build.lock().unwrap().take()?;
+            BOUNDED_BUILD_DROPPED.hit();
             let dev = crate::device()?;
-            let made = root_signature(&dev, &[(D3D12_SHADER_VISIBILITY_ALL, &self.bind)]).and_then(|(root, layout)| {
+            let dxil = dxil_ref.resolve()?;
+            let made = root_signature_arc(&dev, &[(D3D12_SHADER_VISIBILITY_ALL, bind)]).and_then(|(root, layout)| {
                 let d = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: self.dxil.as_ptr() as *const _, BytecodeLength: self.dxil.len() },
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const _, BytecodeLength: dxil.len() },
                     ..Default::default()
                 };
-                let r = crate::errors_expected(|| crate::pipelib::compute(&d, &self.dxil, |d| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(d) }));
+                let r = crate::errors_expected(|| crate::pipelib::compute(&d, &dxil, |d| unsafe { dev.CreateComputePipelineState::<ID3D12PipelineState>(d) }));
                 let _ = std::mem::ManuallyDrop::into_inner(d.pRootSignature);
                 r.map(|p| (p, root, layout)).map_err(|e| e.to_string())
             });
+            drop(dxil);
             match made {
                 Ok(m) => {
                     BOUNDED_FORMS.hit();
@@ -1073,12 +1600,23 @@ fn fp16_targets_by_title_format_and_dual_source() {
     assert_eq!(fp16_targets(&s), 0b111);
 }
 
-/// The engine cache's rect geometry program for a vertex program (its rectgs.tsv by digest).
-pub(crate) fn rect_gs(vs: &[u8]) -> Option<Arc<[u8]>> {
+/// The engine cache's rect geometry program for a vertex program (its rectgs.tsv by digest),
+/// returning both the transient resolved bytes and a reloadable `DxilRef`.
+pub(crate) fn rect_gs(vs: &[u8]) -> Option<(Arc<[u8]>, DxilRef)> {
     static M: OnceLock<HashMap<String, String>> = OnceLock::new();
-    let m = M.get_or_init(|| std::fs::read_to_string(dir().join("rectgs.tsv")).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(v, g)| (v.to_string(), g.to_string())).collect());
+    let m = M.get_or_init(|| {
+        use std::io::BufRead;
+        let Ok(f) = std::fs::File::open(dir().join("rectgs.tsv")) else { return HashMap::new() };
+        std::io::BufReader::new(f)
+            .lines()
+            .flatten()
+            .filter_map(|l| l.split_once('\t').map(|(v, g)| (v.to_string(), g.to_string())))
+            .collect()
+    });
     let g = m.get(&shader::overrides::digest(vs)?)?;
-    cache_read(&dir().join("rectgs").join(format!("{g}.dxil"))).map(Into::into)
+    let rel = format!("rectgs/{g}.dxil");
+    let bytes = load_dxil_cached(&rel)?;
+    Some((bytes, DxilRef::CacheRel(rel)))
 }
 
 #[cfg(test)]
@@ -1112,6 +1650,157 @@ mod tests {
         // The remainder table (t244) is a root SRV of its own, beside the slot table.
         let r = super::parse("root_srv\t255\nroot_srv\t244\n").unwrap();
         assert_eq!(r.root_srv, vec![255, super::REMAINDERS]);
+    }
+
+    #[test]
+    fn compact_bind_fills_match_naive_reference() {
+        let text = "\
+            stage\tPs\n\
+            table\t0\t0\n\
+            table\t1\t10\n\
+            table\t2\t4096\n\
+            table\t3\t8192\n\
+            view\t1\t0\tsrv\ttex2d\t0\t0\n\
+            view\t1\t1\tuav\traw\t0\t0\n\
+            view\t1\t5\tsrv\tstructured\t16\t0\n\
+            view\t1\t5\tsrv\ttyped\t4\t0\n\
+            view\t1\t9\tuav\ttex3d\t0\t0\n\
+            view\t3\t5000\tsrv\traw\t0\t0\n\
+            view\t3\t4095\tuav\traw\t0\t0\n\
+            view\t4\theap\tsrv\traw\t0\t0\n\
+            view\t4\troot\tsrv\traw\t0\t0\n";
+        let b = super::parse(text).unwrap();
+
+        // Naive reference implementation (the previous Layout::fill_entries flattening loop).
+        let mut expected: Vec<(u8, u32, bool, u32)> = Vec::new();
+        for e in &b.expects {
+            if let super::Entry::Table(i) = e.entry {
+                expected.push((e.param, i, e.access == super::Access::Uav, e.dim));
+            }
+        }
+        for &(param, n) in &b.tables {
+            for i in 0..n.min(4096) {
+                if !b.expects.iter().any(|e| e.param == param && e.entry == super::Entry::Table(i)) {
+                    expected.push((param, i, false, 1));
+                }
+            }
+        }
+
+        // Expand compact per-Bind representation and verify exact order and contents.
+        let mut actual: Vec<(u8, u32, bool, u32)> = b.fill_explicit.clone();
+        for &(param, start, end) in &b.fill_ranges {
+            for i in start..end {
+                actual.push((param, i, false, 1));
+            }
+        }
+        assert_eq!(actual, expected, "compact fill_explicit + fill_ranges must expand identically to naive fill_entries");
+        // Table 1 uncovered: 2..5 and 6..9; table 2 uncovered: 0..4096 (single range!); table 3 uncovered: 0..4095 (single range!).
+        assert_eq!(b.fill_ranges, vec![(1, 2, 5), (1, 6, 9), (2, 0, 4096), (3, 0, 4095)]);
+    }
+
+    #[test]
+    fn dxil_hot_cache_enforces_budget_dedups_weak_and_counts_reloads() {
+        use std::sync::{Arc, Mutex};
+        assert_eq!(super::parse_dxil_cache_budget(None), 32 * 1024 * 1024);
+        assert_eq!(super::parse_dxil_cache_budget(Some("")), 32 * 1024 * 1024);
+        assert_eq!(super::parse_dxil_cache_budget(Some("0")), 0);
+        assert_eq!(super::parse_dxil_cache_budget(Some("16")), 16 * 1024 * 1024);
+        assert_eq!(super::parse_dxil_cache_budget(Some("unbounded")), usize::MAX);
+        assert_eq!(super::parse_dxil_cache_budget(Some("INF")), usize::MAX);
+
+        let cache = Mutex::new(super::DxilHotCache::new(100));
+        let load = |rel: &str, len: usize, tag: u8| {
+            super::DxilHotCache::load_with(&cache, rel, |_| Some(vec![tag; len])).unwrap()
+        };
+
+        // First loads fit inside 100-byte budget.
+        let (a1, k1, ev1, b1, n1) = load("dxil/a.dxil", 60, 1);
+        assert_eq!((k1, ev1, b1, n1), (super::CacheLoadKind::FirstLoad, 0, 60, 1));
+        let (a2, k2, ev2, b2, n2) = load("dxil/a.dxil", 60, 99);
+        assert_eq!((k2, ev2, b2, n2), (super::CacheLoadKind::Hit, 0, 60, 1));
+        assert!(Arc::ptr_eq(&a1, &a2));
+
+        // Second item evicts first from hot map while keeping `bytes <= budget`.
+        let (b_arc, kb, evb, bb, nb) = load("dxil/b.dxil", 60, 2);
+        assert_eq!((kb, evb, bb, nb), (super::CacheLoadKind::FirstLoad, 1, 60, 1));
+
+        // Because `a1` is still strongly held by caller, `Weak` upgrades and hits WITHOUT reloading!
+        let (a3, k3, _, _, _) = load("dxil/a.dxil", 60, 77);
+        assert_eq!(k3, super::CacheLoadKind::Hit);
+        assert!(Arc::ptr_eq(&a1, &a3));
+
+        // Drop all external references to `a` and evict it via `c` + `d`.
+        drop((a1, a2, a3, b_arc));
+        let (_, _, _, bytes_c, _) = load("dxil/c.dxil", 60, 3);
+        let (_, _, _, bytes_d, _) = load("dxil/d.dxil", 60, 4);
+        assert!(bytes_c <= 100 && bytes_d <= 100);
+
+        // Reloading `a` after eviction & drop counts as a `Reload`.
+        let (a_reloaded, kr, _, bytes_r, _) = load("dxil/a.dxil", 60, 1);
+        assert_eq!(kr, super::CacheLoadKind::Reload);
+        assert!(bytes_r <= 100);
+        drop(a_reloaded);
+
+        // Oversized item (> budget) succeeds without violating budget or wiping existing hot entry.
+        let (big, kbig, evbig, bytes_big, entries_big) = load("dxil/big.dxil", 250, 5);
+        assert_eq!((kbig, evbig, big.len()), (super::CacheLoadKind::FirstLoad, 0, 250));
+        assert!(bytes_big <= 100 && entries_big == 1);
+        drop(big);
+
+        // Budget 0 keeps zero pinned bytes while still deduplicating live concurrent refs via Weak.
+        let zero = Mutex::new(super::DxilHotCache::new(0));
+        let (z1, kz1, _, bz1, nz1) = super::DxilHotCache::load_with(&zero, "dxil/z.dxil", |_| Some(vec![7; 64])).unwrap();
+        assert_eq!((kz1, bz1, nz1), (super::CacheLoadKind::FirstLoad, 0, 0));
+        let (z2, kz2, _, bz2, nz2) = super::DxilHotCache::load_with(&zero, "dxil/z.dxil", |_| Some(vec![8; 64])).unwrap();
+        assert_eq!((kz2, bz2, nz2), (super::CacheLoadKind::Hit, 0, 0));
+        assert!(Arc::ptr_eq(&z1, &z2));
+    }
+
+    #[test]
+    fn root_signature_arc_deduplicates_identical_binds_and_rejects_user_collisions() {
+        use std::sync::Arc;
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device, D3D12_SHADER_VISIBILITY_PIXEL};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory4, DXGI_CREATE_FACTORY_FLAGS};
+
+        let dev: ID3D12Device = unsafe {
+            crate::debug_first();
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        };
+
+        // Two distinct shaders with identical serialized root-signature bytes (user_dwords=2,
+        // root_srv 255) but DIFFERENT User dword meanings (Table vs Constants).
+        let bind_a = Arc::new(super::parse("stage\tPs\nuser_dwords\t2\nuser\t0\t0\tTable\t0\nroot_srv\t255\n").unwrap());
+        let bind_b = Arc::new(super::parse("stage\tPs\nuser_dwords\t2\nuser\t0\t1\tConstants\t3\nroot_srv\t255\n").unwrap());
+        assert_ne!(bind_a.id, bind_b.id);
+
+        let hits0 = super::LAYOUT_CACHE_HITS.get();
+        let (rs_a1, l_a1) = super::root_signature_arc(&dev, &[(D3D12_SHADER_VISIBILITY_PIXEL, bind_a.clone())]).unwrap();
+        let (rs_a2, l_a2) = super::root_signature_arc(&dev, &[(D3D12_SHADER_VISIBILITY_PIXEL, bind_a.clone())]).unwrap();
+        assert!(Arc::ptr_eq(&l_a1, &l_a2), "identical (vis, Arc<Bind>) must share Arc<Layout>");
+        assert_eq!(rs_a1.as_raw(), rs_a2.as_raw(), "shared root signature");
+        assert!(super::LAYOUT_CACHE_HITS.get() > hits0, "Layout cache hit must be counted");
+
+        let (rs_b, l_b) = super::root_signature_arc(&dev, &[(D3D12_SHADER_VISIBILITY_PIXEL, bind_b.clone())]).unwrap();
+        assert_eq!(rs_a1.as_raw(), rs_b.as_raw(), "identical root-sig bytes share ID3D12RootSignature");
+        assert!(!Arc::ptr_eq(&l_a1, &l_b), "distinct Bind User meanings must NEVER collide in Layout cache");
+        assert_ne!(l_a1.id, l_b.id);
+        assert_eq!(l_a1.user[0].1[0].kind, super::UserKind::Table);
+        assert_eq!(l_b.user[0].1[0].kind, super::UserKind::Constants);
+    }
+
+    #[test]
+    fn first_line_reads_only_header_without_trailing_crlf() {
+        let p = std::env::temp_dir().join(format!("engine-first-line-{}.tsv", std::process::id()));
+        std::fs::write(&p, "engine=container\truntime=native-runtime-amd\r\nrow2\tignored\n").unwrap();
+        assert_eq!(super::first_line(&p), "engine=container\truntime=native-runtime-amd");
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(super::first_line(&p), "");
     }
 }
 
@@ -1604,52 +2293,75 @@ fn decoded(rec: [u64; 4], buffer: bool) -> String {
     }
 }
 
+fn fill_hole_one(
+    views: &crate::views::Views,
+    dev: &mut Option<ID3D12Device>,
+    filled: &mut bool,
+    now: u64,
+    h: u64,
+    param: u8,
+    i: u32,
+    uav: bool,
+    dim: u32,
+    key: &str,
+) {
+    let game = h as usize + i as usize * crate::views::RECORD;
+    // A texture view made null before its texture was there, made again once it is.
+    crate::remake_pending(game, now);
+    if views.holds_own(game) == Some(false) {
+        if dev.is_none() {
+            *dev = crate::device();
+        }
+        let Some(d) = dev.as_ref() else { return };
+        // What the console reads there: the game's own 32-byte record at the slot. Zero is
+        // a null descriptor on the console too (reads give 0, as our null view); bytes are
+        // a record gfx never saw made (the game wrote it itself) or another slot's.
+        // SAFETY: a slot of the view table (holds_own answered), the game's own memory.
+        let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(game as *const [u64; 4]) };
+        let buffer = dim <= 1;
+        // (r3k) gfx writes nothing into the game's records, so where the game made a view
+        // through the API (this handle has one on record, or a tag with VICTORY_SLOT_TRUTH)
+        // the record is zero here but the console's holds that view's descriptor: a lost
+        // view, whatever the bytes say. Only the rest are judged by the record.
+        let made_here = crate::views::dim(game).is_some() || crate::views::truth::is_tag(&unsafe { std::mem::transmute::<[u64; 4], [u32; 8]>(rec) });
+        let kind = if made_here { 3 } else { console_record(rec, buffer) };
+        [&NULLS_ZERO_RECORD, &NULLS_READS_ZERO, &NULLS_GAME_RECORD, &NULLS_MADE_HERE][kind as usize].hit();
+        // A lost view: what the console's descriptor names (the first 32).
+        static LOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if kind == 2 && LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+            host::log!("gfx: a console descriptor gfx never saw made at table {param} entry {i} of program {key}: {} (record {rec:x?})", decoded(rec, buffer));
+        }
+        // Which programs and entries (the next run names the passes): the first 32.
+        static NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+            host::log!("gfx: a null view given at table {param} entry {i} ({}; game slot {:?}, the game's record {rec:x?}) of program {key}", if crate::views::written(game) == Some(true) { "its host slot taken by another game slot" } else { "never written" }, views.game_slot(game));
+        }
+        crate::views::fill_null(d, game, uav, dim);
+        *filled = true;
+    }
+}
+
 /// Every table entry the stages' bind files say their programs read (`view` lines and `table`
 /// counts) holds a view of its own; one that does not (never written, or its host slot since
 /// another slot's) is given a null view of the program's kind before the draw.
 fn fill_holes(st: &ListState, layout: &Layout) {
-    if layout.fill_entries.is_empty() {
+    if !layout.has_fills {
         return;
     }
     let Some(views) = crate::views::get() else { return };
     let mut dev: Option<ID3D12Device> = None;
     let mut filled = false;
     let now = host::meter::presents();
-    for &(param, i, uav, dim, bi) in &layout.fill_entries {
-        let Some(h) = get(&st.tables, param as u32) else { continue };
-        let game = h as usize + i as usize * crate::views::RECORD;
-        // A texture view made null before its texture was there, made again once it is.
-        crate::remake_pending(game, now);
-        if views.holds_own(game) == Some(false) {
-            if dev.is_none() {
-                dev = crate::device();
+    for b in &layout.binds {
+        for &(param, i, uav, dim) in &b.fill_explicit {
+            let Some(h) = get(&st.tables, param as u32) else { continue };
+            fill_hole_one(views, &mut dev, &mut filled, now, h, param, i, uav, dim, &b.key);
+        }
+        for &(param, start, end) in &b.fill_ranges {
+            let Some(h) = get(&st.tables, param as u32) else { continue };
+            for i in start..end {
+                fill_hole_one(views, &mut dev, &mut filled, now, h, param, i, false, 1, &b.key);
             }
-            let Some(d) = dev.as_ref() else { continue };
-            // What the console reads there: the game's own 32-byte record at the slot. Zero is
-            // a null descriptor on the console too (reads give 0, as our null view); bytes are
-            // a record gfx never saw made (the game wrote it itself) or another slot's.
-            // SAFETY: a slot of the view table (holds_own answered), the game's own memory.
-            let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(game as *const [u64; 4]) };
-            let buffer = dim <= 1;
-            // (r3k) gfx writes nothing into the game's records, so where the game made a view
-            // through the API (this handle has one on record, or a tag with VICTORY_SLOT_TRUTH)
-            // the record is zero here but the console's holds that view's descriptor: a lost
-            // view, whatever the bytes say. Only the rest are judged by the record.
-            let made_here = crate::views::dim(game).is_some() || crate::views::truth::is_tag(&unsafe { std::mem::transmute::<[u64; 4], [u32; 8]>(rec) });
-            let kind = if made_here { 3 } else { console_record(rec, buffer) };
-            [&NULLS_ZERO_RECORD, &NULLS_READS_ZERO, &NULLS_GAME_RECORD, &NULLS_MADE_HERE][kind as usize].hit();
-            // A lost view: what the console's descriptor names (the first 32).
-            static LOST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if kind == 2 && LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
-                host::log!("gfx: a console descriptor gfx never saw made at table {param} entry {i} of program {}: {} (record {rec:x?})", layout.binds[bi as usize].key, decoded(rec, buffer));
-            }
-            // Which programs and entries (the next run names the passes): the first 32.
-            static NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
-                host::log!("gfx: a null view given at table {param} entry {i} ({}; game slot {:?}, the game's record {rec:x?}) of program {}", if crate::views::written(game) == Some(true) { "its host slot taken by another game slot" } else { "never written" }, views.game_slot(game), layout.binds[bi as usize].key);
-            }
-            crate::views::fill_null(d, game, uav, dim);
-            filled = true;
         }
     }
     if filled {

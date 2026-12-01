@@ -68,7 +68,7 @@ impl Owned {
 
 /// One copy of each container the descriptions waiting for their first bind name (73,820
 /// descriptions name about 16,000), by digest and length.
-fn kept_container(c: &[u8]) -> std::sync::Arc<[u8]> {
+pub(crate) fn kept_container(c: &[u8]) -> std::sync::Arc<[u8]> {
     let d = digest(c);
     if d == [0; 16] {
         return c.into();
@@ -153,7 +153,7 @@ fn cache_matches_constants() {
     static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     DONE.get_or_init(|| {
         let index = host::paths::cache_dir().join("shader").join("index.tsv");
-        let first = std::fs::read_to_string(&index).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default();
+        let first = crate::engine::first_line(&index);
         let cache_real = first.split(['\t', ' ']).any(|w| w == "constants=real");
         // Root constants by parameter index (roots.rs ROOT_CONST_SPACE): programs converted before
         // read them at their container's own register and would be refused or read wrong. (Not in
@@ -245,6 +245,7 @@ pub(crate) struct Prepared<'a> {
     pub n: u64,
     pub stream: Vec<u8>,
     pub keep: Vec<std::sync::Arc<[u8]>>,
+    pub stage_refs: Vec<(usize, crate::engine::DxilRef)>,
     all: Vec<(&'static str, [u8; 16], usize, &'a [u8])>,
     pub engine: Option<(ID3D12RootSignature, std::sync::Arc<crate::engine::Layout>)>,
     fade: Option<crate::engine::FadePlan>,
@@ -267,6 +268,7 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
     let word = |s: &[u8], o: usize| u64::from_le_bytes(s[o..o + 8].try_into().unwrap());
     s[8..16].copy_from_slice(&(real_root as u64).to_le_bytes());
     let mut keep = Vec::new();
+    let mut stage_refs = Vec::new();
     let mut lacks = Vec::new();
     let mut all = Vec::new();
     // Lane D: the stages are picked together (a container can stand for several compiled
@@ -300,7 +302,7 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
     let mut fade = None;
     let engine = if crate::engine::on() {
         let every: Vec<_> = present.iter().map(|&(_, st, c)| (st, digest(c), c.len(), c)).collect();
-        match crate::engine::stream(dev, &mut s, &present, &mut keep) {
+        match crate::engine::stream(dev, &mut s, &present, &mut keep, &mut stage_refs) {
             Ok((root, layout, f)) => {
                 all = every;
                 fade = f;
@@ -332,6 +334,7 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
             Some(dxil) => {
                 s[off + 8..off + 16].copy_from_slice(&(dxil.as_ptr() as u64).to_le_bytes());
                 s[off + 16..off + 24].copy_from_slice(&(dxil.len() as u64).to_le_bytes());
+                stage_refs.push((off + 8, crate::engine::DxilRef::Inline(dxil.clone())));
                 keep.push(dxil);
             }
             None => lacks.push((stage, digest(c), len, c)),
@@ -353,11 +356,16 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
     // three-vertex rect into a four-vertex strip.
     match crate::pcrange::stream(&mut s, &elems.iter().map(|e| e.2).collect::<Vec<_>>()) {
         Ok(false) => {}
-        Ok(true) => match if engine.is_some() { present.iter().find(|x| x.1 == "VS").and_then(|x| crate::engine::rect_gs(x.2)) } else { vs_key.as_deref().and_then(shader::cache::rect_gs) } {
-            Some(gs) => {
+        Ok(true) => match if engine.is_some() {
+            present.iter().find(|x| x.1 == "VS").and_then(|x| crate::engine::rect_gs(x.2))
+        } else {
+            vs_key.as_deref().and_then(shader::cache::rect_gs).map(|gs| (gs.clone(), crate::engine::DxilRef::Inline(gs)))
+        } {
+            Some((gs, gs_ref)) => {
                 s[0x78..0x80].copy_from_slice(&(gs.as_ptr() as u64).to_le_bytes());
                 s[0x80..0x88].copy_from_slice(&(gs.len() as u64).to_le_bytes());
                 keep.push(gs);
+                stage_refs.push((0x78, gs_ref));
                 RECT_GS.hit();
             }
             None => {
@@ -376,12 +384,12 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
         }
     }
     let fp16 = crate::engine::fp16_targets(stream);
-    Ok(Prepared { n, stream: s, keep, all, engine, fade, fp16 })
+    Ok(Prepared { n, stream: s, keep, stage_refs, all, engine, fade, fp16 })
 }
 
 /// A prepared pipeline made: from the warm-up, the library, or the driver (then stored).
 pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineState, Lacks> {
-    let Prepared { n, stream: mut s, keep, all, engine, fade, fp16 } = p;
+    let Prepared { n, stream: mut s, keep, stage_refs, all, engine, fade, fp16 } = p;
     if let Some(h) = driver_fault(&all) {
         return Err(faulted(n, &all, h));
     }
@@ -389,12 +397,12 @@ pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineSt
         return host::stop!("gfx: the device has no pipeline streams (ID3D12Device2; the pipeline made with none)", Err(record(n, &all, Some("no ID3D12Device2".into()))));
     };
     // From the warm-up, the pipeline library, or made (and stored).
-    match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
+    let res = match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
         Ok(p) => {
             name(&p, n);
             LAST_ENGINE.set(engine);
-            LAST_FADE.set(fade.map(|f| std::sync::Arc::new(crate::engine::Fade::new(&s, &keep, f))));
-            LAST_VARIANTS.set(Some(std::sync::Arc::new(crate::engine::Variants::new(&s, &keep))));
+            LAST_FADE.set(fade.map(|f| std::sync::Arc::new(crate::engine::Fade::new(&s, &stage_refs, f))));
+            LAST_VARIANTS.set(Some(std::sync::Arc::new(crate::engine::Variants::new(&s, stage_refs))));
             LAST_FP16.set(fp16);
             LAST_PROGRAMS.set(Some(all.iter().map(|(st, d, len, _)| format!("{st} {} ({len} bytes)", hex(d))).collect::<Vec<_>>().join(", ")));
             Ok(p)
@@ -413,7 +421,9 @@ pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineSt
             host::meter::count("gfx: pipelines refused with converted programs", 1, false);
             Err(record(n, &all, Some(why)))
         }
-    }
+    };
+    drop(keep);
+    res
 }
 
 static RECT_GS: host::Counter = host::Counter::new("gfx: rect-list pipelines given their geometry program (the 4th corner)");

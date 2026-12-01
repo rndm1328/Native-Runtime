@@ -64,14 +64,14 @@ pub(crate) fn signature_made(obj: *mut c_void, args: &[[u32; 4]], stride: u32) {
     };
     // On the signature object itself: read at every ExecuteIndirect with no lock.
     let k = [Shape::Draw, Shape::DrawIndexed, Shape::Dispatch, Shape::Mesh, Shape::Console69].iter().position(|&s| s == shape).unwrap() as u64;
-    crate::pre(obj).sig.store(k + 1 | (stride as u64) << 32, std::sync::atomic::Ordering::Relaxed);
+    crate::pre_cmdsig(obj).sig.store(k + 1 | (stride as u64) << 32, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn signature(obj: *mut c_void) -> Option<(Shape, u32)> {
     if obj.is_null() {
         return None;
     }
-    let w = crate::pre(obj).sig.load(std::sync::atomic::Ordering::Relaxed);
+    let w = crate::pre_cmdsig(obj).sig.load(std::sync::atomic::Ordering::Relaxed);
     let shape = *[Shape::Draw, Shape::DrawIndexed, Shape::Dispatch, Shape::Mesh, Shape::Console69].get((w as u32 as usize).checked_sub(1)?)?;
     Some((shape, (w >> 32) as u32))
 }
@@ -101,9 +101,9 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
         host::log!("gfx: ExecuteIndirect {shape:?} with at most {max} commands (over the console's 65,535), count buffer {}", !count.is_null());
     }
     if shape == Shape::Console69 && CONSOLE69.hit() <= 8 {
-        let p = crate::pre(this).pipeline.load(std::sync::atomic::Ordering::Relaxed);
-        let t = if p.is_null() { 0 } else { crate::pre(p).threads.load(std::sync::atomic::Ordering::Relaxed) };
-        host::log!("gfx: ExecuteIndirect 0x69 (at most {max}) with pipeline {} of group {}x{}x{}, arguments at +{args_off:#x}, count buffer {}", if p.is_null() { 0 } else { crate::pre(p).number.load(std::sync::atomic::Ordering::Relaxed) }, t & 0x1f_ffff, t >> 21 & 0x1f_ffff, t >> 42 & 0x1f_ffff, !count.is_null());
+        let p = crate::pre_list(this).pipeline.load(std::sync::atomic::Ordering::Relaxed);
+        let t = if p.is_null() { 0 } else { crate::pre_pipeline(p).threads.load(std::sync::atomic::Ordering::Relaxed) };
+        host::log!("gfx: ExecuteIndirect 0x69 (at most {max}) with pipeline {} of group {}x{}x{}, arguments at +{args_off:#x}, count buffer {}", if p.is_null() { 0 } else { crate::pre_pipeline(p).number.load(std::sync::atomic::Ordering::Relaxed) }, t & 0x1f_ffff, t >> 21 & 0x1f_ffff, t >> 42 & 0x1f_ffff, !count.is_null());
     }
     if crate::first_draws(this, format_args!("indirect {shape:?} of at most {max}")) {
         return;
