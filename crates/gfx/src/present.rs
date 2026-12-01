@@ -654,55 +654,47 @@ fn next_boundary(now: u64, len: u64, next: u64) -> u64 {
 /// How a frame-event wait was late (`pace`).
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Late {
-    /// Not late, or the late-frame switch is off: held to a boundary.
+    /// On time (or the late-frame switch is off): held to the boundary.
     No,
-    /// After its boundary, by two intervals at most: returned at once, the grid kept.
-    AtOnce,
-    /// More than two intervals after its boundary: returned at once, the grid moved to now.
+    /// Past its boundary: returned at once and the interval grid moved to `now`.
     Moved,
 }
 
-static LATE_AT_ONCE: host::Counter = host::Counter::new("gfx: late frame-event waits returned at once, the interval grid kept (VICTORY_LATE_FRAME=1)");
-static LATE_MOVED: host::Counter = host::Counter::new("gfx: frame-event waits more than two intervals late: returned at once, the interval grid moved to now (VICTORY_LATE_FRAME=1)");
+static LATE_MOVED: host::Counter = host::Counter::new("gfx: late frame-event waits returned at once, the interval grid moved to now (VICTORY_LATE_FRAME=1)");
 
 /// `VICTORY_LATE_FRAME=1`: a frame-event wait that comes after its boundary returns at once
-/// (`pace`). Off by default: every wait is held to the next boundary after it, so a frame a
-/// few milliseconds over one interval takes two.
+/// and restarts the interval grid at `now` (`pace`). Off by default: every wait is held to
+/// the next boundary after it, so a frame a few milliseconds over one interval takes two.
 fn late_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_LATE_FRAME").as_deref() == Ok("1"))
 }
 
 /// What a frame-event wait at `now` does, `next` being the boundary due (0: none yet): the time
-/// it returns at (never before `now`), the boundary due after it, and how it was late.
+/// it returns at (never before `now`), the boundary due after it, and whether it was late.
 ///
 /// `late` off: the next boundary after `now`, each boundary once (`next_boundary`).
-/// `late` on: a wait before its boundary is held to it. A wait after its boundary returns at
-/// once and the boundaries stay where they were, so the frame after a slow one is held to the
-/// same grid again (a frame of 40 ms then takes 40, not 67). The time a slow frame ran over is
-/// not given back by this: a wait still behind the next boundary returns at once as well, until
-/// the game has caught the grid up. Over two intervals behind, the grid starts again at `now`
-/// (a stall is not followed by a run of frames with no wait at all). Showing is unchanged: the
-/// present itself still waits for the display's vertical blank.
+/// `late` on: a wait at or before its boundary is held to it (`next`, next due `next + len`).
+/// A wait past its boundary returns at once and moves the interval grid to `now` (`now`, next
+/// due `now + len`), so a slow frame takes its actual duration rather than waiting for a second
+/// boundary while the next frame still receives a full interval before its deadline instead of
+/// falling permanently behind an unrecoverable grid. Showing is unchanged: the present itself
+/// still waits for the display's vertical blank.
 fn pace(now: u64, len: u64, next: u64, late: bool) -> (u64, u64, Late) {
     if !late || next == 0 {
         let target = next_boundary(now, len, next);
         return (target, target + len, Late::No);
     }
-    if now < next {
+    if now <= next {
         return (next, next + len, Late::No);
     }
-    if now - next > 2 * len {
-        return (now, now + len, Late::Moved);
-    }
-    (now, next + len, Late::AtOnce)
+    (now, now + len, Late::Moved)
 }
 
-/// The late kinds counted, and the time behind the boundary.
+/// Count late waits and the microseconds they arrived past their boundary.
 fn count_late(late: Late, behind_us: u64) {
     match late {
         Late::No => return,
-        Late::AtOnce => LATE_AT_ONCE.hit(),
         Late::Moved => LATE_MOVED.hit(),
     };
     host::meter::count("gfx: microseconds late frame-event waits came after their boundary (VICTORY_LATE_FRAME=1)", behind_us, false);
@@ -710,32 +702,38 @@ fn count_late(late: Late, behind_us: u64) {
 
 #[cfg(test)]
 #[test]
-fn a_late_frame_wait_returns_at_once_and_keeps_the_grid() {
+fn a_late_frame_wait_returns_at_once_and_moves_the_grid() {
     // Off: as `next_boundary`, whatever the lateness.
     assert_eq!(pace(307, 100, 300, false), (400, 500, Late::No));
     assert_eq!(pace(10, 100, 0, false), (100, 200, Late::No));
-    // On. The first wait and a wait before its boundary are held to the boundary.
+    // On. The first wait and a wait at or before its boundary are held to the boundary.
     assert_eq!(pace(10, 100, 0, true), (100, 200, Late::No));
     assert_eq!(pace(210, 100, 300, true), (300, 400, Late::No));
-    // 7 after its boundary: at once, and the next boundary is where it was going to be.
-    assert_eq!(pace(307, 100, 300, true), (307, 400, Late::AtOnce));
-    assert_eq!(pace(390, 100, 400, true), (400, 500, Late::No), "the frame after is held to the old grid");
-    // Exactly on the boundary counts as arrived: at once.
-    assert_eq!(pace(300, 100, 300, true), (300, 400, Late::AtOnce));
-    // Over one interval behind: at once, and still behind the boundary after (it catches up).
-    assert_eq!(pace(450, 100, 300, true), (450, 400, Late::AtOnce));
-    assert_eq!(pace(460, 100, 400, true), (460, 500, Late::AtOnce));
-    assert_eq!(pace(500, 100, 300, true), (500, 400, Late::AtOnce), "two intervals behind is still the old grid");
-    // Over two intervals behind: the grid starts again at now.
+    assert_eq!(pace(300, 100, 300, true), (300, 400, Late::No), "on the boundary is on time");
+    // Late by a small overrun: returns at once and restarts the grid at now.
+    assert_eq!(pace(307, 100, 300, true), (307, 407, Late::Moved));
+    assert_eq!(pace(390, 100, 407, true), (407, 507, Late::No), "the frame after is paced to the moved grid");
+    // Late by over one or two intervals: same rule, grid restarts at now with no catch-up burst.
+    assert_eq!(pace(450, 100, 300, true), (450, 550, Late::Moved));
     assert_eq!(pace(501, 100, 300, true), (501, 601, Late::Moved));
     assert_eq!(pace(590, 100, 601, true), (601, 701, Late::No), "held to the moved grid");
-    // A wait never returns before it was made; the boundary due after it is one interval after
-    // the return at most, and never over two intervals before it.
+    // Recovery with tight frames (work = 95% of interval): after one slow frame (120%),
+    // subsequent 95% frames immediately resume paced waits at interval cadence.
+    let mut next = 300;
+    let (t1, after1, late1) = pace(320, 100, next, true);
+    assert_eq!((t1, after1, late1), (320, 420, Late::Moved));
+    next = after1;
+    let (t2, after2, late2) = pace(t1 + 95, 100, next, true);
+    assert_eq!((t2, after2, late2), (420, 520, Late::No));
+    next = after2;
+    let (t3, after3, late3) = pace(t2 + 95, 100, next, true);
+    assert_eq!((t3, after3, late3), (520, 620, Late::No));
+    // Invariant: a wait never returns before `now`, and the next boundary is always `t + len`.
     for now in 0..700 {
         for next in [0, 100, 300, 333, 601] {
             for late in [false, true] {
                 let (t, after, _) = pace(now, 100, next, late);
-                assert!(t >= now && after <= t + 100 && after + 200 >= t, "now {now} next {next} late {late}: {t} {after}");
+                assert!(t >= now && after == t + 100, "now {now} next {next} late {late}: {t} {after}");
             }
         }
     }
