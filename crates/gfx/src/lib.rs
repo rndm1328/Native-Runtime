@@ -1325,32 +1325,64 @@ impl Pre {
 
 /// Wait for all work submitted so far on every live queue to finish on the GPU (outside `QUEUES`
 /// lock), used by O3 promotion and demotion before reading/uploading buffer bytes or remaking views.
-pub(crate) fn wait_submitted_queues() {
+/// Strictly checks wait status, fence completion, and device-removed state (`u64::MAX`) — never
+/// silently carries on after a timeout.
+pub(crate) fn wait_submitted_queues() -> Result<(), String> {
     let waits: Vec<(ID3D12Fence, u64)> = {
         let qs = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
-        qs.iter()
-            .filter_map(|&q| {
-                let p = pre(q as *mut c_void);
-                let target = p.signalled.load(Acquire);
-                let fence = p.fence.get()?.clone();
-                (target > 0 && unsafe { fence.GetCompletedValue() } < target).then_some((fence, target))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for &q in qs.iter() {
+            let p = pre(q as *mut c_void);
+            let target = p.signalled.load(Acquire);
+            if target == 0 {
+                continue;
+            }
+            let Some(fence) = p.fence.get() else { continue };
+            let done = unsafe { fence.GetCompletedValue() };
+            if done == u64::MAX {
+                let reason = device().map(|d| unsafe { d.GetDeviceRemovedReason() });
+                return Err(format!("wait_submitted_queues: device removed (completed=MAX, target={target}, reason={reason:?})"));
+            }
+            if done < target {
+                out.push((fence.clone(), target));
+            }
+        }
+        out
     };
     if waits.is_empty() {
-        return;
+        return Ok(());
     }
-    let Ok(ev) = (unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }) else {
-        return;
-    };
+    let ev = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }
+        .map_err(|e| format!("wait_submitted_queues: CreateEventW failed: {e}"))?;
+    let mut err: Option<String> = None;
     for (fence, target) in waits {
-        if unsafe { fence.GetCompletedValue() } < target {
-            if unsafe { fence.SetEventOnCompletion(target, ev) }.is_ok() {
-                unsafe { windows::Win32::System::Threading::WaitForSingleObject(ev, 5000) };
+        let done = unsafe { fence.GetCompletedValue() };
+        if done == u64::MAX {
+            let reason = device().map(|d| unsafe { d.GetDeviceRemovedReason() });
+            err = Some(format!("wait_submitted_queues: device removed (completed=MAX, target={target}, reason={reason:?})"));
+            break;
+        }
+        if done < target {
+            if let Err(e) = unsafe { fence.SetEventOnCompletion(target, ev) } {
+                err = Some(format!("wait_submitted_queues: SetEventOnCompletion({target}) failed: {e}"));
+                break;
+            }
+            let w = unsafe { windows::Win32::System::Threading::WaitForSingleObject(ev, 5000) };
+            let after = unsafe { fence.GetCompletedValue() };
+            if w != windows::Win32::Foundation::WAIT_OBJECT_0 || after == u64::MAX || after < target {
+                let reason = device().map(|d| unsafe { d.GetDeviceRemovedReason() });
+                err = Some(format!(
+                    "wait_submitted_queues: fence wait failed (wait={w:?}, completed={after}, target={target}, reason={reason:?})"
+                ));
+                break;
             }
         }
     }
     let _ = unsafe { CloseHandle(ev) };
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn track_gfx_home_raw(raw: usize) {
@@ -5765,6 +5797,7 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
 
 /// The game's lists to the real queue.
 fn submit(this: usize, game: &[usize]) {
+    let _o3_submit_gate = crate::o3::submit_guard();
     if let Some(f) = BEFORE_SUBMITS.get() {
         let _part = part(209, "part stream's arrived bytes recorded before a submission");
         f();

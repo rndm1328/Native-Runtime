@@ -1,25 +1,57 @@
-//! O3b / O3c / O3d graphics-side support:
-//! - Live resource tracking and safe `PcMemory <-> CardHeap / GpuUpload` `Obj` swapping;
+//! O3b / O3c graphics-side support:
+//! - Live resource tracking and safe `PcMemory <-> CardHeap` `Obj` swapping;
 //! - 256-way sharded, two-hash-filtered live buffer-view registry (`Srv`, `Uav`, `Cbv`) that
 //!   matches `views.rs`'s zero-global-lock copy path and replays affected descriptor slots on
 //!   promotion or demotion (after GPU fence completion);
-//! - Dedicated private `D3D12_COMMAND_LIST_TYPE_COPY` queue for deadlock-free upload/readback;
-//! - `ID3D12Resource::Map` / `Unmap` dispatch for O3d `GPU_UPLOAD` buffers and O3b/O3c auto-demotion.
+//! - Dedicated private `D3D12_COMMAND_LIST_TYPE_COPY` queue with strict fence/timeout checks;
+//! - Quiescent `Present`-boundary O3c promotion gated against concurrent `submit()` calls;
+//! - `ID3D12Resource::Map` / `Unmap` guarded-VA dispatch for O3b/O3c card buffers.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering::*};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, TryLockError};
 
 use windows::core::{HRESULT, Interface};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, S_OK};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::{Obj, Part};
+
+/// Quiescence gate between `submit()` (shared reader) and `Present`-boundary O3c pool promotions
+/// (exclusive writer). Guarantees zero concurrent GPU command-list submissions between draining
+/// submitted queues, uploading PC bytes under `PAGE_READONLY`, and committing card homes/views.
+static SUBMIT_GATE: RwLock<()> = RwLock::new(());
+
+/// Shared guard held across `submit()` only while O3c (`pool_card_on`) is active.
+#[inline]
+pub(crate) fn submit_guard() -> Option<RwLockReadGuard<'static, ()>> {
+    if !mem::o3::pool_card_on() {
+        return None;
+    }
+    Some(SUBMIT_GATE.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Quiescent frame-boundary hook called from `present.rs` after releasing `PRESENTER`:
+/// - Runs any due O3c pool promotions while holding `SUBMIT_GATE.write()`;
+/// - Runs the opt-in live VEH demotion self-test (`VICTORY_OWNERSHIP_TEST_DEMOTE=1`) outside all locks.
+#[inline]
+pub(crate) fn on_present_boundary() {
+    if !mem::o3::present_work_due() {
+        return;
+    }
+    if mem::o3::take_promote_due() {
+        let _gate = SUBMIT_GATE.write().unwrap_or_else(|e| e.into_inner());
+        let _ = mem::o3::run_due_promotions();
+    }
+    if mem::o3::take_test_demote_due() {
+        mem::o3::run_live_test_demotion();
+    }
+}
 
 /// 256 cache-line-aligned shards matching `views.rs` (`TWIN_SRC` / `SIDE`): eliminates single-lock
 /// contention across recording threads on the 51k copies/frame descriptor hot path and avoids any
@@ -495,9 +527,21 @@ impl CopyEngine {
             self.next_val += 1;
             let v = self.next_val;
             self.queue.Signal(&self.fence, v).map_err(|e| format!("queue.Signal: {e}"))?;
-            if self.fence.GetCompletedValue() < v {
+            let done = self.fence.GetCompletedValue();
+            if done == u64::MAX {
+                let reason = self.dev.GetDeviceRemovedReason();
+                return Err(format!("run_copy: device removed before wait (target={v}, reason={reason:?})"));
+            }
+            if done < v {
                 self.fence.SetEventOnCompletion(v, self.event).map_err(|e| format!("SetEventOnCompletion: {e}"))?;
-                WaitForSingleObject(self.event, 10_000);
+                let w = WaitForSingleObject(self.event, 10_000);
+                let after = self.fence.GetCompletedValue();
+                if w != WAIT_OBJECT_0 || after == u64::MAX || after < v {
+                    let reason = self.dev.GetDeviceRemovedReason();
+                    return Err(format!(
+                        "run_copy: copy fence wait failed (wait={w:?}, completed={after}, target={v}, reason={reason:?})"
+                    ));
+                }
             }
         }
         Ok(())
@@ -575,7 +619,16 @@ fn buffer_desc(width: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 
 // --- Promotion & demotion callbacks registered with `mem::o3` ---------------------------------
 
-fn promote_pool_card(va: usize, width: usize, uav: bool) -> Result<(), String> {
+struct StagedPoolCard {
+    va: usize,
+    width: usize,
+    res: ID3D12Resource,
+}
+
+/// Stage 1 of O3c promotion (called while `SUBMIT_GATE.write()` is held, queues are drained, and
+/// `[chain_lo, chain_hi)` is `PAGE_READONLY`): allocate `DEFAULT` card resource and upload PC
+/// bytes without mutating `mem::set_home`, `Obj`, or views yet.
+fn stage_pool_card(va: usize, width: usize, uav: bool) -> Result<usize, String> {
     let dev = crate::device().ok_or_else(|| "no device".to_string())?;
     let flags = if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
     let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -586,10 +639,20 @@ fn promote_pool_card(va: usize, width: usize, uav: bool) -> Result<(), String> {
             .map_err(|e| format!("CreateCommittedResource(DEFAULT, {} KiB): {e}", width >> 10))?;
     }
     let res = res.unwrap();
-
-    // Ensure all prior GPU writes to the PC-memory pool buffer are visible before uploading.
-    crate::wait_submitted_queues();
     with_copy_engine(&dev, |ce| ce.upload_bytes(&res, va as *const u8, width))?;
+    let boxed = Box::new(StagedPoolCard { va, width, res });
+    Ok(Box::into_raw(boxed) as usize)
+}
+
+/// Stage 2a of O3c promotion (called after `mem::o3` verified zero concurrent CPU writes/releases
+/// and atomically armed `PAGE_NOACCESS` + commit waiter): register card home, swap `Obj`, and
+/// remake live persistent buffer views.
+fn commit_pool_card(token: usize) {
+    if token == 0 {
+        return;
+    }
+    let staged = unsafe { Box::from_raw(token as *mut StagedPoolCard) };
+    let StagedPoolCard { va, width, res } = *staged;
 
     mem::ledger::resource("the game's resources", &res);
     mem::set_home(va, width, &res, 0);
@@ -612,61 +675,17 @@ fn promote_pool_card(va: usize, width: usize, uav: bool) -> Result<(), String> {
     }
 
     remake_views_in(va as u64, width as u64);
-    Ok(())
 }
 
-fn promote_pool_upload(va: usize, width: usize, uav: bool) -> Result<usize, String> {
-    let dev = crate::device().ok_or_else(|| "no device".to_string())?;
-    if !mem::supports_gpu_upload(&dev) {
-        return Err("adapter lacks D3D12_HEAP_TYPE_GPU_UPLOAD".into());
+/// Stage 2b of O3c promotion: discard a staged card resource when a concurrent CPU write or
+/// buffer release aborted the chain during Stage 1 (home, `Obj`, and views were never mutated).
+fn abort_pool_card(token: usize) {
+    if token != 0 {
+        drop(unsafe { Box::from_raw(token as *mut StagedPoolCard) });
     }
-    let flags = if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
-    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
-    let desc = buffer_desc(width as u64, flags);
-    let mut res: Option<ID3D12Resource> = None;
-    unsafe {
-        dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res)
-            .map_err(|e| format!("CreateCommittedResource(GPU_UPLOAD, {} KiB): {e}", width >> 10))?;
-    }
-    let res = res.unwrap();
-    let mut wc_ptr = std::ptr::null_mut();
-    unsafe {
-        res.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut wc_ptr))
-            .map_err(|e| format!("GPU_UPLOAD Map: {e}"))?;
-    }
-    let wc_addr = wc_ptr as usize;
-    if wc_addr == 0 {
-        return Err("GPU_UPLOAD Map returned null".into());
-    }
-
-    crate::wait_submitted_queues();
-    unsafe { std::ptr::copy_nonoverlapping(va as *const u8, wc_ptr as *mut u8, width) };
-
-    mem::ledger::resource("the game's resources", &res);
-    mem::set_home(va, width, &res, 0);
-    crate::track_gfx_home_raw(res.as_raw() as usize);
-
-    let upgraded = {
-        let mut g = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
-        let m = g.get_or_insert_with(BTreeMap::new);
-        if let Some(entry) = m.get_mut(&va) {
-            entry.card_res = Some(res.clone());
-            try_upgrade_obj(entry.obj_ptr)
-        } else {
-            m.insert(va, LiveRes { obj_ptr: 0, card_res: Some(res.clone()) });
-            None
-        }
-    };
-    if let Some(o) = upgraded {
-        swap_obj_to_card(o, &res);
-        crate::release_extra_obj_ref(o);
-    }
-
-    remake_views_in(va as u64, width as u64);
-    Ok(wc_addr)
 }
 
-fn demote_to_pc(va: usize, width: usize, wc_ptr: usize, restore_pc: &dyn Fn(&[u8])) -> Result<(), String> {
+fn demote_to_pc(va: usize, width: usize, restore_pc: &dyn Fn(&[u8])) -> Result<(), String> {
     let (upgraded, card_res) = {
         let mut g = RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
         match g.as_mut().and_then(|m| m.get_mut(&va)) {
@@ -676,28 +695,23 @@ fn demote_to_pc(va: usize, width: usize, wc_ptr: usize, restore_pc: &dyn Fn(&[u8
     };
     let card_res = card_res.or_else(|| mem::registered_home(va as u64).map(|h| h.resource));
 
-    // Wait for all submitted GPU queues so any GPU writes to `card_res` have finished.
-    crate::wait_submitted_queues();
+    // Strictly drain all submitted GPU queues BEFORE reading back GPU bytes — never proceed
+    // with stale bytes after a fence timeout or device removal.
+    crate::wait_submitted_queues()?;
 
-    let readback_result: Result<Vec<u8>, String> = if wc_ptr != 0 {
-        let mut out = vec![0u8; width];
-        unsafe { std::ptr::copy_nonoverlapping(wc_ptr as *const u8, out.as_mut_ptr(), width) };
-        if let Some(res) = card_res.as_ref() {
-            unsafe { res.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+    let bytes = match (crate::device(), card_res.as_ref()) {
+        (Some(dev), Some(res)) => with_copy_engine(&dev, |ce| ce.readback_bytes(res, width))?,
+        _ => {
+            if let Some(o) = upgraded {
+                crate::release_extra_obj_ref(o);
+            }
+            return Err("no device or card resource for readback".into());
         }
-        Ok(out)
-    } else if let (Some(dev), Some(res)) = (crate::device(), card_res.as_ref()) {
-        with_copy_engine(&dev, |ce| ce.readback_bytes(res, width))
-    } else {
-        Err("no device or card resource for readback".into())
     };
 
     // Restore PAGE_READWRITE + copy exact GPU bytes into PC memory BEFORE switching homes/views
     // so neither GPU nor concurrent CPU threads can observe stale bytes.
-    match &readback_result {
-        Ok(bytes) => restore_pc(bytes),
-        Err(_) => restore_pc(&[]),
-    }
+    restore_pc(&bytes);
 
     if let Some(res) = card_res {
         crate::untrack_gfx_home_raw(res.as_raw() as usize);
@@ -722,7 +736,7 @@ fn demote_to_pc(va: usize, width: usize, wc_ptr: usize, restore_pc: &dyn Fn(&[u8
     }
 
     remake_views_in(va as u64, width as u64);
-    readback_result.map(|_| ())
+    Ok(())
 }
 
 // --- `resource_map` / `resource_unmap` integration --------------------------------------------
@@ -746,12 +760,6 @@ pub(crate) fn map_buffer(this: *mut c_void, range: *const D3D12_RANGE, out: *mut
             }
             Some(S_OK)
         }
-        mem::o3::MapAction::UseUploadPtr(wc_ptr) => {
-            if !out.is_null() {
-                unsafe { *out = wc_ptr as *mut c_void };
-            }
-            Some(S_OK)
-        }
     }
 }
 
@@ -771,8 +779,10 @@ pub(crate) fn unmap_buffer(this: *mut c_void) -> bool {
 /// Register `gfx`'s O3 callbacks with `mem::o3` (called once at device attach).
 pub(crate) fn init() {
     mem::o3::register_callbacks(mem::o3::O3Callbacks {
-        promote_pool_card,
-        promote_pool_upload,
+        stage_pool_card,
+        commit_pool_card,
+        abort_pool_card,
+        wait_submitted_queues: crate::wait_submitted_queues,
         demote_to_pc,
         prune_views,
     });
@@ -785,12 +795,15 @@ pub(crate) fn test_set_force_track(on: bool) {
 
 #[cfg(test)]
 pub(crate) fn test_promote_pool_card(va: usize, width: usize, uav: bool) -> Result<(), String> {
-    promote_pool_card(va, width, uav)
+    crate::wait_submitted_queues()?;
+    let tok = stage_pool_card(va, width, uav)?;
+    commit_pool_card(tok);
+    Ok(())
 }
 
 #[cfg(test)]
-pub(crate) fn test_demote_to_pc(va: usize, width: usize, wc_ptr: usize, restore_pc: &dyn Fn(&[u8])) -> Result<(), String> {
-    demote_to_pc(va, width, wc_ptr, restore_pc)
+pub(crate) fn test_demote_to_pc(va: usize, width: usize, restore_pc: &dyn Fn(&[u8])) -> Result<(), String> {
+    demote_to_pc(va, width, restore_pc)
 }
 
 #[cfg(test)]

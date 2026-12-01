@@ -300,22 +300,28 @@ fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64) -> 
     crate::views::gauge_twins();
     let res = unsafe { typed::<ID3D12Resource>(surface) };
     let desc = unsafe { res.GetDesc() };
-    let mut guard = PRESENTER.lock().unwrap();
-    if guard.is_none() {
-        match make_presenter(queue, &desc) {
-            Ok(pr) => *guard = Some(pr),
-            Err(e) => {
-                host::log!("gfx: swap chain failed: {e}");
-                return crate::failed!(e.code());
+    let hr = {
+        let mut guard = PRESENTER.lock().unwrap();
+        if guard.is_none() {
+            match make_presenter(queue, &desc) {
+                Ok(pr) => *guard = Some(pr),
+                Err(e) => {
+                    host::log!("gfx: swap chain failed: {e}");
+                    return crate::failed!(e.code());
+                }
             }
         }
-    }
-    let pr = guard.as_mut().unwrap();
-    if pr.queue != queue {
-        host::stop!("gfx: a present on a second queue: the swap chain is on the first (shown there)", ());
-    }
-    let layout = crate::texture_layout(surface).unwrap_or(0);
-    unsafe { show(pr, res, rect, layout, k) }.unwrap_or_else(|e| crate::failed!(e.code()))
+        let pr = guard.as_mut().unwrap();
+        if pr.queue != queue {
+            host::stop!("gfx: a present on a second queue: the swap chain is on the first (shown there)", ());
+        }
+        let layout = crate::texture_layout(surface).unwrap_or(0);
+        unsafe { show(pr, res, rect, layout, k) }.unwrap_or_else(|e| crate::failed!(e.code()))
+    };
+    // Quiescent frame boundary (outside PRESENTER lock): run any due O3c pool promotion or
+    // opt-in live demotion self-test (`VICTORY_OWNERSHIP_TEST_DEMOTE=1`).
+    crate::o3::on_present_boundary();
+    hr
 }
 
 unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32, k: u64) -> windows::core::Result<HRESULT> {

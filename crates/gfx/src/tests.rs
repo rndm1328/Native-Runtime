@@ -5232,7 +5232,7 @@ fn o3_promotion_demotion_views_and_shared_aliasing_on_warp() {
     //    `Obj` must swap back to `is_split == true` on `pc_buf`, and views must be remade again!
     let remade1 = o3::test_views_remade_count();
     let swapped1 = o3::test_objs_swapped_count();
-    o3::test_demote_to_pc(pc_va, len, 0, &|bytes| {
+    o3::test_demote_to_pc(pc_va, len, &|bytes| {
         assert_eq!(bytes.len(), len);
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pc_ptr, len) };
     })
