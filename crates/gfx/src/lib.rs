@@ -2289,6 +2289,33 @@ pub(crate) fn heap_flat_record(h: usize) -> Option<&'static views::flat::FlatRec
     heap_lookup(h).map(|(_, rec)| rec)
 }
 
+/// Visit every non-zero `twin_id` currently stored in any ordinary descriptor heap's flat array
+/// (used by the background `TWIN_INTERN` mark-and-sweep GC).
+pub(crate) fn visit_heap_flat_twin_ids(mut f: impl FnMut(u32)) {
+    let n = HEAP_LEN.load(Acquire);
+    for i in 0..n {
+        // SAFETY: entry pointer is leaked and published with Release before HEAP_LEN increment.
+        let e = unsafe { &*HEAP_ENTRIES[i].load(Relaxed) };
+        for rec in e.flat.iter() {
+            let tid = rec.read_twin_id_relaxed();
+            if tid != 0 {
+                f(tid);
+            }
+        }
+    }
+    if n == MAX_HEAPS {
+        let g = HEAP_OVERFLOW.read().unwrap_or_else(|e| e.into_inner());
+        for &e in g.iter() {
+            for rec in e.flat.iter() {
+                let tid = rec.read_twin_id_relaxed();
+                if tid != 0 {
+                    f(tid);
+                }
+            }
+        }
+    }
+}
+
 /// The real handle behind a game handle in one of our ordinary heaps (lock-free).
 #[inline]
 pub(crate) fn in_heaps(h: usize) -> Option<usize> {

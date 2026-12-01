@@ -176,6 +176,12 @@ impl FlatRecord {
         self.twin_id.load(Acquire)
     }
 
+    /// Relaxed read of `twin_id` for the background mark-and-sweep GC root scan.
+    #[inline]
+    pub(crate) fn read_twin_id_relaxed(&self) -> u32 {
+        self.twin_id.load(Relaxed)
+    }
+
     /// Single-word atomic read of `pending` (independent of seqlock).
     #[inline]
     pub(crate) fn read_pending(&self) -> bool {
@@ -348,7 +354,9 @@ type TwinKey = (usize, u64, u32, u32, bool);
 #[derive(Default)]
 struct TwinOwner {
     dedup: HashMap<TwinKey, u32>,
-    owned: Vec<Option<(u32, TwinKey, ID3D12Resource)>>,
+    /// Per slot: `(gen, key, resource, unmarked_since)` where `unmarked_since == 0` while live/marked,
+    /// or the first GC scan present where the slot was unreachable (`!marked && used < scan_start`).
+    owned: Vec<Option<(u32, TwinKey, ID3D12Resource, u64)>>,
     free: Vec<(u32, u32)>,
     deferred_drop: Vec<(u64, u32, u32, ID3D12Resource)>,
     live: usize,
@@ -356,6 +364,8 @@ struct TwinOwner {
 
 static TWIN_OWNER: Mutex<Option<TwinOwner>> = Mutex::new(None);
 static TWIN_INTERN_LIVE: AtomicUsize = AtomicUsize::new(0);
+static TWIN_OWNED_LEN: AtomicUsize = AtomicUsize::new(0);
+static TWIN_DEFERRED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 fn pack_twin_id(idx: u32, gen: u32) -> u32 {
@@ -403,15 +413,6 @@ fn ensure_twin_slot(idx: usize) -> Option<&'static TwinSlot> {
     Some(unsafe { &(*ptr)[idx % CHUNK_SIZE] })
 }
 
-#[inline]
-fn com_refs(r: &ID3D12Resource) -> u32 {
-    unsafe {
-        let v = Interface::vtable(r);
-        (v.base__.base__.base__.base__.AddRef)(r.as_raw());
-        (v.base__.base__.base__.base__.Release)(r.as_raw())
-    }
-}
-
 /// Intern `t` into the twin table, returning its generation-tagged `twin_id` (non-zero).
 /// Called only at view creation (`set_twin`), never on descriptor copies.
 pub(crate) fn intern_twin(t: TwinSrc) -> u32 {
@@ -427,6 +428,9 @@ pub(crate) fn intern_twin(t: TwinSrc) -> u32 {
                     slot.used.store(now, Relaxed);
                 }
             }
+            if let Some(Some(entry)) = o.owned.get_mut(idx) {
+                entry.3 = 0;
+            }
         }
         return id;
     }
@@ -441,6 +445,7 @@ pub(crate) fn intern_twin(t: TwinSrc) -> u32 {
                 );
             }
             o.owned.push(None);
+            TWIN_OWNED_LEN.store(o.owned.len(), Release);
             (idx, 1u32)
         }
     };
@@ -449,7 +454,7 @@ pub(crate) fn intern_twin(t: TwinSrc) -> u32 {
     };
     let id = pack_twin_id(idx, gen);
     slot.write(gen, TwinData { res_raw, first: t.first, n: t.n, rem: t.rem, uav: t.uav }, now);
-    o.owned[idx as usize] = Some((gen, key, t.res));
+    o.owned[idx as usize] = Some((gen, key, t.res, 0));
     o.dedup.insert(key, id);
     o.live += 1;
     TWIN_INTERN_LIVE.store(o.live, Relaxed);
@@ -464,19 +469,100 @@ pub(crate) fn get_twin(twin_id: u32) -> Option<TwinData> {
     slot.read(gen, super::presents_now())
 }
 
+/// Refresh `slot.used` for a `twin_id` copied into a CPU-only heap (or via API copy) without
+/// calling `get_twin`, ensuring the background mark-and-sweep GC always sees active copies.
+#[inline]
+pub(crate) fn touch_twin(twin_id: u32) {
+    let Some((idx, _)) = unpack_twin_id(twin_id) else { return };
+    let Some(slot) = twin_slot(idx) else { return };
+    let now = super::presents_now();
+    if slot.used.load(Relaxed) != now {
+        slot.used.store(now, Relaxed);
+    }
+}
+
 /// Number of currently live entries in the interned twin table (for gauges and tests).
 pub(crate) fn intern_live() -> usize {
     TWIN_INTERN_LIVE.load(Relaxed)
 }
 
-/// Reclaim one slice (`slice` of `slices`) of interned twin entries whose `ID3D12Resource` has no
-/// other owner (`refs == 1`) and has not been used for >64 presents. Freed resources past the
-/// 4-present grace window are handed to `viewcache`'s async reaper thread so `Present` never
-/// stalls on `D3DKMTDestroyAllocation`, and their slot index is recycled with `gen + 1`.
-pub(crate) fn sweep_twins_slice(now: u64, slice: usize, slices: usize) {
-    if mode() == FlatMode::Off || slices == 0 {
+/// Called once per Present from `viewcache::frame_done()`. Never locks `TWIN_OWNER` on the
+/// Present thread: wakes the background `gfx-twin-gc` thread every 32 presents to mark reachable
+/// `twin_id`s across `Views::slot_twin` and all ordinary descriptor heaps, retiring unreachable
+/// entries (including transient views on long-lived buffers like the graphics heap) after two
+/// consecutive unmarked scans (~64 presents) and handing released resources to `gfx-vc-reaper`.
+pub(crate) fn maybe_gc_twins(now: u64) {
+    if mode() == FlatMode::Off {
         return;
     }
+    let want_mark = (now & 31) == 0 && TWIN_INTERN_LIVE.load(Relaxed) > 0;
+    let want_drain = (now & 7) == 0 && TWIN_DEFERRED_COUNT.load(Relaxed) > 0;
+    if !want_mark && !want_drain {
+        return;
+    }
+    #[cfg(test)]
+    {
+        run_twin_gc_pass(now, want_mark);
+    }
+    #[cfg(not(test))]
+    {
+        static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<(u64, bool)>> =
+            std::sync::OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, bool)>(4);
+            let _ = std::thread::Builder::new()
+                .name("gfx-twin-gc".into())
+                .spawn(move || {
+                    while let Ok((mut present, mut do_mark)) = rx.recv() {
+                        // Coalesce queued ticks so background GC never builds a backlog.
+                        while let Ok((p2, m2)) = rx.try_recv() {
+                            present = p2;
+                            do_mark |= m2;
+                        }
+                        run_twin_gc_pass(present, do_mark);
+                    }
+                });
+            tx
+        });
+        let _ = tx.try_send((now, want_mark));
+    }
+}
+
+/// Two-phase mark-and-sweep GC pass for `TWIN_INTERN`.
+///
+/// Phase 1 (off-lock): scans `Views::slot_twin` and every ordinary heap's `FlatRecord::twin_id`
+/// into a local bitset. Phase 2 (under `TWIN_OWNER`):
+/// - Drains `deferred_drop` entries past the 4-present grace period and recycles `(idx, gen+1)`.
+/// - For each `idx < cap`: clears `unmarked_since` if marked or touched since `scan_start`;
+///   otherwise stamps `unmarked_since = scan_start` on first miss, and retires the slot once a
+///   second scan at least 32 presents later still finds it unmarked and untouched (`used < since`).
+fn run_twin_gc_pass(now: u64, do_mark: bool) {
+    let mut marked: Vec<u64> = Vec::new();
+    let mut cap = 0usize;
+    let scan_start = super::presents_now().max(now);
+    if do_mark {
+        cap = TWIN_OWNED_LEN.load(Acquire);
+        if cap > 0 {
+            marked.resize(cap.div_ceil(64), 0u64);
+            let mut mark_tid = |tid: u32| {
+                if let Some((idx, _)) = unpack_twin_id(tid) {
+                    if idx < cap {
+                        marked[idx >> 6] |= 1u64 << (idx & 63);
+                    }
+                }
+            };
+            if let Some(v) = super::get() {
+                for slot in v.slot_twin_slice() {
+                    let tid = slot.load(Relaxed);
+                    if tid != 0 {
+                        mark_tid(tid);
+                    }
+                }
+            }
+            crate::visit_heap_flat_twin_ids(mark_tid);
+        }
+    }
+
     let mut to_drop: Vec<ID3D12Resource> = Vec::new();
     {
         let mut g = TWIN_OWNER.lock().unwrap_or_else(|e| e.into_inner());
@@ -484,7 +570,7 @@ pub(crate) fn sweep_twins_slice(now: u64, slice: usize, slices: usize) {
         // Stage 1: release deferred resources past the 4-present grace window and recycle their IDs.
         let mut i = 0;
         while i < o.deferred_drop.len() {
-            if now >= o.deferred_drop[i].0.saturating_add(4) {
+            if scan_start >= o.deferred_drop[i].0.saturating_add(4) {
                 let (_, idx, next_gen, res) = o.deferred_drop.swap_remove(i);
                 o.free.push((idx, next_gen));
                 to_drop.push(res);
@@ -492,38 +578,47 @@ pub(crate) fn sweep_twins_slice(now: u64, slice: usize, slices: usize) {
                 i += 1;
             }
         }
-        // Stage 2: retire live entries in this slice with sole-owner COM ref and age > 64 presents.
-        let mut idx = slice % slices;
-        while idx < o.owned.len() {
-            let retire = match o.owned[idx].as_ref() {
-                Some((_, _, res)) => {
-                    let used = twin_slot(idx).map_or(0, |s| s.used.load(Relaxed));
-                    now.saturating_sub(used) > 64 && com_refs(res) == 1
-                }
-                None => false,
-            };
-            if retire {
-                if let Some((gen, key, res)) = o.owned[idx].take() {
-                    o.dedup.remove(&key);
-                    if let Some(slot) = twin_slot(idx) {
-                        slot.clear();
+        // Stage 2: two-scan mark-and-sweep retirement for unreachable entries.
+        if do_mark && cap > 0 {
+            let limit = cap.min(o.owned.len());
+            for idx in 0..limit {
+                let is_marked = (marked[idx >> 6] & (1u64 << (idx & 63))) != 0;
+                let mut retire = false;
+                if let Some(entry) = o.owned[idx].as_mut() {
+                    let used = twin_slot(idx).map_or(0, |s| s.used.load(Acquire));
+                    if is_marked || used >= scan_start {
+                        entry.3 = 0;
+                    } else if entry.3 == 0 {
+                        entry.3 = scan_start;
+                    } else if scan_start >= entry.3.saturating_add(32) && used < entry.3 {
+                        retire = true;
+                    } else if used >= entry.3 {
+                        entry.3 = 0;
                     }
-                    let next_gen = if gen >= TWIN_GEN_MAX { 1 } else { gen + 1 };
-                    o.deferred_drop.push((now, idx as u32, next_gen, res));
-                    o.live = o.live.saturating_sub(1);
+                }
+                if retire {
+                    if let Some((gen, key, res, _)) = o.owned[idx].take() {
+                        o.dedup.remove(&key);
+                        if let Some(slot) = twin_slot(idx) {
+                            slot.clear();
+                        }
+                        let next_gen = if gen >= TWIN_GEN_MAX { 1 } else { gen + 1 };
+                        o.deferred_drop.push((scan_start, idx as u32, next_gen, res));
+                        o.live = o.live.saturating_sub(1);
+                    }
                 }
             }
-            idx += slices;
         }
         TWIN_INTERN_LIVE.store(o.live, Relaxed);
+        TWIN_DEFERRED_COUNT.store(o.deferred_drop.len(), Relaxed);
     }
     crate::viewcache::drop_evicted_resources(to_drop);
 }
 
 #[cfg(test)]
-pub(crate) fn sweep_twins(now: u64) {
+pub(crate) fn sweep_twins_for_test(now: u64, do_mark: bool) {
     let prev = test_set_mode(FlatMode::On);
-    sweep_twins_slice(now, 0, 1);
+    run_twin_gc_pass(now, do_mark);
     test_set_mode(prev);
 }
 
@@ -614,16 +709,19 @@ mod tests {
         );
 
         let (idx1, gen1) = unpack_twin_id(id1).unwrap();
-        // Drop external reference to `res_a`: intern table is now the sole COM owner (`refs == 1`).
-        drop(res_a);
+        // Keep `res_a` alive externally (`com_refs >= 2`, matching long-lived graphics heap):
+        // mark-and-sweep GC must STILL reclaim `id1` once no descriptor handle references it.
+        let t1 = super::super::presents_now() + 10;
+        sweep_twins_for_test(t1, true);
+        assert!(get_twin(id1).is_some(), "first unmarked scan must not retire yet (2-scan grace)");
+        // Wait: `get_twin` above refreshed `used`; advance past both grace scans cleanly.
+        let t2 = super::super::presents_now() + 20;
+        sweep_twins_for_test(t2, true);
+        sweep_twins_for_test(t2 + 32, true);
+        assert_eq!(get_twin(id1), None, "two consecutive unmarked scans must retire unreachable twin");
 
-        // Advance past the 64-present age threshold: first sweep retires `id1` into deferred drop.
-        let now = super::super::presents_now() + 70;
-        sweep_twins(now);
-        assert_eq!(get_twin(id1), None, "retired twin id must no longer resolve");
-
-        // Advance past the 4-present deferred-drop grace period: second sweep recycles `(idx1, gen1+1)`.
-        sweep_twins(now + 5);
+        // Advance past the 4-present deferred-drop grace period: drain recycles `(idx1, gen1+1)`.
+        sweep_twins_for_test(t2 + 37, false);
 
         // Interning a fresh TwinSrc must reuse the freed slot index with an incremented generation.
         let id2 = intern_twin(TwinSrc { res: res_b.clone(), first: 24, n: 64, rem: 8, uav: true });
@@ -635,12 +733,14 @@ mod tests {
             get_twin(id2),
             Some(TwinData { res_raw: raw_b, first: 24, n: 64, rem: 8, uav: true })
         );
+        drop(res_a);
     }
 
-    /// Incremental 64-slice sweep only retires entries matching `idx % slices == slice`, keeping
-    /// per-present work bounded without stalling a single frame.
+    /// Reachable twins referenced by an ordinary descriptor heap's `FlatRecord` are never evicted
+    /// even across many GC cycles; once the handle overwrites its `twin_id`, two GC cycles reclaim
+    /// the entry even while the underlying buffer stays alive (`com_refs >= 2`).
     #[test]
-    fn sweep_twins_slice_reclaims_only_its_slice() {
+    fn twin_gc_preserves_reachable_handles_and_reclaims_unreferenced_long_lived_buffers() {
         let dev = std::thread::Builder::new()
             .stack_size(1 << 20)
             .spawn(|| crate::make_device().unwrap())
@@ -648,17 +748,27 @@ mod tests {
             .join()
             .unwrap();
         let res = crate::passes::tests::uav_buffer(&dev, 512);
-        let id = intern_twin(TwinSrc { res, first: 40, n: 16, rem: 0, uav: false });
-        let (idx, _) = unpack_twin_id(id).unwrap();
-        let slice = idx % 64;
-        let other_slice = (slice + 1) % 64;
-        let now = super::super::presents_now() + 70;
-        let prev = test_set_mode(FlatMode::On);
-        sweep_twins_slice(now, other_slice, 64);
-        assert!(get_twin(id).is_some(), "sweeping a different slice must not retire idx={idx}");
-        sweep_twins_slice(now, slice, 64);
-        assert_eq!(get_twin(id), None, "sweeping idx's own slice must retire it");
-        sweep_twins_slice(now + 5, other_slice, 64);
-        test_set_mode(prev);
+        let base = 0x7ff5_0000_0000usize;
+        crate::test_register_heap(base, 8, super::super::RECORD);
+        let rec = crate::heap_flat_record(base + super::super::RECORD).unwrap();
+
+        let id = intern_twin(TwinSrc { res: res.clone(), first: 40, n: 16, rem: 0, uav: false });
+        rec.write_twin_id(id);
+
+        let t0 = super::super::presents_now() + 100;
+        for step in 0..5u64 {
+            sweep_twins_for_test(t0 + step * 64, true);
+        }
+        assert!(get_twin(id).is_some(), "reachable handle must survive repeated GC passes");
+
+        // Overwrite handle with 0 (no twin): two consecutive scans must reclaim `id` even though
+        // `res` is still owned by this test (`com_refs >= 2`).
+        rec.write_twin_id(0);
+        let t1 = super::super::presents_now() + 500;
+        sweep_twins_for_test(t1, true);
+        sweep_twins_for_test(t1 + 32, true);
+        assert_eq!(get_twin(id), None, "unreferenced twin on long-lived buffer must be reclaimed");
+        sweep_twins_for_test(t1 + 37, false);
+        drop(res);
     }
 }

@@ -473,6 +473,10 @@ impl Views {
         }
     }
     #[inline]
+    pub(crate) fn slot_twin_slice(&self) -> &[AtomicU32] {
+        &self.slot_twin
+    }
+    #[inline]
     fn is_slot_pending(&self, s: usize) -> bool {
         (self.slot_pending[s / 64].load(Acquire) & (1u64 << (s % 64))) != 0
     }
@@ -1043,6 +1047,9 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
                     let _ = crate::pending::carry(dst, src);
                 }
                 if dst_tid != src_tid {
+                    if src_tid != 0 {
+                        flat::touch_twin(src_tid);
+                    }
                     let _ = flat_set_twin_id(dst, src_tid);
                 }
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
@@ -1709,6 +1716,9 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
                 if src_pend || dst_rec.read_pending() {
                     let _ = crate::pending::carry(dst, src);
+                }
+                if src_tid != 0 {
+                    flat::touch_twin(src_tid);
                 }
                 dst_rec.write_copy(src_rem, src_facts, src_va, src_tid);
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
