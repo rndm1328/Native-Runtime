@@ -741,6 +741,7 @@ unsafe extern "system" fn create_device(_adapter: *mut c_void, _params: *const c
     let w = find_window();
     host::log!("gfx: the game's window is {:?}", w.0);
     present::set_window(w);
+    present::install_close_hook();
     host::place_game_window(w.0 as usize);
     let o = wrap(Kind::Device, dev);
     // exe: X-112, X-253

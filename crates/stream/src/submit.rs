@@ -738,6 +738,9 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
     let mut last_sweep: Option<std::time::Instant> = None;
     let mut linger_since: Option<std::time::Instant> = None;
     loop {
+        if host::is_closing() {
+            return;
+        }
         batch.clear();
         let work = {
             let mut g = s.ops.lock().unwrap_or_else(|p| p.into_inner());

@@ -131,8 +131,12 @@ fn write(run: &std::ffi::OsStr, n: u64, tag: &str, image: Image) {
 }
 
 /// At exit: let stills under way finish (up to 3 seconds; a window whose thread has stopped
-/// answering would hold one forever).
+/// answering would hold one forever). On an interactive user close (`is_fast_close`), skip the
+/// wait so closing the window never stalls behind a pending capture.
 pub(crate) fn finish() {
+    if crate::is_fast_close() {
+        return;
+    }
     let t = std::time::Instant::now();
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     while p.iter().any(|h| !h.is_finished()) && t.elapsed().as_secs() < 3 {

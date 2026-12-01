@@ -35,6 +35,7 @@ extern "system" {
     fn GetClientRect(w: usize, r: *mut [i32; 4]) -> i32;
     fn ClientToScreen(w: usize, p: *mut [i32; 2]) -> i32;
     fn IsIconic(w: usize) -> i32;
+    fn IsWindow(w: usize) -> i32;
     fn GetDC(w: usize) -> usize;
     fn ReleaseDC(w: usize, dc: usize) -> i32;
     fn FillRect(dc: usize, r: *const [i32; 4], brush: usize) -> i32;
@@ -146,6 +147,14 @@ pub(crate) fn set_game_window(w: usize) {
     GAME.store(w, Ordering::Release);
 }
 
+/// Immediately hide the HUD window during shutdown.
+pub(crate) fn hide() {
+    let w = WINDOW.load(Ordering::Acquire);
+    if w != 0 {
+        unsafe { ShowWindow(w, 0) };
+    }
+}
+
 /// The card's memory as DXGI reports it for this process (bytes): local use and budget, shared
 /// use. From mem's budget thread each second.
 pub fn card_memory(usage: u64, budget: u64, shared: u64) {
@@ -224,12 +233,19 @@ fn run(vk: i32, mut on: bool) {
     let mut painter = Painter::default();
     let mut next = Instant::now();
     loop {
+        if crate::is_closing() {
+            if visible {
+                unsafe { ShowWindow(w, 0) };
+            }
+            return;
+        }
         let mut m = [0usize; 6];
         while unsafe { PeekMessageW(&mut m, 0, 0, 0, 1) } > 0 {
             unsafe { DispatchMessageW(&m) };
         }
         let game = GAME.load(Ordering::Acquire);
-        let front = game_in_front(game);
+        let alive = game != 0 && unsafe { IsWindow(game) } != 0;
+        let front = alive && game_in_front(game);
         let down = unsafe { GetAsyncKeyState(vk) } < 0;
         if down && !was_down && front {
             on = !on;
@@ -238,7 +254,7 @@ fn run(vk: i32, mut on: bool) {
         }
         was_down = down;
         SHOWN.store(on, Ordering::Relaxed);
-        let want = on && front && game != 0 && unsafe { IsIconic(game) } == 0;
+        let want = on && front && alive && unsafe { IsIconic(game) } == 0;
         if want && Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(500);
             let s = probe.sample();

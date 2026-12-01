@@ -24,6 +24,39 @@ static TOKEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn set_window(w: HWND) {
     WINDOW.store(w.0 as isize, Relaxed);
 }
+
+pub(crate) fn install_close_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| host::on_closing(quiesce_on_close));
+}
+
+/// Drain the last in-flight present fence (bounded) and drop the DXGI swap chain while the
+/// hidden game HWND is still valid, so DWM and the GPU driver detach cleanly before process exit.
+pub(crate) fn quiesce_on_close() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+    let pr = loop {
+        match PRESENTER.try_lock() {
+            Ok(mut g) => break g.take(),
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(_) => return,
+        }
+    };
+    let Some(pr) = pr else { return };
+    WAITABLE.store(0, Release);
+    unsafe {
+        if pr.next > 0 && pr.fence.GetCompletedValue() < pr.next {
+            if let Ok(ev) = CreateEventW(None, false, false, None) {
+                if pr.fence.SetEventOnCompletion(pr.next, ev).is_ok() {
+                    WaitForSingleObject(ev, 250);
+                }
+                let _ = CloseHandle(ev);
+            }
+        }
+    }
+    drop(pr);
+}
 #[cfg(test)]
 pub(crate) fn window() -> HWND {
     HWND(WINDOW.load(Relaxed) as *mut c_void)
@@ -243,6 +276,9 @@ fn a_presents_parameters_are_read_and_counted_by_flag() {
 // exe: X-124
 /// Queue slot 32: (plane count, planes, parameters).
 pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes: *const u8, params: *const c_void) -> HRESULT {
+    if host::is_closing() {
+        return S_OK;
+    }
     crate::drain_debug_messages();
     let _ours = crate::ours_at(109, "present");
     present_params_asked(params);
@@ -299,6 +335,9 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
 static DEFERRED_PRESENTS: host::Counter = host::Counter::new("gfx: presents kept in order behind a held submit (on the queue worker)");
 
 fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64) -> HRESULT {
+    if host::is_closing() {
+        return S_OK;
+    }
     crate::census_presented(surface);
     crate::views::gauge_twins();
     let res = unsafe { typed::<ID3D12Resource>(surface) };
@@ -1222,6 +1261,10 @@ pub(crate) unsafe extern "system" fn schedule_frame_event(_dev: *mut c_void, ty:
 /// waitable object is drained with a short cap so a present thread waiting on this thread can
 /// never deadlock when `timeout_ms` is `INFINITE` (`0xFFFFFFFF`). Timeouts return `S_FALSE`.
 pub(crate) unsafe extern "system" fn wait_frame_event(_dev: *mut c_void, ty: u32, timeout_ms: u32, ancillary_list: *mut c_void, flags: u32, token: *mut u64) -> HRESULT {
+    if host::is_closing() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        return S_FALSE;
+    }
     let _ours = crate::ours_at(112, "wait_frame_event");
     let (ancillary, out_idx): (&[HANDLE], *mut u32) = if !ancillary_list.is_null() {
         let list = unsafe { &*(ancillary_list as *const WaitFrameObjectList) };

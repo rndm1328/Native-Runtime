@@ -493,6 +493,9 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
 /// at submit go here (the instrument at done: `ran`).
 /// Returns `(exec_ticks, layout_executed_ticks)` in QPC ticks.
 unsafe fn execute(_q: *mut c_void, queue: &ID3D12CommandQueue, lists: &[*mut c_void]) -> (u64, u64) {
+    if host::is_closing() {
+        return (0, 0);
+    }
     let _part = crate::part(206, "part the driver's execute");
     if serial_submits() {
         let t0 = host::frames::qpc();

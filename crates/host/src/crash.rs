@@ -70,6 +70,9 @@ unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
     let at: Vec<u32> = std::env::var("VICTORY_STACKS_AT").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
     loop {
         Sleep(1000);
+        if crate::is_closing() {
+            return 0;
+        }
         secs += 1;
         let p = crate::meter::presents();
         let moved = p != last;

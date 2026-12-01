@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::fs::File;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub mod archlog;
@@ -163,9 +163,102 @@ pub(crate) fn stop_counts() {
     }
 }
 
+static CLOSING: AtomicBool = AtomicBool::new(false);
+static FAST_CLOSE: AtomicBool = AtomicBool::new(false);
+static ON_CLOSING: std::sync::RwLock<Vec<fn()>> = std::sync::RwLock::new(Vec::new());
+
+#[cfg(test)]
+static TEST_CLOSE_HOOK: Mutex<Option<Box<dyn Fn(&str) + Send>>> = Mutex::new(None);
+
+/// True once the process has begun shutting down (window closed, console signal, or `exit`).
+/// Hot paths (GPU submission, present, HUD/overlay) poll this lock-free to stop new work at once.
+#[inline]
+pub fn is_closing() -> bool {
+    CLOSING.load(Ordering::Acquire)
+}
+
+/// True when shutdown was initiated interactively (window close or console close/Ctrl+C), where
+/// slow non-essential waits such as pending still captures should be skipped.
+#[inline]
+pub(crate) fn is_fast_close() -> bool {
+    FAST_CLOSE.load(Ordering::Acquire)
+}
+
+/// Register a quick, non-deadlocking hook to run when an interactive close begins (for example,
+/// quiescing in-flight GPU work and releasing the swap chain while the hidden game HWND is valid).
+pub fn on_closing(f: fn()) {
+    ON_CLOSING.write().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
+fn run_closing_hooks() {
+    if let Ok(hooks) = ON_CLOSING.try_read() {
+        for &f in hooks.iter() {
+            f();
+        }
+    }
+}
+
+/// Begin an immediate, clean process shutdown (idempotent). Used by the game window's `WM_CLOSE` /
+/// `WM_DESTROY` subclass and the console control handler so closing the window never leaves a
+/// headless background process running.
+pub fn request_close(reason: &'static str) {
+    if CLOSING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    FAST_CLOSE.store(true, Ordering::Release);
+    #[cfg(test)]
+    {
+        let hook = TEST_CLOSE_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = hook.as_ref() {
+            f(reason);
+            return;
+        }
+    }
+    write_log(format_args!("host: closing ({reason})"));
+    progress::close_startup();
+    hud::hide();
+    overlay::hide();
+    // Hard watchdog: guarantee full process termination even if an exit hook or driver call stalls.
+    let _ = std::thread::Builder::new().name("victory-close-watchdog".into()).spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        unsafe { pe::TerminateProcess(pe::GetCurrentProcess(), 0) };
+    });
+    let spawned = std::thread::Builder::new().name("victory-shutdown".into()).spawn(|| {
+        run_closing_hooks();
+        exit(0)
+    });
+    if spawned.is_err() {
+        unsafe { pe::TerminateProcess(pe::GetCurrentProcess(), 0) };
+    }
+}
+
+pub(crate) fn install_console_ctrl_handler() {
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+    unsafe extern "system" fn handler(ctrl_type: u32) -> i32 {
+        let reason = match ctrl_type {
+            0 => "console Ctrl+C",
+            1 => "console Ctrl+Break",
+            2 => "console window closed",
+            5 => "user logoff",
+            6 => "system shutdown",
+            _ => return 0,
+        };
+        request_close(reason);
+        1
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        SetConsoleCtrlHandler(Some(handler), 1);
+    });
+}
+
 /// End the process at once. Not `process::exit`: once game code has run, the shared C
 /// runtime's exit list belongs to a live game and must not run under it.
 pub(crate) fn exit(code: u32) -> ! {
+    CLOSING.store(true, Ordering::Release);
     listen::write();
     verdict::write();
     meter::scorecard();
@@ -302,6 +395,32 @@ pub fn run(tables: &[Exports]) -> ! {
         }
     }
     bind::run(tables)
+}
+
+#[cfg(test)]
+pub(crate) struct CloseTestGuard {
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl CloseTestGuard {
+    pub(crate) fn install(f: impl Fn(&str) + Send + 'static) -> Self {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        CLOSING.store(false, Ordering::Release);
+        FAST_CLOSE.store(false, Ordering::Release);
+        *TEST_CLOSE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+        Self { _serial: serial }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CloseTestGuard {
+    fn drop(&mut self) {
+        *TEST_CLOSE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        CLOSING.store(false, Ordering::Release);
+        FAST_CLOSE.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(test)]

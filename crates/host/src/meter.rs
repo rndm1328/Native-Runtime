@@ -388,6 +388,9 @@ pub(crate) fn start() {
         let mut cpu = process_ms();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
+            if crate::is_closing() {
+                return;
+            }
             sec += 1;
             // A run ended by hand: a file `quit-now` in the logs folder ends it as a stop does, with
             // the counters, the call list and every crate's files written (a forced kill writes none).

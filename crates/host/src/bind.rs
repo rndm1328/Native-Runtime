@@ -883,6 +883,7 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     // Before any thread of ours is made: the swap of TLS slots covers only threads alive now.
     let exe_tls = take_slot_zero(&img).unwrap_or_else(|e| crate::stop_now(&format!("host: exe: {e}")));
     crate::crash::install();
+    crate::install_console_ctrl_handler();
     crate::timer::start();
     crate::meter::start();
     log!("host: {}: mapped at {:#x} (preferred {:#x}), {} patch sites checked", exe.display(), img.base, img.preferred, sites.len());
