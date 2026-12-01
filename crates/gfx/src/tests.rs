@@ -6170,6 +6170,184 @@ fn descriptor_path_costs_on_the_card() {
     let _ = call!(dev, 2, fn() -> u32,);
 }
 
+/// A sampling profile of the calling thread for the card cost test: its instruction pointer is
+/// read as often as a second thread can while `f` runs, then named by function and by source line
+/// (dbghelp; the test executable needs its .pdb with line tables:
+/// `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`). Prints the top rows of both.
+mod sampler {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenThread(access: u32, inherit: i32, tid: u32) -> isize;
+        fn SuspendThread(h: isize) -> u32;
+        fn ResumeThread(h: isize) -> u32;
+        fn GetThreadContext(h: isize, ctx: *mut c_void) -> i32;
+        fn GetCurrentThreadId() -> u32;
+        fn GetCurrentProcess() -> isize;
+        fn GetModuleHandleW(name: *const u16) -> isize;
+        fn CloseHandle(h: isize) -> i32;
+    }
+    #[link(name = "dbghelp")]
+    extern "system" {
+        fn SymSetOptions(o: u32) -> u32;
+        fn SymInitialize(p: isize, path: *const u8, invade: i32) -> i32;
+        fn SymLoadModuleEx(p: isize, file: isize, image: *const u8, module: *const u8, base: u64, size: u32, data: *const c_void, flags: u32) -> u64;
+        fn SymFromAddr(p: isize, addr: u64, disp: *mut u64, sym: *mut c_void) -> i32;
+        fn SymGetLineFromAddr64(p: isize, addr: u64, disp: *mut u32, line: *mut c_void) -> i32;
+    }
+
+    #[repr(C, align(16))]
+    struct Context([u8; 1232]);
+
+    /// (function, file:line) of a code address; a place outside our symbols by its module.
+    fn name(addr: u64) -> (String, String) {
+        static READY: std::sync::Once = std::sync::Once::new();
+        unsafe {
+            let p = GetCurrentProcess();
+            READY.call_once(|| {
+                // Our image by its own path, its .pdb beside it (dbghelp's own module walk does not
+                // find the symbols: host's crash.rs).
+                let exe = std::env::current_exe().unwrap();
+                let dir = std::ffi::CString::new(exe.parent().unwrap().to_str().unwrap()).unwrap();
+                let image = std::ffi::CString::new(exe.to_str().unwrap()).unwrap();
+                SymSetOptions(0x2 | 0x10); // undecorated names, line numbers
+                SymInitialize(p, dir.as_ptr() as *const u8, 0);
+                SymLoadModuleEx(p, 0, image.as_ptr() as *const u8, std::ptr::null(), GetModuleHandleW(std::ptr::null()) as u64, 0, std::ptr::null(), 0);
+            });
+            let mut info = [0u64; 48];
+            let b = info.as_mut_ptr() as *mut u8;
+            *(b as *mut u32) = 88; // SizeOfStruct
+            *(b.add(80) as *mut u32) = 280; // MaxNameLen
+            let mut disp = 0u64;
+            let func = if SymFromAddr(p, addr, &mut disp, b as *mut c_void) != 0 {
+                let len = *(b.add(76) as *const u32) as usize;
+                String::from_utf8_lossy(std::slice::from_raw_parts(b.add(84), len.min(280))).into_owned()
+            } else {
+                let place = host::place(addr as usize);
+                place.split('+').next().unwrap_or("?").to_string()
+            };
+            let mut line = [0u64; 5];
+            *(line.as_mut_ptr() as *mut u32) = 40;
+            let mut d32 = 0u32;
+            let at = if SymGetLineFromAddr64(p, addr, &mut d32, line.as_mut_ptr() as *mut c_void) != 0 {
+                let file = std::ffi::CStr::from_ptr(line[3] as *const i8).to_string_lossy().into_owned();
+                let mut parts: Vec<&str> = file.rsplit(|c| c == '\\' || c == '/').take(2).collect();
+                parts.reverse();
+                format!("{}:{}", parts.join("/"), line[2] as u32)
+            } else {
+                func.clone()
+            };
+            (func, at)
+        }
+    }
+
+    pub(super) fn profile(what: &str, secs: f64, mut f: impl FnMut(usize)) {
+        let tid = unsafe { GetCurrentThreadId() };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let reader = std::thread::spawn(move || {
+            let mut rips: Vec<u64> = Vec::with_capacity(1 << 20);
+            let mut ctx = Context([0; 1232]);
+            unsafe {
+                let h = OpenThread(0x4a, 0, tid); // suspend and resume, get context, query
+                while !stop2.load(Ordering::Relaxed) && rips.len() < rips.capacity() {
+                    *(ctx.0.as_mut_ptr().add(0x30) as *mut u32) = 0x10_0001; // CONTEXT_CONTROL
+                    if SuspendThread(h) != u32::MAX {
+                        let ok = GetThreadContext(h, ctx.0.as_mut_ptr() as *mut c_void) != 0;
+                        ResumeThread(h);
+                        if ok {
+                            rips.push(*(ctx.0.as_ptr().add(0xf8) as *const u64));
+                        }
+                    }
+                    for _ in 0..2000 {
+                        std::hint::spin_loop();
+                    }
+                }
+                CloseHandle(h);
+            }
+            rips
+        });
+        let t = std::time::Instant::now();
+        let mut i = 0usize;
+        while t.elapsed().as_secs_f64() < secs {
+            for _ in 0..1024 {
+                f(i);
+                i += 1;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let rips = reader.join().unwrap();
+        let mut by_addr: HashMap<u64, u32> = HashMap::new();
+        for r in &rips {
+            *by_addr.entry(*r).or_default() += 1;
+        }
+        let (mut funcs, mut lines): (HashMap<String, u32>, HashMap<String, u32>) = Default::default();
+        for (a, n) in by_addr {
+            let (func, at) = name(a);
+            *lines.entry(format!("{at}  [{func}]")).or_default() += n;
+            *funcs.entry(func).or_default() += n;
+        }
+        let total = rips.len().max(1) as f64;
+        println!("--- profile: {what}: {} samples over {i} calls", rips.len());
+        for (title, m, top) in [("by function", funcs, 14usize), ("by source line", lines, 36usize)] {
+            let mut v: Vec<(String, u32)> = m.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            println!("  {title}:");
+            for (k, n) in v.into_iter().take(top) {
+                let k: String = k.chars().take(150).collect();
+                println!("  {:5.1}%  {k}", 100.0 * n as f64 / total);
+            }
+        }
+    }
+}
+
+/// CARD (`VICTORY_CARD=1`, run alone): where the processor is inside the game's inlined descriptor
+/// copy and a view made with its twin, by source line (see `sampler`).
+/// `VICTORY_CARD=1 CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo test --release -p gfx --lib descriptor_path_profile_on_the_card -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn descriptor_path_profile_on_the_card() {
+    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+        return;
+    }
+    engine::TEST_ENGINE.set(true);
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let (table, ring, _) = view_table(dev);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 20, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+    };
+    let b = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON);
+    let srv = |format: DXGI_FORMAT, first: u64, n: u32, stride: u32, flags: D3D12_BUFFER_SRV_FLAGS| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: 0x1688,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: n, StructureByteStride: stride, Flags: flags } },
+    };
+    let (none, raw) = (D3D12_BUFFER_SRV_FLAG_NONE, D3D12_BUFFER_SRV_FLAG_RAW);
+    const SPAN: usize = 4096;
+    let at = |case: usize, i: usize| ring + 32 * (60_000 + case * SPAN + i % SPAN);
+    let persist = |case: usize, i: usize| table + 32 * (60_000 + case * SPAN + i % SPAN);
+    let make = |d: &D3D12_SHADER_RESOURCE_VIEW_DESC, h: usize| call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), b, d, h);
+    for i in 0..SPAN {
+        make(&srv(DXGI_FORMAT_R32_TYPELESS, (i % 1024) as u64 * 4, 4, 0, raw), persist(0, i));
+        make(&srv(DXGI_FORMAT_R32_UINT, (i % 1024) as u64 * 4, 4, 0, none), persist(1, i));
+    }
+    sampler::profile("copy, persistent slot -> ring slot, raw (no twin)", 2.0, |i| unsafe { views::copy_record(persist(0, i), 0, at(0, i), 0) });
+    sampler::profile("copy, persistent slot -> ring slot, typed (twin carried)", 2.0, |i| unsafe { views::copy_record(persist(1, i), 0, at(1, i), 0) });
+    sampler::profile("view made at a ring slot, typed (a raw twin with it)", 2.0, |i| make(&srv(DXGI_FORMAT_R32_UINT, (i % 1024) as u64 * 4, 4, 0, none), at(2, i)));
+    let _ = call!(b, 2, fn() -> u32,);
+    let _ = call!(dev, 2, fn() -> u32,);
+}
+
 /// Condvar wakeup in `wait_pipeline_pending` / `notify_pipeline_done`: verifies immediate
 /// cross-thread wakeup without lost wakeups across repeated concurrent completions.
 #[test]
