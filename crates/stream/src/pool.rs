@@ -185,6 +185,24 @@ impl Pool {
         if wholly { SENT_WHOLLY.hit() } else { SENT_PARTLY.hit() };
     }
 
+    /// When every block of GPU-mapped tile `t` has arrived, the window buffer holds card memory
+    /// for `t`, and every described range on `t` (if any) is already sent, mark its page sent so
+    /// `mem` sees buffer pages as wholly on the card without keeping buffer ranges in `by_tile`.
+    fn maybe_mark_window_sent(&mut self, t: u32, card: &impl Card) {
+        let tile = self.tiles[t as usize];
+        if !tile.gpu || tile.page == NONE || tile.arrived != u16::MAX || !card.window_holds(t) {
+            return;
+        }
+        if self.sent_mark.get(tile.page as usize).is_some_and(|&m| m != 0) {
+            return;
+        }
+        let all_sent = self.by_tile.get(&t).into_iter().flatten().all(|r| self.ranges.get(r).is_some_and(|r| r.sent));
+        if all_sent {
+            self.sent_pages.push(tile.page);
+            self.mark_sent(t, card);
+        }
+    }
+
     /// The window buffer gets bytes of tile `t` from pool page `page`; counted when the page had
     /// already been sent (its PC bytes were read once more).
     fn to_window(&self, t: u32, page: u32, lo: u64, hi: u64, card: &mut impl Card) {
@@ -288,6 +306,9 @@ impl Pool {
                 SENT_AT_GPU_MAP.hit();
             }
         }
+        for &t in &entered {
+            self.maybe_mark_window_sent(t, card);
+        }
     }
 
     /// Bytes `lo..hi` of tile `t` to the card's window, if it is in the GPU view and they are not
@@ -360,6 +381,7 @@ impl Pool {
                 if !card.window_holds(t) {
                     self.to_window(t, tile.page, 0, TILE, card);
                 }
+                self.maybe_mark_window_sent(t, card);
                 true
             }
             _ => false,
@@ -491,6 +513,9 @@ impl Pool {
         for id in touched {
             self.try_send(id, cpu_view, card);
         }
+        for &(t, _, _) in &arrived {
+            self.maybe_mark_window_sent(t, card);
+        }
     }
 
     /// Ensure every GPU-mapped tile of `[gpu, gpu + len)` has card memory in the window buffer,
@@ -517,6 +542,7 @@ impl Pool {
                 self.to_window(t, tile.page, 0, TILE, card);
                 filled = true;
             }
+            self.maybe_mark_window_sent(t, card);
         }
         filled
     }
@@ -957,5 +983,56 @@ mod tests {
         pool.arrived(&[1], 0, TILE, &view, &mut card);
         assert_eq!(card.0.len(), sends + 2, "ranges 1 and 3, not 2");
         assert!(card.0.iter().skip(sends).all(|l| !l.starts_with("send 2 ")));
+    }
+
+    /// Pass 6: when the window buffer holds buffer tiles directly (no buffer range inserted into
+    /// `Pool::ranges`/`by_tile`), a fully arrived GPU page copied into the window is still marked
+    /// sent (`wholly = true`), while a tile with an unsent texture range waits for that texture.
+    #[test]
+    fn window_buffer_pages_mark_sent_without_buffer_ranges() {
+        #[derive(Default)]
+        struct Held(std::collections::HashSet<u32>);
+        impl Card for Held {
+            fn send(&mut self, _: u64, _: u64, _: &[u8]) {}
+            fn free(&mut self, _: u64) {}
+            fn is_texture(&self, range: u64) -> bool {
+                range >= 100
+            }
+            fn window_bytes(&mut self, tile: u32, _: u32, _: u64, _: u64) {
+                self.0.insert(tile);
+            }
+            fn window_out(&mut self, tile: u32) {
+                self.0.remove(&tile);
+            }
+            fn window_holds(&self, tile: u32) -> bool {
+                self.0.contains(&tile)
+            }
+        }
+        let base = 0x7_0000_0000u64;
+        let mem = vec![0u8; 4 * TILE as usize];
+        let view = |gpu: u64| -> *const u8 { mem[(gpu - base) as usize..].as_ptr() };
+        let mut pool = Pool::new(base, 4 * TILE, 8);
+        let mut card = Held::default();
+
+        // Tile 0: pure buffer page (no ranges described at all). Full arrival copies to window
+        // and marks page 1 sent + wholly on the card with `ranges() == 0`.
+        pool.map(0, &[1, 2, 3], View::Gpu, &view, &mut card);
+        pool.arrived(&[1], 0, TILE, &view, &mut card);
+        assert_eq!(pool.ranges(), 0, "no buffer range needed in Pool::ranges");
+        assert_eq!(pool.take_sent_pages(), [1]);
+        assert_eq!(pool.sent_now(), (1, 1));
+
+        // Tile 1: texture spanning tile 1 + tile 2; only tile 1 arrives (texture is NOT yet
+        // complete, so page 2 must NOT be marked sent even if tile 1 gets filled in the window).
+        pool.describe(100, base + TILE, 2 * TILE, &view, &mut card);
+        pool.arrived(&[2], 0, TILE, &view, &mut card);
+        assert!(pool.fill_range(base + TILE, TILE, &mut card));
+        assert!(pool.take_sent_pages().is_empty(), "unsent texture range blocks sent mark on page 2");
+
+        // Once tile 2 also arrives, texture 100 sends and both pages 2 and 3 become sent.
+        pool.arrived(&[3], 0, TILE, &view, &mut card);
+        let mut sent = pool.take_sent_pages();
+        sent.sort_unstable();
+        assert_eq!(sent, [2, 3]);
     }
 }

@@ -837,6 +837,9 @@ pub struct D3dCard {
     mapped_seen: [u64; 3],
     /// This card's own share of STALE_JOBS (tests read it beside other tests' cards).
     stale_jobs: u64,
+    /// This card's own share of HEAPS_INLINE (tests read it beside other tests' cards).
+    #[cfg(test)]
+    heaps_inline: std::sync::atomic::AtomicU64,
     retire_small: VecDeque<(FenceVals, gfx::CardMark, Run)>,
     retire_placed: VecDeque<(FenceVals, gfx::CardMark, Run)>,
     /// The batch being recorded (its value already taken: `value`), submitted by `flush_sync`.
@@ -1109,6 +1112,49 @@ fn set_filled(f: &Filled, t: u32, on: bool) {
     } else {
         word.fetch_and(!b, std::sync::atomic::Ordering::Release);
     }
+}
+
+/// Lock-free check whether every 64 KiB tile in `[va, va + len)` lies inside the active
+/// streaming window buffer and currently has card memory (`Filled::bits` all 1). Returns `false`
+/// when no window buffer exists (`VICTORY_WINDOW_BUFFER=0` or pre-device), when the span extends
+/// past the window (so the slow path records `PAST_WINDOW`), or when any tile lacks card memory.
+/// Because `window_bytes` increments `COPIES_QUEUED` and `f.queued[t]` before setting
+/// `Filled::bits` with `Release`, any `Acquire` read that observes all bits set is guaranteed to
+/// see pending copies in `settle_window_copies` before GPU submission.
+pub(crate) fn window_range_all_filled(va: u64, len: u64) -> bool {
+    let Some(f) = filled_at(va) else { return false };
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = va.checked_add(len) else { return false };
+    if end > f.base + f.size {
+        return false;
+    }
+    let first = ((va - f.base) / crate::pool::TILE) as usize;
+    let last = ((end - f.base).div_ceil(crate::pool::TILE)) as usize;
+    if first >= last || last > f.bits.len() * 64 {
+        return false;
+    }
+    let mut t = first;
+    while t < last {
+        let w = t / 64;
+        let bit_lo = t % 64;
+        let count = (last - t).min(64 - bit_lo);
+        let mask = if count == 64 { u64::MAX } else { ((1u64 << count) - 1) << bit_lo };
+        if (f.bits[w].load(std::sync::atomic::Ordering::Acquire) & mask) != mask {
+            return false;
+        }
+        t += count;
+    }
+    if settle_at_binds() {
+        for idx in first..last {
+            if f.queued.get(idx).is_some_and(|q| q.load(std::sync::atomic::Ordering::Acquire) != 0) {
+                SETTLE_ASKED.store(true, std::sync::atomic::Ordering::Release);
+                break;
+            }
+        }
+    }
+    true
 }
 
 /// Whether the window address `va` has card memory behind it (true outside every window).
@@ -1740,6 +1786,10 @@ pub(crate) struct PagePlanCtx {
 unsafe impl Send for PagePlanCtx {}
 
 impl PagePlanCtx {
+    pub(crate) fn same_card(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.staging, &other.staging)
+    }
+
     pub(crate) fn plan(&self, tile: u32, gen: u64, lo: u64, hi: u64) -> Plan {
         Plan {
             range: 0,
@@ -2213,7 +2263,7 @@ impl D3dCard {
             None
         };
 
-        Ok(D3dCard { sub, tex, unmap, tile_buf: Vec::new(), sync_waited_tex: 0, sync_waited_unmap: 0, sync_gpu_waited_tex: 0, sync_gpu_waited_unmap: 0, staging_last_over1: None, staging_idle_grace: std::time::Duration::from_secs(10), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, reserved_seen: HashMap::new(), open: None, batched: 0, open_wait: false, open_class: 0, open_tiles: 0, open_since: None, open_res: Vec::new(), open_win_tiles: Vec::new(), open_unknown: false, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), compact_buf: None, last_compact: None, last_empty_compact: None, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_fits_cache: HashMap::new(), small_ok: small_on(), placed_tiles: Runs::new(TILE_CHUNK), placed_heaps: Vec::new(), placed_fits_cache: HashMap::new(), placed_ok: placed_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new(), retire_placed: VecDeque::new(), known: Known::default(), dropper: Dropper::new() })
+        Ok(D3dCard { sub, tex, unmap, tile_buf: Vec::new(), sync_waited_tex: 0, sync_waited_unmap: 0, sync_gpu_waited_tex: 0, sync_gpu_waited_unmap: 0, staging_last_over1: None, staging_idle_grace: std::time::Duration::from_secs(10), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, reserved_seen: HashMap::new(), open: None, batched: 0, open_wait: false, open_class: 0, open_tiles: 0, open_since: None, open_res: Vec::new(), open_win_tiles: Vec::new(), open_unknown: false, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), compact_buf: None, last_compact: None, last_empty_compact: None, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_fits_cache: HashMap::new(), small_ok: small_on(), placed_tiles: Runs::new(TILE_CHUNK), placed_heaps: Vec::new(), placed_fits_cache: HashMap::new(), placed_ok: placed_on(), mapped_seen: [0; 3], stale_jobs: 0, #[cfg(test)] heaps_inline: std::sync::atomic::AtomicU64::new(0), retire_small: VecDeque::new(), retire_placed: VecDeque::new(), known: Known::default(), dropper: Dropper::new() })
     }
 
     /// Backpressure pacer for the live background texture copy queue, if enabled.
@@ -2929,6 +2979,12 @@ impl D3dCard {
         }
         self.window = Some(Window { spans: spans.iter().map(|&(at, len)| (at / tile, len / tile)).collect(), parts, runs: HashMap::new(), gens: HashMap::new(), filled, zeros, zeroed });
         Ok(())
+    }
+
+    /// Whether this card backs the streaming window with a single reserved window buffer (true by
+    /// default; false before `make_window` or under `VICTORY_WINDOW_BUFFER=0`).
+    pub(crate) fn has_window(&self) -> bool {
+        self.window.is_some()
     }
 
     /// Ensure an unfilled window tile at `va` is mapped to the shared zero tile on demand (before
@@ -4448,6 +4504,8 @@ impl D3dCard {
 
     fn heap_of(&self, tiles: u64, flags: D3D12_HEAP_FLAGS) -> windows::core::Result<ID3D12Heap> {
         HEAPS_INLINE.hit();
+        #[cfg(test)]
+        self.heaps_inline.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         make_heap(&self.device, tiles, flags)
     }
 
@@ -5782,6 +5840,7 @@ impl Card for D3dCard {
     /// memory if it has none, and a worker copies the bytes in.
     fn window_bytes(&mut self, tile: u32, page: u32, lo: u64, hi: u64) {
         let Some(w) = self.window.as_ref() else { return };
+        let mut newly_filled = false;
         if !w.runs.contains_key(&tile) {
             let run = match self.page_run() {
                 Ok(r) => r,
@@ -5800,12 +5859,18 @@ impl Card for D3dCard {
             }
             w.runs.insert(tile, run);
             w.set_zeroed(tile, false);
-            set_filled(w.filled, tile, true);
+            newly_filled = true;
             WINDOW_TILES.hit();
             self.on_card += crate::pool::TILE;
         }
-        let gen = *self.window.as_ref().unwrap().gens.get(&tile).unwrap_or(&0);
-        queued_change(self.window.as_ref().unwrap().filled, tile, true);
+        let w = self.window.as_ref().unwrap();
+        let gen = *w.gens.get(&tile).unwrap_or(&0);
+        // Publish `COPIES_QUEUED` and per-tile `queued` before setting `Filled::bits` (Release)
+        // so lock-free readers observing `bits == 1` also observe the queued copy before submit.
+        queued_change(w.filled, tile, true);
+        if newly_filled {
+            set_filled(w.filled, tile, true);
+        }
         self.page_queue.push((tile, gen, page, lo, hi));
     }
 
@@ -8403,11 +8468,11 @@ mod fill_tests {
             j.fill(&src);
             j
         }).collect();
-        let inline_before = HEAPS_INLINE.get();
+        let inline_before = card.heaps_inline.load(std::sync::atomic::Ordering::Relaxed);
         for j in jobs {
             card.finish(j);
         }
-        assert_eq!(HEAPS_INLINE.get(), inline_before, "cumulative budget planning must avoid inline CreateHeap");
+        assert_eq!(card.heaps_inline.load(std::sync::atomic::Ordering::Relaxed), inline_before, "cumulative budget planning must avoid inline CreateHeap");
         wait_idle(&mut card);
         for (c, s, k) in held {
             card.tiles.give(c, s, k);
@@ -8455,7 +8520,7 @@ mod fill_tests {
 
             let va_cube = 0x7_e250_0000u64;
             let va_vol = 0x7_e260_0000u64;
-            let inline_before = HEAPS_INLINE.get();
+            let inline_before = card.heaps_inline.load(std::sync::atomic::Ordering::Relaxed);
             let committed_before = COMMITTED_PREMADE.get();
             let placed_before = PLACED_MADE.get();
 
@@ -8479,7 +8544,7 @@ mod fill_tests {
             assert!(card.textures[&va_vol].placed.is_some(), "[{label}] 3D vol placed in shared heap");
             assert_eq!(PLACED_MADE.get(), placed_before + 2, "[{label}] counted 2 placed textures");
             assert_eq!(COMMITTED_PREMADE.get(), committed_before, "[{label}] zero CreateCommittedResource3");
-            assert_eq!(HEAPS_INLINE.get(), inline_before, "[{label}] zero inline CreateHeap");
+            assert_eq!(card.heaps_inline.load(std::sync::atomic::Ordering::Relaxed), inline_before, "[{label}] zero inline CreateHeap");
 
             // 3) Upload bytes into the placed cubemap slice 0 and flush cleanly.
             let (gpu, len, rid) = ranges[0];
@@ -8548,7 +8613,7 @@ mod fill_tests {
             ..Default::default()
         };
         let va_s = 0x7_e270_0000u64;
-        let inline_before = HEAPS_INLINE.get();
+        let inline_before = card.heaps_inline.load(std::sync::atomic::Ordering::Relaxed);
         let pre_heap = match card.texture_premake(va_s, &small_d) {
             Pre::Heap(h) => h,
             _ => panic!("empty small_heaps must return Pre::Heap"),
@@ -8560,7 +8625,7 @@ mod fill_tests {
         let mut next = 1u64;
         card.texture(va_s, &small_d, &mut |_, _| { next += 1; next });
         assert!(card.textures[&va_s].small.is_some());
-        assert_eq!(HEAPS_INLINE.get(), inline_before, "small Pre::Heap avoided inline CreateHeap");
+        assert_eq!(card.heaps_inline.load(std::sync::atomic::Ordering::Relaxed), inline_before, "small Pre::Heap avoided inline CreateHeap");
 
         // 2) `tile_heap_needed_for` catches post-plan tile exhaustion before `finish(job)`.
         card.small_ok = false;
@@ -8593,9 +8658,9 @@ mod fill_tests {
         let h_extra = make_heap(&hdev, need_tiles, TEXTURE_TILES).unwrap();
         card.add_heap(h_extra, need_tiles, false);
         assert!(card.tile_heap_needed_for(&job).is_none(), "shortage cleared after add_heap");
-        let inline_before_fin = HEAPS_INLINE.get();
+        let inline_before_fin = card.heaps_inline.load(std::sync::atomic::Ordering::Relaxed);
         card.finish(job);
-        assert_eq!(HEAPS_INLINE.get(), inline_before_fin, "finish ran with 0 inline CreateHeap");
+        assert_eq!(card.heaps_inline.load(std::sync::atomic::Ordering::Relaxed), inline_before_fin, "finish ran with 0 inline CreateHeap");
         wait_idle(&mut card);
         for (c, s, k) in drained {
             card.tiles.give(c, s, k);
@@ -8736,5 +8801,35 @@ mod fill_tests {
                 run_on("HW-GPU", dev);
             }
         }
+    }
+
+    /// Pass 6: verify lock-free `window_range_all_filled` across single-word, cross-64-tile-word,
+    /// full-64-tile-word, unmapped, and past-window spans without acquiring `wire_lock`.
+    #[test]
+    fn window_range_all_filled_handles_multiword_spans_unmaps_and_past_window() {
+        let base = 0x9_8000_0000u64;
+        let tiles = 132u64;
+        let size = tiles * crate::pool::TILE;
+        let f = new_filled(base, size, tiles.div_ceil(64) as usize);
+
+        assert!(!window_range_all_filled(base - crate::pool::TILE, crate::pool::TILE), "before window");
+        assert!(window_range_all_filled(base, 0), "zero-length inside window");
+        assert!(!window_range_all_filled(base, crate::pool::TILE), "unfilled tile 0");
+
+        // Fill tiles 60..130 (spans words 0, 1, and 2 including the entire middle 64-tile word 1).
+        for t in 60..130u32 {
+            set_filled(f, t, true);
+        }
+        assert!(window_range_all_filled(base + 60 * crate::pool::TILE + 128, 70 * crate::pool::TILE - 256), "cross-word filled span");
+        assert!(window_range_all_filled(base + 64 * crate::pool::TILE, 64 * crate::pool::TILE), "exact full 64-tile word");
+        assert!(!window_range_all_filled(base + 59 * crate::pool::TILE, 2 * crate::pool::TILE), "leading unfilled tile");
+        assert!(!window_range_all_filled(base + 129 * crate::pool::TILE, 2 * crate::pool::TILE), "trailing unfilled tile");
+        assert!(!window_range_all_filled(base + 128 * crate::pool::TILE, 8 * crate::pool::TILE), "past end of window falls back");
+
+        // Unmapping an interior tile immediately invalidates the lock-free check.
+        set_filled(f, 95, false);
+        assert!(!window_range_all_filled(base + 60 * crate::pool::TILE, 70 * crate::pool::TILE), "interior unmap detected");
+        assert!(window_range_all_filled(base + 60 * crate::pool::TILE, 35 * crate::pool::TILE), "sub-range before unmap still filled");
+        assert!(window_range_all_filled(base + 96 * crate::pool::TILE, 34 * crate::pool::TILE), "sub-range after unmap still filled");
     }
 }

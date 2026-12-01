@@ -46,32 +46,283 @@ enum Caller {
 /// card hang where threads wait on this lock, lane C, gate2c). Time waited and held is counted
 /// a second (the meter's line) and held by site at the run's end (`write_holds`).
 macro_rules! wire_lock {
-    () => {
-        WireGuard::take(concat!(file!(), ":", line!()), Caller::Game)
-    };
-    (bg) => {
-        WireGuard::take(concat!(file!(), ":", line!()), Caller::Bg)
-    };
+    () => {{
+        static STAT: SiteStat = SiteStat::new(concat!(file!(), ":", line!()));
+        WireGuard::take(&STAT, Caller::Game)
+    }};
+    (bg) => {{
+        static STAT: SiteStat = SiteStat::new(concat!(file!(), ":", line!()));
+        WireGuard::take(&STAT, Caller::Bg)
+    }};
     // A stream conversion task's take: through the tasks' gate first (`TASK_GATE`).
-    (task) => {
-        WireGuard::take(concat!(file!(), ":", line!()), Caller::Task)
-    };
-    ($caller:expr) => {
-        WireGuard::take(concat!(file!(), ":", line!()), $caller)
-    };
+    (task) => {{
+        static STAT: SiteStat = SiteStat::new(concat!(file!(), ":", line!()));
+        WireGuard::take(&STAT, Caller::Task)
+    }};
+    ($caller:expr) => {{
+        static STAT: SiteStat = SiteStat::new(concat!(file!(), ":", line!()));
+        WireGuard::take(&STAT, $caller)
+    }};
 }
 
-struct HolderState {
+/// Per-site lock-free wire-lock statistics (one `static SiteStat` per `wire_lock!` call site),
+/// avoiding a global mutex acquisition on every `WireGuard::drop`.
+struct SiteStat {
     site: &'static str,
-    tid: u32,
-    since: Option<std::time::Instant>,
-    seq: u64,
+    takes: std::sync::atomic::AtomicU64,
+    held_ns: std::sync::atomic::AtomicU64,
+    max_held_ns: std::sync::atomic::AtomicU64,
+    long_holds: std::sync::atomic::AtomicU64,
+    long_held_ns: std::sync::atomic::AtomicU64,
+    waited_ns: std::sync::atomic::AtomicU64,
+    long_waits: std::sync::atomic::AtomicU64,
+    long_wait_ns: std::sync::atomic::AtomicU64,
+    registered: std::sync::atomic::AtomicBool,
+}
+
+impl SiteStat {
+    const fn new(site: &'static str) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        Self {
+            site,
+            takes: AtomicU64::new(0),
+            held_ns: AtomicU64::new(0),
+            max_held_ns: AtomicU64::new(0),
+            long_holds: AtomicU64::new(0),
+            long_held_ns: AtomicU64::new(0),
+            waited_ns: AtomicU64::new(0),
+            long_waits: AtomicU64::new(0),
+            long_wait_ns: AtomicU64::new(0),
+            registered: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn record(&'static self, held: u64, waited: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        if !self.registered.load(Relaxed) && !self.registered.swap(true, AcqRel) {
+            ALL_SITES.lock().unwrap_or_else(|e| e.into_inner()).push(self);
+        }
+        self.takes.fetch_add(1, Relaxed);
+        self.held_ns.fetch_add(held, Relaxed);
+        self.max_held_ns.fetch_max(held, Relaxed);
+        let (long_h, long_h_ns) = long_wait(held);
+        if long_h != 0 {
+            self.long_holds.fetch_add(long_h, Relaxed);
+            self.long_held_ns.fetch_add(long_h_ns, Relaxed);
+        }
+        if waited != 0 {
+            self.waited_ns.fetch_add(waited, Relaxed);
+            let (long_w, long_w_ns) = long_wait(waited);
+            if long_w != 0 {
+                self.long_waits.fetch_add(long_w, Relaxed);
+                self.long_wait_ns.fetch_add(long_w_ns, Relaxed);
+            }
+        }
+    }
+}
+
+/// Every `SiteStat` that has been taken at least once (locked once per static call site).
+static ALL_SITES: Mutex<Vec<&'static SiteStat>> = Mutex::new(Vec::new());
+
+/// Epoch for lock-free hold-duration timestamps stored in `HOLDER_ENTER_NS`.
+static WIRE_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+#[inline]
+fn wire_epoch() -> std::time::Instant {
+    *WIRE_EPOCH.get_or_init(std::time::Instant::now)
+}
+#[inline]
+fn epoch_ns(t: std::time::Instant) -> u64 {
+    (t.saturating_duration_since(wire_epoch()).as_nanos() as u64).max(1)
+}
+
+/// Lock-free current-holder tracking (written solely by the holder of `LIVE`, read via seqlock
+/// by the 250 ms hang watcher). Eliminates 2 mutex acquisitions inside every `wire_lock` hold.
+static HOLDER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOLDER_ENTER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOLDER_SITE: std::sync::atomic::AtomicPtr<u8> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static HOLDER_SITE_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static HOLDER_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Recent completed holds ring (written and scanned solely while holding `LIVE`), used to
+/// attribute `>= 1 ms` game-thread waits to either a single long hold, short-hold barging, or
+/// OS wake-up / scheduler delay.
+const HOLD_RING_LEN: usize = 64;
+
+struct HoldRingSlot {
+    seq: std::sync::atomic::AtomicU64,
+    held_us: std::sync::atomic::AtomicU64,
+    site_ptr: std::sync::atomic::AtomicPtr<u8>,
+    site_len: std::sync::atomic::AtomicUsize,
+}
+
+impl HoldRingSlot {
+    const fn empty() -> Self {
+        use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize};
+        Self {
+            seq: AtomicU64::new(0),
+            held_us: AtomicU64::new(0),
+            site_ptr: AtomicPtr::new(std::ptr::null_mut()),
+            site_len: AtomicUsize::new(0),
+        }
+    }
+}
+
+static HOLD_RING: [HoldRingSlot; HOLD_RING_LEN] = [const { HoldRingSlot::empty() }; HOLD_RING_LEN];
+
+/// Lock-free seqlock snapshot of the current wire-lock holder: `(site, tid, enter_ns, seq)`.
+fn holder_snapshot() -> Option<(&'static str, u32, u64, u64)> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    for _ in 0..8 {
+        let s1 = HOLDER_SEQ.load(Acquire);
+        let enter = HOLDER_ENTER_NS.load(Acquire);
+        if enter == 0 {
+            return None;
+        }
+        let ptr = HOLDER_SITE.load(Relaxed);
+        let len = HOLDER_SITE_LEN.load(Relaxed);
+        let tid = HOLDER_TID.load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        let s2 = HOLDER_SEQ.load(Acquire);
+        if s1 == s2 && !ptr.is_null() {
+            // SAFETY: `ptr..ptr+len` is a `&'static str` published before `HOLDER_ENTER_NS != 0`
+            // and unchanged while `HOLDER_SEQ == s1 == s2`.
+            let site = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) };
+            return Some((site, tid, enter, s1));
+        }
+    }
+    None
+}
+
+/// Per-wait handover & hold breakdown captured for game-thread waits `>= 1 ms`.
+#[derive(Clone, Copy)]
+struct GameWaitInfo {
+    handovers: u64,
+    seen: u64,
+    sum_hold_us: u64,
+    max_hold_us: u64,
+    max_hold_site: &'static str,
     prev_site: &'static str,
     prev_held_us: u64,
 }
 
-/// The current holder and immediately preceding completed hold (for causal wait attribution).
-static HOLDER: Mutex<HolderState> = Mutex::new(HolderState { site: "", tid: 0, since: None, seq: 0, prev_site: "", prev_held_us: 0 });
+/// Lock-free aggregate breakdown of every game-thread wire-lock wait `>= 1 ms`, separating
+/// long single holds, OS wake-up delay (`<= 2` handovers with short holds), and barging (`>= 3`
+/// handovers with short holds).
+struct GameWaitSummary {
+    waits: std::sync::atomic::AtomicU64,
+    wait_us: std::sync::atomic::AtomicU64,
+    ho_le2_waits: std::sync::atomic::AtomicU64,
+    ho_le2_us: std::sync::atomic::AtomicU64,
+    ho_3_7_waits: std::sync::atomic::AtomicU64,
+    ho_3_7_us: std::sync::atomic::AtomicU64,
+    ho_8p_waits: std::sync::atomic::AtomicU64,
+    ho_8p_us: std::sync::atomic::AtomicU64,
+    max_handovers: std::sync::atomic::AtomicU64,
+    long_hold_waits: std::sync::atomic::AtomicU64,
+    long_hold_us: std::sync::atomic::AtomicU64,
+    wakeup_waits: std::sync::atomic::AtomicU64,
+    wakeup_us: std::sync::atomic::AtomicU64,
+    barge_waits: std::sync::atomic::AtomicU64,
+    barge_us: std::sync::atomic::AtomicU64,
+}
+
+impl GameWaitSummary {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self {
+            waits: AtomicU64::new(0),
+            wait_us: AtomicU64::new(0),
+            ho_le2_waits: AtomicU64::new(0),
+            ho_le2_us: AtomicU64::new(0),
+            ho_3_7_waits: AtomicU64::new(0),
+            ho_3_7_us: AtomicU64::new(0),
+            ho_8p_waits: AtomicU64::new(0),
+            ho_8p_us: AtomicU64::new(0),
+            max_handovers: AtomicU64::new(0),
+            long_hold_waits: AtomicU64::new(0),
+            long_hold_us: AtomicU64::new(0),
+            wakeup_waits: AtomicU64::new(0),
+            wakeup_us: AtomicU64::new(0),
+            barge_waits: AtomicU64::new(0),
+            barge_us: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, waited_us: u64, info: GameWaitInfo) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.waits.fetch_add(1, Relaxed);
+        self.wait_us.fetch_add(waited_us, Relaxed);
+        self.max_handovers.fetch_max(info.handovers, Relaxed);
+        if info.handovers <= 2 {
+            self.ho_le2_waits.fetch_add(1, Relaxed);
+            self.ho_le2_us.fetch_add(waited_us, Relaxed);
+        } else if info.handovers <= 7 {
+            self.ho_3_7_waits.fetch_add(1, Relaxed);
+            self.ho_3_7_us.fetch_add(waited_us, Relaxed);
+        } else {
+            self.ho_8p_waits.fetch_add(1, Relaxed);
+            self.ho_8p_us.fetch_add(waited_us, Relaxed);
+        }
+        if info.max_hold_us >= 1_000 {
+            self.long_hold_waits.fetch_add(1, Relaxed);
+            self.long_hold_us.fetch_add(waited_us, Relaxed);
+        } else if info.handovers <= 2 {
+            self.wakeup_waits.fetch_add(1, Relaxed);
+            self.wakeup_us.fetch_add(waited_us, Relaxed);
+        } else {
+            self.barge_waits.fetch_add(1, Relaxed);
+            self.barge_us.fetch_add(waited_us, Relaxed);
+        }
+    }
+}
+
+static GAME_WAIT_SUMMARY: GameWaitSummary = GameWaitSummary::new();
+
+/// Read completed hold `s` from `HOLD_RING` while holding `LIVE`.
+#[inline]
+fn read_hold_ring(s: u64) -> Option<(&'static str, u64)> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if s == 0 {
+        return None;
+    }
+    let slot = &HOLD_RING[(s as usize) & (HOLD_RING_LEN - 1)];
+    if slot.seq.load(Acquire) != s {
+        return None;
+    }
+    let ptr = slot.site_ptr.load(Relaxed);
+    let len = slot.site_len.load(Relaxed);
+    let held_us = slot.held_us.load(Relaxed);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr..ptr+len` is a `&'static str`, and `LIVE` serializes all ring writes/reads.
+    let site = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) };
+    Some((site, held_us))
+}
+
+/// Summarize all completed holds in `[start_seq, seq)` while holding `LIVE`.
+fn collect_game_wait(start_seq: u64, seq: u64) -> GameWaitInfo {
+    let handovers = seq.saturating_sub(start_seq);
+    let lo = start_seq.max(seq.saturating_sub(HOLD_RING_LEN as u64)).max(1);
+    let mut seen = 0u64;
+    let mut sum_hold_us = 0u64;
+    let mut max_hold_us = 0u64;
+    let mut max_hold_site = "";
+    for s in lo..seq {
+        if let Some((site, held_us)) = read_hold_ring(s) {
+            seen += 1;
+            sum_hold_us += held_us;
+            if held_us >= max_hold_us {
+                max_hold_us = held_us;
+                max_hold_site = site;
+            }
+        }
+    }
+    let (prev_site, prev_held_us) = read_hold_ring(seq.saturating_sub(1)).unwrap_or(("", 0));
+    GameWaitInfo { handovers, seen, sum_hold_us, max_hold_us, max_hold_site, prev_site, prev_held_us }
+}
+
 static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Threads of normal priority waiting for the wire lock: background ones wait their turn.
 static FOREGROUND_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -82,34 +333,45 @@ static PRIORITY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static LONG_WAITS: host::Counter = host::Counter::new("stream: holds of the wire lock past 2 s while others waited");
 static GAME_LONG_WIRE_WAITS: host::Counter = host::Counter::new("stream: game-thread wire lock waits >= 5 ms");
 
-#[derive(Clone, Copy)]
-struct HoldStat {
-    site: &'static str,
-    takes: u64,
-    held_ns: u64,
-    max_held_ns: u64,
-    long_holds: u64,
-    long_held_ns: u64,
-    waited_ns: u64,
-    long_waits: u64,
-    long_wait_ns: u64,
+thread_local! {
+    /// Cached Win32 thread ID for lock-free hang diagnostics (avoids repeated calls under `LIVE`).
+    static CACHED_TID: u32 = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    /// Known steady priority for stream's own worker threads (`Some(prio)` avoids `GetThreadPriority`
+    /// syscalls on every `wire_lock` take; left `None` on game/test threads that may change priority).
+    static KNOWN_PRIO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
-/// Held and waited time by site, including max single hold and >1 ms hold counts.
-static HOLDS: Mutex<Vec<HoldStat>> = Mutex::new(Vec::new());
+/// Declare a stream-owned thread's steady Win32 priority so `wire_lock` avoids querying
+/// `GetThreadPriority` on every acquisition.
+pub(crate) fn set_thread_known_prio(prio: i32) {
+    KNOWN_PRIO.with(|c| c.set(Some(prio)));
+}
 
-/// The guard, its site, since when, and the holder's own priority when it was raised to normal
+#[inline]
+fn current_tid() -> u32 {
+    CACHED_TID.with(|&id| id)
+}
+
+#[inline]
+fn current_prio() -> i32 {
+    KNOWN_PRIO.with(|c| c.get()).unwrap_or_else(|| unsafe {
+        windows::Win32::System::Threading::GetThreadPriority(windows::Win32::System::Threading::GetCurrentThread())
+    })
+}
+
+/// The guard, its site stat, since when, and the holder's own priority when it was raised to normal
 /// for the hold (a stream worker runs below normal: preempted while it holds the lock, it would
 /// keep the game's threads waiting behind threads of lower priority than theirs).
 struct WireGuard {
     live: std::mem::ManuallyDrop<std::sync::MutexGuard<'static, Option<Live>>>,
-    site: &'static str,
+    stat: &'static SiteStat,
+    seq: u64,
     since: std::time::Instant,
     old_prio: Option<i32>,
     gate: Option<std::sync::MutexGuard<'static, ()>>,
     waited_ns: u64,
     caller: Caller,
-    long_wait_prev: Option<(&'static str, u64)>,
+    game_wait: Option<GameWaitInfo>,
 }
 
 /// Stream's conversion tasks (`convert`, `convert_page`: up to half the workers, each taking the
@@ -126,10 +388,12 @@ static TASKS_AT_LOCK_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 
 static RAISED: host::Counter = host::Counter::new("stream: wire lock holds by a thread below normal priority, raised to normal for the hold");
 
-/// Raises this thread to normal priority if it is below: its old priority.
+/// Raises this thread to normal priority if it is below: its old priority. Called outside `LIVE`
+/// so kernel `GetThreadPriority`/`SetThreadPriority` syscalls never extend wire-lock hold times.
+#[inline]
 fn raise() -> Option<i32> {
-    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL};
-    let old = unsafe { GetThreadPriority(GetCurrentThread()) };
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    let old = current_prio();
     (old < THREAD_PRIORITY_NORMAL.0 && unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) }.is_ok()).then(|| {
         RAISED.hit();
         old
@@ -137,100 +401,116 @@ fn raise() -> Option<i32> {
 }
 
 impl WireGuard {
-    fn take(site: &'static str, caller: Caller) -> WireGuard {
+    fn take(stat: &'static SiteStat, caller: Caller) -> WireGuard {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
         static WATCH: Once = Once::new();
         WATCH.call_once(|| {
+            let _ = wire_epoch();
             std::thread::spawn(watch);
         });
         let task = caller == Caller::Task;
         let start = std::time::Instant::now();
+        let mut waited_any = false;
         // Taken at once if free, else blocked on (no spinning: the holds are short, and a
         // spinner takes a core from the holder).
-        // A thread below normal priority (a stream worker) lets a waiting normal one (the
-        // game's, the converter's) take the lock first (ea1: the converter waited about 15 ms a
-        // take behind the workers).
         let gate = task.then(|| match TASK_GATE.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                waited_any = true;
+                WAITING.fetch_add(1, Relaxed);
                 let g = TASK_GATE.lock().unwrap_or_else(|e| e.into_inner());
-                WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                WAITING.fetch_sub(1, Relaxed);
                 g
             }
         });
-        let background = unsafe { windows::Win32::System::Threading::GetThreadPriority(windows::Win32::System::Threading::GetCurrentThread()) } < windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0;
-        let background = background && PRIORITY_ON.load(std::sync::atomic::Ordering::Relaxed);
+        let background = if PRIORITY_ON.load(Relaxed) {
+            current_prio() < windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0
+        } else {
+            false
+        };
         if background {
-            while FOREGROUND_WAITING.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            while FOREGROUND_WAITING.load(Acquire) > 0 {
+                waited_any = true;
                 std::thread::yield_now();
             }
         }
+        // Raise below-normal threads outside `LIVE` (after `TASK_GATE` and any priority step-aside)
+        // so `SetThreadPriority` never runs under the global lock and the thread wakes at normal.
+        let old_prio = raise();
         if task {
-            let _n = TASKS_AT_LOCK.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            let _n = TASKS_AT_LOCK.fetch_add(1, AcqRel) + 1;
             #[cfg(test)]
-            TASKS_AT_LOCK_PEAK.fetch_max(_n, std::sync::atomic::Ordering::AcqRel);
+            TASKS_AT_LOCK_PEAK.fetch_max(_n, AcqRel);
         }
+        let mut start_seq = 0u64;
         let g = match LIVE.try_lock() {
             Ok(x) => x,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                waited_any = true;
+                let sb = HOLDER_SEQ.load(Acquire);
+                let active = HOLDER_ENTER_NS.load(Acquire) != 0;
+                start_seq = if active { sb } else { sb + 1 };
+                WAITING.fetch_add(1, Relaxed);
                 if !background {
-                    FOREGROUND_WAITING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    FOREGROUND_WAITING.fetch_add(1, AcqRel);
                 }
                 let g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
                 if !background {
-                    FOREGROUND_WAITING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    FOREGROUND_WAITING.fetch_sub(1, AcqRel);
                 }
-                WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                WAITING.fetch_sub(1, Relaxed);
                 g
             }
         };
         if task {
-            TASKS_AT_LOCK.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            TASKS_AT_LOCK.fetch_sub(1, AcqRel);
         }
-        let now = std::time::Instant::now();
-        let waited_ns = (now - start).as_nanos() as u64;
-        let long_wait_prev = {
-            let mut h = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = if caller == Caller::Game && waited_ns >= 5_000_000 {
-                Some((h.prev_site, h.prev_held_us))
-            } else {
-                None
-            };
-            h.site = site;
-            h.tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-            h.since = Some(now);
-            h.seq += 1;
-            prev
+        let (now, waited_ns) = if waited_any {
+            let now = std::time::Instant::now();
+            (now, (now - start).as_nanos() as u64)
+        } else {
+            (start, 0)
+        };
+        let seq = HOLDER_SEQ.fetch_add(1, AcqRel) + 1;
+        HOLDER_SITE.store(stat.site.as_ptr() as *mut u8, Relaxed);
+        HOLDER_SITE_LEN.store(stat.site.len(), Relaxed);
+        HOLDER_TID.store(current_tid(), Relaxed);
+        HOLDER_ENTER_NS.store(epoch_ns(now), Release);
+        let game_wait = if caller == Caller::Game && waited_ns >= 1_000_000 {
+            let eff_start = if start_seq != 0 { start_seq } else { seq };
+            Some(collect_game_wait(eff_start, seq))
+        } else {
+            None
         };
         WireGuard {
             live: std::mem::ManuallyDrop::new(g),
-            site,
+            stat,
+            seq,
             since: now,
-            old_prio: raise(),
+            old_prio,
             gate,
             waited_ns,
             caller,
-            long_wait_prev,
+            game_wait,
         }
     }
 }
 
 impl Drop for WireGuard {
     /// The lock and the tasks' gate let go first; the holder's priority and the hold's counts
-    /// after (the meter and the site table take locks of their own, which the next taker's hold
-    /// would wait behind).
+    /// after (the meter takes locks of its own, which the next taker's hold would wait behind).
     fn drop(&mut self) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
         let held = self.since.elapsed().as_nanos() as u64;
         let held_us = held / 1000;
-        {
-            let mut h = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
-            h.since = None;
-            h.prev_site = self.site;
-            h.prev_held_us = held_us;
-        }
+        let slot = &HOLD_RING[(self.seq as usize) & (HOLD_RING_LEN - 1)];
+        slot.held_us.store(held_us, Relaxed);
+        slot.site_ptr.store(self.stat.site.as_ptr() as *mut u8, Relaxed);
+        slot.site_len.store(self.stat.site.len(), Relaxed);
+        slot.seq.store(self.seq, Release);
+        HOLDER_ENTER_NS.store(0, Release);
         // SAFETY: dropped once, here; the field is not used after.
         unsafe { std::mem::ManuallyDrop::drop(&mut self.live) };
         drop(self.gate.take());
@@ -252,18 +532,27 @@ impl Drop for WireGuard {
                 host::meter::count("stream: wire lock waited by other takers (the game's threads, arrivals, the converter), microseconds", waited_us, false);
                 host::meter::count("stream: wire lock waited by game threads, microseconds", waited_us, false);
                 host::frames::add_wire_game_wait_us(waited_us);
-                if let Some((prev_site, prev_held_us)) = self.long_wait_prev {
-                    GAME_LONG_WIRE_WAITS.hit();
-                    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
-                        let site = self.site.rsplit(['\\', '/']).next().unwrap_or(self.site);
-                        let prev = if prev_site.is_empty() { "-" } else { prev_site.rsplit(['\\', '/']).next().unwrap_or(prev_site) };
-                        host::log!(
-                            "stream: game wire-lock wait {:.2} ms at {site} (frame {}); previous holder {prev} held {:.2} ms",
-                            waited_us as f64 / 1000.0,
-                            host::frames::current_frame(),
-                            prev_held_us as f64 / 1000.0
-                        );
+                if let Some(info) = self.game_wait {
+                    GAME_WAIT_SUMMARY.record(waited_us, info);
+                    if waited >= 5_000_000 {
+                        GAME_LONG_WIRE_WAITS.hit();
+                        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if LOGGED.fetch_add(1, Relaxed) < 48 {
+                            let base_name = |s: &'static str| if s.is_empty() { "-" } else { s.rsplit(['\\', '/']).next().unwrap_or(s) };
+                            let site = base_name(self.stat.site);
+                            let max_site = base_name(info.max_hold_site);
+                            let prev = base_name(info.prev_site);
+                            host::log!(
+                                "stream: game wire-lock wait {:.2} ms at {site} (frame {}); handovers={} (seen {}, sum_hold={:.2} ms, max_hold={:.2} ms at {max_site}, prev {prev} {:.2} ms)",
+                                waited_us as f64 / 1000.0,
+                                host::frames::current_frame(),
+                                info.handovers,
+                                info.seen,
+                                info.sum_hold_us as f64 / 1000.0,
+                                info.max_hold_us as f64 / 1000.0,
+                                info.prev_held_us as f64 / 1000.0,
+                            );
+                        }
                     }
                 }
             }
@@ -274,35 +563,8 @@ impl Drop for WireGuard {
             }
         }
         host::meter::count("stream: wire lock held, microseconds", held_us, false);
-        host::frames::note_wire_hold_us(held_us, self.site);
-        let mut hs = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
-        let (long_w, long_w_ns) = long_wait(waited);
-        let (long_h, long_h_ns) = long_wait(held);
-        match hs.iter_mut().find(|x| x.site == self.site) {
-            Some(x) => {
-                x.takes += 1;
-                x.held_ns += held;
-                if held > x.max_held_ns {
-                    x.max_held_ns = held;
-                }
-                x.long_holds += long_h;
-                x.long_held_ns += long_h_ns;
-                x.waited_ns += waited;
-                x.long_waits += long_w;
-                x.long_wait_ns += long_w_ns;
-            }
-            None => hs.push(HoldStat {
-                site: self.site,
-                takes: 1,
-                held_ns: held,
-                max_held_ns: held,
-                long_holds: long_h,
-                long_held_ns: long_h_ns,
-                waited_ns: waited,
-                long_waits: long_w,
-                long_wait_ns: long_w_ns,
-            }),
-        }
+        host::frames::note_wire_hold_us(held_us, self.stat.site);
+        self.stat.record(held, waited);
     }
 }
 
@@ -326,15 +588,17 @@ fn a_wait_past_a_millisecond_is_a_long_one() {
 
 #[cfg(test)]
 #[test]
-fn send_batch_size_keeps_parallelism_on_small_bursts_and_caps_on_large() {
-    assert_eq!(send_batch_size(1, 4), 1);
-    assert_eq!(send_batch_size(4, 4), 1);
-    assert_eq!(send_batch_size(5, 4), 2);
-    assert_eq!(send_batch_size(8, 4), 2);
-    assert_eq!(send_batch_size(8, 8), 1);
-    assert_eq!(send_batch_size(32, 4), 8);
-    assert_eq!(send_batch_size(100, 4), SEND_BATCH);
-    assert_eq!(send_batch_size(1, 0), 1);
+fn dequeue_batch_size_keeps_parallelism_on_small_bursts_and_coalesces_backlogs() {
+    use crate::dstorage::{dequeue_batch_size, TEX_DEQUEUE_MAX};
+    assert_eq!(dequeue_batch_size(1, 4, TEX_DEQUEUE_MAX), 1);
+    assert_eq!(dequeue_batch_size(4, 4, TEX_DEQUEUE_MAX), 1);
+    assert_eq!(dequeue_batch_size(5, 4, TEX_DEQUEUE_MAX), 2);
+    assert_eq!(dequeue_batch_size(8, 4, TEX_DEQUEUE_MAX), 2);
+    assert_eq!(dequeue_batch_size(8, 8, TEX_DEQUEUE_MAX), 1);
+    assert_eq!(dequeue_batch_size(32, 4, TEX_DEQUEUE_MAX), 8);
+    assert_eq!(dequeue_batch_size(64, 4, TEX_DEQUEUE_MAX), 16);
+    assert_eq!(dequeue_batch_size(200, 4, TEX_DEQUEUE_MAX), TEX_DEQUEUE_MAX);
+    assert_eq!(dequeue_batch_size(1, 0, TEX_DEQUEUE_MAX), 1);
 }
 
 /// The watcher: a hold past 2 s with others waiting is logged once, with its site and thread.
@@ -342,35 +606,75 @@ fn watch() {
     let mut told = 0;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let (site, t, since, n) = {
-            let h = HOLDER.lock().unwrap_or_else(|e| e.into_inner());
-            (h.site, h.tid, h.since, h.seq)
-        };
+        let Some((site, t, enter_ns, n)) = holder_snapshot() else { continue };
         let waiting = WAITING.load(std::sync::atomic::Ordering::Relaxed);
-        if let Some(since) = since.filter(|s| s.elapsed() > std::time::Duration::from_secs(2) && n != told && waiting > 0) {
+        if waiting == 0 || n == told {
+            continue;
+        }
+        let held_ns = epoch_ns(std::time::Instant::now()).saturating_sub(enter_ns);
+        if held_ns > 2_000_000_000 {
             told = n;
             LONG_WAITS.hit();
-            host::log!("stream: the wire lock held {:.1} s from {site} by thread {t}, {waiting} waiting", since.elapsed().as_secs_f64());
+            host::log!("stream: the wire lock held {:.1} s from {site} by thread {t}, {waiting} waiting", held_ns as f64 / 1e9);
         }
     }
 }
 
-/// The wire lock's holds by site at the run's end, most time held first.
+/// The wire lock's holds by site at the run's end, most time held first, plus the aggregate
+/// handover / wake-up / long-hold breakdown across all game-thread waits >= 1 ms.
 fn write_holds() {
-    let Ok(mut hs) = HOLDS.try_lock().map(|h| h.clone()) else { return };
-    hs.sort_by_key(|x| std::cmp::Reverse(x.held_ns));
+    use std::sync::atomic::Ordering::Relaxed;
+    let Ok(sites) = ALL_SITES.try_lock().map(|h| h.clone()) else { return };
+    let mut hs: Vec<_> = sites
+        .into_iter()
+        .map(|s| {
+            (
+                s.site,
+                s.takes.load(Relaxed),
+                s.held_ns.load(Relaxed),
+                s.max_held_ns.load(Relaxed),
+                s.long_holds.load(Relaxed),
+                s.long_held_ns.load(Relaxed),
+                s.waited_ns.load(Relaxed),
+                s.long_waits.load(Relaxed),
+                s.long_wait_ns.load(Relaxed),
+            )
+        })
+        .collect();
+    hs.sort_by_key(|x| std::cmp::Reverse(x.2));
     for s in hs.iter().take(16) {
         host::log!(
             "stream: wire lock at {}: {} takes, held {:.0} ms (max {:.2} ms, {} holds >1 ms = {:.0} ms), others waited {:.0} ms to take it there; {} waits past 1 ms, {:.0} ms in them",
-            s.site,
-            s.takes,
-            s.held_ns as f64 / 1e6,
-            s.max_held_ns as f64 / 1e6,
-            s.long_holds,
-            s.long_held_ns as f64 / 1e6,
-            s.waited_ns as f64 / 1e6,
-            s.long_waits,
-            s.long_wait_ns as f64 / 1e6,
+            s.0,
+            s.1,
+            s.2 as f64 / 1e6,
+            s.3 as f64 / 1e6,
+            s.4,
+            s.5 as f64 / 1e6,
+            s.6 as f64 / 1e6,
+            s.7,
+            s.8 as f64 / 1e6,
+        );
+    }
+    let gw = GAME_WAIT_SUMMARY.waits.load(Relaxed);
+    if gw > 0 {
+        host::log!(
+            "stream: game wire-lock waits >=1 ms: {} waits ({:.1} ms); handovers 0-2={} ({:.1} ms), 3-7={} ({:.1} ms), 8+={} ({:.1} ms), max_handovers={}; class: long_hold={} ({:.1} ms), wakeup_delay={} ({:.1} ms), short_barge={} ({:.1} ms)",
+            gw,
+            GAME_WAIT_SUMMARY.wait_us.load(Relaxed) as f64 / 1000.0,
+            GAME_WAIT_SUMMARY.ho_le2_waits.load(Relaxed),
+            GAME_WAIT_SUMMARY.ho_le2_us.load(Relaxed) as f64 / 1000.0,
+            GAME_WAIT_SUMMARY.ho_3_7_waits.load(Relaxed),
+            GAME_WAIT_SUMMARY.ho_3_7_us.load(Relaxed) as f64 / 1000.0,
+            GAME_WAIT_SUMMARY.ho_8p_waits.load(Relaxed),
+            GAME_WAIT_SUMMARY.ho_8p_us.load(Relaxed) as f64 / 1000.0,
+            GAME_WAIT_SUMMARY.max_handovers.load(Relaxed),
+            GAME_WAIT_SUMMARY.long_hold_waits.load(Relaxed),
+            GAME_WAIT_SUMMARY.long_hold_us.load(Relaxed) as f64 / 1000.0,
+            GAME_WAIT_SUMMARY.wakeup_waits.load(Relaxed),
+            GAME_WAIT_SUMMARY.wakeup_us.load(Relaxed) as f64 / 1000.0,
+            GAME_WAIT_SUMMARY.barge_waits.load(Relaxed),
+            GAME_WAIT_SUMMARY.barge_us.load(Relaxed) as f64 / 1000.0,
         );
     }
 }
@@ -439,56 +743,19 @@ struct PendingWork {
     sent_pages: Vec<u32>,
 }
 
-/// Window-copy tiles and range sends grouped per worker job: amortizes `wire_lock!(task)` and
-/// worker wakeups across large bursts while keeping full worker parallelism on small bursts.
-const PAGE_BATCH: usize = 8;
-const SEND_BATCH: usize = 8;
-
-/// Dynamic batch size for queued range sends: spreads small bursts across all `workers`
-/// (`batch = 1` when `queued <= workers`) and caps at `SEND_BATCH` for large bursts.
-fn send_batch_size(queued: usize, workers: usize) -> usize {
-    queued.div_ceil(workers.max(1)).clamp(1, SEND_BATCH)
-}
-
 impl PendingWork {
     fn empty() -> Self {
         Self { queued: Vec::new(), page_ctx: None, page_queue: Vec::new(), sent_pages: Vec::new() }
     }
 
     fn dispatch(self) {
-        if !self.queued.is_empty() || !self.page_queue.is_empty() {
-            let tasks: Vec<Box<dyn FnOnce() + Send>> = if self.queued.is_empty() {
-                Vec::new()
-            } else {
-                let batch = send_batch_size(self.queued.len(), crate::dstorage::task_workers());
-                let mut out = Vec::with_capacity(self.queued.len().div_ceil(batch));
-                let mut iter = self.queued.into_iter();
-                loop {
-                    let chunk: Vec<_> = iter.by_ref().take(batch).collect();
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    out.push(Box::new(move || convert_batch(chunk)) as Box<dyn FnOnce() + Send>);
-                }
-                out
-            };
-            let urgent: Vec<Box<dyn FnOnce() + Send>> = match self.page_ctx {
-                Some(ctx) if !self.page_queue.is_empty() => {
-                    let mut out = Vec::with_capacity(self.page_queue.len().div_ceil(PAGE_BATCH));
-                    let mut iter = self.page_queue.into_iter();
-                    loop {
-                        let chunk: Vec<_> = iter.by_ref().take(PAGE_BATCH).collect();
-                        if chunk.is_empty() {
-                            break;
-                        }
-                        let c = ctx.clone();
-                        out.push(Box::new(move || convert_pages(c, chunk)) as Box<dyn FnOnce() + Send>);
-                    }
-                    out
-                }
-                _ => Vec::new(),
-            };
-            crate::dstorage::on_worker_batches(tasks, urgent);
+        if !self.queued.is_empty() {
+            crate::dstorage::enqueue_tex_sends(self.queued);
+        }
+        if let Some(ctx) = self.page_ctx {
+            if !self.page_queue.is_empty() {
+                crate::dstorage::enqueue_urgent_pages(ctx, self.page_queue);
+            }
         }
         for page in self.sent_pages {
             PAGES_SENT.hit();
@@ -571,6 +838,7 @@ fn give(want: u64) -> u64 {
 /// off-lock heap drops, compaction) runs on the separate `maintainer` thread so it never delays a
 /// flush. All three flags are cleared strictly inside `D3dCard::flush_*()` under `wire_lock`.
 fn flusher() {
+    set_thread_known_prio(windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0);
     loop {
         std::thread::sleep(std::time::Duration::from_millis(1));
         let r = std::panic::catch_unwind(|| {
@@ -594,6 +862,7 @@ fn flusher() {
 /// Dedicated background maintenance thread for slow heap allocations, over-budget frees, periodic
 /// compaction, and hold diagnostics, isolated from the 1 ms `flusher` thread.
 fn maintainer() {
+    set_thread_known_prio(windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0);
     let mut last_watch = std::time::Instant::now();
     let mut last_compact_check = std::time::Instant::now();
     loop {
@@ -785,12 +1054,15 @@ static HEAP_MAKING: [Mutex<()>; 4] = [Mutex::new(()), Mutex::new(()), Mutex::new
 /// Uses `try_lock` on `HEAP_MAKING` per kind so `maintainer` never duplicates an in-flight
 /// off-lock `CreateHeap` already running on another thread.
 fn make_heaps_ahead() {
-    let want = live(&mut wire_lock!(bg))
-        .and_then(|l| l.card.as_ref())
-        .map(|c| {
-            let (_, tiles, pages) = c.heaps_wanted();
-            (tiles.is_some(), pages.is_some(), c.small_heap_wanted().is_some(), c.placed_heap_wanted().is_some())
-        });
+    let want = {
+        let mut g = wire_lock!(bg);
+        live(&mut g)
+            .and_then(|l| l.card.as_ref())
+            .map(|c| {
+                let (_, tiles, pages) = c.heaps_wanted();
+                (tiles.is_some(), pages.is_some(), c.small_heap_wanted().is_some(), c.placed_heap_wanted().is_some())
+            })
+    };
     let Some((want_tile, want_page, want_small, want_placed)) = want else { return };
 
     let try_make = |kind: crate::card::HeapKind, flags: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS, ask: fn(&D3dCard) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Device, u64)>, add: fn(&mut D3dCard, windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)| {
@@ -865,6 +1137,7 @@ fn prewarmer() {
             windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
+    set_thread_known_prio(windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL.0);
     let mut more = false;
     loop {
         if !more && !crate::card::SHELLS_LOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -946,6 +1219,14 @@ static KNOWN_USES: host::Counter = host::Counter::new("stream: texture uses answ
 fn known_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_KNOWN_TEXTURES").as_deref() != Ok("0"))
+}
+
+static KNOWN_BUFFER_USES: host::Counter = host::Counter::new("stream: buffer uses answered without the wire lock (every window tile already has card memory)");
+static BUFFER_WINDOW_SLOW: host::Counter = host::Counter::new("stream: buffer uses routed through the window buffer without a range entry");
+/// On unless `VICTORY_KNOWN_BUFFERS=0` (every buffer use takes the wire lock, as before).
+fn known_buffers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_KNOWN_BUFFERS").as_deref() != Ok("0"))
 }
 
 static FILLED_AT_BIND: host::Counter = host::Counter::new("stream: window tiles given card memory at a bind (the bytes the game's memory holds where a buffer bind reads)");
@@ -1099,6 +1380,12 @@ fn at(gpu: u64) -> *const u8 {
 fn on_gpu_use(u: gfx::GpuUse) {
     match u {
         gfx::GpuUse::Buffer { va, len } => {
+            // Fast path when the window buffer is active and every tile in `[va, va + len)`
+            // already holds card memory (`Filled::bits`): nothing to fill and no wire lock taken.
+            if known_buffers_on() && crate::card::window_range_all_filled(va, len) {
+                KNOWN_BUFFER_USES.hit();
+                return;
+            }
             let work = {
                 let mut g = wire_lock!();
                 let need = live(&mut g)
@@ -1108,16 +1395,28 @@ fn on_gpu_use(u: gfx::GpuUse) {
                     g = window_tiles_ahead(g, need);
                 }
                 let Some(l) = live(&mut g) else { return };
-                let id = id_of(&mut l.ids, &mut l.keys, &mut l.next_id, (va, len, false));
                 match l.card.as_mut() {
+                    Some(c) if c.has_window() => {
+                        // When the window buffer answers all buffers, only missing window tiles
+                        // need to be filled; inserting buffer ranges into `Pool::ranges`/`by_tile`
+                        // would never be forgotten and caused O(B^2) scans and `STALE_SENDS`.
+                        BUFFER_WINDOW_SLOW.hit();
+                        if l.pool.fill_range(va, len, c) {
+                            crate::card::settle_ask();
+                        }
+                    }
                     Some(c) => {
+                        let id = id_of(&mut l.ids, &mut l.keys, &mut l.next_id, (va, len, false));
                         let filled = l.pool.fill_range(va, len, c);
                         l.pool.describe(id, va, len, &at, c);
                         if filled {
                             crate::card::settle_ask();
                         }
                     }
-                    None => l.pool.describe(id, va, len, &at, &mut NoCard),
+                    None => {
+                        let id = id_of(&mut l.ids, &mut l.keys, &mut l.next_id, (va, len, false));
+                        l.pool.describe(id, va, len, &at, &mut NoCard);
+                    }
                 }
                 report(l)
             };
@@ -1277,7 +1576,7 @@ pub fn console_size(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DES
 /// and `TASK_GATE`, makes plans under one `wire_lock!(task)` hold, runs all staging allocations
 /// and conversions without the lock (reading through mem's own view of the pool's pages), then
 /// records all ready jobs on the copy queue under a single `wire_lock!(task)` hold.
-fn convert_batch(batch: Vec<(u64, u64, u64, u64)>) {
+pub(crate) fn convert_batch(batch: Vec<(u64, u64, u64, u64)>) {
     if crate::card::tex_pacing_on() {
         let pacer = LIVE_TEX_PACER.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(p) = pacer {
@@ -1357,7 +1656,7 @@ static CONVERT_PAGE_COPY_OVER_1MS: host::Counter = host::Counter::new("stream: c
 /// a single `wire_lock!()` hold (bypassing `TASK_GATE` so render submissions waiting in
 /// `settle_window_copies` never stall behind background texture conversions). `CopyBatchEnded`
 /// ensures `COPIES_RECORDED` always advances.
-fn convert_pages(ctx: crate::card::PagePlanCtx, batch: Vec<(u32, u64, u32, u64, u64)>) {
+pub(crate) fn convert_pages(ctx: crate::card::PagePlanCtx, batch: Vec<(u32, u64, u32, u64, u64)>) {
     let mut ended = crate::card::CopyBatchEnded::new(batch.iter().map(|&(tile, _, _, _, _)| tile));
     let mut plan_us = 0u64;
     let mut lookup_us = 0u64;
@@ -1795,6 +2094,7 @@ fn hand(c: Conv, gated: bool) -> Result<(), Conv> {
 }
 
 fn converter() {
+    set_thread_known_prio(windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0);
     loop {
         // The first queued whose texture no other converter is on.
         let (c, t, at, k) = {
@@ -2021,7 +2321,7 @@ mod tests {
             let _g = wire_lock!();
         });
         std::thread::sleep(std::time::Duration::from_millis(2700));
-        assert_eq!(HOLDER.lock().unwrap().site.split(':').next(), Some(file!()), "the holder's site is recorded");
+        assert_eq!(holder_snapshot().and_then(|(s, ..)| s.split(':').next()), Some(file!()), "the holder's site is recorded");
         assert!(WAITING.load(std::sync::atomic::Ordering::Relaxed) >= 1, "the waiter blocks");
         drop(held);
         t.join().unwrap();
@@ -2388,6 +2688,106 @@ mod tests {
         let home = mem::home(va).expect("the texture is the address's home");
         let d = unsafe { home.resource.GetDesc() };
         assert_eq!((d.Width, d.Height, d.Format), (1024, 1024, DXGI_FORMAT_R8G8B8A8_UNORM));
+    }
+
+    /// Pass 6 end-to-end: once a window tile is filled, `on_gpu_use(GpuUse::Buffer)` answers via
+    /// the lock-free `window_range_all_filled` fast path (0 `wire_lock` takes, 0 `Pool::ranges`
+    /// growth); after unmapping the tile it immediately falls back to the slow path without
+    /// inserting zombie buffer ranges into `Pool::ranges`.
+    #[test]
+    fn buffer_use_uses_lock_free_fast_path_and_skips_pool_ranges() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, gpu, _) = pool_up().clone();
+        let dev = crate::testdev::warp();
+        let mut card = D3dCard::new(dev.clone(), |_, _| {}).unwrap();
+        card.add_heap(crate::card::make_heap(&dev, 4, crate::card::WINDOW_HEAP).unwrap(), 4, true);
+        let (ranges_before, tile_idx) = {
+            let mut g = wire_lock!();
+            let l = live(&mut g).expect("the pool");
+            card.make_window(l.gpu, l.window).unwrap();
+            assert!(l.card.replace(card).is_none());
+            // Map tile 25 in GPU view and fill it in the window buffer.
+            let tile_idx = 25u32;
+            l.pool.map(tile_idx, &[0], View::Gpu, &at, l.card.as_mut().unwrap());
+            let va = l.gpu + tile_idx as u64 * TILE;
+            assert!(l.pool.fill_range(va, TILE, l.card.as_mut().unwrap()));
+            (l.pool.ranges(), tile_idx)
+        };
+        struct Out;
+        impl Drop for Out {
+            fn drop(&mut self) {
+                drop(wire_lock!().as_mut().and_then(|l| l.card.take()));
+            }
+        }
+        let _out = Out;
+        let va = gpu as u64 + tile_idx as u64 * TILE;
+
+        // Filled tile -> lock-free fast path (works even while wire_lock is held by this thread!).
+        let fast_before = KNOWN_BUFFER_USES.get();
+        let slow_before = BUFFER_WINDOW_SLOW.get();
+        {
+            let _held = wire_lock!();
+            // Would deadlock if on_gpu_use::Buffer tried to take wire_lock!
+            on_gpu_use(gfx::GpuUse::Buffer { va, len: TILE });
+        }
+        assert_eq!(KNOWN_BUFFER_USES.get(), fast_before + 1, "lock-free buffer fast path hit without taking wire_lock");
+        assert_eq!(BUFFER_WINDOW_SLOW.get(), slow_before);
+
+        // Unmap the tile -> lock-free check immediately returns false, slow path runs cleanly
+        // without adding a zombie range to `Pool::ranges`.
+        {
+            let mut g = wire_lock!();
+            let l = live(&mut g).unwrap();
+            let c = l.card.as_mut().unwrap();
+            l.pool.unmap(tile_idx, 1, View::Gpu, c);
+        }
+        on_gpu_use(gfx::GpuUse::Buffer { va, len: TILE });
+        assert_eq!(KNOWN_BUFFER_USES.get(), fast_before + 1, "unmapped tile bypassed lock-free fast path");
+        assert_eq!(BUFFER_WINDOW_SLOW.get(), slow_before + 1, "slow path handled unfilled tile through window buffer");
+        {
+            let g = wire_lock!();
+            let l = g.as_ref().unwrap();
+            assert_eq!(l.pool.ranges(), ranges_before, "window-backed buffer use added 0 entries to Pool::ranges");
+        }
+    }
+
+    /// Pass 6: verify lock-free `HOLD_RING` + `GAME_WAIT_SUMMARY` accurately classify a long hold
+    /// (even when preceded by a tiny hold), short-hold barging, and wake-up delay.
+    #[test]
+    fn pass6_handover_diagnostics_classify_long_hold_barge_and_wakeup() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1) Long hold behind wire_lock -> game waiter records handovers >= 1 and long_hold_waits.
+        let before_long = GAME_WAIT_SUMMARY.long_hold_waits.load(Relaxed);
+        let held = wire_lock!();
+        let t = std::thread::spawn(|| {
+            let g = wire_lock!();
+            let info = g.game_wait;
+            drop(g);
+            info
+        });
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        drop(held);
+        let info = t.join().unwrap().expect("game waiter waited >= 1 ms");
+        assert!(info.handovers >= 1, "expected at least 1 handover, got {}", info.handovers);
+        assert!(info.max_hold_us >= 1_000, "expected max_hold_us >= 1000, got {}", info.max_hold_us);
+        assert!(info.max_hold_site.contains("wire.rs"), "expected wire.rs holder site, got {}", info.max_hold_site);
+        assert!(GAME_WAIT_SUMMARY.long_hold_waits.load(Relaxed) > before_long);
+
+        // 2) Summary classification buckets: wakeup delay (<= 2 handovers, short holds) vs barging (>= 3).
+        let summary = GameWaitSummary::new();
+        summary.record(5_000, GameWaitInfo { handovers: 1, seen: 1, sum_hold_us: 20, max_hold_us: 20, max_hold_site: "a", prev_site: "a", prev_held_us: 20 });
+        summary.record(5_000, GameWaitInfo { handovers: 6, seen: 6, sum_hold_us: 1_200, max_hold_us: 250, max_hold_site: "b", prev_site: "b", prev_held_us: 10 });
+        summary.record(5_000, GameWaitInfo { handovers: 10, seen: 10, sum_hold_us: 4_500, max_hold_us: 3_200, max_hold_site: "c", prev_site: "d", prev_held_us: 5 });
+        assert_eq!(summary.waits.load(Relaxed), 3);
+        assert_eq!(summary.ho_le2_waits.load(Relaxed), 1);
+        assert_eq!(summary.ho_3_7_waits.load(Relaxed), 1);
+        assert_eq!(summary.ho_8p_waits.load(Relaxed), 1);
+        assert_eq!(summary.max_handovers.load(Relaxed), 10);
+        assert_eq!(summary.wakeup_waits.load(Relaxed), 1);
+        assert_eq!(summary.barge_waits.load(Relaxed), 1);
+        assert_eq!(summary.long_hold_waits.load(Relaxed), 1);
     }
 }
 
