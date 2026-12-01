@@ -1,15 +1,16 @@
-//! I1 (`VICTORY_DESC_FLAT=shadow|1|0`, default `0`): flat per-handle descriptor metadata and
+//! I1 (`VICTORY_DESC_FLAT=shadow|1|0`, default `1`): flat per-handle descriptor metadata and
 //! interned raw-twin source table.
 //!
 //! Replaces the 256-shard `SIDE` and `TWIN_SRC` hash maps (plus per-copy COM AddRef/Release on
 //! `TwinSrc` and `pending` bucket scans on non-pending handles) with:
 //! - One cache-line-aligned 64-byte seqlock `FlatRecord` per slot of every ordinary CPU-only heap
-//!   (`rem`, `facts`, `va`, `meta`);
-//! - One `AtomicU32` `meta` word per view-table slot (beside the existing remainder, facts, and
-//!   address arrays);
+//!   (`rem`, `facts`, `va`, `twin_id`, `pending`);
+//! - One `AtomicU32` `slot_twin` array and one L2-resident 1-bit `slot_pending` bitmap per
+//!   view-table slot (beside the existing remainder, facts, and address arrays);
 //! - One chunked, lock-free-read intern table (`TWIN_INTERN`) mapping `(res, first, n, rem, uav)`
 //!   to a 30-bit generation-tagged `twin_id` (`0` = none), owning the COM `ID3D12Resource` ref so
-//!   descriptor copies carry only a `u32` with zero locks and zero AddRef/Release.
+//!   descriptor copies carry only a `u32` with zero locks and zero AddRef/Release, reclaimed by an
+//!   off-thread two-scan mark-and-sweep GC (`gfx-twin-gc`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
@@ -20,7 +21,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use super::{TwinSrc, FACT_WORDS};
 
-/// Switch mode for `VICTORY_DESC_FLAT=shadow|1|0` (default `0`).
+/// Switch mode for `VICTORY_DESC_FLAT=shadow|1|0` (default `1`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FlatMode {
     Off = 0,
@@ -41,9 +42,9 @@ pub(crate) fn mode() -> FlatMode {
         };
     }
     let m = match std::env::var("VICTORY_DESC_FLAT").ok().as_deref() {
-        Some("1") | Some("on") | Some("true") => FlatMode::On,
+        Some("0") | Some("off") | Some("false") => FlatMode::Off,
         Some("shadow") => FlatMode::Shadow,
-        _ => FlatMode::Off,
+        _ => FlatMode::On,
     };
     let enc = match m {
         FlatMode::Off => 1,
