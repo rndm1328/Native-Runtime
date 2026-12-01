@@ -101,7 +101,7 @@ static FREED: host::Counter = host::Counter::new("gfx: view cache entries let go
 static BYPASSED: host::Counter = host::Counter::new("gfx: views made straight at destination, bypassing the view cache (VICTORY_VIEW_CACHE_BYPASS=1)");
 static BYPASS_SHADOW: host::Counter = host::Counter::new("gfx: views that would bypass the view cache (VICTORY_VIEW_CACHE_BYPASS=shadow: bypass form also made into scratch slot)");
 
-/// I2 (`VICTORY_VIEW_CACHE_BYPASS=shadow|1|0`, default `0`): bypass the view cache for the
+/// I2 (`VICTORY_VIEW_CACHE_BYPASS=shadow|1|0`, default `1`): bypass the view cache for the
 /// single-use dynamic buffer classes proven by D4 (`>=85%` single-use, `77.8%` of all misses).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BypassMode {
@@ -123,9 +123,9 @@ pub(crate) fn bypass_mode() -> BypassMode {
         };
     }
     let m = match std::env::var("VICTORY_VIEW_CACHE_BYPASS").ok().as_deref() {
-        Some("1") | Some("on") | Some("true") => BypassMode::On,
+        Some("0") | Some("off") | Some("false") => BypassMode::Off,
         Some("shadow") => BypassMode::Shadow,
-        _ => BypassMode::Off,
+        _ => BypassMode::On,
     };
     let enc = match m {
         BypassMode::Off => 1,
