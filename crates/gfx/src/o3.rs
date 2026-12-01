@@ -106,6 +106,17 @@ static VIEW_EMPTY: host::Counter =
 static VIEW_FILTER_HITS: host::Counter =
     host::Counter::new("gfx o3: descriptor copies that passed the O3 view filter");
 
+/// Read-only D1/D2 counts for descriptor diagnostics (`descdiag.rs`).
+pub(crate) fn diag_counts() -> (usize, u64, u64, u64, u64) {
+    (
+        VIEW_LIVE.0.load(Relaxed),
+        VIEW_LOCKS.get(),
+        VIEW_WAITS.get(),
+        VIEW_EMPTY.get(),
+        VIEW_FILTER_HITS.get(),
+    )
+}
+
 thread_local! {
     static REMAKING_O3: Cell<bool> = const { Cell::new(false) };
 }

@@ -253,6 +253,7 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
     if n > 1 {
         host::stop!("gfx: a present of two planes: the compose pass is not written (the first plane shown)", ());
     }
+    crate::descdiag::flush_frame_to_host();
     let k = host::frames::present_called();
     let p = unsafe { &*(planes as *const Plane) };
     let surface = unsafe { *p.resources };

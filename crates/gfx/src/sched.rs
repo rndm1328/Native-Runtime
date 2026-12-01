@@ -401,13 +401,20 @@ pub(crate) fn ran_before(parts: &[Part]) {
 /// The submission's PC lists to the queue `q`, in order: each wait a queue Wait before the part
 /// after it, each write a queue Signal after the work before it. `run` false: the lists are left
 /// out (`VICTORY_SUBMITS_UPTO`), the waits and writes still go.
-pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_void>, end: Option<*mut c_void>, run: bool) {
+/// Returns `(layout_ticks, exec_ticks)` in QPC ticks for per-frame submission diagnostics.
+pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_void>, end: Option<*mut c_void>, run: bool) -> (u64, u64) {
     let queue = unsafe { ID3D12CommandQueue::from_raw_borrowed(&(*(q as *const Obj)).real) }.unwrap();
     // The layout model's order is the layer's (layouts.rs `ORDER`); the model is on unless
     // `VICTORY_LAYOUTS=0`, the buffer batch cuts below unless `VICTORY_READ_CARRY=0` (states.rs).
     let on = crate::layouts::on();
     let carry = crate::states::read_carry();
+    let mut layout_ticks = 0u64;
+    let mut exec_ticks = 0u64;
+    let t_lo = host::frames::qpc();
     let _order = on.then(crate::layouts::layout_order);
+    if on {
+        layout_ticks = layout_ticks.saturating_add(host::frames::qpc().saturating_sub(t_lo));
+    }
     let mut batch: Vec<*mut c_void> = begin.into_iter().collect();
     // Buffers the batch's lists left in a read state (states.rs): a list that needs one in COMMON
     // starts a new batch.
@@ -415,64 +422,90 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
     // Texture layouts (layouts.rs): a fix-up list before a list whose first barriers expect a
     // texture elsewhere than the lists submitted before it left it.
     let (ty, done) = if on { (unsafe { queue.GetDesc() }.Type, crate::pre(q).fence.get().map(|f| (f, crate::pre(q).signalled.load(Relaxed) + 1))) } else { (D3D12_COMMAND_LIST_TYPE(0), None) };
-    let flush = |batch: &mut Vec<*mut c_void>, left: &mut Vec<usize>| {
+    let flush = |batch: &mut Vec<*mut c_void>, left: &mut Vec<usize>, layout_ticks: &mut u64, exec_ticks: &mut u64| {
         if run && !batch.is_empty() {
-            unsafe { execute(q, queue, batch) };
+            let (ex, lay) = unsafe { execute(q, queue, batch) };
+            *exec_ticks = exec_ticks.saturating_add(ex);
+            *layout_ticks = layout_ticks.saturating_add(lay);
         }
         batch.clear();
         left.clear();
     };
     for p in parts {
         if !p.waits.is_empty() {
-            flush(&mut batch, &mut left);
+            flush(&mut batch, &mut left, &mut layout_ticks, &mut exec_ticks);
             for &(at, value) in &p.waits {
                 wait_cell(q, queue, at, value);
             }
         }
         if carry && !crate::states::joins(p.list, &mut left) {
             if run && !batch.is_empty() {
-                unsafe { execute(q, queue, &batch) };
+                let (ex, lay) = unsafe { execute(q, queue, &batch) };
+                exec_ticks = exec_ticks.saturating_add(ex);
+                layout_ticks = layout_ticks.saturating_add(lay);
             }
             batch.clear();
         }
-        if let Some(f) = done.filter(|_| run).and_then(|d| crate::layouts::fixup(queue, ty, p.list, d)) {
+        let fix = if let Some(d) = done.filter(|_| run) {
+            let tf0 = host::frames::qpc();
+            let f = crate::layouts::fixup(queue, ty, p.list, d);
+            layout_ticks = layout_ticks.saturating_add(host::frames::qpc().saturating_sub(tf0));
+            f
+        } else {
+            None
+        };
+        if let Some(f) = fix {
             if let Some((fence, value)) = f.wait.clone() {
                 // Moves this queue's type cannot make, on gfx's direct queue: the lists before
                 // go first, the rest wait for the moves.
                 if !batch.is_empty() {
-                    unsafe { execute(q, queue, &batch) };
+                    let (ex, lay) = unsafe { execute(q, queue, &batch) };
+                    exec_ticks = exec_ticks.saturating_add(ex);
+                    layout_ticks = layout_ticks.saturating_add(lay);
                 }
                 batch.clear();
                 if let Err(e) = unsafe { queue.Wait(&fence, value) } {
                     host::log!("gfx: a wait for layout moves failed: {e}");
                 }
+                let tw0 = host::frames::qpc();
                 crate::layouts::waited(queue, &fence, value);
+                layout_ticks = layout_ticks.saturating_add(host::frames::qpc().saturating_sub(tw0));
             }
+            let tj0 = host::frames::qpc();
             batch.extend(f.joins(queue));
+            layout_ticks = layout_ticks.saturating_add(host::frames::qpc().saturating_sub(tj0));
         }
         batch.push(p.list);
         if !p.writes.is_empty() {
-            flush(&mut batch, &mut left);
+            flush(&mut batch, &mut left, &mut layout_ticks, &mut exec_ticks);
             for &(at, value) in &p.writes {
                 signal_cell(q, queue, at, value);
             }
         }
     }
     batch.extend(end);
-    flush(&mut batch, &mut left);
+    flush(&mut batch, &mut left, &mut layout_ticks, &mut exec_ticks);
+    (layout_ticks, exec_ticks)
 }
 
 /// Every real ExecuteCommandLists of a game submission: one call per run of PC lists between two
 /// waits or writes. Lane S's state check before ExecuteCommandLists and lane I2's card instrument
 /// at submit go here (the instrument at done: `ran`).
-unsafe fn execute(_q: *mut c_void, queue: &ID3D12CommandQueue, lists: &[*mut c_void]) {
+/// Returns `(exec_ticks, layout_executed_ticks)` in QPC ticks.
+unsafe fn execute(_q: *mut c_void, queue: &ID3D12CommandQueue, lists: &[*mut c_void]) -> (u64, u64) {
     let _part = crate::part(206, "part the driver's execute");
     if serial_submits() {
-        return unsafe { execute_alone(queue, lists) };
+        let t0 = host::frames::qpc();
+        unsafe { execute_alone(queue, lists) };
+        return (host::frames::qpc().saturating_sub(t0), 0);
     }
+    let te0 = host::frames::qpc();
     unsafe { (Interface::vtable(queue).ExecuteCommandLists)(queue.as_raw(), lists.len() as u32, lists.as_ptr()) };
+    let te1 = host::frames::qpc();
     crate::layouts::executed(queue);
+    let te2 = host::frames::qpc();
     crate::rangewatch::executed(queue, crate::pre(_q).signalled.load(Relaxed) + 1, lists); // lane I2 (diag)
+    (te1.saturating_sub(te0), te2.saturating_sub(te1))
 }
 
 /// DIAGNOSTIC ONLY, `VICTORY_SERIAL_SUBMITS=1`: one submission on the card at a time, over every

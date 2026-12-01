@@ -224,6 +224,12 @@ fn chunk_of(size: usize, count: usize, bytes: usize) -> Result<usize, String> {
     Ok(size / RECORD)
 }
 
+/// The view table's game address range: `[start, end)` (None before it is made).
+pub(crate) fn view_table_bounds() -> Option<(usize, usize)> {
+    let v = get()?;
+    Some((v.base, v.base + v.slots * RECORD))
+}
+
 /// The ring's game addresses: [start, end) (None before it is named).
 pub(crate) fn ring_bounds() -> Option<(usize, usize)> {
     let v = get()?;
@@ -370,8 +376,13 @@ impl Views {
         let n = self.next.fetch_add(1, SeqCst);
         (n < self.ring_base()).then_some(n)
     }
+    #[inline]
+    fn is_ring_slot(&self, s: usize) -> bool {
+        self.ring.get().is_some_and(|&(a, b)| s >= a && s < b)
+    }
     /// Host slot `h` (below the ring) is free from now on.
     fn give_back(&self, h: u32) {
+        crate::descdiag::d5_clear_twin(h);
         self.spare.lock().unwrap_or_else(|e| e.into_inner()).push_back((h, presents_now()));
     }
     /// The host slot of a game slot, given at its first use.
@@ -459,16 +470,32 @@ impl Views {
     /// Same as `publish`, when game slot `s` and host slot `hs` are already resolved.
     #[inline]
     fn publish_resolved(&self, dev: &ID3D12Device, game: usize, s: usize, hs: u32) {
+        let diag = crate::descdiag::on();
+        let sample = diag && crate::descdiag::sampling_copy_parts();
+        if diag {
+            crate::descdiag::count_part_call(crate::descdiag::Part::PublishNoTwin);
+            crate::descdiag::count_part_call(crate::descdiag::Part::ViewsTwin);
+        }
+        let t_pub0 = sample.then(host::frames::qpc);
         self.chunk_written(s);
         self.mark(hs);
         self.by[hs as usize].store(s as u32 + 1, Relaxed);
         self.when[hs as usize].store(host::meter::presents() as u32 + 1, Relaxed);
+        let t_tw0 = sample.then(host::frames::qpc);
         let twin = self.twin(dev, game, hs, s);
+        let t_tw1 = sample.then(host::frames::qpc);
         crate::engine::slot_mapped(s, hs, twin);
         let h = hs as usize * self.incr;
         let (to, from) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
         unsafe { dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         truth::published(game, hs, twin);
+        if let (Some(p0), Some(tw0), Some(tw1)) = (t_pub0, t_tw0, t_tw1) {
+            let p1 = host::frames::qpc();
+            let twin_dt = tw1.saturating_sub(tw0);
+            let pub_dt = tw0.saturating_sub(p0).saturating_add(p1.saturating_sub(tw1));
+            crate::descdiag::record_sampled_ticks(crate::descdiag::Part::ViewsTwin, twin_dt);
+            crate::descdiag::record_sampled_ticks(crate::descdiag::Part::PublishNoTwin, pub_dt);
+        }
     }
     /// The raw twin of the view just written at game handle `game` (host slot `hs`, game slot `s`):
     /// for a buffer view that is not raw, a raw view of the same bytes in the twin host slot of
@@ -510,11 +537,20 @@ impl Views {
             n => n - 1,
         };
         let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + th as usize * self.incr };
-        if t.uav {
-            crate::viewcache::uav(dev, windows::core::Interface::as_raw(&t.res), std::ptr::null_mut(), Some(&crate::raw_uav(t.first, t.n)), at);
+        let res_raw = windows::core::Interface::as_raw(&t.res);
+        let _twin_scope = if crate::descdiag::on() {
+            let va = if crate::engine::on() { crate::engine::slot_address_of(s) } else { 0 };
+            crate::descdiag::d5_note_twin(th, res_raw as usize, t.first, t.n, t.rem, t.uav);
+            Some(crate::descdiag::enter_twin_scope(va))
         } else {
-            crate::viewcache::srv(dev, windows::core::Interface::as_raw(&t.res), Some(&crate::raw_srv(t.first, t.n)), at);
+            None
+        };
+        if t.uav {
+            crate::viewcache::uav(dev, res_raw, std::ptr::null_mut(), Some(&crate::raw_uav(t.first, t.n)), at);
+        } else {
+            crate::viewcache::srv(dev, res_raw, Some(&crate::raw_srv(t.first, t.n)), at);
         }
+        drop(_twin_scope);
         let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + th as usize * self.incr };
         unsafe { dev.CopyDescriptorsSimple(1, to, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         self.mark(th);
@@ -714,7 +750,9 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
     // Every view maker starts here with None: a view kept at the slot (pending.rs) is replaced.
     if t.is_none() {
         crate::pending::forget(game);
+        let t_o3 = crate::descdiag::forget_view_begin();
         crate::o3::forget_view(game);
+        crate::descdiag::forget_view_end(t_o3);
     }
     if !crate::engine::raw_twins() {
         return;
@@ -734,15 +772,22 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
 /// A descriptor copy from game handle `src` to `dst` carries the twin's source with it.
 pub(crate) fn carry_twin(dst: usize, src: usize) {
     // Every descriptor copy passes here: a kept view goes with it (pending.rs).
+    let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
     crate::pending::carry(dst, src);
+    crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
+
+    let t_o3 = crate::descdiag::copy_sub_begin(crate::descdiag::Part::O3CarryView);
     crate::o3::carry_view(dst, src);
+    crate::descdiag::copy_sub_end(crate::descdiag::Part::O3CarryView, t_o3);
+
     if !crate::engine::raw_twins() {
         return;
     }
-    if !twin_maybe(src) && !twin_maybe(dst) {
-        return;
+    let t_tw = crate::descdiag::copy_sub_begin(crate::descdiag::Part::CarryTwin);
+    if twin_maybe(src) || twin_maybe(dst) {
+        twin_carry(dst, src);
     }
-    twin_carry(dst, src);
+    crate::descdiag::copy_sub_end(crate::descdiag::Part::CarryTwin, t_tw);
 }
 
 /// `dst` takes a copy of `src`'s twin source, or loses its own when `src` has none. The source's
@@ -755,6 +800,8 @@ fn twin_carry(dst: usize, src: usize) {
         let t = m.get(&src).map(TwinSrc::copy);
         if t.is_none() {
             TWIN_EMPTY.hit();
+        } else {
+            crate::descdiag::count_twin_clone();
         }
         t
     } else {
@@ -1195,6 +1242,12 @@ pub fn host_slot_of(game_slot: usize) -> Option<u32> {
 /// # Safety
 /// Both are addresses inside the game's view table.
 pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
+    let desc_outer = crate::descdiag::enter_copy(false);
+    copy_descriptor_with_guard(dst, src, desc_outer);
+}
+
+#[inline]
+fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdiag::CopyOuterGuard) {
     let Some(v) = get() else { return host::stop!("gfx: a descriptor copy before the view table exists (left out)", ()) };
     let dev = &v.dev;
     // Resolve table slots once (pure range check, no lock) and only fall back to `in_heaps`
@@ -1232,7 +1285,9 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
             }
         },
     };
+    let t_mir = crate::descdiag::copy_sub_begin(crate::descdiag::Part::CopyMirror);
     unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    crate::descdiag::copy_sub_end(crate::descdiag::Part::CopyMirror, t_mir);
     crate::viewcache::live::copied(d.ptr, s.ptr);
     carry_twin(dst, src);
     truth::copied(dst, src);
@@ -1279,6 +1334,17 @@ pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
     }
     carry_owner(dst, src);
     crate::texdump::copied(dst, src);
+    // Stop CopyWhole timer BEFORE post-copy D2/D5 bookkeeping so D5 never inflates D1.
+    desc_outer.finish();
+    if crate::descdiag::on() {
+        let kind = |res: Option<(usize, u32)>| match res {
+            Some((s, _)) if v.is_ring_slot(s) => crate::descdiag::EndpointKind::Ring,
+            Some(_) => crate::descdiag::EndpointKind::Persistent,
+            None => crate::descdiag::EndpointKind::CpuHeap,
+        };
+        crate::descdiag::count_copy_endpoints(kind(src_res), kind(dst_res));
+        crate::descdiag::d5_note_copy(dst, dst_res.map(|(_, h)| h), src, src_res.map(|(_, h)| h));
+    }
 }
 
 // --- Constant-buffer remainders (agreed with lane D) -------------------------------------------
@@ -1396,19 +1462,23 @@ static SIDE_EMPTY: host::Counter = host::Counter::new("gfx: side map shard locks
 /// What is kept for handle `game` (nothing kept: zeros).
 #[inline]
 fn side_read(game: usize) -> Side {
+    let t0 = crate::descdiag::copy_sub_begin(crate::descdiag::Part::SideRead);
     if SIDE_LIVE.load(Relaxed) == 0 {
+        crate::descdiag::copy_sub_end(crate::descdiag::Part::SideRead, t0);
         return Side::default();
     }
     let kept = SIDE[shard_of(game)].lock(&SIDE_LOCKS, &SIDE_WAITS).get(&game).copied();
     if kept.is_none() {
         SIDE_EMPTY.hit();
     }
+    crate::descdiag::copy_sub_end(crate::descdiag::Part::SideRead, t0);
     kept.unwrap_or_default()
 }
 /// Change what is kept for handle `game` (`change` sees zeros for a handle with nothing kept):
 /// the parts it leaves alone stay.
 #[inline]
 fn side_write(game: usize, change: impl FnOnce(&mut Side)) {
+    let t0 = crate::descdiag::copy_sub_begin(crate::descdiag::Part::SideWrite);
     let mut m = SIDE[shard_of(game)].lock(&SIDE_LOCKS, &SIDE_WAITS);
     let e = match m.entry(game) {
         std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
@@ -1418,6 +1488,18 @@ fn side_write(game: usize, change: impl FnOnce(&mut Side)) {
         }
     };
     change(e);
+    drop(m);
+    crate::descdiag::copy_sub_end(crate::descdiag::Part::SideWrite, t0);
+}
+
+/// Snapshot of every handle currently recorded in `SIDE` (exit-only D2 audit for I1 precondition).
+pub(crate) fn side_keys_snapshot() -> Vec<usize> {
+    let mut out = Vec::with_capacity(SIDE_LIVE.load(Relaxed));
+    for shard in &SIDE {
+        let m = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+        out.extend(m.keys().copied());
+    }
+    out
 }
 
 /// Engine runs: the title address the buffer view at game address `game` starts at (0: none).
@@ -1499,10 +1581,12 @@ static RECORDS: host::Counter = host::Counter::new("gfx: inlined descriptor copi
 /// # Safety
 /// Called by the patched sites only, with the registers they name.
 pub(crate) unsafe extern "system" fn copy_record(src: usize, off: usize, base: usize, _: usize) {
+    let desc_outer = crate::descdiag::enter_copy(true);
     let dst = base + off;
     RECORDS.hit();
     unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, RECORD) };
-    unsafe { copy_descriptor(dst, src) };
+    copy_descriptor_with_guard(dst, src, desc_outer);
+    crate::descdiag::maybe_burn();
 }
 
 /// A descriptor copy between game handles carries what gfx keeps beside the view: its twin, title

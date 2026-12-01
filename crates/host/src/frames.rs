@@ -225,6 +225,21 @@ static SYNC_COPY_WAITS: AtomicU64 = AtomicU64::new(0);
 static SYNC_COPY_UNFLUSHED: AtomicU64 = AtomicU64::new(0);
 static SYNC_COPY_QUEUED: AtomicU64 = AtomicU64::new(0);
 static SYNC_COPY_ON_GPU: AtomicU64 = AtomicU64::new(0);
+// Per-frame submission timing (Priority 3, microseconds; always-on, ~2 us/frame overhead).
+static SYNC_SUBMIT_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_SUBMIT_MAX_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_SUBMIT_BEFORE_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_SUBMIT_RING_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_SUBMIT_LAYOUT_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_SUBMIT_EXEC_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_SUBMIT_DRAIN_US: AtomicU64 = AtomicU64::new(0);
+// Per-frame sampled descriptor timing (Priority 5, microseconds; populated under VICTORY_DESC_DIAG=1).
+static SYNC_DESC_COPY_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_DESC_MAKE_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_DESC_O3_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_DESC_SWEEP_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_DESC_MAX_THR_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_DESC_MAX_THR_TID: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub fn add_settle_wait_us(us: u64) {
@@ -270,6 +285,39 @@ pub fn add_ran_before_wait_us(us: u64) {
 #[inline]
 pub fn add_tex_pace_wait_us(us: u64) {
     if us > 0 { SYNC_TEX_PACE_US.fetch_add(us, Relaxed); }
+}
+
+/// Record one `queue_execute` / `submit` call's wall-clock duration and internal sub-stages (us).
+#[inline]
+pub fn add_submit_timing_us(total_us: u64, before_us: u64, ring_us: u64, layout_us: u64, exec_us: u64, drain_us: u64) {
+    if total_us > 0 {
+        SYNC_SUBMIT_US.fetch_add(total_us, Relaxed);
+        SYNC_SUBMIT_MAX_US.fetch_max(total_us, Relaxed);
+    }
+    if before_us > 0 { SYNC_SUBMIT_BEFORE_US.fetch_add(before_us, Relaxed); }
+    if ring_us > 0 { SYNC_SUBMIT_RING_US.fetch_add(ring_us, Relaxed); }
+    if layout_us > 0 { SYNC_SUBMIT_LAYOUT_US.fetch_add(layout_us, Relaxed); }
+    if exec_us > 0 { SYNC_SUBMIT_EXEC_US.fetch_add(exec_us, Relaxed); }
+    if drain_us > 0 { SYNC_SUBMIT_DRAIN_US.fetch_add(drain_us, Relaxed); }
+}
+
+/// Record per-frame sampled descriptor timing flushed at `present` (under `VICTORY_DESC_DIAG=1`).
+#[inline]
+pub fn note_desc_frame_us(copy_us: u64, make_us: u64, o3_us: u64, sweep_us: u64, max_thr_us: u64, max_thr_tid: u32) {
+    if copy_us > 0 { SYNC_DESC_COPY_US.fetch_add(copy_us, Relaxed); }
+    if make_us > 0 { SYNC_DESC_MAKE_US.fetch_add(make_us, Relaxed); }
+    if o3_us > 0 { SYNC_DESC_O3_US.fetch_add(o3_us, Relaxed); }
+    if sweep_us > 0 { SYNC_DESC_SWEEP_US.fetch_add(sweep_us, Relaxed); }
+    if max_thr_us > SYNC_DESC_MAX_THR_US.load(Relaxed) {
+        SYNC_DESC_MAX_THR_US.store(max_thr_us, Relaxed);
+        SYNC_DESC_MAX_THR_TID.store(max_thr_tid as u64, Relaxed);
+    }
+}
+
+/// Nanoseconds per QPC tick (cached once).
+#[inline]
+pub fn ns_per_tick() -> f64 {
+    ms_per_tick() * 1_000_000.0
 }
 
 /// Called in `gfx::submit` when a game queue emits `Wait(fence, value)` on a registered stream
@@ -328,6 +376,21 @@ pub struct SyncRow {
     pub copy_max_kind: u8,
     pub copy_max_class: u16,
     pub copy_class_mask: u16,
+    // Submission timing (Priority 3)
+    pub submit_us: u64,
+    pub submit_max_us: u64,
+    pub submit_before_us: u64,
+    pub submit_ring_us: u64,
+    pub submit_layout_us: u64,
+    pub submit_exec_us: u64,
+    pub submit_drain_us: u64,
+    // Descriptor timing (Priority 5, sampled under VICTORY_DESC_DIAG=1)
+    pub desc_copy_us: u64,
+    pub desc_make_us: u64,
+    pub desc_o3_us: u64,
+    pub desc_sweep_us: u64,
+    pub desc_max_thr_us: u64,
+    pub desc_max_thr_tid: u32,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -488,6 +551,19 @@ pub fn present_called() -> u64 {
     let copy_unflushed = SYNC_COPY_UNFLUSHED.swap(0, Relaxed) as u32;
     let copy_queued = SYNC_COPY_QUEUED.swap(0, Relaxed) as u32;
     let copy_on_gpu = SYNC_COPY_ON_GPU.swap(0, Relaxed) as u32;
+    let submit_us = SYNC_SUBMIT_US.swap(0, Relaxed);
+    let submit_max_us = SYNC_SUBMIT_MAX_US.swap(0, Relaxed);
+    let submit_before_us = SYNC_SUBMIT_BEFORE_US.swap(0, Relaxed);
+    let submit_ring_us = SYNC_SUBMIT_RING_US.swap(0, Relaxed);
+    let submit_layout_us = SYNC_SUBMIT_LAYOUT_US.swap(0, Relaxed);
+    let submit_exec_us = SYNC_SUBMIT_EXEC_US.swap(0, Relaxed);
+    let submit_drain_us = SYNC_SUBMIT_DRAIN_US.swap(0, Relaxed);
+    let desc_copy_us = SYNC_DESC_COPY_US.swap(0, Relaxed);
+    let desc_make_us = SYNC_DESC_MAKE_US.swap(0, Relaxed);
+    let desc_o3_us = SYNC_DESC_O3_US.swap(0, Relaxed);
+    let desc_sweep_us = SYNC_DESC_SWEEP_US.swap(0, Relaxed);
+    let desc_max_thr_us = SYNC_DESC_MAX_THR_US.swap(0, Relaxed);
+    let desc_max_thr_tid = SYNC_DESC_MAX_THR_TID.swap(0, Relaxed) as u32;
     let mut r = rows();
     let k = CALLS.fetch_add(1, Relaxed) + 1;
     let i = k as usize - 1;
@@ -516,6 +592,19 @@ pub fn present_called() -> u64 {
     s.copy_unflushed = copy_unflushed;
     s.copy_queued = copy_queued;
     s.copy_on_gpu = copy_on_gpu;
+    s.submit_us = submit_us;
+    s.submit_max_us = submit_max_us;
+    s.submit_before_us = submit_before_us;
+    s.submit_ring_us = submit_ring_us;
+    s.submit_layout_us = submit_layout_us;
+    s.submit_exec_us = submit_exec_us;
+    s.submit_drain_us = submit_drain_us;
+    s.desc_copy_us = desc_copy_us;
+    s.desc_make_us = desc_make_us;
+    s.desc_o3_us = desc_o3_us;
+    s.desc_sweep_us = desc_sweep_us;
+    s.desc_max_thr_us = desc_max_thr_us;
+    s.desc_max_thr_tid = desc_max_thr_tid;
     k
 }
 
@@ -801,6 +890,7 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
 
     struct SlowRow {
         frame: usize,
+        submits: u32,
         t_call_ms: f64,
         d_call_ms: f64,
         ap_ms: f64,
@@ -829,6 +919,7 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
         let sync = sr.get(i).copied().unwrap_or_default();
         all_scope.push(SlowRow {
             frame,
+            submits: cur.submits,
             t_call_ms: dms(t0, cur.call),
             d_call_ms,
             ap_ms,
@@ -839,14 +930,63 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
         });
     }
 
-    let mut slow: Vec<&SlowRow> = all_scope.iter().filter(|x| x.d_call_ms >= 50.0).collect();
+    let mut slow: Vec<&SlowRow> = all_scope.iter().filter(|x| x.d_call_ms >= 40.0).collect();
+    let normal: Vec<&SlowRow> = all_scope.iter().filter(|x| x.d_call_ms < 40.0).collect();
+
+    // World-scope summary comparing submit & descriptor time in slow (>=40 ms) vs normal (<40 ms) frames.
+    if !all_scope.is_empty() {
+        let summarize = |label: &str, slice: &[&SlowRow]| {
+            if slice.is_empty() {
+                return;
+            }
+            let n = slice.len() as f64;
+            let mut sub_ms: Vec<f64> = slice.iter().map(|x| x.sync.submit_us as f64 / 1000.0).collect();
+            let sub_sum: f64 = sub_ms.iter().sum();
+            let sub_p50 = pct(&mut sub_ms, 0.50);
+            let sub_p95 = pct(&mut sub_ms, 0.95);
+            let sub_max = sub_ms.iter().cloned().fold(0.0f64, f64::max);
+            let bef: f64 = slice.iter().map(|x| x.sync.submit_before_us as f64 / 1000.0).sum();
+            let ring: f64 = slice.iter().map(|x| x.sync.submit_ring_us as f64 / 1000.0).sum();
+            let ran: f64 = slice.iter().map(|x| x.sync.ran_before_us as f64 / 1000.0).sum();
+            let lay: f64 = slice.iter().map(|x| x.sync.submit_layout_us as f64 / 1000.0).sum();
+            let ex: f64 = slice.iter().map(|x| x.sync.submit_exec_us as f64 / 1000.0).sum();
+            let dr: f64 = slice.iter().map(|x| x.sync.submit_drain_us as f64 / 1000.0).sum();
+            let other = (sub_sum - (bef + ring + ran + lay + ex + dr)).max(0.0);
+            let d_cp_sum: f64 = slice.iter().map(|x| x.sync.desc_copy_us as f64 / 1000.0).sum();
+            let d_mk_sum: f64 = slice.iter().map(|x| x.sync.desc_make_us as f64 / 1000.0).sum();
+            let d_o3_sum: f64 = slice.iter().map(|x| x.sync.desc_o3_us as f64 / 1000.0).sum();
+            let d_sw_sum: f64 = slice.iter().map(|x| x.sync.desc_sweep_us as f64 / 1000.0).sum();
+            let mut d_thr: Vec<f64> = slice.iter().map(|x| x.sync.desc_max_thr_us as f64 / 1000.0).collect();
+            let d_thr_sum: f64 = d_thr.iter().sum();
+            let desc_part = if d_cp_sum > 0.0 || d_mk_sum > 0.0 || d_sw_sum > 0.0 {
+                let d_p50 = pct(&mut d_thr, 0.50);
+                let d_p95 = pct(&mut d_thr, 0.95);
+                let d_max = d_thr.iter().cloned().fold(0.0f64, f64::max);
+                format!(
+                    "; desc_max_thr mean={:.2} p50={:.2} p95={:.2} max={:.2} ms (all-thr mean: copy={:.2} make={:.2} o3={:.2} sweep={:.2} ms)",
+                    d_thr_sum / n, d_p50, d_p95, d_max,
+                    d_cp_sum / n, d_mk_sum / n, d_o3_sum / n, d_sw_sum / n
+                )
+            } else {
+                String::new()
+            };
+            crate::log!(
+                "sync: submit+desc ({label}, {} frames >= frame {min_frame}): submit sum={sub_sum:.1}ms mean={:.2} p50={sub_p50:.2} p95={sub_p95:.2} max={sub_max:.2}ms (before={bef:.1} ring={ring:.1} ran={ran:.1} layout={lay:.1} exec={ex:.1} drain={dr:.1} other={other:.1} ms){desc_part}",
+                slice.len(),
+                sub_sum / n,
+            );
+        };
+        summarize("slow >=40ms", &slow);
+        summarize("normal <40ms", &normal);
+    }
+
     let mut tsv = String::from(
-        "frame\tt_call_ms\td_call_ms\tap_ms\trec_ms\tiss_ms\tcard_lag_ms\tcopy_waits\tcopy_unflushed\tcopy_queued\tcopy_gpu\tcopy_max_ms\tcopy_max_q\tcopy_a_ms\tcopy_b_ms\tcopy_c_ms\tcopy_class\tsettle_ms\twire_game_ms\twire_game_max_ms\twire_bg_ms\twire_hold_max_ms\twire_hold_site\ttex_make_ms\treadback_ms\twriteback_ms\tran_before_ms\tbg_pace_ms\n",
+        "frame\tt_call_ms\td_call_ms\tap_ms\trec_ms\tiss_ms\tcard_lag_ms\tcopy_waits\tcopy_unflushed\tcopy_queued\tcopy_gpu\tcopy_max_ms\tcopy_max_q\tcopy_a_ms\tcopy_b_ms\tcopy_c_ms\tcopy_class\tsettle_ms\twire_game_ms\twire_game_max_ms\twire_bg_ms\twire_hold_max_ms\twire_hold_site\ttex_make_ms\treadback_ms\twriteback_ms\tran_before_ms\tbg_pace_ms\tsubmits\tsubmit_ms\tsubmit_max_ms\tsubmit_before_ms\tsubmit_ring_ms\tsubmit_layout_ms\tsubmit_exec_ms\tsubmit_drain_ms\tdesc_copy_ms\tdesc_make_ms\tdesc_o3_ms\tdesc_sweep_ms\tdesc_max_thr_ms\tdesc_max_thr_tid\n",
     );
     for x in &slow {
         let s = &x.sync;
         tsv.push_str(&format!(
-            "{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\n",
+            "{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\n",
             x.frame,
             x.t_call_ms,
             x.d_call_ms,
@@ -875,6 +1015,20 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
             s.writeback_us as f64 / 1000.0,
             s.ran_before_us as f64 / 1000.0,
             s.tex_pace_us as f64 / 1000.0,
+            x.submits,
+            s.submit_us as f64 / 1000.0,
+            s.submit_max_us as f64 / 1000.0,
+            s.submit_before_us as f64 / 1000.0,
+            s.submit_ring_us as f64 / 1000.0,
+            s.submit_layout_us as f64 / 1000.0,
+            s.submit_exec_us as f64 / 1000.0,
+            s.submit_drain_us as f64 / 1000.0,
+            s.desc_copy_us as f64 / 1000.0,
+            s.desc_make_us as f64 / 1000.0,
+            s.desc_o3_us as f64 / 1000.0,
+            s.desc_sweep_us as f64 / 1000.0,
+            s.desc_max_thr_us as f64 / 1000.0,
+            s.desc_max_thr_tid,
         ));
     }
     if let Err(e) = std::fs::write(path, tsv) {
@@ -888,12 +1042,13 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
         for x in top {
             let s = &x.sync;
             crate::log!(
-                "  frame {:>5} t={:>7.1}ms d_call={:>6.1}ms (ap={:>5.1} rec={:>5.1} card={:>5.1}) copy_max={:>5.1}ms[{} A={:.1} B={:.1} C={:.1} {}] wire_g={:.1}(max={:.1}) wire_bg={:.1} hold_max={:.1}[{}] tex_mk={:.1} settle={:.1} rb={:.1} wb={:.1} ran={:.1} bg_pace={:.1}",
+                "  frame {:>5} t={:>7.1}ms d_call={:>6.1}ms (ap={:>5.1} rec={:>5.1} iss={:>5.1} card={:>5.1}) copy_max={:>5.1}ms[{} A={:.1} B={:.1} C={:.1} {}] wire_g={:.1}(max={:.1}) wire_bg={:.1} hold_max={:.1}[{}] tex_mk={:.1} settle={:.1} rb={:.1} wb={:.1} ran={:.1} bg_pace={:.1} sub={:.1}(n={} max={:.1} bef={:.1} rng={:.1} lay={:.1} ex={:.1} dr={:.1}) desc_thr={:.1}(cp={:.1} mk={:.1} o3={:.1} sw={:.1})",
                 x.frame,
                 x.t_call_ms,
                 x.d_call_ms,
                 x.ap_ms,
                 x.rec_ms,
+                x.iss_ms,
                 x.card_lag_ms,
                 s.copy_max_us as f64 / 1000.0,
                 if s.copy_max_us > 0 { copy_queue_name(s.copy_max_kind) } else { "-" },
@@ -912,6 +1067,19 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
                 s.writeback_us as f64 / 1000.0,
                 s.ran_before_us as f64 / 1000.0,
                 s.tex_pace_us as f64 / 1000.0,
+                s.submit_us as f64 / 1000.0,
+                x.submits,
+                s.submit_max_us as f64 / 1000.0,
+                s.submit_before_us as f64 / 1000.0,
+                s.submit_ring_us as f64 / 1000.0,
+                s.submit_layout_us as f64 / 1000.0,
+                s.submit_exec_us as f64 / 1000.0,
+                s.submit_drain_us as f64 / 1000.0,
+                s.desc_max_thr_us as f64 / 1000.0,
+                s.desc_copy_us as f64 / 1000.0,
+                s.desc_make_us as f64 / 1000.0,
+                s.desc_o3_us as f64 / 1000.0,
+                s.desc_sweep_us as f64 / 1000.0,
             );
         }
     }
@@ -931,10 +1099,13 @@ pub fn sync_snapshot() -> Vec<SyncRow> {
 mod tests {
     use super::*;
 
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
     /// A frame's moments land in its row by number, the screen moment by DXGI's present count,
     /// and the parts add up to call to screen.
     #[test]
     fn a_frame_is_stamped_by_number_and_its_parts_add_up() {
+        let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         issuing();
         submitted();
         submitted();
@@ -958,6 +1129,7 @@ mod tests {
     /// and Stage C (on GPU) accurately and split completion latency across the three stages.
     #[test]
     fn copy_fence_stage_diagnostics_split_stages_and_attribute_to_frame() {
+        let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         register_copy_fence(0xDEAD_BEE0, COPY_QUEUE_SYNC);
         register_copy_fence(0xDEAD_BEE1, COPY_QUEUE_TEX);
         assert_eq!(copy_fence_kind(0xDEAD_BEE0), Some(COPY_QUEUE_SYNC));
@@ -1009,5 +1181,38 @@ mod tests {
         assert!((sr.copy_max_c_us as i64 - 5_000).abs() <= 50, "got {} us", sr.copy_max_c_us);
         assert_eq!(sr.copy_max_kind, COPY_QUEUE_SYNC);
         assert_eq!(sr.copy_class_mask, COPY_CLASS_WIN_PAGE);
+    }
+
+    /// Per-frame submit and sampled descriptor timing accumulate cleanly per frame and reset on present.
+    #[test]
+    fn submit_and_descriptor_timing_accumulate_and_reset_per_frame() {
+        let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        add_submit_timing_us(4200, 300, 150, 1900, 1400, 350);
+        add_submit_timing_us(9800, 100, 250, 4100, 4800, 450);
+        note_desc_frame_us(3100, 1400, 220, 650, 2400, 4242);
+        let k1 = present_called();
+        let sr1 = sync_snapshot()[k1 as usize - 1];
+        assert_eq!(sr1.submit_us, 14_000);
+        assert_eq!(sr1.submit_max_us, 9800);
+        assert_eq!(sr1.submit_before_us, 400);
+        assert_eq!(sr1.submit_ring_us, 400);
+        assert_eq!(sr1.submit_layout_us, 6000);
+        assert_eq!(sr1.submit_exec_us, 6200);
+        assert_eq!(sr1.submit_drain_us, 800);
+        assert_eq!(sr1.desc_copy_us, 3100);
+        assert_eq!(sr1.desc_make_us, 1400);
+        assert_eq!(sr1.desc_o3_us, 220);
+        assert_eq!(sr1.desc_sweep_us, 650);
+        assert_eq!(sr1.desc_max_thr_us, 2400);
+        assert_eq!(sr1.desc_max_thr_tid, 4242);
+
+        // Next frame starts clean at zero.
+        let k2 = present_called();
+        let sr2 = sync_snapshot()[k2 as usize - 1];
+        assert_eq!(sr2.submit_us, 0);
+        assert_eq!(sr2.submit_max_us, 0);
+        assert_eq!(sr2.desc_copy_us, 0);
+        assert_eq!(sr2.desc_max_thr_us, 0);
+        assert_eq!(sr2.desc_max_thr_tid, 0);
     }
 }

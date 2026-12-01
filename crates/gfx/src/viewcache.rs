@@ -65,6 +65,18 @@ fn shard_of(key: &Key) -> usize {
     ((h >> 32) as usize) & (SHARDS - 1)
 }
 
+#[inline]
+fn key_hash(key: &Key) -> u64 {
+    let mut h = FxHasher::default();
+    h.write_u8(key.0);
+    h.write_usize(key.1);
+    h.write_usize(key.2);
+    for w in key.3 {
+        h.write_u64(w);
+    }
+    h.finish()
+}
+
 static HITS: host::Counter = host::Counter::new("gfx: views copied from the view cache (made before)");
 static MADE: host::Counter = host::Counter::new("gfx: views made into the view cache (first of their kind)");
 static FREED: host::Counter = host::Counter::new("gfx: view cache entries let go (resources released, or unused for 64 presents)");
@@ -74,6 +86,12 @@ type Key = (u8, usize, usize, [u64; 5]);
 
 struct Entry {
     slot: u32,
+    /// Diagnostic generation (D5, non-zero under `VICTORY_DESC_DIAG=1`).
+    gen: u32,
+    /// Diagnostic use count since insertion (D4, incremented under `VICTORY_DESC_DIAG=1`).
+    uses: u32,
+    /// Compact D4 `(origin, shape, mem_class)` tag (under `VICTORY_DESC_DIAG=1`).
+    diag_tag: u16,
     /// The present it was last used at.
     used: u64,
     _res: Option<ID3D12Resource>,
@@ -85,6 +103,7 @@ struct Cache {
     map: FxMap<Key, Entry>,
     heaps: Vec<(ID3D12DescriptorHeap, usize)>,
     next: u32,
+    next_gen: u32,
     free: Vec<u32>,
     incr: usize,
 }
@@ -199,18 +218,55 @@ pub(crate) mod live {
 }
 
 /// The view at `key` copied to `dest`, made with `make` into the cache the first time.
-fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, dest: D3D12_CPU_DESCRIPTOR_HANDLE, make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE)) {
+fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, dest: D3D12_CPU_DESCRIPTOR_HANDLE, shape: crate::descdiag::ViewShape, make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE)) {
     live::made(dest.ptr, res);
+    let diag = crate::descdiag::on();
     if !on() {
+        if diag {
+            static NOCACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let sample = crate::descdiag::vc_should_sample();
+            let t0 = sample.then(host::frames::qpc);
+            make(dest);
+            if let Some(t0) = t0 {
+                crate::descdiag::record_sampled_ticks(crate::descdiag::Part::VcMissCreate, host::frames::qpc().saturating_sub(t0));
+            }
+            crate::descdiag::count_part_call(crate::descdiag::Part::VcMissCreate);
+            crate::descdiag::set_last_view_id(NOCACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            return;
+        }
         return make(dest);
     }
-    let mut g = CACHE[shard_of(&key)].lock().unwrap();
+    let sample = if diag { crate::descdiag::vc_should_sample() } else { false };
+    let shard = shard_of(&key);
+    let mut g = if diag {
+        match CACHE[shard].try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let tw0 = host::frames::qpc();
+                let g = CACHE[shard].lock().unwrap_or_else(|e| e.into_inner());
+                crate::descdiag::record_exact_ticks(crate::descdiag::Part::VcLockWait, host::frames::qpc().saturating_sub(tw0));
+                g
+            }
+        }
+    } else {
+        CACHE[shard].lock().unwrap()
+    };
+    let t0 = sample.then(host::frames::qpc);
     let c = g.get_or_insert_with(|| Cache { incr: unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize, ..Default::default() });
     let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut is_hit = false;
+    let mut mk_ticks = 0u64;
     let slot = match c.map.get_mut(&key) {
         Some(e) => {
             HITS.hit();
             e.used = now;
+            if diag {
+                is_hit = true;
+                e.uses = e.uses.saturating_add(1);
+                crate::descdiag::vc_note_hit(e.diag_tag);
+                crate::descdiag::set_last_view_id(((e.gen as u64) << 36) | ((shard as u64) << 32) | (e.slot as u64 + 1));
+            }
             e.slot
         }
         None => {
@@ -237,14 +293,48 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
                     s
                 }
             };
-            make(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.heaps[(slot / CHUNK) as usize].1 + (slot % CHUNK) as usize * c.incr });
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.heaps[(slot / CHUNK) as usize].1 + (slot % CHUNK) as usize * c.incr };
+            let t_mk0 = sample.then(host::frames::qpc);
+            make(at);
+            if let Some(t_mk0) = t_mk0 {
+                mk_ticks = host::frames::qpc().saturating_sub(t_mk0);
+            }
             MADE.hit();
-            c.map.insert(key, Entry { slot, used: now, _res: owned(res), _counter: owned(counter) });
+            let (diag_tag, gen) = if diag {
+                let tag = crate::descdiag::current_vc_tag(shape, res.is_null());
+                crate::descdiag::vc_note_miss(tag, key_hash(&key));
+                c.next_gen = c.next_gen.wrapping_add(1);
+                if c.next_gen == 0 {
+                    c.next_gen = 1;
+                }
+                let gen = c.next_gen;
+                crate::descdiag::set_last_view_id(((gen as u64) << 36) | ((shard as u64) << 32) | (slot as u64 + 1));
+                (tag, gen)
+            } else {
+                (0, 0)
+            };
+            c.map.insert(key, Entry { slot, gen, uses: 1, diag_tag, used: now, _res: owned(res), _counter: owned(counter) });
             slot
         }
     };
     let from = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.heaps[(slot / CHUNK) as usize].1 + (slot % CHUNK) as usize * c.incr };
     unsafe { dev.CopyDescriptorsSimple(1, dest, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    if diag {
+        if is_hit {
+            crate::descdiag::count_part_call(crate::descdiag::Part::VcHit);
+            if let Some(t0) = t0 {
+                crate::descdiag::record_sampled_ticks(crate::descdiag::Part::VcHit, host::frames::qpc().saturating_sub(t0));
+            }
+        } else {
+            crate::descdiag::count_part_call(crate::descdiag::Part::VcMissCreate);
+            crate::descdiag::count_part_call(crate::descdiag::Part::VcMissRest);
+            if let Some(t0) = t0 {
+                let total = host::frames::qpc().saturating_sub(t0);
+                crate::descdiag::record_sampled_ticks(crate::descdiag::Part::VcMissCreate, mk_ticks);
+                crate::descdiag::record_sampled_ticks(crate::descdiag::Part::VcMissRest, total.saturating_sub(mk_ticks));
+            }
+        }
+    }
 }
 
 pub(crate) static OTHER_FAMILY: host::Counter = host::Counter::new("gfx: views in a format of another family than their texture (made null: the texture at the address is not the one the view describes)");
@@ -424,8 +514,13 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
         });
         crate::views::truth::host_view(dest.ptr, if null { 0 } else { res as usize }, first, bytes);
     }
+    let shape = match rdesc {
+        None => crate::descdiag::ViewShape::Null,
+        Some(r) if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER => crate::descdiag::ViewShape::Buf,
+        Some(_) => crate::descdiag::ViewShape::Tex,
+    };
     let key = (0, res as usize, 0, words(d));
-    view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe {
+    view(dev, key, res, std::ptr::null_mut(), dest, shape, |at| unsafe {
         MAKING.set(Some((res as usize, "a shader-resource view", words(d))));
         let null = d.filter(|d| !fits_desc(rdesc.as_ref(), d.ViewDimension.0) || !format_fits_desc(rdesc.as_ref(), d.Format) || (d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && EMPTY.hit() > 0)).map(null_srv);
         let (r, d) = match &null { Some(n) => (std::ptr::null_mut(), Some(n)), None => (res, d) };
@@ -587,8 +682,13 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
         });
         crate::views::truth::host_view(dest.ptr, if null { 0 } else { res as usize }, first, bytes);
     }
+    let shape = match rdesc {
+        None => crate::descdiag::ViewShape::Null,
+        Some(r) if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER => crate::descdiag::ViewShape::Buf,
+        Some(_) => crate::descdiag::ViewShape::Tex,
+    };
     let key = (1, res as usize, counter as usize, words(d));
-    view(dev, key, res, counter, dest, |at| unsafe {
+    view(dev, key, res, counter, dest, shape, |at| unsafe {
         MAKING.set(Some((res as usize, "an unordered-access view", words(d))));
         // A format outside the texture's cast class is null, as for shader-resource views (w-r3o:
         // the unordered path made it, an invalid view on the PC).
@@ -618,7 +718,8 @@ pub(crate) fn cbv(dev: &ID3D12Device, res: *mut c_void, gpu: u64, bytes: u32, de
         let live = d.BufferLocation != 0 && base != 0;
         crate::views::truth::host_view(dest.ptr, if live { res as usize } else { 0 }, if live { d.BufferLocation - base } else { 0 }, d.SizeInBytes as u64);
     }
-    view(dev, key, res, std::ptr::null_mut(), dest, |at| unsafe { (Interface::vtable(dev).CreateConstantBufferView)(dev.as_raw(), &d, at) });
+    let shape = if res.is_null() { crate::descdiag::ViewShape::Null } else { crate::descdiag::ViewShape::Buf };
+    view(dev, key, res, std::ptr::null_mut(), dest, shape, |at| unsafe { (Interface::vtable(dev).CreateConstantBufferView)(dev.as_raw(), &d, at) });
 }
 
 /// At presents: every 64th, let go of the entries whose resources only the cache still holds.
@@ -627,6 +728,8 @@ pub(crate) fn frame_done() {
     if now % 64 != 0 {
         return;
     }
+    let diag = crate::descdiag::on();
+    let t0 = diag.then(host::frames::qpc);
     let refs = |r: &Option<ID3D12Resource>| {
         r.as_ref().map_or(2, |r| unsafe {
             let v = Interface::vtable(r);
@@ -635,22 +738,30 @@ pub(crate) fn frame_done() {
         })
     };
     let mut total_freed = 0u64;
+    let mut total_kept = 0u64;
     for shard in &CACHE {
         let mut g = shard.lock().unwrap();
         let Some(c) = g.as_mut() else { continue };
         let mut gone = Vec::new();
-        c.map.retain(|_, e| {
+        c.map.retain(|k, e| {
             let keep = now - e.used <= 64 && refs(&e._res) > 1 && refs(&e._counter) > 1;
             if !keep {
+                if diag {
+                    crate::descdiag::vc_note_evict(e.diag_tag, key_hash(k), e.uses);
+                }
                 gone.push(e.slot);
             }
             keep
         });
         total_freed += gone.len() as u64;
+        total_kept += c.map.len() as u64;
         c.free.extend(gone);
     }
     if total_freed > 0 {
         FREED.add(total_freed);
+    }
+    if let Some(t0) = t0 {
+        crate::descdiag::record_sweep(now, host::frames::qpc().saturating_sub(t0), total_freed, total_kept);
     }
 }
 

@@ -24,6 +24,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowLongW, GWL_STYLE, WS_CAPTION};
 
 mod cbwatch;
+mod descdiag;
 mod bufwrites;
 mod adapter;
 mod draw;
@@ -2218,7 +2219,14 @@ static HEAPS: std::sync::RwLock<Vec<Range>> = std::sync::RwLock::new(Vec::new())
 
 /// The real handle behind a game handle in one of our ordinary heaps.
 pub(crate) fn in_heaps(h: usize) -> Option<usize> {
-    HEAPS.read().unwrap().iter().find(|r| (r.start..r.end).contains(&h)).map(|r| r.real_start + (h - r.start) / r.step * r.real)
+    let t0 = descdiag::in_heaps_begin();
+    let out = HEAPS.read().unwrap().iter().find(|r| (r.start..r.end).contains(&h)).map(|r| r.real_start + (h - r.start) / r.step * r.real);
+    descdiag::in_heaps_end(t0);
+    out
+}
+/// Snapshot of ordinary descriptor heap ranges `(start, end, step)` (exit-only D2 audit).
+pub(crate) fn heaps_snapshot() -> Vec<(usize, usize, usize)> {
+    HEAPS.read().unwrap().iter().map(|r| (r.start, r.end, r.step)).collect()
 }
 /// The game handle behind a real handle in one of our ordinary heaps (`in_heaps` the other way).
 pub(crate) fn game_handle_of(real: usize) -> Option<usize> {
@@ -2253,6 +2261,7 @@ fn dest(h: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
 struct Shown(usize);
 impl Drop for Shown {
     fn drop(&mut self) {
+        descdiag::commit_made_view_id(self.0);
         views::truth::made(self.0);
         show(self.0);
     }
@@ -2384,6 +2393,7 @@ static CBVS_OFF16: host::Counter = host::Counter::new("gfx: constant-buffer view
 /// add to every constant read.
 unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u32), h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours_at(11, "dev_create_cbv");
+    let _desc_make = descdiag::enter_make(descdiag::Part::MakeCbv, descdiag::ViewOrigin::Cbv);
     let game = h.ptr;
     texdump::clear(game);
     views::set_twin(game, None);
@@ -2391,6 +2401,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     let Some(h) = dest(h) else { return };
     let dev = unsafe { typed::<ID3D12Device>(this) };
     let (addr, bytes) = if desc.is_null() { (0, 0) } else { unsafe { *desc } };
+    descdiag::set_make_va(addr);
     // The console's constant-buffer view is a buffer descriptor at the address like any other:
     // a view-address word read at its slot (engine 0x101, 0x102) gets it.
     views::set_address(game, addr);
@@ -2492,8 +2503,12 @@ static STALE_HOMES: host::Counter = host::Counter::new("gfx: barriers, views and
 
 unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours_at(12, "dev_create_srv");
+    let _desc_make = descdiag::enter_make(descdiag::Part::MakeSrv, descdiag::ViewOrigin::Srv);
     still_home(res, "a shader-resource view");
     let game = h.ptr;
+    if kind_of(res) == Some(Kind::Resource) {
+        descdiag::set_make_va(pre(res).at.load(Relaxed));
+    }
     texdump::clear(game);
     views::set_remainder(h.ptr, 0);
     views::set_address(game, 0);
@@ -2592,8 +2607,12 @@ fn pool_uav(va: u64, len: u64) {
 
 unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours_at(13, "dev_create_uav");
+    let _desc_make = descdiag::enter_make(descdiag::Part::MakeUav, descdiag::ViewOrigin::Uav);
     still_home(res, "an unordered-access view");
     let game = h.ptr;
+    if kind_of(res) == Some(Kind::Resource) {
+        descdiag::set_make_va(pre(res).at.load(Relaxed));
+    }
     texdump::clear(game);
     views::set_remainder(h.ptr, 0);
     views::set_address(game, 0);
@@ -2840,6 +2859,7 @@ unsafe extern "system" fn dev_copy_descriptors_simple(this: *mut c_void, n: u32,
         for i in 0..n as usize {
             views::copy_remainder(dst.ptr + i * step, src.ptr + i * step);
             views::truth::copied(dst.ptr + i * step, src.ptr + i * step);
+            descdiag::d5_carry_only(dst.ptr + i * step, src.ptr + i * step);
         }
         if draw_facts_wanted() {
             let incr = unsafe { dev.GetDescriptorHandleIncrementSize(ty) } as usize;
@@ -2867,6 +2887,7 @@ unsafe extern "system" fn dev_copy_descriptors_simple(this: *mut c_void, n: u32,
         let (Some(d), Some(s)) = (dest(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst.ptr + i * sd }), dest(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src.ptr + i * ss })) else { continue };
         viewcache::live::copied(d.ptr, s.ptr);
         unsafe { dev.CopyDescriptorsSimple(1, d, s, ty) };
+        descdiag::d5_carry_only(dst.ptr + i * sd, src.ptr + i * ss);
     }
 }
 
@@ -3881,6 +3902,7 @@ fn view_fits(t: &ID3D12Resource, view: i32, uav: bool, addr: u64) -> bool {
 /// (PLAN section 6) becomes a view over the address's home at the home's offset.
 unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOURCE_DESC, view: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours_at(27, "dev_view_at");
+    let _desc_make = descdiag::enter_make(descdiag::Part::MakeSrvAt, descdiag::ViewOrigin::SrvAt);
     VIEWS_AT.hit();
     let game = h.ptr;
     texdump::clear(game);
@@ -3893,6 +3915,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     let (r, v) = unsafe { (*res, *view) };
     views::set_facts(game, srv_facts(Some(r), Some(&v)));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
+    descdiag::set_make_va(addr);
     views::set_owner(game, OWNER_AT | addr as usize, view_dim(Some(r), Some(v.ViewDimension.0)));
     if v.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
         let va = unsafe { v.Anonymous.RaytracingAccelerationStructure.Location };
@@ -3978,6 +4001,7 @@ static UAVS_AT: host::Counter = host::Counter::new("gfx: unordered-access views 
 /// u64 GPU address.
 unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOURCE_DESC, view: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours_at(28, "dev_uav_at");
+    let _desc_make = descdiag::enter_make(descdiag::Part::MakeUavAt, descdiag::ViewOrigin::UavAt);
     UAVS_AT.hit();
     let game = h.ptr;
     texdump::clear(game);
@@ -3992,6 +4016,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
     views::set_owner(game, OWNER_AT | unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) } as usize, v.ViewDimension.0 as u32);
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
+    descdiag::set_make_va(addr);
     let at = outside_class_at_remake(home_at(&r, addr, mem::Access::Write), v.Format, false);
     if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         pending::keep(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
@@ -5777,6 +5802,7 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
 // exe: X-122
 unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
     let _ours = crate::ours_at(42, "queue_execute");
+    let t_total0 = host::frames::qpc();
     host::frames::submitted();
     let game: Vec<usize> = unsafe { std::slice::from_raw_parts(lists, n as usize) }.iter().map(|&l| l as usize).collect();
     // Measured (gate6q): the game runs one closed list again once a frame without a reset.
@@ -5792,15 +5818,30 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     }
     // The processor may have opened a gate since the last call (the frame gate, X-442).
     sched::cpu_cells();
-    submit(this as usize, &game);
+    let (before_t, ring_t, layout_t, exec_t, drain_t) = submit(this as usize, &game);
+    let total_t = host::frames::qpc().saturating_sub(t_total0);
+    let us_per_tick = host::frames::ms_per_tick() * 1000.0;
+    let to_us = |t: u64| (t as f64 * us_per_tick).round() as u64;
+    host::frames::add_submit_timing_us(
+        to_us(total_t),
+        to_us(before_t),
+        to_us(ring_t),
+        to_us(layout_t),
+        to_us(exec_t),
+        to_us(drain_t),
+    );
 }
 
 /// The game's lists to the real queue.
-fn submit(this: usize, game: &[usize]) {
+/// Returns `(before_ticks, ring_ticks, layout_ticks, exec_ticks, drain_ticks)` in QPC ticks.
+fn submit(this: usize, game: &[usize]) -> (u64, u64, u64, u64, u64) {
     let _o3_submit_gate = crate::o3::submit_guard();
+    let mut before_ticks = 0u64;
     if let Some(f) = BEFORE_SUBMITS.get() {
+        let tb0 = host::frames::qpc();
         let _part = part(209, "part stream's arrived bytes recorded before a submission");
         f();
+        before_ticks = host::frames::qpc().saturating_sub(tb0);
     }
     let this = this as *mut c_void;
     let game: Vec<*mut c_void> = game.iter().map(|&l| l as *mut c_void).collect();
@@ -5808,12 +5849,16 @@ fn submit(this: usize, game: &[usize]) {
     let parts: Vec<sched::Part> = game.iter().flat_map(|&l| sched::parts(l)).collect();
     let q = pre(this);
     let fence = q.fence.get().unwrap();
+    let tr0 = host::frames::qpc();
     // The card's time on this submission: our timestamps before and after the game's lists.
     let mut stamps = q.stamps.lock().unwrap();
     let bracket = stamps.as_mut().and_then(|st| {
         st.collect(unsafe { fence.GetCompletedValue() });
         st.bracket()
     });
+    let ring_ticks;
+    let mut layout_ticks;
+    let exec_ticks;
     unsafe {
         let (v, r) = pc::<ID3D12CommandQueue>(this);
         // The graphics heap's chunks handed out since the last submit, copied to their ring places
@@ -5846,6 +5891,7 @@ fn submit(this: usize, game: &[usize]) {
                 host::log!("gfx: a queue wait before submit failed {hr:?}");
             }
         }
+        ring_ticks = host::frames::qpc().saturating_sub(tr0);
         // A PC list runs once at a time (Direct3D's rule; the console runs it again at once).
         sched::ran_before(&parts);
         // Diag: `VICTORY_SUBMITS_UPTO=<n>` executes the lists of the first n submissions only (the
@@ -5864,9 +5910,13 @@ fn submit(this: usize, game: &[usize]) {
         // recorded and not yet submitted set (run 19's RT/SR pair). With the model on, sched::run
         // takes the lock and the model keeps the layouts.
         let off = (!layouts::on()).then(layouts::layout_order);
-        sched::run(this, &parts, bracket.map(|b| b.0), bracket.map(|b| b.1), run);
+        let (lt, et) = sched::run(this, &parts, bracket.map(|b| b.0), bracket.map(|b| b.1), run);
+        layout_ticks = lt;
+        exec_ticks = et;
         if off.is_some() {
+            let tl0 = host::frames::qpc();
             submitted_layouts(game);
+            layout_ticks = layout_ticks.saturating_add(host::frames::qpc().saturating_sub(tl0));
         }
         drop(off);
         let value = q.signalled.load(Relaxed) + 1;
@@ -5918,7 +5968,10 @@ fn submit(this: usize, game: &[usize]) {
         }
     }
     drop(stamps);
+    let td0 = host::frames::qpc();
     drain();
+    let drain_ticks = host::frames::qpc().saturating_sub(td0);
+    (before_ticks, ring_ticks, layout_ticks, exec_ticks, drain_ticks)
 }
 
 /// One region of a page-mapping call (X-375): a run of 64 KiB pages in the streaming GPU window.

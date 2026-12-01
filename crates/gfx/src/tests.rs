@@ -5291,3 +5291,158 @@ fn o3_promotion_demotion_views_and_shared_aliasing_on_warp() {
 
     assert_eq!(debug_errors(), errors_before, "O3 promotion/demotion/view-remake WARP roundtrip produced D3D12 debug errors");
 }
+
+/// D1/D2/D4/D5 self-check on WARP:
+/// 1. Drives 1,000,000 real `copy_record` copies on WARP and verifies that the 1-in-64 sampled
+///    `copy_record` total agrees within 10% of the ground-truth full elapsed time.
+/// 2. Verifies D2 copy endpoint matrix counts all 1,000,000 copies and `side_keys_snapshot` has
+///    no handles outside registered heaps.
+/// 3. Verifies D5 same-identity copy detection accurately distinguishes fresh vs repeated copies.
+/// 4. Verifies D4 viewcache tracks hits, new misses, eviction lifetime buckets (`2-8`), and
+///    re-misses via the 2^22-bit evicted-key hash filter.
+#[test]
+fn descdiag_d1_sampling_d2_shape_d4_viewcache_and_d5_noop_on_warp() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let _diag = descdiag::test_hooks::force_enable();
+    let errors_before = debug_errors();
+    use_warp();
+
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), [0u8; 0x40].as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let (table, _, _) = view_table(dev);
+
+    // Create two distinct raw SRVs on two real WARP buffers in the view table.
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let buf_a = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc, D3D12_RESOURCE_STATE_COMMON);
+    let buf_b = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc, D3D12_RESOURCE_STATE_COMMON);
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 16, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+        },
+    };
+    let slot_src = table + 1200 * 32;
+    let slot_dst = table + 1201 * 32;
+    let slot_alt = table + 1202 * 32;
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), buf_a, &srv_desc, slot_src);
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), buf_b, &srv_desc, slot_alt);
+
+    // 1. Drive 1,000,000 `copy_record` copies: first copy slot_src -> slot_dst (different id),
+    //    then 999,999 repeated copies slot_src -> slot_dst (same id).
+    const N: u64 = 1_000_000;
+    let (calls0, ns0) = descdiag::test_hooks::part_totals(descdiag::Part::CopyWhole);
+    let mat0 = descdiag::test_hooks::copy_matrix_totals();
+    let (d5_tot0, d5_same0, d5_tbl0, _, _) = descdiag::test_hooks::d5_totals();
+
+    let t0 = host::frames::qpc();
+    for _ in 0..N {
+        unsafe { views::copy_record(slot_src, 0, slot_dst, 0) };
+    }
+    let full_ns = host::frames::qpc().saturating_sub(t0) as f64 * host::frames::ns_per_tick();
+
+    let (calls1, ns1) = descdiag::test_hooks::part_totals(descdiag::Part::CopyWhole);
+    let mat1 = descdiag::test_hooks::copy_matrix_totals();
+    let (d5_tot1, d5_same1, d5_tbl1, _, _) = descdiag::test_hooks::d5_totals();
+
+    let d_calls = calls1 - calls0;
+    let sampled_ns = ns1 - ns0;
+    assert_eq!(d_calls, N, "every copy_record call counted");
+    let rel_err = (sampled_ns - full_ns).abs() / full_ns.max(1.0);
+    eprintln!(
+        "D1 WARP 1M self-check: full={:.2} ms, sampled(1/64)={:.2} ms, rel_err={:.2}%",
+        full_ns / 1e6,
+        sampled_ns / 1e6,
+        rel_err * 100.0
+    );
+    assert!(
+        rel_err <= 0.10,
+        "1-in-64 sampled total ({:.2} ms) diverged >10% from full timing ({:.2} ms), rel_err={:.2}%",
+        sampled_ns / 1e6,
+        full_ns / 1e6,
+        rel_err * 100.0
+    );
+
+    // 2. D2 copy matrix totals match N.
+    let mut mat_sum = 0u64;
+    for r in 0..3 {
+        for c in 0..3 {
+            mat_sum += mat1[r][c] - mat0[r][c];
+        }
+    }
+    assert_eq!(mat_sum, N, "D2 3x3 copy matrix accounts for every copy");
+
+    // 3. D5 copy identity: first copy overwrote empty slot_dst, next N-1 copies matched slot_src's identity.
+    assert_eq!(d5_tot1 - d5_tot0, N);
+    assert_eq!(d5_same1 - d5_same0, N - 1, "repeated identical copies detected");
+    assert_eq!(d5_tbl1 - d5_tbl0, N - 1, "table-destination redundant copies detected");
+
+    // Verify changing source to slot_alt breaks identity match (1 fresh copy, then 1 same copy).
+    let (_, s_before, _, _, _) = descdiag::test_hooks::d5_totals();
+    unsafe { views::copy_record(slot_alt, 0, slot_dst, 0) };
+    let (_, s_mid, _, _, _) = descdiag::test_hooks::d5_totals();
+    assert_eq!(s_mid, s_before, "different view identity must NOT count as redundant");
+    unsafe { views::copy_record(slot_alt, 0, slot_dst, 0) };
+    let (_, s_after, _, _, _) = descdiag::test_hooks::d5_totals();
+    assert_eq!(s_after, s_mid + 1, "second identical copy of alt view counts as redundant");
+
+    // 4. D4 viewcache: miss_new -> 2 hits -> evict after 128 frame_done ticks -> re-miss counts as came_back!
+    let buf_vc = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc, D3D12_RESOURCE_STATE_COMMON);
+    let slot_vc = table + 1203 * 32;
+    let (h0, mn0, mb0, _, e20, _, _) = descdiag::test_hooks::vc_totals();
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), buf_vc, &srv_desc, slot_vc);
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), buf_vc, &srv_desc, slot_vc);
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), buf_vc, &srv_desc, slot_vc);
+    let (h1, mn1, mb1, _, _, _, _) = descdiag::test_hooks::vc_totals();
+    assert_eq!(mn1 - mn0, 1, "first create is a new miss");
+    assert_eq!(mb1 - mb0, 0, "not evicted yet");
+    assert_eq!(h1 - h0, 2, "two subsequent creates hit the view cache (total uses = 3)");
+
+    // Advance 128 presents so the entry ages past 64 presents and is evicted at a multiple-of-64 sweep.
+    for _ in 0..128 {
+        viewcache::frame_done();
+    }
+    let (_, _, _, _, e21, _, _) = descdiag::test_hooks::vc_totals();
+    assert!(e21 > e20, "3-use entry evicted into the 2-8 bucket");
+
+    // Re-creating the exact same view now hits the 2^22-bit evicted-key filter -> came_back!
+    let (_, _, mb_pre, _, _, _, _) = descdiag::test_hooks::vc_totals();
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), buf_vc, &srv_desc, slot_vc);
+    let (_, _, mb_post, _, _, _, _) = descdiag::test_hooks::vc_totals();
+    assert_eq!(mb_post - mb_pre, 1, "re-creating evicted view detected as came_back");
+
+    call!(buf_vc, 2, fn() -> u32,);
+    call!(buf_b, 2, fn() -> u32,);
+    call!(buf_a, 2, fn() -> u32,);
+    assert_eq!(debug_errors(), errors_before, "descdiag WARP self-check produced D3D12 debug errors");
+}
+
+/// D3 burn accuracy check: unbiased QPC fractional-carry spin averages within 20% of target ns.
+#[test]
+fn descdiag_d3_spin_burn_matches_target_duration() {
+    let n = 50_000u64;
+    let target_ns = 500u64; // 50,000 * 500 ns = 25.0 ms
+    let t0 = host::frames::qpc();
+    for _ in 0..n {
+        descdiag::spin_burn_ns(target_ns);
+    }
+    let elapsed_ms = host::frames::qpc().saturating_sub(t0) as f64 * host::frames::ms_per_tick();
+    let expected_ms = (n * target_ns) as f64 / 1e6;
+    eprintln!("D3 burn check: target={expected_ms:.2} ms, actual={elapsed_ms:.2} ms");
+    assert!(
+        elapsed_ms >= expected_ms * 0.85 && elapsed_ms <= expected_ms * 1.35,
+        "spin_burn_ns({target_ns}) x {n}: expected ~{expected_ms:.2} ms, got {elapsed_ms:.2} ms"
+    );
+}

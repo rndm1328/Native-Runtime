@@ -154,13 +154,23 @@ pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
     S.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Number of known console memory classes (`CLASSES.len()`).
+pub const CLASS_COUNT: usize = CLASSES.len();
+
 /// The index of a class by its name (the slow-form counts), or the table's length when unknown.
 pub(crate) fn class_index(what: &str) -> usize {
     CLASSES.iter().position(|c| c.what == what).unwrap_or(CLASSES.len())
 }
 
-pub(crate) fn class_name(k: usize) -> &'static str {
+/// Human-readable name of memory class index `k`.
+pub fn class_name(k: usize) -> &'static str {
     CLASSES.get(k).map_or("unknown class", |c| c.what)
+}
+
+/// Compact class index (`0..CLASS_COUNT`, or `CLASS_COUNT` if outside mem's regions) of `va`.
+#[inline]
+pub fn class_index_at(va: usize) -> u8 {
+    region_meta_at(va).map_or(CLASS_COUNT as u8, |(_, _, _, k, _)| k.min(CLASS_COUNT as u8))
 }
 
 /// Flags bit 2: the region must lie below 4 GiB (exe: B-01.16).
