@@ -107,8 +107,13 @@ pub(crate) struct Views {
     /// Per host slot: the present count when gfx last put a view in it + 1 (0: never). With `by`,
     /// which lap of the game's ring a table entry's view is from (the contract's unwritten line).
     when: Box<[AtomicU32]>,
-    /// Per game slot (I1): bit 31 = `FLAG_PENDING`, bits 0..30 = interned `twin_id` (0: none).
-    slot_meta: Box<[AtomicU32]>,
+    /// Per game slot (I1): interned 30-bit generation-tagged `twin_id` (`0`: none). Stored in its
+    /// own array (separate from `slot_pending`) so descriptor copies update it with plain
+    /// non-locked stores instead of `LOCK CMPXCHG`.
+    slot_twin: Box<[AtomicU32]>,
+    /// Per game slot (I1): 1-bit pending bitmap (~155 KiB, L2-resident; managed exclusively under
+    /// `(OVER, KEPT)` locks in `pending.rs`). Read-only on 99.99% of copies.
+    slot_pending: Box<[std::sync::atomic::AtomicU64]>,
     /// (lane I2) Host slots below the ring given back (a twin whose slot's view needs none now),
     /// each with the present it was given back at: taken again only `SPARE_AFTER` presents later,
     /// when no list in flight can still read it (X-715: the game reuses a ring chunk once the
@@ -181,7 +186,8 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         by: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         twins: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         when: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
-        slot_meta: (0..slots).map(|_| AtomicU32::new(0)).collect(),
+        slot_twin: (0..slots).map(|_| AtomicU32::new(0)).collect(),
+        slot_pending: (0..slots.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         spare: Default::default(),
     };
     if VIEWS.set(v).is_err() {
@@ -458,8 +464,29 @@ impl Views {
     pub(crate) fn slot_at(&self, game: usize) -> Option<u32> {
         self.slot_of(game).map(|s| self.host_slot(s))
     }
+    #[inline]
     fn mark(&self, h: u32) {
-        self.written[h as usize / 64].fetch_or(1 << (h % 64), Relaxed);
+        let w = &self.written[h as usize / 64];
+        let bit = 1u64 << (h % 64);
+        if (w.load(Relaxed) & bit) == 0 {
+            w.fetch_or(bit, Relaxed);
+        }
+    }
+    #[inline]
+    fn is_slot_pending(&self, s: usize) -> bool {
+        (self.slot_pending[s / 64].load(Acquire) & (1u64 << (s % 64))) != 0
+    }
+    #[inline]
+    fn set_slot_pending(&self, s: usize, on: bool) {
+        let w = &self.slot_pending[s / 64];
+        let bit = 1u64 << (s % 64);
+        if on {
+            if (w.load(Relaxed) & bit) == 0 {
+                w.fetch_or(bit, Release);
+            }
+        } else if (w.load(Relaxed) & bit) != 0 {
+            w.fetch_and(!bit, Release);
+        }
     }
     fn was_written(&self, h: u32) -> bool {
         self.written[h as usize / 64].load(Relaxed) & (1 << (h % 64)) != 0
@@ -468,7 +495,7 @@ impl Views {
     pub(crate) fn publish(&self, dev: &ID3D12Device, game: usize) {
         if let Some(s) = self.slot_of(game) {
             let hs = self.host_slot(s);
-            self.publish_resolved_inner(dev, game, s, hs, None);
+            self.publish_resolved_inner(dev, game, s, hs, None, None);
         }
     }
     /// Publish using `self.dev` if `game` lies in the view table (returns `true` if handled).
@@ -476,21 +503,21 @@ impl Views {
     pub(crate) fn publish_own(&self, game: usize) -> bool {
         let Some(s) = self.slot_of(game) else { return false };
         let hs = self.host_slot(s);
-        self.publish_resolved_inner(&self.dev, game, s, hs, None);
+        self.publish_resolved_inner(&self.dev, game, s, hs, None, None);
         true
     }
     /// Same as `publish`, when game slot `s` and host slot `hs` are already resolved.
     #[inline]
     fn publish_resolved(&self, dev: &ID3D12Device, game: usize, s: usize, hs: u32) {
-        self.publish_resolved_inner(dev, game, s, hs, None);
+        self.publish_resolved_inner(dev, game, s, hs, None, None);
     }
-    /// Same as `publish_resolved`, passing an already-loaded flat `twin_id` directly in a register.
+    /// Same as `publish_resolved`, passing already-loaded flat `twin_id` and `va` directly.
     #[inline]
-    fn publish_resolved_with_twin(&self, dev: &ID3D12Device, game: usize, s: usize, hs: u32, twin_id: u32) {
-        self.publish_resolved_inner(dev, game, s, hs, Some(twin_id));
+    fn publish_resolved_with_twin(&self, dev: &ID3D12Device, game: usize, s: usize, hs: u32, twin_id: u32, va: u64) {
+        self.publish_resolved_inner(dev, game, s, hs, Some(twin_id), Some(va));
     }
     #[inline]
-    fn publish_resolved_inner(&self, dev: &ID3D12Device, game: usize, s: usize, hs: u32, known_twin_id: Option<u32>) {
+    fn publish_resolved_inner(&self, dev: &ID3D12Device, game: usize, s: usize, hs: u32, known_twin_id: Option<u32>, known_va: Option<u64>) {
         let diag = crate::descdiag::on();
         let sample = diag && crate::descdiag::sampling_copy_parts();
         if diag {
@@ -503,7 +530,7 @@ impl Views {
         self.by[hs as usize].store(s as u32 + 1, Relaxed);
         self.when[hs as usize].store(host::meter::presents() as u32 + 1, Relaxed);
         let t_tw0 = sample.then(host::frames::qpc);
-        let twin = self.twin(dev, game, hs, s, known_twin_id);
+        let twin = self.twin(dev, game, hs, s, known_twin_id, known_va);
         let t_tw1 = sample.then(host::frames::qpc);
         crate::engine::slot_mapped(s, hs, twin);
         let h = hs as usize * self.incr;
@@ -527,7 +554,7 @@ impl Views {
             }
         }
     }
-    fn materialize_twin(&self, dev: &ID3D12Device, hs: u32, s: usize, td: flat::TwinData) -> Option<u32> {
+    fn materialize_twin(&self, dev: &ID3D12Device, hs: u32, s: usize, td: flat::TwinData, known_va: Option<u64>) -> Option<u32> {
         let th = match self.twins[hs as usize].load(Acquire) {
             0 => {
                 let Some(n) = self.take_slot() else {
@@ -542,7 +569,7 @@ impl Views {
         let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + th as usize * self.incr };
         let res_raw = td.res_raw as *mut std::ffi::c_void;
         let _twin_scope = if crate::descdiag::on() {
-            let va = if crate::engine::on() { crate::engine::slot_address_of(s) } else { 0 };
+            let va = known_va.unwrap_or_else(|| if crate::engine::on() { crate::engine::slot_address_of(s) } else { 0 });
             crate::descdiag::d5_note_twin(th, td.res_raw, td.first, td.n, td.rem, td.uav);
             Some(crate::descdiag::enter_twin_scope(va))
         } else {
@@ -568,13 +595,13 @@ impl Views {
     /// The raw twin of the view just written at game handle `game` (host slot `hs`, game slot `s`):
     /// for a buffer view that is not raw, a raw view of the same bytes in the twin host slot of
     /// `hs`, with its remainder and facts there (the program reads both by the host slot it reads).
-    fn twin(&self, dev: &ID3D12Device, game: usize, hs: u32, s: usize, known_twin_id: Option<u32>) -> Option<u32> {
+    fn twin(&self, dev: &ID3D12Device, game: usize, hs: u32, s: usize, known_twin_id: Option<u32>, known_va: Option<u64>) -> Option<u32> {
         if !crate::engine::raw_twins() {
             return None;
         }
         match flat::mode() {
             flat::FlatMode::On => {
-                let tid = known_twin_id.unwrap_or_else(|| self.slot_meta[s].load(Acquire) & flat::TWIN_ID_MASK);
+                let tid = known_twin_id.unwrap_or_else(|| self.slot_twin[s].load(Acquire));
                 if tid == 0 {
                     self.release_twin_slot(hs);
                     return None;
@@ -583,10 +610,10 @@ impl Views {
                     self.release_twin_slot(hs);
                     return None;
                 };
-                self.materialize_twin(dev, hs, s, td)
+                self.materialize_twin(dev, hs, s, td, known_va)
             }
             flat::FlatMode::Shadow => {
-                let flat_td = flat::get_twin(self.slot_meta[s].load(Acquire) & flat::TWIN_ID_MASK);
+                let flat_td = flat::get_twin(self.slot_twin[s].load(Acquire));
                 let old_td = if twin_maybe(game) {
                     twin_shard(game).get(&game).map(TwinSrc::as_data)
                 } else {
@@ -596,7 +623,7 @@ impl Views {
                     flat::note_mismatch("Views::twin", game, || format!("old={old_td:?} flat={flat_td:?}"));
                 }
                 match old_td {
-                    Some(td) => self.materialize_twin(dev, hs, s, td),
+                    Some(td) => self.materialize_twin(dev, hs, s, td, known_va),
                     None => {
                         self.release_twin_slot(hs);
                         None
@@ -617,7 +644,7 @@ impl Views {
                 };
                 let td = t.as_data();
                 // Keep shard guard across materialize_twin in Off mode (identical to pre-I1 COM lifetime).
-                let out = self.materialize_twin(dev, hs, s, td);
+                let out = self.materialize_twin(dev, hs, s, td, known_va);
                 drop(g);
                 out
             }
@@ -631,10 +658,10 @@ impl Views {
         let th = self.twins[h as usize].load(Acquire).checked_sub(1)?;
         // A twin is the slot's only while the slot's view has one.
         let has_twin = match flat::mode() {
-            flat::FlatMode::On => flat::get_twin(self.slot_meta[s].load(Acquire) & flat::TWIN_ID_MASK).is_some(),
+            flat::FlatMode::On => flat::get_twin(self.slot_twin[s].load(Acquire)).is_some(),
             flat::FlatMode::Shadow => {
                 let old = twin_maybe(game) && twin_shard(game).contains_key(&game);
-                let new = flat::get_twin(self.slot_meta[s].load(Acquire) & flat::TWIN_ID_MASK).is_some();
+                let new = flat::get_twin(self.slot_twin[s].load(Acquire)).is_some();
                 if old != new {
                     flat::note_mismatch("twin_facts", game, || format!("old={old} flat={new}"));
                 }
@@ -793,7 +820,8 @@ pub(crate) fn gauge_twins() {
     host::meter::gauge("gfx: raw twin sources live in twin map", n as f64);
 }
 
-/// Set or clear `FLAG_PENDING` on the flat metadata word of `game` (view table or CPU-only heap).
+/// Set or clear the pending bit of `game` (view table bitmap or CPU-only heap `FlatRecord`).
+/// Called exclusively under `(OVER, KEPT)` locks in `pending.rs`.
 #[inline]
 pub(crate) fn flat_set_pending(game: usize, on: bool) {
     if flat::mode() == flat::FlatMode::Off {
@@ -801,11 +829,7 @@ pub(crate) fn flat_set_pending(game: usize, on: bool) {
     }
     if let Some(v) = get() {
         if let Some(s) = v.slot_of(game) {
-            if on {
-                v.slot_meta[s].fetch_or(flat::FLAG_PENDING, Release);
-            } else {
-                v.slot_meta[s].fetch_and(!flat::FLAG_PENDING, Release);
-            }
+            v.set_slot_pending(s, on);
             return;
         }
     }
@@ -819,17 +843,32 @@ pub(crate) fn flat_is_pending(game: usize) -> bool {
     if flat::mode() == flat::FlatMode::Off {
         return false;
     }
-    flat_get_meta(game).is_some_and(|m| (m & flat::FLAG_PENDING) != 0)
+    if let Some(v) = get() {
+        if let Some(s) = v.slot_of(game) {
+            return v.is_slot_pending(s);
+        }
+    }
+    crate::heap_flat_record(game).is_some_and(|rec| rec.read_pending())
 }
 
 #[inline]
-fn flat_get_meta(game: usize) -> Option<u32> {
+fn flat_get_state(game: usize) -> Option<(u32, bool)> {
     if let Some(v) = get() {
         if let Some(s) = v.slot_of(game) {
-            return Some(v.slot_meta[s].load(Acquire));
+            return Some((v.slot_twin[s].load(Acquire), v.is_slot_pending(s)));
         }
     }
-    crate::heap_flat_record(game).map(|rec| rec.read_meta())
+    crate::heap_flat_record(game).map(|rec| (rec.read_twin_id(), rec.read_pending()))
+}
+
+#[inline]
+fn flat_get_twin_id(game: usize) -> Option<u32> {
+    if let Some(v) = get() {
+        if let Some(s) = v.slot_of(game) {
+            return Some(v.slot_twin[s].load(Acquire));
+        }
+    }
+    crate::heap_flat_record(game).map(|rec| rec.read_twin_id())
 }
 
 #[inline]
@@ -837,18 +876,11 @@ fn flat_set_twin_id(game: usize, tid: u32) -> bool {
     let tid = tid & flat::TWIN_ID_MASK;
     if let Some(v) = get() {
         if let Some(s) = v.slot_of(game) {
-            let slot = &v.slot_meta[s];
-            let mut cur = slot.load(Relaxed);
-            loop {
-                let next = (cur & !flat::TWIN_ID_MASK) | tid;
-                if next == cur {
-                    return true;
-                }
-                match slot.compare_exchange_weak(cur, next, Release, Relaxed) {
-                    Ok(_) => return true,
-                    Err(actual) => cur = actual,
-                }
+            let slot = &v.slot_twin[s];
+            if slot.load(Relaxed) != tid {
+                slot.store(tid, Release);
             }
+            return true;
         }
     }
     if let Some(rec) = crate::heap_flat_record(game) {
@@ -903,17 +935,16 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
     match flat::mode() {
         flat::FlatMode::On => {
             if t.is_none() {
-                let meta = flat_get_meta(game);
-                match meta {
-                    Some(m) => {
-                        if (m & flat::FLAG_PENDING) != 0 {
-                            // Clears FLAG_PENDING atomically under (OVER, KEPT) locks.
+                match flat_get_state(game) {
+                    Some((tid, pending)) => {
+                        if pending {
+                            // Clears pending bit atomically under (OVER, KEPT) locks.
                             crate::pending::forget(game);
                         }
                         let t_o3 = crate::descdiag::forget_view_begin();
                         crate::o3::forget_view(game);
                         crate::descdiag::forget_view_end(t_o3);
-                        if crate::engine::raw_twins() && (m & flat::TWIN_ID_MASK) != 0 {
+                        if crate::engine::raw_twins() && tid != 0 {
                             let _ = flat_set_twin_id(game, 0);
                         }
                     }
@@ -934,7 +965,7 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
                 return;
             }
             let ts = t.unwrap();
-            if flat_get_meta(game).is_some() {
+            if flat_get_twin_id(game).is_some() {
                 let tid = flat::intern_twin(ts);
                 let _ = flat_set_twin_id(game, tid);
             } else {
@@ -944,17 +975,16 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
         }
         flat::FlatMode::Shadow => {
             if t.is_none() {
-                if let Some(m) = flat_get_meta(game) {
-                    if (m & flat::FLAG_PENDING) == 0 && crate::pending::is_tracked(game) {
-                        let m2 = flat_get_meta(game).unwrap_or(0);
-                        if (m2 & flat::FLAG_PENDING) != 0 {
+                if let Some((_, pending)) = flat_get_state(game) {
+                    if !pending && crate::pending::is_tracked(game) {
+                        if flat_is_pending(game) {
                             flat::SHADOW_PENDING_RACES.hit();
                         } else {
-                            flat::note_mismatch("set_twin:pending", game, || "flat FLAG_PENDING=0 while pending tracks handle".into());
+                            flat::note_mismatch("set_twin:pending", game, || "flat pending=false while pending tracks handle".into());
                         }
                     }
                 }
-                // Clears FLAG_PENDING atomically under (OVER, KEPT) locks.
+                // Clears pending bit atomically under (OVER, KEPT) locks.
                 crate::pending::forget(game);
                 let t_o3 = crate::descdiag::forget_view_begin();
                 crate::o3::forget_view(game);
@@ -1006,16 +1036,14 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
 pub(crate) fn carry_twin(dst: usize, src: usize) {
     match flat::mode() {
         flat::FlatMode::On => {
-            if let (Some(sm), Some(dm)) = (flat_get_meta(src), flat_get_meta(dst)) {
-                let src_pend = (sm & flat::FLAG_PENDING) != 0;
-                let dst_pend = (dm & flat::FLAG_PENDING) != 0;
+            if let (Some((src_tid, src_pend)), Some((dst_tid, dst_pend))) = (flat_get_state(src), flat_get_state(dst)) {
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
                 if src_pend || dst_pend {
-                    // pending::carry updates FLAG_PENDING on dst atomically under (OVER, KEPT) locks.
+                    // pending::carry updates pending bit on dst atomically under (OVER, KEPT) locks.
                     let _ = crate::pending::carry(dst, src);
-                    let _ = flat_set_twin_id(dst, sm & flat::TWIN_ID_MASK);
-                } else if dm != sm {
-                    let _ = flat_set_twin_id(dst, sm & flat::TWIN_ID_MASK);
+                }
+                if dst_tid != src_tid {
+                    let _ = flat_set_twin_id(dst, src_tid);
                 }
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
@@ -1027,15 +1055,12 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
             flat::FLAT_FALLBACKS.hit();
         }
         flat::FlatMode::Shadow => {
-            let sm = flat_get_meta(src);
-            let dm = flat_get_meta(dst);
+            let ss = flat_get_state(src);
+            let ds = flat_get_state(dst);
             let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
-            if let (Some(sm), Some(dm)) = (sm, dm) {
-                let flat_any = ((sm | dm) & flat::FLAG_PENDING) != 0;
-                if !flat_any && (crate::pending::is_tracked(src) || crate::pending::is_tracked(dst)) {
-                    let sm2 = flat_get_meta(src).unwrap_or(0);
-                    let dm2 = flat_get_meta(dst).unwrap_or(0);
-                    if ((sm2 | dm2) & flat::FLAG_PENDING) != 0 {
+            if let (Some((_, sp)), Some((_, dp))) = (ss, ds) {
+                if !(sp || dp) && (crate::pending::is_tracked(src) || crate::pending::is_tracked(dst)) {
+                    if flat_is_pending(src) || flat_is_pending(dst) {
                         flat::SHADOW_PENDING_RACES.hit();
                     } else {
                         flat::note_mismatch("carry_twin:pending", dst, || {
@@ -1044,7 +1069,7 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
                     }
                 }
             }
-            // pending::carry updates FLAG_PENDING on dst atomically under (OVER, KEPT) locks.
+            // pending::carry updates pending bit on dst atomically under (OVER, KEPT) locks.
             let _ = crate::pending::carry(dst, src);
             crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
@@ -1056,8 +1081,8 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
                 return;
             }
             let t_tw = crate::descdiag::copy_sub_begin(crate::descdiag::Part::CarryTwin);
-            if let Some(sm) = sm {
-                let flat_src = flat::get_twin(sm & flat::TWIN_ID_MASK);
+            if let Some((src_tid, _)) = ss {
+                let flat_src = flat::get_twin(src_tid);
                 let old_src = if twin_maybe(src) {
                     twin_shard(src).get(&src).map(TwinSrc::as_data)
                 } else {
@@ -1068,7 +1093,7 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
                         format!("dst={dst:#x} old={old_src:?} flat={flat_src:?}")
                     });
                 }
-                let _ = flat_set_twin_id(dst, sm & flat::TWIN_ID_MASK);
+                let _ = flat_set_twin_id(dst, src_tid);
             }
             if twin_maybe(src) || twin_maybe(dst) {
                 twin_carry(dst, src);
@@ -1129,14 +1154,14 @@ fn twin_carry(dst: usize, src: usize) {
 /// Whether a raw twin's source is recorded for game handle `game` (diag: the contract's form line).
 pub(crate) fn twin_src(game: usize) -> bool {
     match flat::mode() {
-        flat::FlatMode::On => match flat_get_meta(game) {
-            Some(m) => flat::get_twin(m & flat::TWIN_ID_MASK).is_some(),
+        flat::FlatMode::On => match flat_get_twin_id(game) {
+            Some(tid) => flat::get_twin(tid).is_some(),
             None => twin_maybe(game) && twin_shard(game).contains_key(&game),
         },
         flat::FlatMode::Shadow => {
             let old = twin_maybe(game) && twin_shard(game).contains_key(&game);
-            if let Some(m) = flat_get_meta(game) {
-                let new = flat::get_twin(m & flat::TWIN_ID_MASK).is_some();
+            if let Some(tid) = flat_get_twin_id(game) {
+                let new = flat::get_twin(tid).is_some();
                 if old != new {
                     flat::note_mismatch("twin_src", game, || format!("old={old} flat={new}"));
                 }
@@ -1630,65 +1655,43 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
     let eng = crate::engine::on();
     if flat::mode() == flat::FlatMode::On {
         // I1 fused single-pass flat copy: zero SIDE locks, zero TWIN_SRC locks, zero COM AddRef,
-        // and skips pending::carry on non-pending handles via FLAG_PENDING in the same meta word.
-        let (src_rem, src_facts, src_va, src_meta) = match (src_res, src_heap) {
+        // zero LOCK CMPXCHG (separate L2-resident pending bitmap + plain-store slot_twin), and
+        // publishes before writing WC upload-heap tables (REMAINDERS/slot_facts/slot_address) so
+        // publish_no_twin never stalls on write-combining fill buffers.
+        let (src_rem, src_facts, src_va, src_tid, src_pend) = match (src_res, src_heap) {
             (Some((ss, shs)), _) => (
                 rems.map_or(0, |r| r.read_rem(shs as usize)),
                 rems.map_or([0; FACT_WORDS], |r| r.read_facts(shs as usize)),
                 if eng { crate::engine::slot_address_of(ss) } else { 0 },
-                v.slot_meta[ss].load(Acquire),
+                v.slot_twin[ss].load(Acquire),
+                v.is_slot_pending(ss),
             ),
             (None, Some((_, src_rec))) => {
                 let t_sr = crate::descdiag::copy_sub_begin(crate::descdiag::Part::SideRead);
                 let snap = src_rec.read();
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::SideRead, t_sr);
-                (snap.rem, snap.facts, snap.va, snap.meta)
+                (snap.rem, snap.facts, snap.va, snap.twin_id, snap.pending)
             }
             (None, None) => unreachable!(),
         };
-        let src_pend = (src_meta & flat::FLAG_PENDING) != 0;
         match (dst_res, dst_heap) {
             (Some((ds, dhs)), _) => {
-                let slot = &v.slot_meta[ds];
-                let old_dst_meta = slot.load(Acquire);
-                let dst_pend = (old_dst_meta & flat::FLAG_PENDING) != 0;
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
-                if src_pend || dst_pend {
+                if src_pend || v.is_slot_pending(ds) {
                     let _ = crate::pending::carry(dst, src);
-                    // Preserve FLAG_PENDING managed under (OVER, KEPT); update twin_id bits only.
-                    let tid = src_meta & flat::TWIN_ID_MASK;
-                    let mut cur = slot.load(Relaxed);
-                    loop {
-                        let next = (cur & !flat::TWIN_ID_MASK) | tid;
-                        if next == cur {
-                            break;
-                        }
-                        match slot.compare_exchange_weak(cur, next, Release, Relaxed) {
-                            Ok(_) => break,
-                            Err(actual) => cur = actual,
-                        }
-                    }
-                } else if (old_dst_meta & flat::TWIN_ID_MASK) != (src_meta & flat::TWIN_ID_MASK) {
-                    // Fast path (99.5% of copies): neither src nor dst is pending; update twin_id
-                    // via CAS preserving FLAG_PENDING in case a concurrent made_over/keep sets it.
-                    let tid = src_meta & flat::TWIN_ID_MASK;
-                    let mut cur = old_dst_meta;
-                    loop {
-                        let next = (cur & !flat::TWIN_ID_MASK) | tid;
-                        if next == cur {
-                            break;
-                        }
-                        match slot.compare_exchange_weak(cur, next, Release, Relaxed) {
-                            Ok(_) => break,
-                            Err(actual) => cur = actual,
-                        }
-                    }
+                }
+                let slot = &v.slot_twin[ds];
+                if slot.load(Relaxed) != src_tid {
+                    slot.store(src_tid, Release);
                 }
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
                 let t_o3 = crate::descdiag::copy_sub_begin(crate::descdiag::Part::O3CarryView);
                 crate::o3::carry_view(dst, src);
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::O3CarryView, t_o3);
+
+                truth::copied(dst, src);
+                v.publish_resolved_with_twin(dev, dst, ds, dhs, src_tid, src_va);
 
                 match rems {
                     Some(r) => {
@@ -1701,18 +1704,13 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
                 if eng {
                     crate::engine::slot_address(ds, src_va);
                 }
-                truth::copied(dst, src);
-                v.publish_resolved_with_twin(dev, dst, ds, dhs, src_meta & flat::TWIN_ID_MASK);
             }
             (None, Some((_, dst_rec))) => {
-                let old_dst_meta = dst_rec.read_meta();
-                let dst_pend = (old_dst_meta & flat::FLAG_PENDING) != 0;
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
-                if src_pend || dst_pend {
+                if src_pend || dst_rec.read_pending() {
                     let _ = crate::pending::carry(dst, src);
                 }
-                // Write side fields + twin_id while preserving FLAG_PENDING managed by pending::*.
-                dst_rec.write_copy_preserve_pending(src_rem, src_facts, src_va, src_meta & flat::TWIN_ID_MASK);
+                dst_rec.write_copy(src_rem, src_facts, src_va, src_tid);
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
                 let t_o3 = crate::descdiag::copy_sub_begin(crate::descdiag::Part::O3CarryView);
@@ -2463,7 +2461,7 @@ mod opt_tests {
             carry_twin(b, a);
             assert!(twin_src(b), "mode={mode:?}: copy carried twin to b");
             if mode != flat::FlatMode::Off {
-                let td = flat::get_twin(flat_get_meta(b).unwrap() & flat::TWIN_ID_MASK).unwrap();
+                let td = flat::get_twin(flat_get_twin_id(b).unwrap()).unwrap();
                 assert_eq!(td, flat::TwinData { res_raw, first: 16, n: 8, rem: 4, uav: false });
             }
             carry_twin(b, c);

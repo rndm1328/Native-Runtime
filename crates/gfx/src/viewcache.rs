@@ -1082,7 +1082,7 @@ fn cbv_inner(dev: &ID3D12Device, res: *mut c_void, gpu: u64, bytes: u32, dest: D
 
 /// Drop evicted resource references off the Present thread and outside shard locks so a
 /// sole-owner `ID3D12Resource::Release` (`D3DKMTDestroyAllocation`) never stalls `Present`.
-fn drop_evicted_resources(dead: Vec<ID3D12Resource>) {
+pub(crate) fn drop_evicted_resources(dead: Vec<ID3D12Resource>) {
     if dead.is_empty() {
         return;
     }
@@ -1151,9 +1151,7 @@ pub(crate) fn frame_done() {
         }
     }
     drop_evicted_resources(dead_res);
-    if (now & 63) == 0 {
-        crate::views::flat::sweep_twins(now);
-    }
+    crate::views::flat::sweep_twins_slice(now, shard_idx, SHARDS);
     SHARD_KEPT[shard_idx].store(kept_shard, std::sync::atomic::Ordering::Relaxed);
     if freed > 0 {
         FREED.add(freed);

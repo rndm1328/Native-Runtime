@@ -66,10 +66,7 @@ pub(crate) fn test_set_mode(m: FlatMode) -> FlatMode {
     prev
 }
 
-/// Bit 31 of `meta`: this handle may have an entry in `pending::KEPT` or `pending::OVER`.
-/// Invariant: set BEFORE inserting into `pending`, cleared AFTER removing from `pending`.
-pub(crate) const FLAG_PENDING: u32 = 1 << 31;
-/// Bits 0..30 of `meta`: generation-tagged interned `TwinSrc` id (`0` = no raw twin).
+/// Bits 0..30: generation-tagged interned `TwinSrc` id (`0` = no raw twin).
 pub(crate) const TWIN_ID_MASK: u32 = 0x3FFF_FFFF;
 
 const TWIN_IDX_MASK: u32 = 0x000F_FFFF; // 20 bits: up to 1,048,575 live unique twin entries
@@ -99,20 +96,23 @@ pub(crate) struct FlatSnapshot {
     pub(crate) rem: u32,
     pub(crate) facts: [u32; FACT_WORDS],
     pub(crate) va: u64,
-    pub(crate) meta: u32,
+    pub(crate) twin_id: u32,
+    pub(crate) pending: bool,
 }
 
 /// One 64-byte cache-line-aligned seqlock record per handle in an ordinary CPU-only heap.
 ///
 /// Every payload field is stored as an atomic so concurrent optimistic readers and writers have
 /// zero Rust/C++20 data-race UB while compiling to plain loads/stores on x86-64. Writers serialize
-/// on `ver`'s low bit (odd = write in progress; even = consistent).
+/// on `ver`'s low bit (odd = write in progress; even = consistent). `pending` lives in its own
+/// word, managed exclusively under `(OVER, KEPT)` locks in `pending.rs`, so `copy_descriptor` and
+/// `set_twin` never contend or CAS with pending transitions.
 #[repr(C, align(64))]
 pub(crate) struct FlatRecord {
     ver: AtomicU32,
     rem: AtomicU32,
-    meta: AtomicU32,
-    _pad: u32,
+    twin_id: AtomicU32,
+    pending: AtomicU32,
     va: AtomicU64,
     facts: [AtomicU32; FACT_WORDS],
 }
@@ -124,8 +124,8 @@ impl FlatRecord {
         Self {
             ver: AtomicU32::new(0),
             rem: AtomicU32::new(0),
-            meta: AtomicU32::new(0),
-            _pad: 0,
+            twin_id: AtomicU32::new(0),
+            pending: AtomicU32::new(0),
             va: AtomicU64::new(0),
             facts: [const { AtomicU32::new(0) }; FACT_WORDS],
         }
@@ -158,46 +158,36 @@ impl FlatRecord {
                 continue;
             }
             let rem = self.rem.load(Relaxed);
-            let meta = self.meta.load(Relaxed);
+            let twin_id = self.twin_id.load(Relaxed);
             let va = self.va.load(Relaxed);
             let facts = std::array::from_fn(|i| self.facts[i].load(Relaxed));
             std::sync::atomic::fence(Acquire);
             if self.ver.load(Relaxed) == v0 {
-                return FlatSnapshot { rem, facts, va, meta };
+                let pending = self.pending.load(Acquire) != 0;
+                return FlatSnapshot { rem, facts, va, twin_id, pending };
             }
             std::hint::spin_loop();
         }
     }
 
-    /// Single-word atomic read of `meta` (no retry needed when only `twin_id`/`FLAG_PENDING` is read).
+    /// Single-word atomic read of `twin_id`.
     #[inline]
-    pub(crate) fn read_meta(&self) -> u32 {
-        self.meta.load(Acquire)
+    pub(crate) fn read_twin_id(&self) -> u32 {
+        self.twin_id.load(Acquire)
     }
 
-    /// Write every field coherently in one seqlock pass, returning the previous `meta` word.
+    /// Single-word atomic read of `pending` (independent of seqlock).
     #[inline]
-    pub(crate) fn write_all_and_old_meta(&self, s: FlatSnapshot) -> u32 {
-        let v = self.lock_write();
-        let old_meta = self.meta.load(Relaxed);
-        self.rem.store(s.rem, Relaxed);
-        self.meta.store(s.meta, Relaxed);
-        self.va.store(s.va, Relaxed);
-        for i in 0..FACT_WORDS {
-            self.facts[i].store(s.facts[i], Relaxed);
-        }
-        self.unlock_write(v);
-        old_meta
+    pub(crate) fn read_pending(&self) -> bool {
+        self.pending.load(Acquire) != 0
     }
 
-    /// Write side metadata + `twin_id` coherently while preserving `FLAG_PENDING` (managed
-    /// exclusively under `(OVER, KEPT)` locks in `pending.rs`).
+    /// Write side metadata + `twin_id` coherently under seqlock without touching `pending`.
     #[inline]
-    pub(crate) fn write_copy_preserve_pending(&self, rem: u32, facts: [u32; FACT_WORDS], va: u64, twin_id: u32) {
+    pub(crate) fn write_copy(&self, rem: u32, facts: [u32; FACT_WORDS], va: u64, twin_id: u32) {
         let v = self.lock_write();
-        let cur = self.meta.load(Relaxed);
         self.rem.store(rem, Relaxed);
-        self.meta.store((cur & !TWIN_ID_MASK) | (twin_id & TWIN_ID_MASK), Relaxed);
+        self.twin_id.store(twin_id & TWIN_ID_MASK, Relaxed);
         self.va.store(va, Relaxed);
         for i in 0..FACT_WORDS {
             self.facts[i].store(facts[i], Relaxed);
@@ -228,23 +218,18 @@ impl FlatRecord {
         self.unlock_write(v);
     }
 
-    /// Replace the `twin_id` bits of `meta` while preserving `FLAG_PENDING`.
+    /// Replace `twin_id` coherently under seqlock without touching `pending`.
     #[inline]
     pub(crate) fn write_twin_id(&self, twin_id: u32) {
         let v = self.lock_write();
-        let cur = self.meta.load(Relaxed);
-        self.meta.store((cur & !TWIN_ID_MASK) | (twin_id & TWIN_ID_MASK), Relaxed);
+        self.twin_id.store(twin_id & TWIN_ID_MASK, Relaxed);
         self.unlock_write(v);
     }
 
-    /// Set or clear `FLAG_PENDING` while preserving `twin_id`.
+    /// Set or clear `pending` directly (plain Release store; managed under `(OVER, KEPT)` locks).
     #[inline]
     pub(crate) fn set_pending(&self, on: bool) {
-        let v = self.lock_write();
-        let cur = self.meta.load(Relaxed);
-        let next = if on { cur | FLAG_PENDING } else { cur & !FLAG_PENDING };
-        self.meta.store(next, Relaxed);
-        self.unlock_write(v);
+        self.pending.store(on as u32, Release);
     }
 }
 
@@ -484,10 +469,14 @@ pub(crate) fn intern_live() -> usize {
     TWIN_INTERN_LIVE.load(Relaxed)
 }
 
-/// Reclaim interned twin entries whose `ID3D12Resource` has no other owner (`refs == 1`) and has
-/// not been used for >64 presents. Freed resources are dropped after a 4-present grace window off
-/// the `TWIN_OWNER` lock, and their slot index is then recycled with `gen + 1`.
-pub(crate) fn sweep_twins(now: u64) {
+/// Reclaim one slice (`slice` of `slices`) of interned twin entries whose `ID3D12Resource` has no
+/// other owner (`refs == 1`) and has not been used for >64 presents. Freed resources past the
+/// 4-present grace window are handed to `viewcache`'s async reaper thread so `Present` never
+/// stalls on `D3DKMTDestroyAllocation`, and their slot index is recycled with `gen + 1`.
+pub(crate) fn sweep_twins_slice(now: u64, slice: usize, slices: usize) {
+    if mode() == FlatMode::Off || slices == 0 {
+        return;
+    }
     let mut to_drop: Vec<ID3D12Resource> = Vec::new();
     {
         let mut g = TWIN_OWNER.lock().unwrap_or_else(|e| e.into_inner());
@@ -503,8 +492,9 @@ pub(crate) fn sweep_twins(now: u64) {
                 i += 1;
             }
         }
-        // Stage 2: retire live entries with sole-owner COM ref and age > 64 presents.
-        for idx in 0..o.owned.len() {
+        // Stage 2: retire live entries in this slice with sole-owner COM ref and age > 64 presents.
+        let mut idx = slice % slices;
+        while idx < o.owned.len() {
             let retire = match o.owned[idx].as_ref() {
                 Some((_, _, res)) => {
                     let used = twin_slot(idx).map_or(0, |s| s.used.load(Relaxed));
@@ -523,10 +513,18 @@ pub(crate) fn sweep_twins(now: u64) {
                     o.live = o.live.saturating_sub(1);
                 }
             }
+            idx += slices;
         }
         TWIN_INTERN_LIVE.store(o.live, Relaxed);
     }
-    drop(to_drop);
+    crate::viewcache::drop_evicted_resources(to_drop);
+}
+
+#[cfg(test)]
+pub(crate) fn sweep_twins(now: u64) {
+    let prev = test_set_mode(FlatMode::On);
+    sweep_twins_slice(now, 0, 1);
+    test_set_mode(prev);
 }
 
 #[cfg(test)]
@@ -535,7 +533,7 @@ mod tests {
 
     /// I1 stress test: 8 threads with fixed deterministic seeds and fixed operation count
     /// concurrently write and read shared `FlatRecord` slots; every read must observe a coherent
-    /// write (zero torn tuples across `rem`, `facts`, `va`, and `meta`).
+    /// write (zero torn tuples across `rem`, `facts`, `va`, and `twin_id`).
     #[test]
     fn seqlock_eight_threads_no_torn_records() {
         const SLOTS: usize = 16;
@@ -559,8 +557,8 @@ mod tests {
                             let k = (tid << 20) | (step + 1);
                             let facts = std::array::from_fn(|i| k.wrapping_add(i as u32 * 17));
                             let va = ((k as u64) << 24) | (k as u64);
-                            let meta = (k & TWIN_ID_MASK) | if (k & 1) != 0 { FLAG_PENDING } else { 0 };
-                            records[slot].write_all_and_old_meta(FlatSnapshot { rem: k, facts, va, meta });
+                            let twin_id = k & TWIN_ID_MASK;
+                            records[slot].write_copy(k, facts, va, twin_id);
                         } else {
                             // Reader: every field must agree on the same tag `k` (or all zeros initially).
                             let s = records[slot].read();
@@ -568,16 +566,15 @@ mod tests {
                             if s.rem == 0 {
                                 assert_eq!(s.facts, [0; FACT_WORDS], "torn zero read on facts");
                                 assert_eq!(s.va, 0, "torn zero read on va");
-                                assert_eq!(s.meta, 0, "torn zero read on meta");
+                                assert_eq!(s.twin_id, 0, "torn zero read on twin_id");
                             } else {
                                 let k = s.rem;
                                 let expected_facts = std::array::from_fn(|i| k.wrapping_add(i as u32 * 17));
                                 let expected_va = ((k as u64) << 24) | (k as u64);
-                                let expected_meta =
-                                    (k & TWIN_ID_MASK) | if (k & 1) != 0 { FLAG_PENDING } else { 0 };
+                                let expected_tid = k & TWIN_ID_MASK;
                                 assert_eq!(s.facts, expected_facts, "torn facts for tag {k:#x}");
                                 assert_eq!(s.va, expected_va, "torn va for tag {k:#x}");
-                                assert_eq!(s.meta, expected_meta, "torn meta for tag {k:#x}");
+                                assert_eq!(s.twin_id, expected_tid, "torn twin_id for tag {k:#x}");
                             }
                         }
                     }
@@ -638,5 +635,30 @@ mod tests {
             get_twin(id2),
             Some(TwinData { res_raw: raw_b, first: 24, n: 64, rem: 8, uav: true })
         );
+    }
+
+    /// Incremental 64-slice sweep only retires entries matching `idx % slices == slice`, keeping
+    /// per-present work bounded without stalling a single frame.
+    #[test]
+    fn sweep_twins_slice_reclaims_only_its_slice() {
+        let dev = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| crate::make_device().unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        let res = crate::passes::tests::uav_buffer(&dev, 512);
+        let id = intern_twin(TwinSrc { res, first: 40, n: 16, rem: 0, uav: false });
+        let (idx, _) = unpack_twin_id(id).unwrap();
+        let slice = idx % 64;
+        let other_slice = (slice + 1) % 64;
+        let now = super::super::presents_now() + 70;
+        let prev = test_set_mode(FlatMode::On);
+        sweep_twins_slice(now, other_slice, 64);
+        assert!(get_twin(id).is_some(), "sweeping a different slice must not retire idx={idx}");
+        sweep_twins_slice(now, slice, 64);
+        assert_eq!(get_twin(id), None, "sweeping idx's own slice must retire it");
+        sweep_twins_slice(now + 5, other_slice, 64);
+        test_set_mode(prev);
     }
 }
