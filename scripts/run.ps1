@@ -141,8 +141,14 @@ if (-not [string]::IsNullOrWhiteSpace($FsrDll)) {
         }
     }
 }
-if (-not [string]::IsNullOrWhiteSpace($resolvedFsrDll) -and -not (Test-Path $resolvedFsrDll)) {
-    throw "FSR loader DLL does not exist: $resolvedFsrDll"
+if (-not [string]::IsNullOrWhiteSpace($resolvedFsrDll)) {
+    if (-not (Test-Path $resolvedFsrDll)) {
+        throw "FSR loader DLL does not exist: $resolvedFsrDll"
+    }
+    $gfxPatchesPath = Join-Path $env:VICTORY_SITES "gfx.patches.txt"
+    if ((Test-Path $gfxPatchesPath) -and -not (Select-String -Path $gfxPatchesPath -Pattern '^gfx_fsr_select\b' -Quiet)) {
+        Write-Warning "gfx.patches.txt is missing the opt-in gfx_fsr_select site; run .\scripts\setup-sites.ps1 (or victory-setup-amd --no-bcpack) so the title selects FSR on the default profile."
+    }
 }
 
 $gpuMismatch = Test-VictoryCacheGpuMatch -Marker $engineMarker -Gpu $gpu

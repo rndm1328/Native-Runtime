@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::pe::{fnv1a64, i32_at, reg64_name, u32_at, PeFile};
+use super::pe::{fnv1a64, i32_at, reg64_name, u32_at, u64_at, PeFile};
 
 #[derive(Clone, Debug)]
 pub struct PatchSite {
@@ -926,6 +926,195 @@ fn find_loader_words(pe: &PeFile) -> Result<(u64, u64), String> {
     Ok(hits[0])
 }
 
+/// Discovers the opt-in `gfx_fsr_select` patch site structurally from the PE import table:
+///   `amd_fidelityfx_loader_xbox.dll!ffxCreateContext` IAT slot
+///     -> `jmp [rip+disp32]` import thunk
+///     -> calling `.pdata` virtual method (upscaler `Create`)
+///     -> enclosing read-only vtable
+///     -> vtable-initializing constructor writing the global singleton
+///     -> singleton getter function (`lea rax, [rip+disp32]`)
+///     -> active-upscaler selector called immediately before `mov ecx, eax; call <getter>`
+///     -> 10-byte conditional-select epilogue `test al, al; mov eax, imm32; cmovne eax, ecx`
+///
+/// Patched only when `VICTORY_FSR_DLL` is set (`if-env VICTORY_FSR_DLL`) to `mov eax, ecx; nop*8`
+/// so the FidelityFX upscaler path is chosen on the default profile too while keeping default runs
+/// byte-for-byte unchanged.
+fn find_gfx_fsr_select(pe: &PeFile) -> Result<PatchSite, String> {
+    let iat_rva = pe
+        .find_import_iat_rva("amd_fidelityfx_loader_xbox.dll", "ffxCreateContext")
+        .ok_or("sites: ffxCreateContext import from amd_fidelityfx_loader_xbox.dll not found")?;
+
+    let t_sec = pe.text_section();
+    let t_rva = t_sec.rva;
+    let text = pe.text_bytes();
+    let t_end = t_rva + text.len();
+
+    // 1) Find `jmp qword ptr [rip + disp32]` (`FF 25 disp32`) targeting the IAT slot.
+    let mut thunks = Vec::new();
+    let mut i = 0;
+    while i + 6 <= text.len() {
+        if text[i] == 0xff && text[i + 1] == 0x25 {
+            let target = (t_rva as isize + i as isize + 6 + i32_at(text, i + 2) as isize) as usize;
+            if target == iat_rva {
+                thunks.push(t_rva + i);
+            }
+        }
+        i += 1;
+    }
+    if thunks.len() != 1 {
+        return Err(format!("sites: expected 1 ffxCreateContext IAT thunk, found {}", thunks.len()));
+    }
+    let thunk_rva = thunks[0];
+
+    // 2) Find the `.pdata` function calling the thunk (`E8 rel32`).
+    let mut create_fns = HashSet::new();
+    i = 0;
+    while i + 5 <= text.len() {
+        if text[i] == 0xe8 {
+            let ins_rva = t_rva + i;
+            let target = (ins_rva as isize + 5 + i32_at(text, i + 1) as isize) as usize;
+            if target == thunk_rva {
+                if let Some((_, f)) = pe.func_containing(ins_rva) {
+                    create_fns.insert(f.0);
+                }
+            }
+        }
+        i += 1;
+    }
+    if create_fns.len() != 1 {
+        return Err(format!("sites: expected 1 ffxCreateContext caller function, found {}", create_fns.len()));
+    }
+    let create_va = pe.image_base + *create_fns.iter().next().unwrap() as u64;
+
+    // 3) Locate `create_va` in read-only data sections and walk back to the vtable start.
+    let is_code_va = |va: u64| -> bool {
+        va.checked_sub(pe.image_base)
+            .and_then(|d| usize::try_from(d).ok())
+            .is_some_and(|r| r >= t_rva && r < t_end)
+    };
+    let mut vtable_starts = HashSet::new();
+    for sec in &pe.sections {
+        if (sec.chars & 0x2000_0000 != 0) || (sec.chars & 0x8000_0000 != 0) {
+            continue; // skip executable and writable sections
+        }
+        let sb = pe.section_bytes(sec);
+        let mut off = 0usize;
+        while off + 8 <= sb.len() {
+            if u64_at(sb, off) == create_va {
+                let mut start_off = off;
+                while start_off >= 8 && is_code_va(u64_at(sb, start_off - 8)) {
+                    start_off -= 8;
+                }
+                vtable_starts.insert(sec.rva + start_off);
+            }
+            off += 8;
+        }
+    }
+    if vtable_starts.len() != 1 {
+        return Err(format!("sites: expected 1 FSR vtable start, found {}", vtable_starts.len()));
+    }
+    let vtable_rva = *vtable_starts.iter().next().unwrap();
+
+    // 4) Find `lea reg, [rip + disp32]` targeting `vtable_rva`, then the subsequent
+    //    `mov [rip + disp32], reg` storing that vtable into the global singleton object.
+    let mut singletons = HashSet::new();
+    i = 0;
+    while i + 7 <= text.len() {
+        let rex = text[i];
+        if (rex == 0x48 || rex == 0x4c) && text[i + 1] == 0x8d && (text[i + 2] & 0xc7) == 0x05 {
+            let ins_rva = t_rva + i;
+            let target = (ins_rva as isize + 7 + i32_at(text, i + 3) as isize) as usize;
+            if target == vtable_rva {
+                let vt_reg = (((rex >> 2) & 1) << 3) | ((text[i + 2] >> 3) & 7);
+                let scan_end = (i + 96).min(text.len().saturating_sub(7));
+                for j in (i + 7)..=scan_end {
+                    let r2 = text[j];
+                    if (r2 == 0x48 || r2 == 0x4c) && text[j + 1] == 0x89 && (text[j + 2] & 0xc7) == 0x05 {
+                        let src_reg = (((r2 >> 2) & 1) << 3) | ((text[j + 2] >> 3) & 7);
+                        if src_reg == vt_reg {
+                            let s_rva = (t_rva as isize + j as isize + 7 + i32_at(text, j + 3) as isize) as usize;
+                            if pe.va_in_writable_data(pe.image_base + s_rva as u64) {
+                                singletons.insert(s_rva);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if singletons.len() != 1 {
+        return Err(format!("sites: expected 1 FSR singleton object, found {}", singletons.len()));
+    }
+    let singleton_rva = *singletons.iter().next().unwrap();
+
+    // 5) Find the singleton getter function (`lea rax, [rip + disp32]` targeting `singleton_rva`).
+    let mut getters = HashSet::new();
+    i = 0;
+    while i + 7 <= text.len() {
+        if text[i] == 0x48 && text[i + 1] == 0x8d && text[i + 2] == 0x05 {
+            let ins_rva = t_rva + i;
+            let target = (ins_rva as isize + 7 + i32_at(text, i + 3) as isize) as usize;
+            if target == singleton_rva {
+                if let Some((_, f)) = pe.func_containing(ins_rva) {
+                    getters.insert(f.0);
+                }
+            }
+        }
+        i += 1;
+    }
+    if getters.len() != 1 {
+        return Err(format!("sites: expected 1 upscaler singleton getter, found {}", getters.len()));
+    }
+    let getter_rva = *getters.iter().next().unwrap();
+
+    // 6) Find `call <selector>; mov ecx, eax; call <getter>` (`E8 disp32; 89 C1; E8 disp32`).
+    let mut selectors = HashSet::new();
+    i = 0;
+    while i + 12 <= text.len() {
+        if text[i] == 0xe8 && text[i + 5] == 0x89 && text[i + 6] == 0xc1 && text[i + 7] == 0xe8 {
+            let call2_rva = t_rva + i + 7;
+            let tgt2 = (call2_rva as isize + 5 + i32_at(text, i + 8) as isize) as usize;
+            if tgt2 == getter_rva {
+                let call1_rva = t_rva + i;
+                let tgt1 = (call1_rva as isize + 5 + i32_at(text, i + 1) as isize) as usize;
+                if let Some((_, f)) = pe.func_containing(tgt1) {
+                    if f.0 == tgt1 {
+                        selectors.insert(f);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if selectors.len() != 1 {
+        return Err(format!("sites: expected 1 active-upscaler selector function, found {}", selectors.len()));
+    }
+    let sel_fn = *selectors.iter().next().unwrap();
+    let sel_code = pe.func_bytes(sel_fn).ok_or("sites: upscaler selector bytes unreadable")?;
+
+    // 7) Inside the selector, find the unique 10-byte conditional-select sequence:
+    //    `test al, al` (84 c0); `mov eax, imm32` (b8 xx 00 00 00); `cmovne eax, ecx` (0f 45 c1).
+    let mut matches = Vec::new();
+    for off in 0..sel_code.len().saturating_sub(9) {
+        let w = &sel_code[off..off + 10];
+        if w[0] == 0x84
+            && w[1] == 0xc0
+            && w[2] == 0xb8
+            && w[3] != 0
+            && w[4..10] == [0x00, 0x00, 0x00, 0x0f, 0x45, 0xc1]
+        {
+            matches.push(sel_fn.0 + off);
+        }
+    }
+    if matches.len() != 1 {
+        return Err(format!("sites: expected 1 conditional-select epilogue in upscaler selector, found {}", matches.len()));
+    }
+    // Replace with `mov eax, ecx; nop * 8` (10 bytes), enabled only when `VICTORY_FSR_DLL` is set.
+    make_patch(pe, "gfx_fsr_select", matches[0], 10, "if-env VICTORY_FSR_DLL 89c89090909090909090")
+}
+
 pub fn discover_runtime_sites(pe: &PeFile) -> Result<DiscoveredSites, String> {
     let caller_counts = pe.caller_counts();
 
@@ -936,6 +1125,7 @@ pub fn discover_runtime_sites(pe: &PeFile) -> Result<DiscoveredSites, String> {
     let (output_patches, output_globals) = find_output_sites(pe)?;
     gfx_patches.extend(output_patches);
     gfx_patches.extend(find_hang_traps(pe)?);
+    gfx_patches.push(find_gfx_fsr_select(pe)?);
 
     let mut gfx_sites = vec![("fence_table".into(), fence_table)];
     gfx_sites.extend(output_globals);

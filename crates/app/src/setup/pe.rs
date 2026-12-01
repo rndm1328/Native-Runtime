@@ -146,6 +146,61 @@ impl PeFile {
         self.read_rva(rva, n)
     }
 
+    pub fn read_cstr_rva(&self, rva: usize) -> Option<&str> {
+        for s in &self.sections {
+            if rva >= s.rva && rva < s.rva + s.file_size {
+                let start = s.file_off + (rva - s.rva);
+                let end = (s.file_off + s.file_size).min(self.data.len());
+                let slice = self.data.get(start..end)?;
+                let nul = slice.iter().position(|&b| b == 0)?;
+                return std::str::from_utf8(&slice[..nul]).ok();
+            }
+        }
+        None
+    }
+
+    /// Looks up the IAT slot RVA of named import `dll_name!sym_name` in PE32+ DataDirectory[1].
+    pub fn find_import_iat_rva(&self, dll_name: &str, sym_name: &str) -> Option<usize> {
+        let pe = u32_at(&self.data, 0x3c) as usize;
+        let opt = pe + 24;
+        let num_dirs = u32_at(&self.data, opt + 108);
+        if num_dirs < 2 {
+            return None;
+        }
+        let imp_rva = u32_at(&self.data, opt + 112 + 8) as usize;
+        if imp_rva == 0 {
+            return None;
+        }
+        for i in 0..4096usize {
+            let desc = self.read_rva(imp_rva + i * 20, 20)?;
+            let ilt = u32_at(desc, 0) as usize;
+            let name_rva = u32_at(desc, 12) as usize;
+            let iat = u32_at(desc, 16) as usize;
+            if ilt == 0 && name_rva == 0 && iat == 0 {
+                break;
+            }
+            let Some(dll) = self.read_cstr_rva(name_rva) else { continue };
+            if !dll.eq_ignore_ascii_case(dll_name) {
+                continue;
+            }
+            let thunk_rva = if ilt != 0 { ilt } else { iat };
+            for idx in 0..4096usize {
+                let entry = u64_at(self.read_rva(thunk_rva + idx * 8, 8)?, 0);
+                if entry == 0 {
+                    break;
+                }
+                if (entry & (1u64 << 63)) != 0 {
+                    continue;
+                }
+                let hint_rva = entry as usize;
+                if self.read_cstr_rva(hint_rva + 2) == Some(sym_name) {
+                    return Some(iat + idx * 8);
+                }
+            }
+        }
+        None
+    }
+
     pub fn va_is_readable(&self, va: u64, n: usize) -> bool {
         self.read_va(va, n).is_some()
     }
