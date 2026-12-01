@@ -32,26 +32,25 @@ Development PC:
 | OS | Windows 11 Home (build 26300), DirectX 12 Agility SDK `1.620.x` |
 
 Open-world frame rate with the [recommended settings](#launching): release build, 2560x1440 output, ray tracing off,
-a warm pipeline cache. The first column is the current build; the other three are 150-second runs made before the
-descriptor-path rework.
+150-second runs with a warm pipeline cache. The first column is the current build; the other three were measured
+before the descriptor-path rework.
 
-| Open world | Current build, diagnostics off (3 runs, 180 s) | Earlier build, standing still (5 runs) | Earlier build, reduced render size (1 run) | Earlier build, moving through the world (1 run) |
+| Open world | Current build, standing still (5 runs) | Earlier build, standing still (5 runs) | Earlier build, reduced render size (1 run) | Earlier build, moving through the world (1 run) |
 |---|---|---|---|---|
-| Average frame rate | 27.8–28.5 fps | 25.4–27.7 fps | 27.5 fps | 23.9 fps |
+| Average frame rate | 27.5–28.0 fps | 25.4–27.7 fps | 27.5 fps | 23.9 fps |
 | Median frame rate | 30 fps | 30 fps | 30 fps | 30 fps |
-| 1% low | 14.9–15.0 fps | 10.0–14.9 fps | 14.9 fps | 10.0 fps |
-| 0.1% low | 5.0–7.5 fps | 7.5–10.0 fps | 9.9 fps | 7.5 fps |
-| Share of time in on-time (33 ms) frames | 87–91% | 71–85% | 84% | 61% |
+| 1% low | 10.0–14.9 fps | 10.0–14.9 fps | 14.9 fps | 10.0 fps |
+| 0.1% low | 6.0–7.5 fps | 7.5–10.0 fps | 9.9 fps | 7.5 fps |
+| Share of time in on-time (33 ms) frames | 85–88% | 71–85% | 84% | 61% |
 
-- The current-build runs have the listener, overlay and stills off. Their world frames: median 33.3 ms, 99th
-  percentile 66.8–67.2 ms, 99.9th percentile 133–200 ms. The world loaded 8 to 10 seconds after Enter was pressed in
-  two of the runs and 22 seconds after in the third; the two that loaded sooner count more of the streaming-in period
-  as open world.
+- Three further runs of the current build, 180 seconds each with the listener, overlay and stills off, measured
+  27.8–28.5 fps on average, a 1% low of 14.9–15.0 fps and 87–91% of world time in on-time frames. Their world
+  frames: median 33.3 ms, 99th percentile 66.8–67.2 ms, 99.9th percentile 133–200 ms.
 - The title paces itself at 30 fps, so 30 is the ceiling. The average falls below it because of late frames, which
   cluster in the first minute or so after the world loads and while new parts of the world stream in.
 - Run-to-run spread is large. A frame is either on time (33 ms) or late by whole intervals (67 ms, 100 ms), so the
-  1% low sits at about 15 fps when fewer than 1% of world frames take 100 ms or more, and at 10 fps otherwise. Four
-  of the five standing-still runs measured 14.6–14.9 fps and one measured 10.0 fps.
+  1% low sits at about 15 fps when fewer than 1% of world frames take 100 ms or more, and at 10 fps otherwise. On
+  both builds, four of the five standing-still runs measured 14.6–14.9 fps and one measured 10.0 fps.
 - The reduced-render run sets `VICTORY_OUTPUT_RENDER=game`: the world is rendered at 1706x960 and the title's own
   upscaler fills the 2560x1440 output, where the default keeps the world render at 2560x1440. It is one run, and its
   figures are inside the range of the full-size runs.
