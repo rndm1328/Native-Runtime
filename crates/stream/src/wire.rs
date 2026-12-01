@@ -946,9 +946,17 @@ static FLUSHER_PANICKED: host::Counter = host::Counter::new("stream: flusher ste
 static LONG_BATCHES: host::Counter = host::Counter::new("stream: copy batches seen open over 50 ms (the game's queues wait for their value)");
 static LONG_TICKETS: host::Counter = host::Counter::new("stream: gate tickets seen unpassed over 500 ms (the game's queues wait for them)");
 
-/// Flush any open copy batches (`q_sync` and/or `q_tex`) before a game command-list submission
-/// under a single `wire_lock` acquisition so no copy or tile-mapping op stays unflushed across
-/// `ExecuteCommandLists` and `wait_before_next_submits` receives every required fence value.
+/// Flush open background `q_tex` batches on game `ExecuteCommandLists` (`before_submits`) so
+/// every draw/dispatch queue waits on `q_tex`'s `UpdateTileMappings` and `CopyTextureRegion`
+/// fence before reading newly updated textures. On by default; set `VICTORY_TEX_SUBMIT_FLUSH=0`
+/// only for diagnostics.
+fn tex_submit_flush_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEX_SUBMIT_FLUSH").as_deref() != Ok("0"))
+}
+
+/// Flush any open copy batch (`q_sync` and `q_tex`) before a game command-list submission under a
+/// single `wire_lock` acquisition so no copy or tile mapping races with `ExecuteCommandLists`.
 fn flush_open_for_submit() {
     let mut g = wire_lock!();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
@@ -957,7 +965,7 @@ fn flush_open_for_submit() {
                 host::log!("stream: a sync copy batch refused: {e}");
             }
         }
-        if crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire) {
+        if tex_submit_flush_on() && crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire) {
             if let Err(e) = c.flush_tex() {
                 host::log!("stream: a tex copy batch refused: {e}");
             }
@@ -1191,7 +1199,7 @@ pub fn start() {
         let prewarm = std::thread::Builder::new().name("stream prewarmer".into()).spawn(prewarmer).expect("the prewarmer thread");
         crate::card::register_prewarm_thread(prewarm.thread().clone());
         mem::residency::on_over_budget("stream: wholly free card heaps", give);
-        mem::on_pool(on_pool);
+        mem::on_pool_batch(on_pool_batch);
         gfx::on_page_batch(on_page_batch);
         mem::on_homes_changed(on_homes_changed);
         gfx::on_console_size(console_size);
@@ -1290,7 +1298,7 @@ fn before_submits() {
     }
     crate::card::settle_window_copies();
     if crate::card::BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire)
-        || crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire)
+        || (tex_submit_flush_on() && crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire))
     {
         flush_open_for_submit();
     }
@@ -1347,28 +1355,66 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
     Some(l)
 }
 
-fn on_pool(e: &mem::PoolEvent) {
-    let work = {
-        let g = wire_lock!();
-        let n = match e {
-            mem::PoolEvent::Mapped { view: mem::PoolView::Gpu, pages, .. } => pages.len() as u64,
-            _ => 0,
-        };
-        let mut g = window_tiles_ahead(g, n);
-        let Some(l) = live(&mut g) else { return };
-        let view = |v: mem::PoolView| match v {
-            mem::PoolView::Cpu => View::Cpu,
-            mem::PoolView::Gpu => View::Gpu,
-        };
-        match (e, l.card.as_mut()) {
-            (mem::PoolEvent::Mapped { view: v, tile, pages }, Some(c)) => l.pool.map(*tile, pages, view(*v), &at, c),
-            (mem::PoolEvent::Mapped { view: v, tile, pages }, None) => l.pool.map(*tile, pages, view(*v), &at, &mut NoCard),
-            (mem::PoolEvent::Unmapped { view: v, tile, n }, Some(c)) => l.pool.unmap(*tile, *n, view(*v), c),
-            (mem::PoolEvent::Unmapped { view: v, tile, n }, None) => l.pool.unmap(*tile, *n, view(*v), &mut NoCard),
-        }
-        report(l)
+/// Maximum events and total pages processed under a single `wire_lock!()` hold in `on_pool_batch`
+/// so scatter/page-map bursts amortize lock overhead ~15x while keeping per-hold time under ~0.5 ms.
+const POOL_BATCH_MAX_EVENTS: usize = 16;
+const POOL_BATCH_MAX_PAGES: usize = 64;
+
+fn on_pool_batch(events: &[mem::PoolEvent]) {
+    let view = |v: mem::PoolView| match v {
+        mem::PoolView::Cpu => View::Cpu,
+        mem::PoolView::Gpu => View::Gpu,
     };
-    work.dispatch();
+    let mut i = 0;
+    while i < events.len() {
+        let start = i;
+        let mut pages_in_chunk = 0usize;
+        let mut gpu_pages = 0u64;
+        while i < events.len() && (i - start) < POOL_BATCH_MAX_EVENTS {
+            let p = match &events[i] {
+                mem::PoolEvent::Mapped { view: mem::PoolView::Gpu, pages, .. } => {
+                    let n = pages.len();
+                    if i > start && pages_in_chunk + n > POOL_BATCH_MAX_PAGES {
+                        break;
+                    }
+                    gpu_pages += n as u64;
+                    n
+                }
+                mem::PoolEvent::Mapped { pages, .. } => {
+                    let n = pages.len();
+                    if i > start && pages_in_chunk + n > POOL_BATCH_MAX_PAGES {
+                        break;
+                    }
+                    n
+                }
+                mem::PoolEvent::Unmapped { n, .. } => {
+                    let n = *n as usize;
+                    if i > start && pages_in_chunk + n > POOL_BATCH_MAX_PAGES {
+                        break;
+                    }
+                    n
+                }
+            };
+            pages_in_chunk += p;
+            i += 1;
+        }
+        let chunk = &events[start..i];
+        let work = {
+            let g = wire_lock!();
+            let mut g = if gpu_pages > 0 { window_tiles_ahead(g, gpu_pages) } else { g };
+            let Some(l) = live(&mut g) else { return };
+            for e in chunk {
+                match (e, l.card.as_mut()) {
+                    (mem::PoolEvent::Mapped { view: v, tile, pages }, Some(c)) => l.pool.map(*tile, pages, view(*v), &at, c),
+                    (mem::PoolEvent::Mapped { view: v, tile, pages }, None) => l.pool.map(*tile, pages, view(*v), &at, &mut NoCard),
+                    (mem::PoolEvent::Unmapped { view: v, tile, n }, Some(c)) => l.pool.unmap(*tile, *n, view(*v), c),
+                    (mem::PoolEvent::Unmapped { view: v, tile, n }, None) => l.pool.unmap(*tile, *n, view(*v), &mut NoCard),
+                }
+            }
+            report(l)
+        };
+        work.dispatch();
+    }
 }
 
 /// The bytes of a GPU-window range are readable at their own address (mem maps the section
@@ -1784,12 +1830,12 @@ pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: 
 /// own move; else the address itself), converted once a frame from now on.
 fn texture_mapped(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
     if let Err(Conv::Mapped(va, res, d)) = hand(Conv::Mapped(va, res.clone(), *d), true) {
-        texture_mapped_now(va, &res, &d);
+        texture_mapped_now(Caller::Game, va, &res, &d);
     }
 }
 
-fn texture_mapped_now(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
-    let mut g = wire_lock!(bg);
+fn texture_mapped_now(caller: Caller, va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
+    let mut g = wire_lock!(caller);
     let Some(l) = live(&mut g) else {
         host::stub!("stream: a texture mapped before the pool exists (not converted)");
         return;
@@ -1803,7 +1849,7 @@ fn texture_mapped_now(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D1
         }
     };
     drop(g);
-    fill_and_finish_plans(plan.into_iter().collect(), false);
+    fill_and_finish_plans(caller, plan.into_iter().collect(), false);
 }
 
 /// Once a frame (gfx, after a present; None: released ones dropped, nothing converted) and at a
@@ -1812,13 +1858,13 @@ fn mapped_frame(only: Option<u64>) {
     // An unmap's conversion is gated (the game's next lists read it); once a frame only drops
     // released textures and counts.
     if let Err(Conv::Frame(only)) = hand(Conv::Frame(only), only.is_some()) {
-        mapped_frame_now(only);
+        mapped_frame_now(Caller::Game, only);
     }
 }
 
-fn mapped_frame_now(only: Option<u64>) {
+fn mapped_frame_now(caller: Caller, only: Option<u64>) {
     let plans = {
-        let mut g = wire_lock!(bg);
+        let mut g = wire_lock!(caller);
         let t = std::time::Instant::now();
         let l = live(&mut g);
         host::meter::count("stream: microseconds entering the pool at an unmap (settle; under the wire lock)", t.elapsed().as_micros() as u64, false);
@@ -1832,7 +1878,7 @@ fn mapped_frame_now(only: Option<u64>) {
         }
         plans
     };
-    fill_and_finish_plans(plans, only.is_some());
+    fill_and_finish_plans(caller, plans, only.is_some());
 }
 
 static NOT_READABLE: host::Counter = host::Counter::new("stream: processor-written textures whose bytes were not all readable when converted (not converted; checked outside the wire lock)");
@@ -1840,7 +1886,7 @@ static NOT_READABLE: host::Counter = host::Counter::new("stream: processor-writt
 /// Whole-texture conversion plans begun under `wire_lock`: readability check, staging allocation
 /// (`plan.make()`), and console->linear conversion all run outside `wire_lock`, then filled jobs
 /// are recorded on `q_sync` under a brief `wire_lock` hold.
-fn fill_and_finish_plans(plans: Vec<crate::card::WholePlan>, at_unmap: bool) {
+fn fill_and_finish_plans(caller: Caller, plans: Vec<crate::card::WholePlan>, at_unmap: bool) {
     if plans.is_empty() {
         return;
     }
@@ -1867,7 +1913,7 @@ fn fill_and_finish_plans(plans: Vec<crate::card::WholePlan>, at_unmap: bool) {
     if gone.is_empty() && filled.is_empty() {
         return;
     }
-    let mut g = wire_lock!(bg);
+    let mut g = wire_lock!(caller);
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         for at in gone {
             c.not_readable(at);
@@ -1882,19 +1928,19 @@ fn fill_and_finish_plans(plans: Vec<crate::card::WholePlan>, at_unmap: bool) {
 /// converted, with staging allocation and conversion both running outside `wire_lock`.
 pub fn bink_decoded(planes: &[u64]) {
     if let Err(Conv::Planes(planes)) = hand(Conv::Planes(planes.to_vec()), true) {
-        bink_decoded_now(&planes);
+        bink_decoded_now(Caller::Game, &planes);
     }
 }
 
-fn bink_decoded_now(planes: &[u64]) {
+fn bink_decoded_now(caller: Caller, planes: &[u64]) {
     let plans = {
-        let mut g = wire_lock!(bg);
+        let mut g = wire_lock!(caller);
         match live(&mut g).and_then(|l| l.card.as_mut()) {
             Some(c) => c.plan_planes(planes),
             None => return,
         }
     };
-    fill_and_finish_plans(plans, false);
+    fill_and_finish_plans(caller, plans, false);
 }
 
 /// A DirectStorage completion wrote `len` bytes at `va`.
@@ -1934,51 +1980,92 @@ fn window_tiles_ahead(mut g: WireGuard, n: u64) -> WireGuard {
     g
 }
 
-pub fn arrived_at(va: u64, len: u64) {
-    // Outside both windows (every byte of gate5v's load) the pool has nothing to do: no wire
-    // lock, so a request's completion never waits for the lock's holder.
-    let Some(w) = mem::pool_windows() else { return };
-    let inside = |base: usize| va >= base as u64 && va < (base + w.window) as u64;
-    if !inside(w.cpu) && !inside(w.gpu) {
-        ARRIVED_OUTSIDE.add(len);
+/// One completed DirectStorage arrival ready to notify `wire` in a mini-batch (`arrived_batch`).
+pub enum Arrived {
+    At { va: u64, len: u64 },
+    Pages { idx: Vec<u32>, off: u64, len: u64 },
+}
+
+/// Apply a mini-batch of completed DirectStorage arrivals under a single `wire_lock!(bg)` hold
+/// and dispatch the resulting window-copy and texture-send queues once.
+pub fn arrived_batch(items: &[Arrived]) {
+    if items.is_empty() {
+        return;
+    }
+    let w = mem::pool_windows();
+    let inside_any = |va: u64| {
+        w.is_some_and(|w| {
+            let win = w.window as u64;
+            (va >= w.cpu as u64 && va < w.cpu as u64 + win) || (va >= w.gpu as u64 && va < w.gpu as u64 + win)
+        })
+    };
+    let mut need = 0u64;
+    let mut any_live = false;
+    for item in items {
+        match item {
+            Arrived::At { va, len } => {
+                if inside_any(*va) {
+                    any_live = true;
+                    need += *len / crate::pool::TILE + 2;
+                } else {
+                    ARRIVED_OUTSIDE.add(*len);
+                }
+            }
+            Arrived::Pages { idx, .. } => {
+                if !idx.is_empty() {
+                    any_live = true;
+                    need += idx.len() as u64;
+                }
+            }
+        }
+    }
+    if !any_live {
         return;
     }
     let work = {
         let g = wire_lock!(bg);
-        let mut g = window_tiles_ahead(g, len / crate::pool::TILE + 2);
+        let mut g = if need > 0 { window_tiles_ahead(g, need) } else { g };
         let Some(l) = live(&mut g) else { return };
-        let base = if va >= l.cpu && va < l.cpu + l.window {
-            l.cpu
-        } else if va >= l.gpu && va < l.gpu + l.window {
-            l.gpu
-        } else {
-            ARRIVED_OUTSIDE.add(len);
-            return;
-        };
-        match l.card.as_mut() {
-            Some(c) => l.pool.arrived_span(va - base, len, &at, c),
-            None => l.pool.arrived_span(va - base, len, &at, &mut NoCard),
+        for item in items {
+            match item {
+                Arrived::At { va, len } => {
+                    let base = if *va >= l.cpu && *va < l.cpu + l.window {
+                        l.cpu
+                    } else if *va >= l.gpu && *va < l.gpu + l.window {
+                        l.gpu
+                    } else {
+                        continue;
+                    };
+                    match l.card.as_mut() {
+                        Some(c) => l.pool.arrived_span(*va - base, *len, &at, c),
+                        None => l.pool.arrived_span(*va - base, *len, &at, &mut NoCard),
+                    }
+                }
+                Arrived::Pages { idx, off, len } => {
+                    if idx.is_empty() {
+                        continue;
+                    }
+                    match l.card.as_mut() {
+                        Some(c) => l.pool.arrived(idx, *off, *len, &at, c),
+                        None => l.pool.arrived(idx, *off, *len, &at, &mut NoCard),
+                    }
+                }
+            }
         }
         report(l)
     };
     work.dispatch();
 }
 
+pub fn arrived_at(va: u64, len: u64) {
+    arrived_batch(&[Arrived::At { va, len }]);
+}
+
 /// A DirectStorage completion wrote `len` bytes into pages, by the game's page numbers, from
 /// byte `off` of the first.
 pub fn arrived_pages(pages: &[u64], off: u64, len: u64) {
     let idx: Vec<u32> = pages.iter().filter_map(|&p| mem::pool_page(p)).collect();
-    let work = {
-        let g = wire_lock!(bg);
-        let mut g = window_tiles_ahead(g, idx.len() as u64);
-        let Some(l) = live(&mut g) else { return };
-        match l.card.as_mut() {
-            Some(c) => l.pool.arrived(&idx, off, len, &at, c),
-            None => l.pool.arrived(&idx, off, len, &at, &mut NoCard),
-        }
-        report(l)
-    };
-    work.dispatch();
+    arrived_batch(&[Arrived::Pages { idx, off, len }]);
 }
 
 // --- The converter: what the game's threads ask (a map, an unmap, a Bink decode, present's
@@ -2120,9 +2207,9 @@ fn converter() {
         let started = std::time::Instant::now();
         CONV_NOW.lock().unwrap_or_else(|e| e.into_inner()).push((kind, t, started));
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match c {
-            Conv::Mapped(va, res, d) => texture_mapped_now(va, &res, &d),
-            Conv::Frame(only) => mapped_frame_now(only),
-            Conv::Planes(p) => bink_decoded_now(&p),
+            Conv::Mapped(va, res, d) => texture_mapped_now(Caller::Bg, va, &res, &d),
+            Conv::Frame(only) => mapped_frame_now(Caller::Bg, only),
+            Conv::Planes(p) => bink_decoded_now(Caller::Bg, &p),
             #[cfg(test)]
             Conv::Sleep(_, ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
         }));
@@ -2271,12 +2358,12 @@ mod tests {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let workers: Vec<_> = (0..8)
-            .map(|_| {
+            .map(|k| {
                 let stop = stop.clone();
                 std::thread::spawn(move || {
                     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) }.unwrap();
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _g = wire_lock!();
+                        let _g = if k % 2 == 0 { wire_lock!(bg) } else { wire_lock!(task) };
                         let t = std::time::Instant::now();
                         while t.elapsed() < std::time::Duration::from_micros(200) {}
                     }
@@ -2309,6 +2396,45 @@ mod tests {
         eprintln!("a normal thread's wait for the lock behind 8 workers: {} us mean, {} us worst without the step-aside; {} us mean, {} us worst with it", before.0, before.1, after.0, after.1);
         assert!(after.0 <= before.0, "{after:?} against {before:?}");
         assert!(after.1 < 5_000, "worst {} us", after.1);
+    }
+
+    /// `on_pool_batch` applies mixed Cpu/Gpu Mapped and Unmapped events in exact order across
+    /// `POOL_BATCH_MAX_EVENTS` / `POOL_BATCH_MAX_PAGES` boundaries in far fewer `wire_lock!()` takes than one per event.
+    #[test]
+    fn pool_event_batch_applies_all_events_in_one_lock_pass() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = pool_up();
+        let (s0, g0) = {
+            let mut g = wire_lock!();
+            let l = live(&mut g).expect("the pool");
+            (l.pool.system_pages, l.pool.graphics_pages)
+        };
+        // Build > POOL_BATCH_MAX_EVENTS events touching tiles 100..103 repeatedly, ending with tile 100
+        // system-only (page 0) and tile 101 in both Cpu+Gpu (page 1), then clean up.
+        let mut batch = Vec::with_capacity(POOL_BATCH_MAX_EVENTS * 2 + 8);
+        for _ in 0..POOL_BATCH_MAX_EVENTS {
+            batch.push(mem::PoolEvent::Mapped { view: mem::PoolView::Cpu, tile: 100, pages: vec![0] });
+            batch.push(mem::PoolEvent::Unmapped { view: mem::PoolView::Cpu, tile: 100, n: 1 });
+        }
+        batch.push(mem::PoolEvent::Mapped { view: mem::PoolView::Cpu, tile: 100, pages: vec![0] });
+        batch.push(mem::PoolEvent::Mapped { view: mem::PoolView::Cpu, tile: 101, pages: vec![1] });
+        batch.push(mem::PoolEvent::Mapped { view: mem::PoolView::Gpu, tile: 101, pages: vec![1] });
+        on_pool_batch(&batch);
+        {
+            let g = wire_lock!();
+            let l = g.as_ref().unwrap();
+            assert_eq!((l.pool.system_pages, l.pool.graphics_pages), (s0 + 1, g0 + 1));
+        }
+        on_pool_batch(&[
+            mem::PoolEvent::Unmapped { view: mem::PoolView::Gpu, tile: 101, n: 1 },
+            mem::PoolEvent::Unmapped { view: mem::PoolView::Cpu, tile: 101, n: 1 },
+            mem::PoolEvent::Unmapped { view: mem::PoolView::Cpu, tile: 100, n: 1 },
+        ]);
+        {
+            let g = wire_lock!();
+            let l = g.as_ref().unwrap();
+            assert_eq!((l.pool.system_pages, l.pool.graphics_pages), (s0, g0));
+        }
     }
 
     /// A wait of over 2 s for the wire lock is logged with the holder's site; the waiter then

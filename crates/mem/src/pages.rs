@@ -37,6 +37,9 @@ static SPLIT_CALLS: host::Counter = host::Counter::new("mem: VirtualFree(split) 
 static COALESCE_CALLS: host::Counter = host::Counter::new("mem: VirtualFree(coalesce) calls (under state lock)");
 pub(crate) static GPU_WIN_MAPS_SKIPPED: host::Counter = host::Counter::new("mem: virtual-only GPU-window pages mapped without MapViewOfFile3");
 pub(crate) static GPU_WIN_UNMAPS_SKIPPED: host::Counter = host::Counter::new("mem: virtual-only GPU-window pages unmapped without UnmapViewOfFile2");
+pub(crate) static CPU_UNMAP_DEFERRED: host::Counter = host::Counter::new("mem: deferred processor-window pages unmapped without UnmapViewOfFile2");
+pub(crate) static CPU_UNMAP_REUSED_HIT: host::Counter = host::Counter::new("mem: deferred processor-window pages remapped with same backing without MapViewOfFile3");
+pub(crate) static CPU_UNMAP_FLUSHED_ON_REMAP: host::Counter = host::Counter::new("mem: deferred processor-window kernel views unmapped on conflicting remap");
 pub(crate) static NOOP_REMAPS: host::Counter = host::Counter::new("mem: no-op page remaps skipped (same section and offset already mapped)");
 pub(crate) static PLACEHOLDERS_COALESCED: host::Counter = host::Counter::new("mem: fragmented placeholders coalesced before MapViewOfFile3");
 pub(crate) static TRACKED_MAP_FALLBACK: host::Counter = host::Counter::new("mem: tracked placeholder maps that fell back to try/split/retry (expected 0)");
@@ -516,6 +519,10 @@ pub(crate) struct Pages {
     free: BTreeMap<u64, u64>,
     next: u64,
     views: BTreeMap<usize, View>,
+    /// Actual Windows section views currently mapped in the separate processor-only streaming page
+    /// window (`w.cpu`) when deferred unmap is active: decoupled from logical `views` so unmaps
+    /// avoid synchronous cross-core TLB shootdowns until a conflicting remap or region release.
+    cpu_kernel_views: BTreeMap<usize, View>,
     /// Free Windows placeholders: `base -> (len, alloc_id)`. Kept in lockstep with
     /// Windows splits, maps, unmaps, and coalesces so `map_run` splits/coalesces before calling
     /// `MapViewOfFile3` (avoiding failed kernel map calls and page-by-page fallbacks).
@@ -563,6 +570,7 @@ impl Pages {
             free: BTreeMap::new(),
             next: 1,
             views: BTreeMap::new(),
+            cpu_kernel_views: BTreeMap::new(),
             placeholders: BTreeMap::new(),
             reservations: BTreeMap::new(),
             next_alloc_id: 1,
@@ -902,7 +910,8 @@ impl Pages {
                         cs.live = 0;
                     }
                 }
-                if s.views == 0 {
+                self.drain_deferred_cpu_views_for_section(id);
+                if self.sections[id].as_ref().is_some_and(|s| s.views == 0) {
                     self.close(id);
                 }
             } else if !touched.contains(&id) {
@@ -1058,9 +1067,224 @@ impl Pages {
         })
     }
 
+    /// Whether actual Windows kernel views parked in `cpu_kernel_views` already cover
+    /// `[va, va + len)` with the exact `(sec, off)` backing (even across adjacent kernel views).
+    fn cpu_kernel_covers(&self, va: usize, len: usize, sec: usize, off: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let end = va + len;
+        let Some((&b, &first_v)) = self.cpu_kernel_views.range(..=va).next_back() else {
+            return false;
+        };
+        if va >= b + first_v.len || first_v.section != sec || first_v.offset + (va - b) as u64 != off {
+            return false;
+        }
+        let mut cursor = (b + first_v.len).min(end);
+        while cursor < end {
+            let Some(&v) = self.cpu_kernel_views.get(&cursor) else {
+                return false;
+            };
+            if v.section != sec || v.offset != off + (cursor - va) as u64 {
+                return false;
+            }
+            cursor = (cursor + v.len).min(end);
+        }
+        true
+    }
+
+    /// Unmap one real Windows view previously recorded in `cpu_kernel_views`, restoring its
+    /// placeholder and decrementing `sections[kv.section].views`.
+    fn cpu_kernel_unmap_raw(&mut self, kb: usize, kv: View) {
+        UNMAP_VIEW_CALLS.hit();
+        let t = std::time::Instant::now();
+        let unmap_ok = unsafe {
+            match UnmapViewOfFile2(process(), MEMORY_MAPPED_VIEW_ADDRESS { Value: kb as _ }, MEM_PRESERVE_PLACEHOLDER) {
+                Ok(()) => true,
+                Err(e) => {
+                    host::log!("mem: UnmapViewOfFile2 at {kb:#x}: {e}");
+                    false
+                }
+            }
+        };
+        let us = t.elapsed().as_micros() as u64;
+        host::meter::count("mem: microseconds in UnmapViewOfFile2 (under state lock)", us, false);
+        if us >= 1000 {
+            UNMAP_VIEW_OVER_1MS.hit();
+        }
+        if unmap_ok {
+            if let Some(rb) = self.reservation_of(kb, kv.len) {
+                self.placeholders.insert(kb, (kv.len, rb));
+            }
+        }
+        if let Some(s) = self.sections.get_mut(kv.section).and_then(|x| x.as_mut()) {
+            s.views -= 1;
+        }
+    }
+
+    /// Map `[va, va + len)` into Windows placeholders and record only the real kernel view(s) in
+    /// `cpu_kernel_views` (without touching logical `self.views` or `ev`).
+    fn cpu_kernel_map_raw(&mut self, va: usize, len: usize, sec: usize, off: u64) -> bool {
+        let h = self.section_handle(sec).unwrap();
+        let try_map = || {
+            MAP_VIEW_CALLS.hit();
+            let t = std::time::Instant::now();
+            let ok = unsafe {
+                MapViewOfFile3(h, Some(process()), Some(va as _), off, len, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE.0, None).Value as usize == va
+            };
+            let us = t.elapsed().as_micros() as u64;
+            host::meter::count("mem: microseconds in MapViewOfFile3 (under state lock)", us, false);
+            if us >= 1000 {
+                MAP_VIEW_OVER_1MS.hit();
+            }
+            if !ok {
+                MAP_VIEW_FAILS.hit();
+            }
+            ok
+        };
+        let prep = self.prepare_placeholder(va, len);
+        let ok = match prep {
+            PrepResult::Tracked(_rb) => {
+                if try_map() {
+                    true
+                } else {
+                    TRACKED_MAP_FALLBACK.hit();
+                    split(va, len) && try_map()
+                }
+            }
+            PrepResult::Untracked => try_map() || (split(va, len) && try_map()),
+        };
+        if !ok {
+            if len > PAGE {
+                MAP_VIEW_PAGE_FALLBACK.hit();
+                return (0..len / PAGE).all(|k| self.cpu_kernel_map_raw(va + k * PAGE, PAGE, sec, off + (k * PAGE) as u64));
+            }
+            host::log!("mem: MapViewOfFile3 at {va:#x} refused: {:?}", unsafe { GetLastError() });
+            return false;
+        }
+        let view = View { len, section: sec, offset: off, virtual_only: false };
+        self.cpu_kernel_views.insert(va, view);
+        self.sections[sec].as_mut().unwrap().views += 1;
+        true
+    }
+
+    /// Evict any kernel views in `cpu_kernel_views` that overlap `[va, va + len)` before a new
+    /// conflicting mapping is placed there, preserving any still-live logical views outside
+    /// `[va, va + len)` under `SplitGuard`.
+    fn cpu_kernel_clear_for_remap(&mut self, va: usize, len: usize) {
+        let end = va + len;
+        let hit: Vec<(usize, View)> = self
+            .cpu_kernel_views
+            .range(..end)
+            .rev()
+            .take_while(|(&b, v)| b + v.len > va)
+            .map(|(&b, &v)| (b, v))
+            .collect();
+        for (kb, kv) in hit {
+            let kend = kb + kv.len;
+            let survivors: Vec<(usize, usize, usize, u64)> = self
+                .views
+                .range(..kend)
+                .rev()
+                .take_while(|(&lb, lv)| lb + lv.len > kb)
+                .filter_map(|(&lb, &lv)| {
+                    let lo = lb.max(kb);
+                    let hi = (lb + lv.len).min(kend);
+                    (hi > lo).then(|| (lo, hi - lo, lv.section, lv.offset + (lo - lb) as u64))
+                })
+                .collect();
+            let left_guard = if kb < va && survivors.iter().any(|&(lo, ..)| lo < va) { (kb, va) } else { (0, 0) };
+            let right_guard = if kend > end && survivors.iter().any(|&(lo, ..)| lo >= end) { (end, kend) } else { (0, 0) };
+            let _guard_left = SplitGuard::enter(1, left_guard.0, left_guard.1);
+            let _guard_right = SplitGuard::enter(2, right_guard.0, right_guard.1);
+            self.cpu_kernel_views.remove(&kb);
+            CPU_UNMAP_FLUSHED_ON_REMAP.hit();
+            self.cpu_kernel_unmap_raw(kb, kv);
+            for (sb, slen, ssec, soff) in survivors {
+                self.cpu_kernel_map_raw(sb, slen, ssec, soff);
+            }
+            drop(_guard_right);
+            drop(_guard_left);
+            if self.sections.get(kv.section).and_then(|x| x.as_ref()).is_some_and(|s| s.live == 0 && s.views == 0) {
+                self.close(kv.section);
+            }
+        }
+    }
+
+    /// Unmap all parked `cpu_kernel_views` inside `[addr, addr + len)` before a region release
+    /// (`VirtualFree(MEM_RELEASE)`), coalescing placeholders so Windows accepts the release.
+    pub(crate) fn drain_deferred_cpu_views_in(&mut self, addr: usize, len: usize) {
+        if self.cpu_kernel_views.is_empty() || len == 0 {
+            return;
+        }
+        let end = addr.saturating_add(len);
+        let hit: Vec<(usize, View)> = self
+            .cpu_kernel_views
+            .range(..end)
+            .rev()
+            .take_while(|(&b, v)| b + v.len > addr)
+            .map(|(&b, &v)| (b, v))
+            .collect();
+        if hit.is_empty() {
+            return;
+        }
+        // Clear any remaining logical views inside the released range too.
+        let log_hit: Vec<usize> = self
+            .views
+            .range(..end)
+            .rev()
+            .take_while(|(&b, v)| b + v.len > addr)
+            .map(|(&b, _)| b)
+            .collect();
+        if !log_hit.is_empty() {
+            let mut vc = VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            for b in log_hit {
+                self.views.remove(&b);
+                vc.remove(&b);
+            }
+        }
+        let mut secs = Vec::new();
+        for (kb, kv) in hit {
+            self.cpu_kernel_views.remove(&kb);
+            self.cpu_kernel_unmap_raw(kb, kv);
+            if !secs.contains(&kv.section) {
+                secs.push(kv.section);
+            }
+        }
+        // Coalesce `[addr, end)` back into a single placeholder for the caller's `VirtualFree`.
+        let _ = coalesce_range(addr, len);
+        for sec in secs {
+            if self.sections.get(sec).and_then(|x| x.as_ref()).is_some_and(|s| s.live == 0 && s.views == 0) {
+                self.close(sec);
+            }
+        }
+    }
+
+    /// Unmap parked `cpu_kernel_views` belonging to `sec_id` that have no live logical view so a
+    /// section whose last physical page was freed closes cleanly.
+    fn drain_deferred_cpu_views_for_section(&mut self, sec_id: usize) {
+        if self.cpu_kernel_views.is_empty() {
+            return;
+        }
+        let dead: Vec<(usize, View)> = self
+            .cpu_kernel_views
+            .iter()
+            .filter(|&(&kb, kv)| {
+                kv.section == sec_id
+                    && !self.views.range(..kb + kv.len).rev().next().is_some_and(|(&lb, lv)| lb + lv.len > kb)
+            })
+            .map(|(&kb, &kv)| (kb, kv))
+            .collect();
+        for (kb, kv) in dead {
+            self.cpu_kernel_views.remove(&kb);
+            self.cpu_kernel_unmap_raw(kb, kv);
+        }
+    }
+
     /// Map `pages` at `va`, one 64 KiB page each, replacing whatever was there.
     pub(crate) fn map(&mut self, va: usize, pages: &[u64], ev: &mut Vec<MapEvent>) -> bool {
         let virtual_only = crate::streaming::is_virtual_gpu_window(va, pages.len() * PAGE);
+        let defer_cpu = !virtual_only && crate::streaming::is_deferred_cpu_window(va, pages.len() * PAGE);
         let skip_noop = !crate::bufguard::on() && !crate::residue::is_active();
         let mut i = 0;
         while i < pages.len() {
@@ -1088,6 +1312,16 @@ impl Pages {
             }
             let run_va = va + i * PAGE;
             let run_len = n * PAGE;
+            if defer_cpu && self.cpu_kernel_covers(run_va, run_len, sec, off) {
+                self.unmap(run_va, run_len, ev);
+                let view = View { len: run_len, section: sec, offset: off, virtual_only: false };
+                self.views.insert(run_va, view);
+                VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner()).insert(run_va, view);
+                ev.push(MapEvent::Mapped { va: run_va, len: run_len, section: sec, offset: off });
+                CPU_UNMAP_REUSED_HIT.add(n as u64);
+                i += n;
+                continue;
+            }
             let replacing = !virtual_only
                 && self.views.range(..run_va + run_len).rev().next().is_some_and(|(&b, v)| b + v.len > run_va);
             let _replace_guard = if replacing {
@@ -1098,6 +1332,17 @@ impl Pages {
             self.unmap(run_va, run_len, ev);
             let ok = if virtual_only {
                 self.map_run_virtual(run_va, run_len, sec, off, ev)
+            } else if defer_cpu {
+                self.cpu_kernel_clear_for_remap(run_va, run_len);
+                if self.cpu_kernel_map_raw(run_va, run_len, sec, off) {
+                    let view = View { len: run_len, section: sec, offset: off, virtual_only: false };
+                    self.views.insert(run_va, view);
+                    VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner()).insert(run_va, view);
+                    ev.push(MapEvent::Mapped { va: run_va, len: run_len, section: sec, offset: off });
+                    true
+                } else {
+                    false
+                }
             } else {
                 self.map_run(run_va, run_len, sec, off, ev)
             };
@@ -1204,13 +1449,34 @@ impl Pages {
             .map(|(&b, &v)| (b, v))
             .collect();
         for (b, v) in hit {
+            let (lo, hi) = (b.max(va), (b + v.len).min(end));
+            if !v.virtual_only && self.cpu_kernel_covers(b, v.len, v.section, v.offset) {
+                self.views.remove(&b);
+                {
+                    let mut vc = VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+                    vc.remove(&b);
+                    if b < va {
+                        let lv = View { len: va - b, section: v.section, offset: v.offset, virtual_only: false };
+                        self.views.insert(b, lv);
+                        vc.insert(b, lv);
+                    }
+                    if b + v.len > end {
+                        let rv = View { len: b + v.len - end, section: v.section, offset: v.offset + (end - b) as u64, virtual_only: false };
+                        self.views.insert(end, rv);
+                        vc.insert(end, rv);
+                    }
+                }
+                CPU_UNMAP_DEFERRED.add(((hi - lo) / PAGE) as u64);
+                PAGES_UNMAPPED.add(((hi - lo) / PAGE) as u64);
+                ev.push(MapEvent::Unmapped { va: lo, len: hi - lo });
+                continue;
+            }
             let split_left = if !v.virtual_only && b < va { (b, va) } else { (0, 0) };
             let split_right = if !v.virtual_only && b + v.len > end { (end, b + v.len) } else { (0, 0) };
             let _guard_left = SplitGuard::enter(1, split_left.0, split_left.1);
             let _guard_right = SplitGuard::enter(2, split_right.0, split_right.1);
             self.views.remove(&b);
             VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner()).remove(&b);
-            let (lo, hi) = (b.max(va), (b + v.len).min(end));
             if v.virtual_only {
                 GPU_WIN_UNMAPS_SKIPPED.add(((hi - lo) / PAGE) as u64);
             } else {
@@ -1268,7 +1534,7 @@ impl Pages {
     /// Put the placeholder pieces of `[base, base+size)` back together once nothing is mapped in it,
     /// so the game's own `VirtualFree(base, 0, MEM_RELEASE)` frees the whole region.
     pub(crate) fn coalesce(&mut self, base: usize, size: usize) {
-        if crate::streaming::is_virtual_gpu_window(base, size) {
+        if crate::streaming::is_virtual_gpu_window(base, size) || crate::streaming::is_deferred_cpu_window(base, size) {
             return;
         }
         if self.views.range(base..base + size).next().is_none() {

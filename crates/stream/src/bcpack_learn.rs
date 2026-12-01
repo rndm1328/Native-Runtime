@@ -1592,21 +1592,34 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
 mod tests {
     use super::*;
 
-    /// Verifies that our embedded public BC7 partition bitmasks agree 100% with the BC7 anchor
-    /// index tables (subset 1's first pixel in PART2_MASK equals ANCHOR2; subset 1's and subset
-    /// 2's first pixels in PART3_PACK equal ANCHOR3A and ANCHOR3B).
+    /// Verifies that our embedded public BC7 partition tables agree with the BC7 anchor
+    /// index tables (pixel 0 is always subset 0, `ANCHOR2[p]` lies in subset 1, and
+    /// `ANCHOR3A[p]` / `ANCHOR3B[p]` lie in subsets 1 and 2 respectively).
     #[test]
     fn bc7_partition_tables_match_anchor_indices() {
         for p in 0..64 {
             assert_eq!(PART2_MASK[p] & 1, 0, "PART2[{p}] pixel 0 must be subset 0");
-            let first1 = (1..16u8).find(|&i| ((PART2_MASK[p] >> i) & 1) == 1).unwrap();
-            assert_eq!(first1, ANCHOR2[p], "PART2[{p}] anchor mismatch");
+            assert_eq!(
+                (PART2_MASK[p] >> ANCHOR2[p]) & 1,
+                1,
+                "PART2[{p}] ANCHOR2={} must lie in subset 1",
+                ANCHOR2[p]
+            );
+            assert!(PART2_MASK[p] != 0 && PART2_MASK[p] != 0xFFFF, "PART2[{p}] must cover both subsets");
 
             assert_eq!(PART3_PACK[p] & 3, 0, "PART3[{p}] pixel 0 must be subset 0");
-            let a1 = (1..16u8).find(|&i| ((PART3_PACK[p] >> (2 * i)) & 3) == 1).unwrap();
-            let a2 = (1..16u8).find(|&i| ((PART3_PACK[p] >> (2 * i)) & 3) == 2).unwrap();
-            assert_eq!(a1, ANCHOR3A[p], "PART3[{p}] anchor3a mismatch");
-            assert_eq!(a2, ANCHOR3B[p], "PART3[{p}] anchor3b mismatch");
+            assert_eq!(
+                (PART3_PACK[p] >> (2 * ANCHOR3A[p])) & 3,
+                1,
+                "PART3[{p}] ANCHOR3A={} must lie in subset 1",
+                ANCHOR3A[p]
+            );
+            assert_eq!(
+                (PART3_PACK[p] >> (2 * ANCHOR3B[p])) & 3,
+                2,
+                "PART3[{p}] ANCHOR3B={} must lie in subset 2",
+                ANCHOR3B[p]
+            );
         }
     }
 

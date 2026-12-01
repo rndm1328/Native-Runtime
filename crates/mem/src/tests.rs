@@ -1660,3 +1660,129 @@ fn view_cache_bypass_class_tracks_single_and_overflow_regions() {
 
     sync_regions_cache(&prev);
 }
+
+#[test]
+fn map_gpu_page_ops_batches_maps_unmaps_and_preserves_order() {
+    let _serial = crate::serial();
+    let a = va(8 * PAGE, 0x2040_2000, 0x21, 0x04);
+    assert_ne!(a, 0);
+    let p = pages(4);
+    // Write distinct markers to each physical page via mem::page_bytes.
+    for (i, &pg) in p.iter().enumerate() {
+        let ptr = page_bytes(pg).expect("page_bytes");
+        unsafe { *(ptr as *mut u64) = 0xAA00_0000_0000_0000u64 | (i as u64 + 1) };
+    }
+
+    // Batch: map [p0, p1] at a, map [p2, p3] at a+3*PAGE, then unmap page 1, then remap page 1 -> p3.
+    let ops = vec![
+        PageMapOp::Map { va: a, pages: vec![p[0], p[1]] },
+        PageMapOp::Map { va: a + 3 * PAGE, pages: vec![p[2], p[3]] },
+        PageMapOp::Unmap { va: a + PAGE, count: 1 },
+        PageMapOp::Map { va: a + PAGE, pages: vec![p[3]] },
+    ];
+    assert!(map_gpu_page_ops(&ops));
+    assert_eq!(page_at(a), page_of(p[0]));
+    assert_eq!(page_at(a + PAGE), page_of(p[3]));
+    assert_eq!(page_at(a + 2 * PAGE), None);
+    assert_eq!(page_at(a + 3 * PAGE), page_of(p[2]));
+    assert_eq!(page_at(a + 4 * PAGE), page_of(p[3]));
+    unsafe {
+        assert_eq!(*(a as *const u64), 0xAA00_0000_0000_0001u64);
+        assert_eq!(*((a + PAGE) as *const u64), 0xAA00_0000_0000_0004u64);
+        assert_eq!(*((a + 3 * PAGE) as *const u64), 0xAA00_0000_0000_0003u64);
+    }
+
+    // Batch unmap everything cleanly.
+    assert!(map_gpu_page_ops(&[
+        PageMapOp::Unmap { va: a, count: 2 },
+        PageMapOp::Unmap { va: a + 3 * PAGE, count: 2 },
+    ]));
+    for i in 0..5 {
+        assert_eq!(page_at(a + i * PAGE), None);
+    }
+
+    freed(a, 8 * PAGE, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(4, p.as_ptr());
+        let _ = VirtualFree(a as _, 0, MEM_RELEASE);
+    }
+}
+
+#[test]
+fn deferred_cpu_window_unmap_skips_vm_calls_reuses_same_page_and_splits_on_conflict() {
+    let _serial = crate::serial();
+    let cpu = va(8 * PAGE, 0x2040_2000, 0x21, 0x04);
+    let gpu = va(8 * PAGE, 0x2040_2000, 0x03, 0x801);
+    assert_ne!(cpu, 0);
+    assert_ne!(gpu, 0);
+    let mut count = 4u64;
+    let mut p = [0u64; 4];
+    assert_eq!(unsafe { allocate_physical_pages(0x380, &mut count, p.as_mut_ptr()) }, 1);
+    for (i, &pg) in p.iter().enumerate() {
+        let ptr = page_bytes(pg).expect("page_bytes");
+        unsafe { *(ptr as *mut u64) = 0xCC00_0000_0000_0000u64 | (i as u64 + 1) };
+    }
+
+    assert_eq!(map(cpu, &p), cpu);
+    unsafe {
+        assert_eq!(*(cpu as *const u64), 0xCC00_0000_0000_0001u64);
+        assert_eq!(*((cpu + PAGE) as *const u64), 0xCC00_0000_0000_0002u64);
+        assert_eq!(*((cpu + 2 * PAGE) as *const u64), 0xCC00_0000_0000_0003u64);
+    }
+
+    // 1) Partial unmap of page 1: 0 UnmapViewOfFile2 calls, logical views split cleanly.
+    let unmap_before = crate::pages::UNMAP_VIEW_CALLS.get();
+    let defer_before = crate::pages::CPU_UNMAP_DEFERRED.get();
+    assert_eq!(unsafe { map_physical_pages(cpu + PAGE, 1, std::ptr::null()) }, cpu + PAGE);
+    assert_eq!(crate::pages::UNMAP_VIEW_CALLS.get(), unmap_before, "partial CPU unmap must skip UnmapViewOfFile2");
+    assert_eq!(crate::pages::CPU_UNMAP_DEFERRED.get(), defer_before + 1);
+    assert_eq!(page_at(cpu), page_of(p[0]));
+    assert_eq!(page_at(cpu + PAGE), None);
+    assert_eq!(page_at(cpu + 2 * PAGE), page_of(p[2]));
+    unsafe {
+        assert_eq!(*(cpu as *const u64), 0xCC00_0000_0000_0001u64);
+        assert_eq!(*((cpu + 2 * PAGE) as *const u64), 0xCC00_0000_0000_0003u64);
+    }
+
+    // 2) Remapping page 1 back to the same page p[1]: 0 MapViewOfFile3 & 0 UnmapViewOfFile2.
+    let map_before = crate::pages::MAP_VIEW_CALLS.get();
+    let reuse_before = crate::pages::CPU_UNMAP_REUSED_HIT.get();
+    assert_eq!(map(cpu + PAGE, &[p[1]]), cpu + PAGE);
+    assert_eq!(crate::pages::MAP_VIEW_CALLS.get(), map_before, "same-page remap must reuse parked kernel view");
+    assert_eq!(crate::pages::UNMAP_VIEW_CALLS.get(), unmap_before);
+    assert_eq!(crate::pages::CPU_UNMAP_REUSED_HIT.get(), reuse_before + 1);
+    assert_eq!(page_at(cpu + PAGE), page_of(p[1]));
+    unsafe { assert_eq!(*((cpu + PAGE) as *const u64), 0xCC00_0000_0000_0002u64) };
+
+    // 3) Conflicting remap of page 1 to p[3] while pages 0, 2, 3 remain live.
+    let flush_before = crate::pages::CPU_UNMAP_FLUSHED_ON_REMAP.get();
+    assert_eq!(map(cpu + PAGE, &[p[3]]), cpu + PAGE);
+    assert!(crate::pages::CPU_UNMAP_FLUSHED_ON_REMAP.get() > flush_before);
+    assert_eq!(page_at(cpu), page_of(p[0]));
+    assert_eq!(page_at(cpu + PAGE), page_of(p[3]));
+    assert_eq!(page_at(cpu + 2 * PAGE), page_of(p[2]));
+    assert_eq!(page_at(cpu + 3 * PAGE), page_of(p[3]));
+    unsafe {
+        assert_eq!(*(cpu as *const u64), 0xCC00_0000_0000_0001u64);
+        assert_eq!(*((cpu + PAGE) as *const u64), 0xCC00_0000_0000_0004u64);
+        assert_eq!(*((cpu + 2 * PAGE) as *const u64), 0xCC00_0000_0000_0003u64);
+        assert_eq!(*((cpu + 3 * PAGE) as *const u64), 0xCC00_0000_0000_0004u64);
+    }
+
+    // 4) Full unmap of all 4 pages: 0 UnmapViewOfFile2 calls.
+    let unmap_before_full = crate::pages::UNMAP_VIEW_CALLS.get();
+    assert_eq!(unsafe { map_physical_pages(cpu, 4, std::ptr::null()) }, cpu);
+    assert_eq!(crate::pages::UNMAP_VIEW_CALLS.get(), unmap_before_full, "full CPU unmap must skip UnmapViewOfFile2");
+    for i in 0..4 {
+        assert_eq!(page_at(cpu + i * PAGE), None);
+    }
+
+    // 5) Region release drains parked views and coalesces cleanly so VirtualFree succeeds.
+    freed(cpu, 8 * PAGE, MEM_RELEASE.0);
+    freed(gpu, 8 * PAGE, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(4, p.as_ptr());
+        assert!(VirtualFree(cpu as _, 0, MEM_RELEASE).is_ok(), "VirtualFree on drained CPU window must succeed");
+        assert!(VirtualFree(gpu as _, 0, MEM_RELEASE).is_ok(), "VirtualFree on GPU window must succeed");
+    }
+}

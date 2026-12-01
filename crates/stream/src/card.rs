@@ -133,7 +133,7 @@ static QUEUED: host::Counter = host::Counter::new("stream: sends converted and c
 const BATCH: u32 = 64;
 /// A sync copy batch is open (wire's flusher and `before_submits` flush it).
 pub static BATCH_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// A background texture copy batch is open (wire's flusher flushes it).
+/// A background texture copy batch is open (wire's flusher and `before_submits` flush it).
 pub static TEX_BATCH_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Texture NULL unmaps were queued since the last `unmap_fence` signal (wire's flusher signals it).
 pub static UNMAP_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1631,17 +1631,30 @@ impl PreHeap {
     }
 }
 
+enum PreMakeKind {
+    Reserved,
+    Committed,
+    SmallPlaced { heap: ID3D12Heap, run: Run },
+    Placed64k { heap: ID3D12Heap, run: Run },
+}
+
 pub struct PreMake {
     device: ID3D12Device,
     desc: D3D12_RESOURCE_DESC,
-    reserved: bool,
+    kind: PreMakeKind,
+}
+
+enum PremadeKind {
+    Reserved(ID3D12Resource),
+    Committed(ID3D12Resource),
+    SmallPlaced { res: Option<ID3D12Resource>, run: Run },
+    Placed64k { res: Option<ID3D12Resource>, run: Run },
 }
 
 /// A card texture made without the lock, for `D3dCard::texture_with`.
 pub struct Premade {
-    res: ID3D12Resource,
     desc: D3D12_RESOURCE_DESC,
-    reserved: bool,
+    kind: PremadeKind,
 }
 
 // SAFETY: Direct3D 12 objects may be used from any thread.
@@ -1649,8 +1662,10 @@ unsafe impl Send for PreMake {}
 unsafe impl Send for Premade {}
 
 impl PreMake {
-    /// The card texture made, with no lock of ours held. None when Direct3D refused (made again
-    /// under the lock, where a refusal is logged).
+    /// The card texture made, with no lock of ours held. None when Direct3D refused a
+    /// reserved/committed texture (made again under the lock, where a refusal is logged). For
+    /// placed textures, always returns `Some(Premade)` carrying the reserved heap run so
+    /// `texture_with` returns the run on failure or race.
     pub fn make(self) -> Option<Premade> {
         // A test stands in for a driver that blocks while it makes the texture.
         #[cfg(test)]
@@ -1662,21 +1677,80 @@ impl PreMake {
             AT_HELD_PREMAKE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
         let t = std::time::Instant::now();
-        let res = if self.reserved {
-            RESERVED_CREATED.hit();
-            make_reserved(&self.device, &self.desc)
-        } else {
-            COMMITTED_PREMADE.hit();
-            make_committed(&self.device, &self.desc)
-        };
-        let us = t.elapsed().as_micros() as u64;
-        host::meter::count("stream: microseconds making card textures of descriptions (outside the wire lock)", us, false);
-        if self.reserved {
-            host::meter::count("stream: microseconds in CreateReservedResource2 (PreMake, outside the wire lock)", us, false);
-        } else {
-            host::meter::count("stream: microseconds in CreateCommittedResource3 (PreMake, outside the wire lock)", us, false);
+        match self.kind {
+            PreMakeKind::Reserved => {
+                RESERVED_CREATED.hit();
+                let res = make_reserved(&self.device, &self.desc);
+                let us = t.elapsed().as_micros() as u64;
+                host::meter::count("stream: microseconds making card textures of descriptions (outside the wire lock)", us, false);
+                host::meter::count("stream: microseconds in CreateReservedResource2 (PreMake, outside the wire lock)", us, false);
+                res.ok().map(|r| Premade { desc: self.desc, kind: PremadeKind::Reserved(r) })
+            }
+            PreMakeKind::Committed => {
+                COMMITTED_PREMADE.hit();
+                let res = make_committed(&self.device, &self.desc);
+                let us = t.elapsed().as_micros() as u64;
+                host::meter::count("stream: microseconds making card textures of descriptions (outside the wire lock)", us, false);
+                host::meter::count("stream: microseconds in CreateCommittedResource3 (PreMake, outside the wire lock)", us, false);
+                res.ok().map(|r| Premade { desc: self.desc, kind: PremadeKind::Committed(r) })
+            }
+            PreMakeKind::SmallPlaced { heap, run } => {
+                let d = D3D12_RESOURCE_DESC { Alignment: 4096, Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..self.desc };
+                let cast = gfx::castable_formats(d.Format, false);
+                let d1 = D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Alignment: 4096, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() };
+                let made = (|| -> windows::core::Result<ID3D12Resource> {
+                    let dev: ID3D12Device10 = self.device.cast()?;
+                    let mut r: Option<ID3D12Resource> = None;
+                    unsafe { dev.CreatePlacedResource2(&heap, run.1 * 4096, &d1, D3D12_BARRIER_LAYOUT_COMMON, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
+                    Ok(r.unwrap())
+                })();
+                let us = t.elapsed().as_micros() as u64;
+                host::meter::count("stream: microseconds making card textures of descriptions (outside the wire lock)", us, false);
+                host::meter::count("stream: microseconds in CreatePlacedResource2 (PreMake, outside the wire lock)", us, false);
+                let res = match made {
+                    Ok(r) => {
+                        SMALL_MADE.hit();
+                        Some(r)
+                    }
+                    Err(e) => {
+                        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                            host::log!("stream: a small texture ({}x{} format {}) not placed off-lock: {e}", d.Width, d.Height, d.Format.0);
+                        }
+                        None
+                    }
+                };
+                Some(Premade { desc: self.desc, kind: PremadeKind::SmallPlaced { res, run } })
+            }
+            PreMakeKind::Placed64k { heap, run } => {
+                let d = D3D12_RESOURCE_DESC { Alignment: 0, Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..self.desc };
+                let cast = gfx::castable_formats(d.Format, false);
+                let d1 = D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Alignment: 0, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() };
+                let made = (|| -> windows::core::Result<ID3D12Resource> {
+                    let dev: ID3D12Device10 = self.device.cast()?;
+                    let mut r: Option<ID3D12Resource> = None;
+                    unsafe { dev.CreatePlacedResource2(&heap, run.1 * 65536, &d1, D3D12_BARRIER_LAYOUT_COMMON, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
+                    Ok(r.unwrap())
+                })();
+                let us = t.elapsed().as_micros() as u64;
+                host::meter::count("stream: microseconds making card textures of descriptions (outside the wire lock)", us, false);
+                host::meter::count("stream: microseconds in CreatePlacedResource2 (PreMake, outside the wire lock)", us, false);
+                let res = match made {
+                    Ok(r) => {
+                        PLACED_MADE.hit();
+                        Some(r)
+                    }
+                    Err(e) => {
+                        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                            host::log!("stream: a placed texture ({}x{}x{} dim {} format {}) not placed off-lock: {e}", d.Width, d.Height, d.DepthOrArraySize, d.Dimension.0, d.Format.0);
+                        }
+                        None
+                    }
+                };
+                Some(Premade { desc: self.desc, kind: PremadeKind::Placed64k { res, run } })
+            }
         }
-        res.ok().map(|res| Premade { res, desc: self.desc, reserved: self.reserved })
     }
 }
 
@@ -2674,7 +2748,7 @@ impl D3dCard {
             UNMAP_DIRTY.store(true, std::sync::atomic::Ordering::Release);
             u.value + 1
         } else {
-            self.tile_buf.push(op);
+            self.push_tile(op);
             0
         }
     }
@@ -2685,8 +2759,7 @@ impl D3dCard {
         }
     }
 
-    /// Hand all buffered tile ops across active queues to their submitters atomically (called
-    /// at the end of wire operations and `on_page_batch`).
+    /// Hand all buffered tile ops across active queues to their submitters atomically.
     pub fn flush_tiles(&mut self) {
         self.flush_sync_tiles();
         if let Some(t) = self.tex.as_mut() {
@@ -4055,6 +4128,25 @@ impl D3dCard {
         }
     }
 
+    /// Return any unconsumed off-lock `Premade` (releasing its reserved `small_tiles` /
+    /// `placed_tiles` run and dropping the unused `ID3D12Resource`).
+    fn return_premade(&mut self, premade: Option<Premade>) {
+        let Some(p) = premade else { return };
+        match p.kind {
+            PremadeKind::Reserved(r) | PremadeKind::Committed(r) => {
+                self.dropper.send_one(r.into());
+            }
+            PremadeKind::SmallPlaced { res, run: (c, at, units) } => {
+                drop(res);
+                self.small_tiles.give(c, at, units);
+            }
+            PremadeKind::Placed64k { res, run: (c, at, tiles) } => {
+                drop(res);
+                self.placed_tiles.give(c, at, tiles);
+            }
+        }
+    }
+
     pub fn texture_premake(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1) -> Pre {
         if d.Flags.0 & 7 != 0 {
             return Pre::Here;
@@ -4071,8 +4163,16 @@ impl D3dCard {
         }
         let desc = card_desc(d);
         if let Some(units) = self.small_fits(&desc) {
-            if self.small_tiles.can_take(units, 1) {
-                return Pre::Here;
+            if let Some((c, at)) = self.small_tiles.take(units, 1) {
+                if self.small_tiles.free_now() < SMALL_CHUNK / 2 {
+                    HEAPS_LOW.store(true, std::sync::atomic::Ordering::Release);
+                }
+                let heap = self.small_heaps[c].as_ref().expect("a run's heap is held while the run is").clone();
+                return Pre::Make(PreMake {
+                    device: self.device.clone(),
+                    desc,
+                    kind: PreMakeKind::SmallPlaced { heap, run: (c, at, units) },
+                });
             }
             return Pre::Heap(PreHeap {
                 device: self.device.clone(),
@@ -4086,11 +4186,19 @@ impl D3dCard {
             if self.free_reserved.get(&reserved_key(&desc)).is_some_and(|v| !v.is_empty()) {
                 return Pre::Here;
             }
-            return Pre::Make(PreMake { device: self.device.clone(), desc, reserved: true });
+            return Pre::Make(PreMake { device: self.device.clone(), desc, kind: PreMakeKind::Reserved });
         }
         if let Some(tiles) = self.placed_fits(&desc) {
-            if self.placed_tiles.can_take(tiles, 1) {
-                return Pre::Here;
+            if let Some((c, at)) = self.placed_tiles.take(tiles, 1) {
+                if self.placed_tiles.free_now() < TILE_CHUNK / 2 {
+                    HEAPS_LOW.store(true, std::sync::atomic::Ordering::Release);
+                }
+                let heap = self.placed_heaps[c].as_ref().expect("a run's heap is held while the run is").clone();
+                return Pre::Make(PreMake {
+                    device: self.device.clone(),
+                    desc,
+                    kind: PreMakeKind::Placed64k { heap, run: (c, at, tiles) },
+                });
             }
             return Pre::Heap(PreHeap {
                 device: self.device.clone(),
@@ -4099,41 +4207,42 @@ impl D3dCard {
                 placed: true,
             });
         }
-        Pre::Make(PreMake { device: self.device.clone(), desc, reserved: false })
+        Pre::Make(PreMake { device: self.device.clone(), desc, kind: PreMakeKind::Committed })
     }
 
     /// `texture`, with a card texture made without the lock (`premade`), used if it is what
     /// this description needs here and now (else let go, and made here).
-    pub fn texture_with(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1, id: &mut dyn FnMut(u64, u64) -> u64, premade: Option<Premade>) -> Vec<(u64, u64, u64)> {
+    pub fn texture_with(&mut self, va: u64, d: &D3D12_RESOURCE_DESC1, id: &mut dyn FnMut(u64, u64) -> u64, mut premade: Option<Premade>) -> Vec<(u64, u64, u64)> {
         if d.Flags.0 & 7 != 0 {
+            self.return_premade(premade);
             crate::ledger::made(va, crate::ledger::Route::CardWritten, desc_tuple(d), 0, crate::ledger::Proof::None);
             self.give_way(va);
             return Vec::new();
         }
         let game = (d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize.max(1));
-        if let Some(t) = self.textures.get(&va) {
+        let existing = self.textures.get(&va).and_then(|t| {
             let same = same_texture(&t.desc, t.game, game, d);
             let sub = !same && sub_chain(t, game, d).is_some();
-            if same || sub {
-                if sub {
-                    SUB_CHAINS.hit();
-                }
-                if !mem::has_texture_home(va, &t.res) {
-                    if mem::has_any_texture_home(va) {
-                        // Another crate (e.g. gfx's render target / composite texture) now owns
-                        // `va`: never clobber its home with our stale streamed texture.
-                        REHOME_SKIPPED_FOREIGN.hit();
-                        self.drop_texture_inner(va, false);
-                        return Vec::new();
-                    }
-                    let (len, res) = (t.len as usize, t.res.clone());
-                    mem::set_home(va as usize, len, &res, 0);
-                    REHOMED.hit();
-                }
-                let res = self.textures[&va].res.clone();
-                self.note_known_if_homed(va, d, &res);
-                return Vec::new();
+            (same || sub).then(|| (sub, t.len as usize, t.res.clone()))
+        });
+        if let Some((sub, len, res)) = existing {
+            self.return_premade(premade);
+            if sub {
+                SUB_CHAINS.hit();
             }
+            if !mem::has_texture_home(va, &res) {
+                if mem::has_any_texture_home(va) {
+                    // Another crate (e.g. gfx's render target / composite texture) now owns
+                    // `va`: never clobber its home with our stale streamed texture.
+                    REHOME_SKIPPED_FOREIGN.hit();
+                    self.drop_texture_inner(va, false);
+                    return Vec::new();
+                }
+                mem::set_home(va as usize, len, &res, 0);
+                REHOMED.hit();
+            }
+            self.note_known_if_homed(va, d, &res);
+            return Vec::new();
         }
         if self.textures.contains_key(&va) {
             REMADE.hit();
@@ -4160,6 +4269,7 @@ impl D3dCard {
         let desc = card_desc(d);
         debug_assert_eq!((desc.DepthOrArraySize, desc.MipLevels as u32), (arrays, mips));
         let Some((pattern, (levels, slice), slices, proven)) = read else {
+            self.return_premade(premade);
             crate::ledger::made(va, crate::ledger::Route::Streamed, desc_tuple(d), 0, crate::ledger::Proof::NotRead);
             host::log!("stream: texture at {va:#x} not read: dim {} {}x{}x{} levels {} format {} layout {:#x} samples {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Layout.0, d.SampleDesc.Count);
             host::stub!("stream: a streamed texture whose layout or format is not read (an empty card texture is its home)");
@@ -4170,30 +4280,70 @@ impl D3dCard {
             return Vec::new();
         };
         let len = slice as u64 * slices as u64;
-        // A small texture (all of it in 64 KiB) placed at 4 KiB in a shared heap, as a PC engine
-        // pools its small textures: reserved, each level would take a 64 KiB tile of its own
-        // (gate5j: 13,341 filled streamed textures of 256 MB in about 1.2 GB of tiles).
-        let small = self.small(&desc);
+        // Consume a matching off-lock `SmallPlaced` / `Placed64k` texture before falling back to
+        // inline placement under `wire_lock`.
+        let offered = premade.is_some();
+        let mut premade_used = false;
+        let small = match premade.take() {
+            Some(Premade { desc: pd, kind: PremadeKind::SmallPlaced { res: Some(r), run } }) if pd == desc => {
+                premade_used = true;
+                Some((r, run))
+            }
+            Some(Premade { kind: PremadeKind::SmallPlaced { res, run: (c, at, units) }, .. }) => {
+                drop(res);
+                self.small_tiles.give(c, at, units);
+                self.small(&desc)
+            }
+            other => {
+                premade = other;
+                self.small(&desc)
+            }
+        };
         let want_reserved = small.is_none() && slices == 1 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        // Non-reserved whole textures (arrays, cubemaps, 3D volumes, non-4K small textures) are
-        // placed at 64 KiB alignment inside shared 64 MiB heaps via `CreatePlacedResource2` instead
-        // of per-texture `CreateCommittedResource3` (avoiding WDDM residency spikes).
         let placed = if small.is_none() && !want_reserved {
-            self.placed(&desc)
+            match premade.take() {
+                Some(Premade { desc: pd, kind: PremadeKind::Placed64k { res: Some(r), run } }) if pd == desc => {
+                    premade_used = true;
+                    Some((r, run))
+                }
+                Some(Premade { kind: PremadeKind::Placed64k { res, run: (c, at, tiles) }, .. }) => {
+                    drop(res);
+                    self.placed_tiles.give(c, at, tiles);
+                    self.placed(&desc)
+                }
+                other => {
+                    premade = other;
+                    self.placed(&desc)
+                }
+            }
         } else {
             None
         };
-        // The texture made without the lock, if it is the one wanted here (the same description
-        // and kind); else it goes unused.
-        let offered = premade.is_some();
-        let mut premade = premade.filter(|p| p.desc == desc && small.is_none() && placed.is_none() && p.reserved == want_reserved);
-        if premade.is_some() {
+        // Reserved or committed texture made off-lock, if still wanted here; else return any
+        // leftover `premade` cleanly (releasing its run if it was a placed variant).
+        let mut premade_rc: Option<ID3D12Resource> = None;
+        if let Some(p) = premade.take() {
+            match p.kind {
+                PremadeKind::Reserved(r) if p.desc == desc && small.is_none() && placed.is_none() && want_reserved => {
+                    premade_used = true;
+                    premade_rc = Some(r);
+                }
+                PremadeKind::Committed(r) if p.desc == desc && small.is_none() && placed.is_none() && !want_reserved => {
+                    premade_used = true;
+                    premade_rc = Some(r);
+                }
+                other => {
+                    self.return_premade(Some(Premade { desc: p.desc, kind: other }));
+                }
+            }
+        }
+        if premade_used {
             PREMADE.hit();
         } else if offered {
             PREMADE_UNUSED.hit();
         }
         let reserved = if want_reserved {
-            premade.take().map(|p| p.res).or_else(|| {
+            premade_rc.take().or_else(|| {
                 let k = reserved_key(&desc);
                 if let Some(res) = self.free_reserved.get_mut(&k).and_then(Vec::pop) {
                     self.free_reserved_count -= 1;
@@ -4209,9 +4359,9 @@ impl D3dCard {
         };
         let small_run = small.as_ref().map(|s| s.1);
         let placed_run = placed.as_ref().map(|s| s.1);
-        let committed = premade.take().map(|p| {
-            mem::ledger::resource("stream: textures", &p.res);
-            Ok(p.res)
+        let committed = premade_rc.take().map(|res| {
+            mem::ledger::resource("stream: textures", &res);
+            Ok(res)
         });
         let (res, reserved) = match (small, placed, reserved) {
             (Some((r, _)), _, _) => (r, false),
@@ -8533,16 +8683,32 @@ mod fill_tests {
             assert!(is_placed, "[{label}] expected placed heap kind");
             card.add_placed_heap(h, tiles);
 
-            // 2) Now `texture_premake` returns `Pre::Here` for both cube and 3D volume.
-            assert!(matches!(card.texture_premake(va_cube, &cube), Pre::Here), "[{label}] cube must hit Pre::Here");
-            assert!(matches!(card.texture_premake(va_vol, &vol), Pre::Here), "[{label}] 3D vol must hit Pre::Here");
+            // 2) Now `texture_premake` returns `Pre::Make` (off-lock CreatePlacedResource2) for
+            // both cube and 3D volume, and an unused/raced premade returns its heap run cleanly.
+            let pm_cube = match card.texture_premake(va_cube, &cube) {
+                Pre::Make(m) => m,
+                _ => panic!("[{label}] cube must hit Pre::Make (off-lock Placed64k)"),
+            };
+            let pm_race = match card.texture_premake(va_cube, &cube) {
+                Pre::Make(m) => m,
+                _ => panic!("[{label}] racing cube must hit Pre::Make"),
+            };
+            let pm_vol = match card.texture_premake(va_vol, &vol) {
+                Pre::Make(m) => m,
+                _ => panic!("[{label}] 3D vol must hit Pre::Make (off-lock Placed64k)"),
+            };
+            let made_cube = pm_cube.make();
+            let made_race = pm_race.make();
+            let made_vol = pm_vol.make();
 
             let mut next = 1u64;
-            let ranges = card.texture(va_cube, &cube, &mut |_, _| { next += 1; next });
-            card.texture(va_vol, &vol, &mut |_, _| { next += 1; next });
+            let ranges = card.texture_with(va_cube, &cube, &mut |_, _| { next += 1; next }, made_cube);
+            // Passing the raced premade for the already-installed texture must free its reserved run.
+            card.texture_with(va_cube, &cube, &mut |_, _| { next += 1; next }, made_race);
+            card.texture_with(va_vol, &vol, &mut |_, _| { next += 1; next }, made_vol);
             assert!(card.textures[&va_cube].placed.is_some(), "[{label}] cube placed in shared heap");
             assert!(card.textures[&va_vol].placed.is_some(), "[{label}] 3D vol placed in shared heap");
-            assert_eq!(PLACED_MADE.get(), placed_before + 2, "[{label}] counted 2 placed textures");
+            assert_eq!(PLACED_MADE.get(), placed_before + 3, "[{label}] counted 3 off-lock placed textures (incl. raced)");
             assert_eq!(COMMITTED_PREMADE.get(), committed_before, "[{label}] zero CreateCommittedResource3");
             assert_eq!(card.heaps_inline.load(std::sync::atomic::Ordering::Relaxed), inline_before, "[{label}] zero inline CreateHeap");
 
@@ -8621,9 +8787,21 @@ mod fill_tests {
         let (h, tiles, is_placed) = pre_heap.make().unwrap();
         assert!(!is_placed, "expected small heap kind");
         card.add_small_heap(h, tiles);
-        assert!(matches!(card.texture_premake(va_s, &small_d), Pre::Here));
+        let pm_s = match card.texture_premake(va_s, &small_d) {
+            Pre::Make(m) => m,
+            _ => panic!("small texture with free heap must return Pre::Make (off-lock SmallPlaced)"),
+        };
+        let pm_s_race = match card.texture_premake(va_s, &small_d) {
+            Pre::Make(m) => m,
+            _ => panic!("racing small texture must return Pre::Make"),
+        };
+        let made_s = pm_s.make();
+        let made_s_race = pm_s_race.make();
         let mut next = 1u64;
-        card.texture(va_s, &small_d, &mut |_, _| { next += 1; next });
+        card.texture_with(va_s, &small_d, &mut |_, _| { next += 1; next }, made_s);
+        let free_before_race = card.small_tiles.free_now();
+        card.texture_with(va_s, &small_d, &mut |_, _| { next += 1; next }, made_s_race);
+        assert!(card.small_tiles.free_now() > free_before_race, "raced SmallPlaced premade returned its 4 KiB units");
         assert!(card.textures[&va_s].small.is_some());
         assert_eq!(card.heaps_inline.load(std::sync::atomic::Ordering::Relaxed), inline_before, "small Pre::Heap avoided inline CreateHeap");
 
