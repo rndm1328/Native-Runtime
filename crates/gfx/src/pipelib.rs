@@ -1219,6 +1219,13 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
     }
     PREBUILDING.store(true, Relaxed);
     let t0 = std::time::Instant::now();
+    let single_thread = std::env::var("VICTORY_PREBUILD_THREADS").as_deref() == Ok("1");
+    let popup_title = if single_thread {
+        "Please wait — isolating driver pipeline"
+    } else {
+        "Please wait — building pipelines"
+    };
+    let popup = host::progress::Popup::open(popup_title, "Reading recorded pipeline lists...");
     *LIB.lock().unwrap() = open(dev);
     if let Some(m) = current_shader_marker() {
         if sync_warm_marker(&dir(), &m) {
@@ -1300,12 +1307,33 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
     let t1 = std::time::Instant::now();
     // The descriptions being built now and since when: one whose build has not ended in 10 s is
     // named once (a compile that never ends holds its worker for good, here and in a run).
+    let total_rows = rows.len() as u64;
+    popup.update(
+        popup_title,
+        &host::progress::format_progress("Compiling pipelines", 0, total_rows, 0),
+        0,
+        total_rows,
+    );
     let in_flight: Mutex<HashMap<usize, (std::time::Instant, bool, u32)>> = Mutex::new(HashMap::new());
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|sc| {
         sc.spawn(|| {
+            let mut ticks = 0u64;
             while !done.load(Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(500));
+                ticks += 1;
+                let processed = built.load(Relaxed) + refused.load(Relaxed) + no_container.load(Relaxed) + skipped.load(Relaxed);
+                let elapsed = t1.elapsed().as_secs();
+                popup.update(
+                    popup_title,
+                    &host::progress::format_progress("Compiling pipelines", processed, total_rows, elapsed),
+                    processed,
+                    total_rows,
+                );
+                if ticks % 20 == 0 && total_rows > 0 {
+                    let pct = (processed.min(total_rows) * 100) / total_rows;
+                    host::log!("gfx: prebuild: progress {processed}/{total_rows} ({pct}%, {elapsed}s)");
+                }
                 for (i, (since, said, tid)) in in_flight.lock().unwrap().iter_mut() {
                     if !*said && since.elapsed().as_secs() >= 10 {
                         *said = true;
@@ -1415,6 +1443,7 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> (String, bool) 
     }
     let made_keys: String = PREBUILD_MADE.lock().unwrap().iter().map(|k| hex(*k) + "\n").collect();
     let _ = std::fs::write(dir().join("prebuild-made.txt"), made_keys);
+    popup.update(popup_title, "Saving pipeline cache to disk...", total_rows, total_rows);
     let t2 = std::time::Instant::now();
     flush();
     let flush_s = t2.elapsed().as_secs_f64();

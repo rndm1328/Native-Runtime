@@ -14,6 +14,7 @@
 mod pack;
 #[path = "setup/pe.rs"]
 mod pe;
+mod preflight;
 #[path = "setup/sites.rs"]
 mod sites;
 
@@ -21,18 +22,20 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn usage() {
-    eprintln!(
+    println!(
         "Usage: victory-setup [OPTIONS]\n\
          \n\
          Generates all required VICTORY_SITES files locally from your own title dump.\n\
          \n\
          Options:\n\
-           --game <dir>     Title dump folder (defaults to VICTORY_GAME)\n\
-           --exe <path>     Title executable path (defaults to VICTORY_EXE or <game>\\game_scarlett_master.exe)\n\
-           --sites <dir>    Output sites folder (defaults to VICTORY_SITES)\n\
-           --force          Regenerate stream.bcpack.bin even if it already exists\n\
-           --no-bcpack      Skip generating stream.bcpack.bin\n\
-           -h, --help       Show this help"
+           --check, --doctor Check all setup steps and exit 0 if ready (makes no changes)\n\
+           --game <dir>      Title dump folder (defaults to VICTORY_GAME or .victory-paths.json)\n\
+           --exe <path>      Title executable path (defaults to VICTORY_EXE or <game>\\game_scarlett_master.exe)\n\
+           --sites <dir>     Output sites folder (defaults to VICTORY_SITES or .victory-paths.json)\n\
+           --force           Regenerate stream.bcpack.bin even if it already exists\n\
+           --no-bcpack       Skip generating stream.bcpack.bin\n\
+           --no-popup        Disable GUI progress popups (also VICTORY_NO_POPUPS=1)\n\
+           -h, --help        Show this help"
     );
 }
 
@@ -42,6 +45,7 @@ fn run() -> Result<(), String> {
     let mut sites_dir: Option<PathBuf> = None;
     let mut force = false;
     let mut no_bcpack = false;
+    let mut check_only = false;
 
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -51,8 +55,10 @@ fn run() -> Result<(), String> {
                 usage();
                 return Ok(());
             }
+            "--check" | "--doctor" => check_only = true,
             "--force" => force = true,
             "--no-bcpack" => no_bcpack = true,
+            "--no-popup" => host::progress::set_disabled(true),
             "--game" => {
                 let v = args.next().ok_or("--game requires a directory argument")?;
                 game_dir = Some(PathBuf::from(v));
@@ -67,6 +73,15 @@ fn run() -> Result<(), String> {
             }
             other => return Err(format!("unknown argument: {other} (use --help)")),
         }
+    }
+
+    if check_only {
+        let report = preflight::inspect();
+        print!("{}", report.format_text());
+        if !report.ready() {
+            std::process::exit(1);
+        }
+        return Ok(());
     }
 
     let game_dir = game_dir.unwrap_or_else(host::paths::game_dir);
@@ -91,6 +106,10 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("failed to create {}: {e}", sites_dir.display()))?;
 
     let t_total = Instant::now();
+    let popup = host::progress::Popup::open(
+        "Please wait — preparing runtime sites",
+        "Loading title executable...",
+    );
     println!("victory-setup: loading {} ...", exe_path.display());
     let pe_file = pe::PeFile::load(&exe_path)?;
     println!(
@@ -101,6 +120,12 @@ fn run() -> Result<(), String> {
     );
 
     // 1. Discover and write shader.pack.txt.
+    popup.update(
+        "Please wait — preparing runtime sites",
+        "Step 1/3: Discovering shader archive metadata (shader.pack.txt)...",
+        1,
+        10,
+    );
     let t0 = Instant::now();
     let pack_sites = pack::discover_pack_sites(&pe_file, &exe_path, &rpf_path)?;
     let pack_out = sites_dir.join("shader.pack.txt");
@@ -108,6 +133,12 @@ fn run() -> Result<(), String> {
     println!("  wrote {} ({:.2}s)", pack_out.display(), t0.elapsed().as_secs_f64());
 
     // 2. Discover and write gfx/mem patches and sites.
+    popup.update(
+        "Please wait — preparing runtime sites",
+        "Step 2/3: Discovering graphics & memory patch sites...",
+        3,
+        10,
+    );
     let t1 = Instant::now();
     let rt_sites = sites::discover_runtime_sites(&pe_file)?;
     write_atomic(&sites_dir.join("gfx.patches.txt"), rt_sites.format_gfx_patches().as_bytes())?;
@@ -134,6 +165,12 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("existing {} is invalid ({e}); re-run with --force", bcpack_out.display()))?;
         println!("  kept existing {} (use --force to regenerate)", bcpack_out.display());
     } else {
+        popup.update(
+            "Please wait — preparing runtime sites",
+            "Step 3/3: Learning texture decoding tables from .ttpf stores (~20s)...",
+            0,
+            0,
+        );
         let t2 = Instant::now();
         println!("  learning stream.bcpack.bin from .ttpf stores under {} ...", game_dir.display());
         let (bytes, rep) = stream::bcpack_learn::learn_from_game_dir(&game_dir)?;
@@ -147,6 +184,7 @@ fn run() -> Result<(), String> {
             t2.elapsed().as_secs_f64(),
         );
     }
+    popup.update("Runtime sites ready", "All VICTORY_SITES files written.", 10, 10);
 
     println!("victory-setup: complete in {:.2}s -> {}", t_total.elapsed().as_secs_f64(), sites_dir.display());
     Ok(())

@@ -62,7 +62,7 @@ pub(crate) fn on() -> bool {
 pub(crate) fn dir() -> std::path::PathBuf {
     static D: OnceLock<std::path::PathBuf> = OnceLock::new();
     D.get_or_init(|| {
-        let d = std::env::var_os("VICTORY_ENGINE_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|| host::paths::cache_dir().with_file_name("native-cache-x")).join("shader");
+        let d = host::paths::engine_cache_dir().join("shader");
         let first = std::fs::read_to_string(d.join("index.tsv")).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default();
         let has = |w: &str| first.split('\t').any(|x| x == w);
         if !cfg!(test) && !(has("engine=container") && has("slot_remap=1")) {

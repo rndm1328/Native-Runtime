@@ -304,6 +304,11 @@ pub(crate) mod d3d_ledger {
 
 static REAL_DEVICE: OnceLock<ID3D12Device> = OnceLock::new();
 
+/// Expected `(xlate_version, source_hash)` for an up-to-date offline engine shader cache.
+pub fn engine_cache_expected() -> (u32, &'static str) {
+    (xlate::TRANSLATOR_VERSION, xlate::SHADER_SOURCE_HASH)
+}
+
 /// The pipeline prebuild (`victory-prebuild`): every description in `lists` built into this
 /// cache's pipeline library, before the game starts (pipelib.rs). Its report.
 pub fn prebuild(lists: &[std::path::PathBuf]) -> (String, bool) {

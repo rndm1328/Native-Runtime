@@ -31,10 +31,12 @@ fn main() {
                  #[allow(non_upper_case_globals)]\n\
                  #[no_mangle]\n\
                  #[used]\n\
-                 pub static D3D12SDKPath: AgilityPath = AgilityPath(b\".\\\\D3D12\\\\\\0\".as_ptr());\n"
+                 pub static D3D12SDKPath: AgilityPath = AgilityPath(b\".\\\\D3D12\\\\\\0\".as_ptr());\n\
+                 /// Compile-time `VICTORY_AGILITY_SDK` version embedded in this binary.\n\
+                 pub const AGILITY_SDK_VERSION: Option<u32> = Some({version});\n"
             )
         }
-        Err(_) => String::new(),
+        Err(_) => "/// Compile-time `VICTORY_AGILITY_SDK` version embedded in this binary.\npub const AGILITY_SDK_VERSION: Option<u32> = None;\n".to_string(),
     };
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("agility.rs");
     std::fs::write(out, code).unwrap();

@@ -247,6 +247,7 @@ pub(crate) fn totals() {
 pub fn present() {
     flush_ours_local();
     if PRESENTS.load(Ordering::Relaxed) == 0 {
+        crate::progress::close_startup();
         boot("first present returned (our Present to Windows)");
         totals();
     }

@@ -39,6 +39,7 @@ param(
     [switch]$ForceExtract,
     [switch]$NoPack,
     [switch]$NoBuild,
+    [switch]$NoPopups,
     [switch]$Offline
 )
 
@@ -46,14 +47,21 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+. (Join-Path $PSScriptRoot "_common.ps1")
+$null = Import-VictoryPaths -RepoRoot $RepoRoot
+
+if ([string]::IsNullOrWhiteSpace($GameDir)) { $GameDir = $env:VICTORY_GAME }
+if ([string]::IsNullOrWhiteSpace($SitesDir)) { $SitesDir = $env:VICTORY_SITES }
+if ([string]::IsNullOrWhiteSpace($CacheDir)) { $CacheDir = $env:VICTORY_CACHE }
+if ([string]::IsNullOrWhiteSpace($EngineCacheDir)) { $EngineCacheDir = $env:VICTORY_ENGINE_CACHE }
 
 function Require-PathVar {
     param([string]$Value, [string]$Name, [switch]$MustExist)
     if ([string]::IsNullOrWhiteSpace($Value)) {
-        throw "$Name is not set. Pass the parameter or set `$env:$Name."
+        throw "$Name is not set. Run .\scripts\setup.ps1 -GameDir `"<path>`" or set `$env:$Name."
     }
     if ($MustExist -and -not (Test-Path $Value)) {
-        throw "$Name path does not exist: $Value"
+        throw "$Name path does not exist: $Value (run .\scripts\setup.ps1 to configure and generate missing files)."
     }
     return $Value
 }
@@ -103,6 +111,9 @@ function Invoke-Native {
         $ErrorActionPreference = $prevEap
     }
 }
+
+$prevNoPopups = $env:VICTORY_NO_POPUPS
+if ($NoPopups) { $env:VICTORY_NO_POPUPS = "1" }
 
 Push-Location $RepoRoot
 try {
@@ -161,5 +172,6 @@ try {
     Write-Host "Engine shader cache ready: $engineOut"
     Write-Host "Marker: $marker"
 } finally {
+    if ($null -ne $prevNoPopups) { $env:VICTORY_NO_POPUPS = $prevNoPopups } else { Remove-Item Env:\VICTORY_NO_POPUPS -ErrorAction SilentlyContinue }
     Pop-Location
 }

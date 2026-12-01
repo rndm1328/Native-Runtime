@@ -51,6 +51,7 @@ fn main() {
 }
 
 fn extract() -> Result<(), String> {
+    let popup = host::progress::Popup::open("Please wait — preparing shaders", "Opening shaders.rpf...");
     let game = host::paths::game_dir();
     let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
     let exe = Exe::load(&host::paths::exe())?;
@@ -60,7 +61,14 @@ fn extract() -> Result<(), String> {
     let progs = shader::programs_dir();
     std::fs::create_dir_all(&progs).map_err(|e| e.to_string())?;
     let mut stored = None;
+    let total_entries = pack.entries.len() as u64;
     for (i, e) in pack.entries.clone().iter().enumerate() {
+        popup.update(
+            "Please wait — preparing shaders",
+            &format!("Extracting shaders.rpf entry {} / {}...", i + 1, total_entries),
+            i as u64,
+            total_entries,
+        );
         host::log!("  entry {i}: offset {:#x} stored {} size {} chunks {} name {:x?}", e.offset, e.stored, e.size, e.chunks.len(), e.name);
         let data = pack.read(e)?;
         let file = out.join(format!("entry{i}.bin"));
@@ -69,6 +77,7 @@ fn extract() -> Result<(), String> {
             stored = Some(data);
         }
     }
+    popup.update("Please wait — preparing shaders", "Indexing shader store programs...", 0, 0);
     let data = stored.ok_or("no entry is the program store")?;
     let s = Store::parse(&data, sites.get("store_magic")? as u32)?;
     host::log!("store: {} graphics records, {} compute records, {} blobs, {} code blobs", s.graphics.len(), s.compute.len(), s.blob_count(), s.code_count());
@@ -77,7 +86,16 @@ fn extract() -> Result<(), String> {
     let mut keys = std::collections::HashSet::new();
     let mut by_stage = [0usize; 8];
     let mut no_hash = 0;
+    let total_progs = list.len() as u64;
     for (i, (p, records)) in list.iter().enumerate() {
+        if i % 512 == 0 {
+            popup.update(
+                "Please wait — preparing shaders",
+                &format!("Writing extracted shader programs: {} / {}", i, total_progs),
+                i as u64,
+                total_progs,
+            );
+        }
         let k = p.key();
         by_stage[p.stage as usize] += 1;
         // The game's record hashes (the u64 each record starts with) and the layout's hash.
@@ -252,6 +270,7 @@ fn ps_attrs(out: &str) -> Result<(), String> {
 /// containers.tsv / rootsigs.tsv under cache_dir()\shader, and a report.
 fn containers(out: &str) -> Result<(), String> {
     use shader::{container, rootsig};
+    let popup = host::progress::Popup::open("Please wait — preparing shaders", "Loading extracted shader archives...");
     let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
     let wrap = container::Wrap::from_sites(&sites)?;
     let tag = sites.get("priv_tag")? as u16;
@@ -285,9 +304,25 @@ fn containers(out: &str) -> Result<(), String> {
         sources.push((e.to_string(), data));
     }
     sources.push(("exe".to_string(), std::fs::read(host::paths::exe()).map_err(|x| format!("exe: {x}"))?));
-    for (e, data) in &sources {
+    let total_sources = sources.len() as u64;
+    for (si, (e, data)) in sources.iter().enumerate() {
+        popup.update(
+            "Please wait — preparing shaders",
+            &format!("Extracting raw shader containers from source {e} ({}/{total_sources})...", si + 1),
+            si as u64,
+            total_sources,
+        );
         let found = if e == "exe" { container::scan_raw(data) } else { container::scan(data, &wrap) };
-        for (o, d) in found {
+        let found_total = found.len() as u64;
+        for (fi, (o, d)) in found.into_iter().enumerate() {
+            if fi % 256 == 0 {
+                popup.update(
+                    "Please wait — preparing shaders",
+                    &format!("Extracting raw containers ({e}): {fi} / {found_total}"),
+                    fi as u64,
+                    found_total,
+                );
+            }
             n += 1;
             let h = container::hash(&d).map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_else(|| "-".into());
             let k = container::kind(&d).map(|(k, a, b)| format!("{k} {a}.{b}")).unwrap_or_else(|| "?".into());

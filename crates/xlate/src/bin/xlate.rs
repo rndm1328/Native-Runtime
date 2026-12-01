@@ -362,16 +362,32 @@ fn containers(rpf: &str, all: bool) -> Result<Vec<(String, String, Vec<u8>)>, St
 /// [`xlate::cachepack`]: the cache's loose programs into its shader.pack (made new), checked.
 fn pack(dir: &std::path::Path) -> Result<String, String> {
     use xlate::cachepack::{self, Pack};
+    let popup = host::progress::Popup::open("Please wait — preparing shaders", "Scanning translated shader files for shader.pack...");
     let t0 = std::time::Instant::now();
     let loose = cachepack::loose_files(dir);
     let path = dir.join(cachepack::NAME);
+    popup.update(
+        "Please wait — preparing shaders",
+        &format!("Packing {} translated shaders into shader.pack...", loose.len()),
+        0,
+        0,
+    );
     // (streamed: a cache of gigabytes is never all in memory)
     cachepack::write_new(&path, &loose)?;
     let bytes: u64 = loose.iter().map(|(_, f)| std::fs::metadata(f).map_or(0, |m| m.len())).sum();
     let before = cachepack::opens(&path);
     let p = Pack::open(&path)?;
     let mut differ = 0;
-    for (rel, f) in &loose {
+    let total = loose.len() as u64;
+    for (i, (rel, f)) in loose.iter().enumerate() {
+        if i % 512 == 0 {
+            popup.update(
+                "Please wait — preparing shaders",
+                &host::progress::format_progress("Verifying shader.pack", i as u64, total, t0.elapsed().as_secs()),
+                i as u64,
+                total,
+            );
+        }
         differ += usize::from(p.get(rel) != std::fs::read(f).ok());
     }
     let opens = cachepack::opens(&path) - before;
@@ -384,13 +400,24 @@ fn pack(dir: &std::path::Path) -> Result<String, String> {
 
 /// Returns the number of programs not converted (misses.tsv).
 fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
+    let popup = host::progress::Popup::open("Please wait — preparing shaders", "Loading shader containers from shaders.rpf...");
     let t0 = std::time::Instant::now();
     let out = std::path::PathBuf::from(out);
     let dxil_dir = out.join("dxil");
     std::fs::create_dir_all(&dxil_dir).map_err(|e| e.to_string())?;
     let list = containers(rpf, false)?;
+    let total = list.len() as u64;
     eprintln!("xlate: {} distinct containers ({:.0} s)", list.len(), t0.elapsed().as_secs_f64());
+    let t_xlate = std::time::Instant::now();
+    popup.update(
+        "Please wait — preparing shaders",
+        &host::progress::format_progress("Translating shaders", 0, total, 0),
+        0,
+        total,
+    );
     let next = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
+    let workers_done = std::sync::atomic::AtomicBool::new(false);
     // (index row, stage, Ok or the reason)
     let rows: Mutex<Vec<(usize, String, String, Result<(), String>)>> = Mutex::new(Vec::new());
     let rects: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -400,41 +427,69 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
     let tcs: Mutex<Vec<(String, Result<(), String>)>> = Mutex::new(Vec::new());
     std::fs::create_dir_all(out.join("rectgs")).map_err(|e| e.to_string())?;
     std::thread::scope(|sc| {
-        for _ in 0..threads {
-            sc.spawn(|| {
-                let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref());
-                loop {
-                    let k = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((src, _, c)) = list.get(k) else { break };
-                    let key = hex(&c[4..20]);
-                    let kind = shader::container::kind(c).map_or("?".to_string(), |x| x.0.to_string());
-                    // (what an earlier build left of this program goes first: a form it no longer has)
-                    for ext in ["dxil", "bind", "qm.dxil", "qm.bind", "tc.dxil", "tc.bind"] {
-                        let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
-                    }
-                    let made = xlate::cache::make(c, &mut v);
-                    let res = made.map(|m| {
-                        for (path, bytes) in &m.files {
-                            let _ = std::fs::write(out.join(path), bytes);
-                        }
-                        match m.rect {
-                            Some(Ok(gk)) => rects.lock().unwrap().push((key.clone(), gk)),
-                            Some(Err(e)) => rects.lock().unwrap().push((key.clone(), format!("-{}{e}", char::from(9)))),
-                            None => {}
-                        }
-                        if let Some(q) = m.quad {
-                            quads.lock().unwrap().push((key.clone(), q));
-                        }
-                        if let Some(q) = m.tc {
-                            tcs.lock().unwrap().push((key.clone(), q));
-                        }
-                    });
-                    let _ = src;
-                    rows.lock().unwrap().push((k, kind, key, res));
+        let watcher = sc.spawn(|| {
+            let mut ticks = 0u64;
+            while !workers_done.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                ticks += 1;
+                let done = completed.load(Ordering::Relaxed) as u64;
+                let elapsed = t_xlate.elapsed().as_secs();
+                popup.update(
+                    "Please wait — preparing shaders",
+                    &host::progress::format_progress("Translating shaders", done, total, elapsed),
+                    done,
+                    total,
+                );
+                if ticks % 20 == 0 && total > 0 {
+                    let pct = (done.min(total) * 100) / total;
+                    eprintln!("xlate: progress {done} / {total} ({pct}%, {elapsed}s)");
                 }
-            });
+            }
+        });
+        let hs: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref());
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((src, _, c)) = list.get(k) else { break };
+                        let key = hex(&c[4..20]);
+                        let kind = shader::container::kind(c).map_or("?".to_string(), |x| x.0.to_string());
+                        // (what an earlier build left of this program goes first: a form it no longer has)
+                        for ext in ["dxil", "bind", "qm.dxil", "qm.bind", "tc.dxil", "tc.bind"] {
+                            let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
+                        }
+                        let made = xlate::cache::make(c, &mut v);
+                        let res = made.map(|m| {
+                            for (path, bytes) in &m.files {
+                                let _ = std::fs::write(out.join(path), bytes);
+                            }
+                            match m.rect {
+                                Some(Ok(gk)) => rects.lock().unwrap().push((key.clone(), gk)),
+                                Some(Err(e)) => rects.lock().unwrap().push((key.clone(), format!("-{}{e}", char::from(9)))),
+                                None => {}
+                            }
+                            if let Some(q) = m.quad {
+                                quads.lock().unwrap().push((key.clone(), q));
+                            }
+                            if let Some(q) = m.tc {
+                                tcs.lock().unwrap().push((key.clone(), q));
+                            }
+                        });
+                        let _ = src;
+                        rows.lock().unwrap().push((k, kind, key, res));
+                        completed.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            let _ = h.join();
         }
+        workers_done.store(true, Ordering::Release);
+        let _ = watcher.join();
     });
+    popup.update("Please wait — preparing shaders", "Finalizing shader index and mesh pairs...", total, total);
     let mut rows = rows.into_inner().unwrap();
     rows.sort_by_key(|r| r.0);
     let t = char::from(9);

@@ -9,6 +9,27 @@ on Direct3D 12. This fork targets AMD GPUs on Windows 11. The public line this w
 **It holds no game files.** You need your own copy of the title, from your own console, on your own disk. This
 project is not affiliated with or endorsed by the title's developer or publisher.
 
+## Quick Start
+
+For the complete step-by-step guide and troubleshooting checklist, see **[SETUP.md](SETUP.md)**.
+
+```powershell
+# 1. One-time guided setup (saves paths to .victory-paths.json, generates VICTORY_SITES,
+#    builds the offline shader cache, and compiles victory-native.exe):
+.\scripts\setup.ps1 -GameDir "D:\path\to\your\game-dump"
+
+# 2. Check anytime whether any setup step is missing or stale:
+.\scripts\setup.ps1 -CheckOnly
+
+# 3. Launch:
+.\scripts\run.ps1 -Profile release
+
+# 4. Optional after your first run: prebuild recorded pipelines to cut stutter:
+.\scripts\prebuild.ps1 -Profile release
+```
+
+Long-running preparation steps display lightweight progress popups (`Please wait — preparing shaders`, `Please wait — building pipelines`, etc.) that close automatically. Pass `-NoPopups` (or set `$env:VICTORY_NO_POPUPS="1"`) for headless or automated runs.
+
 ## Status
 
 The title is not yet playable.

@@ -33,6 +33,7 @@ param(
     [switch]$Force,
     [switch]$NoBcpack,
     [switch]$NoBuild,
+    [switch]$NoPopups,
     [switch]$Offline
 )
 
@@ -40,15 +41,21 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+. (Join-Path $PSScriptRoot "_common.ps1")
+$null = Import-VictoryPaths -RepoRoot $RepoRoot
+
+if ([string]::IsNullOrWhiteSpace($GameDir)) { $GameDir = $env:VICTORY_GAME }
+if ([string]::IsNullOrWhiteSpace($ExePath)) { $ExePath = $env:VICTORY_EXE }
+if ([string]::IsNullOrWhiteSpace($SitesDir)) { $SitesDir = $env:VICTORY_SITES }
 
 if ([string]::IsNullOrWhiteSpace($GameDir)) {
-    throw "VICTORY_GAME is not set. Pass -GameDir or set `$env:VICTORY_GAME."
+    throw 'VICTORY_GAME is not set. Run .\scripts\setup.ps1 -GameDir "<path to your game dump>" or pass -GameDir.'
 }
 if (-not (Test-Path $GameDir)) {
     throw "VICTORY_GAME does not exist: $GameDir"
 }
 if ([string]::IsNullOrWhiteSpace($SitesDir)) {
-    throw "VICTORY_SITES is not set. Pass -SitesDir or set `$env:VICTORY_SITES."
+    throw 'VICTORY_SITES is not set. Run .\scripts\setup.ps1 -GameDir "<path>" or pass -SitesDir / set $env:VICTORY_SITES.'
 }
 
 $rpf = Join-Path $GameDir "shaders.rpf"
@@ -96,6 +103,7 @@ try {
     }
     if ($Force) { $setupArgs += "--force" }
     if ($NoBcpack) { $setupArgs += "--no-bcpack" }
+    if ($NoPopups) { $setupArgs += "--no-popup" }
 
     Write-Host "Generating VICTORY_SITES -> $SitesDir"
     Invoke-Native -FilePath $setupBin -Arguments $setupArgs -ErrorMessage "victory-setup failed"

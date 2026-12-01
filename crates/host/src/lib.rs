@@ -41,6 +41,7 @@ pub mod frames;
 pub mod inflate;
 pub mod meter;
 pub mod paths;
+pub mod progress;
 mod overlay;
 pub use overlay::place_game_window;
 mod pe;
@@ -147,6 +148,7 @@ pub fn counters() -> Vec<(&'static str, u64)> {
 
 /// Log every counter and end the process. Rule 7: a stop is loud, named and counted.
 pub fn stop_now(name: &str) -> ! {
+    progress::close_startup();
     write_log(format_args!("STOP {name}"));
     stop_counts();
     exit(3)

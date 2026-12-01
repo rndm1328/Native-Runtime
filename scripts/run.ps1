@@ -37,6 +37,7 @@ param(
     [hashtable]$ExtraEnv = @{},
 
     [switch]$NoBuild,
+    [switch]$NoPopups,
     [switch]$Offline,
     [switch]$SkipCommitCheck
 )
@@ -45,6 +46,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+. (Join-Path $PSScriptRoot "_common.ps1")
+$null = Import-VictoryPaths -RepoRoot $RepoRoot
 
 if ([string]::IsNullOrWhiteSpace($Name)) {
     $Name = "local-" + (Get-Date -Format "yyyyMMdd-HHmmss")
@@ -63,23 +66,23 @@ foreach ($v in @("VICTORY_GAME", "VICTORY_SITES", "VICTORY_CACHE", "VICTORY_ENGI
     if ([string]::IsNullOrWhiteSpace($val)) { $missing += $v }
 }
 if ($missing.Count -gt 0) {
-    throw "Missing required environment variable(s): $($missing -join ', '). See README.md for setup."
+    throw "Missing required path(s): $($missing -join ', '). Run .\scripts\setup.ps1 -GameDir `"<path to your game dump>`" first (see SETUP.md)."
 }
 
 if (-not (Test-Path $env:VICTORY_GAME)) { throw "VICTORY_GAME does not exist: $($env:VICTORY_GAME)" }
 if (-not (Test-Path $env:VICTORY_SITES)) {
-    throw "VICTORY_SITES does not exist: $($env:VICTORY_SITES). Run .\scripts\setup-sites.ps1 first."
+    throw "VICTORY_SITES does not exist: $($env:VICTORY_SITES). Run .\scripts\setup.ps1 (or .\scripts\setup-sites.ps1) first."
 }
-foreach ($reqSite in @("gfx.patches.txt", "mem.patches.txt", "gfx.sites.txt", "mem.sites.txt", "stream.bcpack.bin")) {
+foreach ($reqSite in @("shader.pack.txt", "gfx.patches.txt", "mem.patches.txt", "gfx.sites.txt", "mem.sites.txt", "stream.bcpack.bin")) {
     $sitePath = Join-Path $env:VICTORY_SITES $reqSite
     if (-not (Test-Path $sitePath)) {
-        throw "Required site file missing at $sitePath. Run .\scripts\setup-sites.ps1 first."
+        throw "Required site file missing at $sitePath. Run .\scripts\setup-sites.ps1 (or .\scripts\setup.ps1) first."
     }
 }
 
 $engineIndex = Join-Path $env:VICTORY_ENGINE_CACHE "shader\index.tsv"
 if (-not (Test-Path $engineIndex)) {
-    throw "Engine shader cache not found at $engineIndex. Run .\scripts\build-cache.ps1 first."
+    throw "Engine shader cache not found at $engineIndex. Run .\scripts\build-cache.ps1 -RtFastMiss (or .\scripts\setup.ps1) first."
 }
 
 if (-not $SkipCommitCheck) {
@@ -124,13 +127,21 @@ try {
         $DriverFaultsFile = Join-Path $env:VICTORY_CACHE "driver-faults.txt"
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($PrebuildDir)) {
+    if ([string]::IsNullOrWhiteSpace($PrebuildDir)) {
+        $pipeDir = Join-Path $env:VICTORY_CACHE "pipelines"
+        $hasWarm = (Test-Path (Join-Path $pipeDir "warm.marker")) -or (Test-Path (Join-Path $pipeDir "prebuild-made.txt"))
+        $tsvCount = @(Get-ChildItem -Path $env:VICTORY_LOGS -Filter "*.pipelines.tsv" -ErrorAction SilentlyContinue).Count
+        if (-not $hasWarm -and $tsvCount -gt 0) {
+            Write-Host "Tip: found $tsvCount recorded *.pipelines.tsv list(s) with no warm pipeline cache yet. Run .\scripts\prebuild.ps1 -Profile $Profile to reduce shader stutter." -ForegroundColor Cyan
+        }
+    } else {
         $pbArgs = @{
             ListsDir = $PrebuildDir
             Profile = $Profile
             DriverFaultsFile = $DriverFaultsFile
             NoBuild = $true
         }
+        if ($NoPopups) { $pbArgs["NoPopups"] = $true }
         & (Join-Path $PSScriptRoot "prebuild.ps1") @pbArgs
     }
 
@@ -152,6 +163,9 @@ try {
     if ($Profile -eq "diag") {
         $envMap["VICTORY_UNWRITTEN"] = "continue"
         $envMap["VICTORY_LISTEN"] = "1"
+    }
+    if ($NoPopups) {
+        $envMap["VICTORY_NO_POPUPS"] = "1"
     }
     if (Test-Path $DriverFaultsFile) {
         $envMap["VICTORY_DRIVER_FAULTS"] = $DriverFaultsFile

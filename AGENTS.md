@@ -65,11 +65,13 @@ instructions; treat them as historical leads to verify against the actual execut
   - `stream`: DirectStorage, texture formats/swizzle, Bink video, streaming window
   - `app`: `victory-native` and `victory-prebuild` binaries
   - `tools/pix`: PIX capture reader and comparison helpers
-- **Outside the tree (`crates/host/src/paths.rs`)**: default paths can each be overridden by environment variable:
+- **Outside the tree (`crates/host/src/paths.rs`)**: paths can be configured once via `.\scripts\setup.ps1 -GameDir <path>`
+  (which writes git-ignored `.victory-paths.json`) or overridden by environment variable:
   `VICTORY_GAME` / `VICTORY_EXE` (the owner's dump), `VICTORY_SITES` (runtime-loaded game-derived patch sites and
-  tables, `<crate>.<what>.txt` or `.bin`), `VICTORY_LOGS`, `VICTORY_CACHE`, `VICTORY_STORAGE`, `VICTORY_MODS`, plus
-  `VICTORY_AGILITY_SDK` at build time. Slower fallback or diagnostic paths should remain explicit opt-in switches,
-  never the default.
+  tables, `<crate>.<what>.txt` or `.bin`), `VICTORY_LOGS`, `VICTORY_CACHE`, `VICTORY_ENGINE_CACHE`, `VICTORY_STORAGE`,
+  `VICTORY_MODS`, plus `VICTORY_AGILITY_SDK` at build time and `VICTORY_NO_POPUPS=1` to disable GUI progress popups.
+  Run `.\scripts\setup.ps1 -CheckOnly` (or `victory-native --check`) to verify all setup steps. Slower fallback or
+  diagnostic paths should remain explicit opt-in switches, never the default.
 
 ## Rules that shape every change
 

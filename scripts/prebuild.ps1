@@ -36,6 +36,7 @@ param(
     [int]$Threads = 0,
 
     [switch]$NoBuild,
+    [switch]$NoPopups,
     [switch]$Offline,
     [switch]$NoFallback
 )
@@ -44,12 +45,17 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+. (Join-Path $PSScriptRoot "_common.ps1")
+$null = Import-VictoryPaths -RepoRoot $RepoRoot
+
+if ([string]::IsNullOrWhiteSpace($CacheDir)) { $CacheDir = $env:VICTORY_CACHE }
+if ([string]::IsNullOrWhiteSpace($EngineCacheDir)) { $EngineCacheDir = $env:VICTORY_ENGINE_CACHE }
 
 if ([string]::IsNullOrWhiteSpace($CacheDir)) {
-    throw "VICTORY_CACHE is not set. Pass -CacheDir or set `$env:VICTORY_CACHE."
+    throw 'VICTORY_CACHE is not set. Run .\scripts\setup.ps1 -GameDir "<path>" or set $env:VICTORY_CACHE.'
 }
 if ([string]::IsNullOrWhiteSpace($EngineCacheDir)) {
-    throw "VICTORY_ENGINE_CACHE is not set. Pass -EngineCacheDir or set `$env:VICTORY_ENGINE_CACHE."
+    throw 'VICTORY_ENGINE_CACHE is not set. Run .\scripts\setup.ps1 -GameDir "<path>" or set $env:VICTORY_ENGINE_CACHE.'
 }
 if ([string]::IsNullOrWhiteSpace($ListsDir)) {
     if (-not [string]::IsNullOrWhiteSpace($env:VICTORY_LOGS)) {
@@ -60,6 +66,12 @@ if ([string]::IsNullOrWhiteSpace($ListsDir)) {
 }
 if (-not (Test-Path $ListsDir)) {
     throw "ListsDir does not exist: $ListsDir"
+}
+$foundLists = @(Get-ChildItem -Path $ListsDir -Filter "*.pipelines.tsv" -ErrorAction SilentlyContinue)
+if ($foundLists.Count -eq 0 -and -not (Test-Path -PathType Leaf $ListsDir)) {
+    Write-Host "No *.pipelines.tsv files found in $ListsDir yet." -ForegroundColor Yellow
+    Write-Host "Run the title once first (.\scripts\run.ps1) so it records pipeline lists, then re-run .\scripts\prebuild.ps1." -ForegroundColor Gray
+    return
 }
 if ([string]::IsNullOrWhiteSpace($DriverFaultsFile)) {
     $DriverFaultsFile = Join-Path $CacheDir "driver-faults.txt"
@@ -114,9 +126,11 @@ try {
     $prevSkip = $env:VICTORY_PREBUILD_SKIP
     $prevOnly = $env:VICTORY_PREBUILD_ONLY
     $prevThreads = $env:VICTORY_PREBUILD_THREADS
+    $prevNoPopups = $env:VICTORY_NO_POPUPS
     try {
         Remove-Item Env:\VICTORY_RUN -ErrorAction SilentlyContinue
         Remove-Item Env:\VICTORY_PREBUILD_ONLY -ErrorAction SilentlyContinue
+        if ($NoPopups) { $env:VICTORY_NO_POPUPS = "1" }
         $env:VICTORY_CACHE = $CacheDir
         $env:VICTORY_ENGINE_CACHE = $EngineCacheDir
         $env:VICTORY_SHADERS = "engine"
@@ -297,6 +311,7 @@ try {
         if ($null -ne $prevSkip) { $env:VICTORY_PREBUILD_SKIP = $prevSkip } else { Remove-Item Env:\VICTORY_PREBUILD_SKIP -ErrorAction SilentlyContinue }
         if ($null -ne $prevOnly) { $env:VICTORY_PREBUILD_ONLY = $prevOnly } else { Remove-Item Env:\VICTORY_PREBUILD_ONLY -ErrorAction SilentlyContinue }
         if ($null -ne $prevThreads) { $env:VICTORY_PREBUILD_THREADS = $prevThreads } else { Remove-Item Env:\VICTORY_PREBUILD_THREADS -ErrorAction SilentlyContinue }
+        if ($null -ne $prevNoPopups) { $env:VICTORY_NO_POPUPS = $prevNoPopups } else { Remove-Item Env:\VICTORY_NO_POPUPS -ErrorAction SilentlyContinue }
     }
 } finally {
     Pop-Location

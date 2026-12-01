@@ -59,6 +59,9 @@ pub(crate) mod win32;
 /// how many came out different: if any did, the bump was due.
 pub const TRANSLATOR_VERSION: u32 = 2;
 
+/// Content hash of the translator source tree baked at compile time (`xlate/build.rs`).
+pub const SHADER_SOURCE_HASH: &str = env!("VICTORY_SHADER_SOURCE_HASH");
+
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
