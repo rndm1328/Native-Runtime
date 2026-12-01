@@ -102,7 +102,7 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "site", name: "gfx_output_size", addr: output::size as *const c_void },
     host::Export { dll: "site", name: "gfx_output_scale", addr: output::render_scale as *const c_void },
     host::Export { dll: "site", name: "gfx_output_block", addr: output::block as *const c_void },
-    // exe: FUN_1423cf620, the hang handler the main loop sets while it waits for the render thread (X-716).
+    // The game's hang handler, which the main loop sets while it waits for the render thread (X-716).
     host::Export { dll: "site", name: "gfx_hang_trap", addr: hang_trap as *const c_void },
 ];
 
@@ -3407,7 +3407,7 @@ pub(crate) fn allocation_answer(dev: &ID3D12Device, given: &[D3D12_RESOURCE_DESC
     let mut out = allocation_of(dev, &ds1);
     // The game packs its own fixed pools by these sizes. A texture we make larger than the
     // console's (D16S8 as D32S8, a packed 16-bit target as R8G8B8A8) is still answered at the
-    // console's size, or the pool overflows and the game traps (gate5c, +0x2473e88: a 33 MB
+    // console's size, or the pool overflows and the game traps (gate5c: a 33 MB
     // target past the end of a 712 MB pool). Our real texture is a resource of its own.
     if let ([g], [pc]) = (unsafe { params(descs, n) }.as_slice(), ds1.as_slice()) {
         if let Some(sd) = size_desc(g.Format, pc) {
@@ -4230,7 +4230,7 @@ fn title_structure_view(dev: &ID3D12Device, game: usize, va: u64, h: D3D12_CPU_D
 
 pub(crate) static AT_ZERO_PLACED: host::Counter = host::Counter::new("gfx: view slots holding a texture view at address 0 made again with an address (the game's streamer placed it, or the slot was reused)");
 
-// exe: FUN_14555eb70, FUN_144ecc8f0 (round 3e)
+// Round 3e.
 /// Slot 70's texture views at address 0 (a streaming texture the game has not placed: the console
 /// driver composes a descriptor at base 0, only -1 is "no address"): when the same slot is made
 /// again with an address, counted, the first 16 logged with how many presents it took.
@@ -5161,8 +5161,8 @@ fn ready(list: *mut c_void) -> bool {
 
 static HANG_TRAPS: host::Counter = host::Counter::new("gfx: the game's hang handler ran and its trap was not taken (the render thread took over 30 s: a first-use pipeline compile; a PC game hitches there, it does not end)");
 
-/// Site `gfx_hang_trap` (the game's hang handler `FUN_1423cf620` at its deliberate write to
-/// address 0, +0x23cf683; run 46: two render workers waited in `ready` for a pipeline the driver
+/// Site `gfx_hang_trap` (the game's hang handler at its deliberate write to
+/// address 0; run 46: two render workers waited in `ready` for a pipeline the driver
 /// was compiling, 30 s passed and the handler ended the run): the console's hang detector is not
 /// a PC game's; the write is not made, the handler returns and the game goes on waiting.
 /// `VICTORY_HANG_TRAP=1`: the game's own trap.

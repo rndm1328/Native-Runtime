@@ -342,7 +342,7 @@ fn the_memory_questions_get_this_pcs_figures() {
     let dword = |o: usize| (s[o / 8] >> (8 * (o % 8))) as u32;
     // Title (B-01.7): limit minus used above 100 MiB.
     assert!(s[0] > 1 << 30 && s[1] <= s[0] && s[0] - s[1] > 100 << 20);
-    // Tools 0 of 0 (+0x10, +0x18): the transfer FUN_142215fd0 asks is 0 bytes.
+    // Tools 0 of 0 (+0x10, +0x18): the transfer the game asks for is 0 bytes.
     assert_eq!((s[2], s[3]), (0, 0));
     // Kernel pool (+0x48 used, +0x4c limit): headroom of 16 MiB or more.
     assert!(dword(0x4c) - dword(0x48) >= 16 << 20, "{:#x} {:#x}", dword(0x48), dword(0x4c));

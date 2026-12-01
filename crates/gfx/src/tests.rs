@@ -107,7 +107,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     assert!(call!(dev, 0, fn(*const GUID, *mut P) -> HRESULT, &ID3D12Device11::IID, &mut same).is_ok());
     assert_eq!(same, dev);
     call!(dev, 2, fn() -> u32,);
-    // The console's DXGI chain, as FUN_142481ca0 walks it: device QI, GetAdapter, EnumOutputs(0), the rate list.
+    // The console's DXGI chain, as the game walks it: device QI, GetAdapter, EnumOutputs(0), the rate list.
     let mut dxgi: P = std::ptr::null_mut();
     assert!(call!(dev, 0, fn(*const GUID, *mut P) -> HRESULT, &IDXGIDevice::IID, &mut dxgi).is_ok());
     let mut adapter: P = std::ptr::null_mut();
@@ -5030,7 +5030,7 @@ fn title_first_clamps_aligned_typed_views_instead_of_forcing_raw() {
     assert_eq!(title_first(0x10, 0, 8, 0, false), Some((2, 0)));
 }
 
-/// Fix 2C: depth-twin barrier rewrite recognizes Scarlett queue-specific UAV layouts (20, 26)
+/// Fix 2C: depth-twin barrier rewrite recognizes the console's queue-specific UAV layouts (20, 26)
 /// alongside generic UAV (3) and render-target (2).
 #[test]
 fn depth_twin_handles_queue_specific_uav_layouts() {

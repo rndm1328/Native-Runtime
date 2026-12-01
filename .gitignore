@@ -2,3 +2,4 @@
 /.local-deps
 /.victory-paths.json
 /.victory-work
+/.native-syms.tsv

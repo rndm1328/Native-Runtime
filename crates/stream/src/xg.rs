@@ -320,8 +320,8 @@ extern "system" fn copy_into(p: *mut c_void, base: *mut u8, plane: u32, sub: u32
 /// subresource, sample (a 32-bit UINT32: the slot's upper half is not the game's; 0, single
 /// sample),
 /// the texture's console bytes, row pitch, slice pitch): the level read out of its place in the
-/// texture as rows at those pitches. The game reads them on the processor (FUN_140979e30 copies
-/// them on into its own buffer). The source is the texture's base, as +0x40's destination is
+/// texture as rows at those pitches. The game reads them on the processor (and copies them on
+/// into its own buffer). The source is the texture's base, as +0x40's destination is
 /// (inferred from +0x40 and XG's pair of copies).
 extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32, sample: u32, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
     let c = unsafe { this(p) };
