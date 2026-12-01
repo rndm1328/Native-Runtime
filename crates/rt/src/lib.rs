@@ -19,6 +19,47 @@ pub mod valid;
 pub use builder::{images, BatchedDesc2, Builder, GeometryEntry, Home, INSTANCE_ENTRY};
 
 static CURRENT: AtomicPtr<Mutex<Builder>> = AtomicPtr::new(std::ptr::null_mut());
+static MEM_HOOKS: std::sync::Once = std::sync::Once::new();
+static HAS_PENDING_UNMAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PENDING_UNMAPS: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
+
+fn queue_unmap(va: usize, len: usize, is_free: bool) {
+    if len == 0 || CURRENT.load(Ordering::Acquire).is_null() || mem::is_cpu_only_window(va, len) {
+        return;
+    }
+    let (va64, len64) = (va as u64, len as u64);
+    let mut g = PENDING_UNMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = g.last_mut() {
+        if last.2 == is_free && last.0.saturating_add(last.1) == va64 {
+            last.1 = last.1.saturating_add(len64);
+            HAS_PENDING_UNMAPS.store(true, Ordering::Release);
+            return;
+        }
+    }
+    if g.len() < 1 << 18 {
+        g.push((va64, len64, is_free));
+        HAS_PENDING_UNMAPS.store(true, Ordering::Release);
+    }
+}
+
+fn on_mem_map(e: &mem::MapEvent) {
+    if let mem::MapEvent::Unmapped { va, len } = *e {
+        queue_unmap(va, len, false);
+    }
+}
+
+fn on_mem_free(va: usize, len: usize) {
+    queue_unmap(va, len, true);
+}
+
+fn drain_pending_unmaps(b: &mut Builder) {
+    if HAS_PENDING_UNMAPS.swap(false, Ordering::Acquire) {
+        let ranges = std::mem::take(&mut *PENDING_UNMAPS.lock().unwrap_or_else(|e| e.into_inner()));
+        if !ranges.is_empty() {
+            b.evict_unmapped(&ranges);
+        }
+    }
+}
 static KNOBS: host::Counter = host::Counter::new("rt: build option with no Direct3D 12 counterpart (64-bit Morton codes)");
 static SHORT_HOME: host::Counter = host::Counter::new("rt: home shorter than the range a build reads");
 static TEXTURE_HOME: host::Counter = host::Counter::new("rt: ranges a build reads whose home is a texture (no card address there: sent from the processor's memory, or the geometry left out)");
@@ -119,7 +160,10 @@ unsafe extern "system" fn dtor(this: *mut c_void) {
     let b = words.read();
     words.write(std::ptr::null_mut());
     if !b.is_null() {
-        let _ = CURRENT.compare_exchange(b, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire);
+        if CURRENT.compare_exchange(b, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            HAS_PENDING_UNMAPS.store(false, Ordering::Release);
+            PENDING_UNMAPS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         drop(Box::from_raw(b));
     }
 }
@@ -229,6 +273,12 @@ pub mod at {
         words.write(b as *mut c_void);
         words.add(1).write(std::ptr::null_mut());
         words.add(2).write(std::ptr::null_mut());
+        HAS_PENDING_UNMAPS.store(false, Ordering::Release);
+        PENDING_UNMAPS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        MEM_HOOKS.call_once(|| {
+            mem::on_map(on_mem_map);
+            mem::on_free(on_mem_free);
+        });
         CURRENT.store(b, Ordering::Release);
         host::log!("rt: builder made");
     }
@@ -239,14 +289,20 @@ pub mod at {
                 contract::report(contract::build_mismatches(d));
             }
         }
-        this_builder(this).is_some_and(|mut b| b.build_batched(list, descs, home))
+        this_builder(this).is_some_and(|mut b| {
+            drain_pending_unmaps(&mut b);
+            b.build_batched(list, descs, home)
+        })
     }
     /// One copy; true when the list's compute state must be put back.
     pub unsafe fn copy(this: *mut c_void, list: &ID3D12GraphicsCommandList4, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) -> bool {
         if contract::on() {
             contract::report(contract::copy_mismatch(mode, dest, src).into_iter().collect());
         }
-        this_builder(this).is_some_and(|mut b| b.copy(list, dest, src, mode))
+        this_builder(this).is_some_and(|mut b| {
+            drain_pending_unmaps(&mut b);
+            b.copy(list, dest, src, mode)
+        })
     }
     /// One rehydrate call: its result, and whether the list's compute state must be put back.
     pub unsafe fn rehydrate(this: *mut c_void, list: &ID3D12GraphicsCommandList4, descs: &[D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC], blobs: *const u64, home: Home) -> (HRESULT, bool) {
@@ -255,7 +311,10 @@ pub mod at {
                 contract::report(contract::rehydrate_mismatches(d));
             }
         }
-        this_builder(this).map_or((HRESULT(0), false), |mut b| b.rehydrate(list, descs, blobs, home))
+        this_builder(this).map_or((HRESULT(0), false), |mut b| {
+            drain_pending_unmaps(&mut b);
+            b.rehydrate(list, descs, blobs, home)
+        })
     }
 }
 

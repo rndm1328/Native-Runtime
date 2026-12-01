@@ -72,6 +72,10 @@ struct Queue {
     sibling_active: usize,
     /// Total speculative sibling jobs promoted this run.
     siblings_promoted: usize,
+    /// Number of urgent or background workers currently executing a job.
+    active_workers: usize,
+    /// Whether `engine::trim_idle_dxil_cache()` has already run since the last worker job.
+    idle_trimmed: bool,
 }
 
 impl Queue {
@@ -92,6 +96,8 @@ impl Queue {
         let pair = std::iter::from_fn(|| self.urgent.pop_front())
             .find_map(|id| self.jobs.remove(&id).map(|w| (id, w)))?;
         self.remove_combo_id(pair.0);
+        self.active_workers += 1;
+        self.idle_trimmed = false;
         Some(pair)
     }
 
@@ -103,12 +109,16 @@ impl Queue {
             .find_map(|id| self.jobs.remove(&id).map(|w| (id, w)))
         {
             self.remove_combo_id(id);
+            self.active_workers += 1;
+            self.idle_trimmed = false;
             return Some((id, w, JobClass::Order));
         }
         if let Some((id, w)) = std::iter::from_fn(|| self.background.pop_front())
             .find_map(|id| self.jobs.remove(&id).map(|w| (id, w)))
         {
             self.remove_combo_id(id);
+            self.active_workers += 1;
+            self.idle_trimmed = false;
             return Some((id, w, JobClass::Background));
         }
         if self.sibling_active < sib_max {
@@ -117,6 +127,8 @@ impl Queue {
             {
                 self.remove_combo_id(id);
                 self.sibling_active += 1;
+                self.active_workers += 1;
+                self.idle_trimmed = false;
                 return Some((id, w, JobClass::Sibling));
             }
         }
@@ -351,6 +363,27 @@ impl Drop for SiblingGuard {
     }
 }
 
+struct ActiveWorkerGuard {
+    wake_bg_for_trim: bool,
+}
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        let wake = {
+            let mut g = Q.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(q) = g.as_mut() {
+                q.active_workers = q.active_workers.saturating_sub(1);
+                self.wake_bg_for_trim && q.active_workers == 0 && !q.idle_trimmed
+            } else {
+                false
+            }
+        };
+        if wake {
+            BG_READY.notify_one();
+        }
+    }
+}
+
 fn urgent_worker() {
     WORKER.set(true);
     loop {
@@ -364,9 +397,11 @@ fn urgent_worker() {
                 }
             }
         };
+        let _active = ActiveWorkerGuard { wake_bg_for_trim: true };
         URGENT_JOB.set(true);
         work();
         URGENT_JOB.set(false);
+        drop(_active);
         crate::notify_pipeline_done();
     }
 }
@@ -385,10 +420,31 @@ fn bg_worker() {
                 let q = g.get_or_insert_with(Default::default);
                 match q.pop_bg(sib_max) {
                     Some((_, w, class)) => break (w, class),
+                    None if q.active_workers == 0 && !q.idle_trimmed => {
+                        let (g2, res) = BG_READY.wait_timeout(g, std::time::Duration::from_secs(2)).unwrap();
+                        g = g2;
+                        if res.timed_out() {
+                            let do_trim = {
+                                let q = g.get_or_insert_with(Default::default);
+                                if q.active_workers == 0 && !q.idle_trimmed {
+                                    q.idle_trimmed = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if do_trim {
+                                drop(g);
+                                crate::engine::trim_idle_dxil_cache();
+                                g = Q.lock().unwrap();
+                            }
+                        }
+                    }
                     None => g = BG_READY.wait(g).unwrap(),
                 }
             }
         };
+        let _active = ActiveWorkerGuard { wake_bg_for_trim: false };
         let _sib_guard = matches!(class, JobClass::Sibling).then_some(SiblingGuard);
         match class {
             JobClass::Urgent => {
@@ -406,6 +462,8 @@ fn bg_worker() {
                 SIBLING_JOB.set(false);
             }
         }
+        drop(_sib_guard);
+        drop(_active);
         crate::notify_pipeline_done();
     }
 }

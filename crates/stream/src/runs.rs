@@ -55,6 +55,29 @@ impl Runs {
         Some(self.take_at(k, len, align))
     }
 
+    /// A run of `len` units starting at a multiple of `align`, preferring `prefer_chunk` when it
+    /// is non-draining and has room, and otherwise preferring a non-draining partly-used chunk
+    /// with at least `32 * len` contiguous free units so sequential 1-tile window allocations
+    /// stick to one `ID3D12Heap` instead of hopping across tiny holes in many heaps.
+    pub fn take_prefer(&mut self, len: u64, align: u64, prefer_chunk: Option<usize>) -> Option<(usize, u64)> {
+        if let Some(pc) = prefer_chunk {
+            if !self.is_draining(pc) {
+                if let Some(k) = self.free.iter().position(|&(c, s, l)| c == pc && s.next_multiple_of(align) + len <= s + l) {
+                    return Some(self.take_at(k, len, align));
+                }
+            }
+        }
+        let bulk = len.saturating_mul(32).min(self.chunk);
+        if let Some(k) = self.free.iter().position(|&(c, s, l)| {
+            !self.is_draining(c)
+                && !(s == 0 && l == self.sizes[c])
+                && s.next_multiple_of(align) + bulk <= s + l
+        }) {
+            return Some(self.take_at(k, len, align));
+        }
+        self.take(len, align)
+    }
+
     pub fn chunk_for(&self, len: u64) -> u64 {
         self.chunk.max(len)
     }
@@ -614,5 +637,27 @@ mod tests {
         // With only one partly used chunk left (c1: 95 used, 5 free), no further chunk can empty.
         r.give(c0, 0, 5); // c0 wholly free again
         assert!(r.compact_candidates(&[0, 95, 0, 0], 4, 3, 0).is_empty(), "never ping-pongs into empty spare c0");
+    }
+
+    #[test]
+    fn take_prefer_sticks_to_preferred_chunk_and_picks_roomy_chunk_on_switch() {
+        let mut r = Runs::new(100);
+        let (c0, c1, _c2) = (r.add(100), r.add(100), r.add(100));
+        // c0: 99 used (only 1 free tile hole). c1: 50 used (50 contiguous free tiles). c2: wholly free spare.
+        assert_eq!(r.take(99, 1), Some((c0, 0)));
+        assert_eq!(r.take(50, 1), Some((c1, 0)));
+
+        // Without preference, switching picks c1 (50 free >= 32) instead of c0's 1-tile crumb or wholly-free c2.
+        let (picked, s0) = r.take_prefer(1, 1, None).unwrap();
+        assert_eq!((picked, s0), (c1, 50));
+
+        // Subsequent calls with prefer=Some(c1) stay inside c1 contiguously.
+        for expected in 51..55 {
+            assert_eq!(r.take_prefer(1, 1, Some(c1)), Some((c1, expected)));
+        }
+
+        // If c1 is marked draining, take_prefer respects draining and falls back cleanly.
+        r.draining[c1] = true;
+        assert_eq!(r.take_prefer(1, 1, Some(c1)), Some((c0, 99)));
     }
 }

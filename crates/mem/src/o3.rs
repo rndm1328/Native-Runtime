@@ -47,8 +47,12 @@ const MIN_VRAM_HEADROOM: u64 = 256 << 20;
 const TICK_EVERY: Duration = Duration::from_millis(500);
 const WORLD_PROMOTE_SETTLE_SECS: f64 = 2.0;
 const PROMOTE_POLL_EVERY: Duration = Duration::from_secs(15);
+const PROMOTE_PRESENT_BUDGET: Duration = Duration::from_millis(4);
 const NEW_BUF_SETTLE: Duration = Duration::from_secs(5);
 const MAX_TRIM_RUN_PAGES: usize = 512; // 32 MiB per VirtualUnlock call
+
+#[cfg(test)]
+static TEST_MAX_CHAINS_PER_PASS: AtomicUsize = AtomicUsize::new(0);
 
 const BIT_AREA_CARD: u8 = 1 << 0;
 const BIT_POOL_CARD: u8 = 1 << 1;
@@ -1098,32 +1102,6 @@ fn demote_va(va: usize, fault_off: usize, is_write: bool, rip: usize, reason: &s
 }
 
 unsafe extern "system" fn o3_veh(p: *mut EXCEPTION_POINTERS) -> i32 {
-    if GUARDED_PAGES.load(Ordering::Acquire) == 0 {
-        // Still check if a concurrent demotion is in progress.
-        let r = unsafe { &*(*p).ExceptionRecord };
-        if r.ExceptionCode != NTSTATUS(EXCEPTION_ACCESS_VIOLATION.0) || r.NumberParameters < 2 || r.ExceptionInformation[0] > 1 {
-            return 0;
-        }
-        let at = r.ExceptionInformation[1];
-        let waiter = {
-            let g = O3.read().unwrap_or_else(|e| e.into_inner());
-            g.as_ref().and_then(|s| {
-                s.demoting.values().find(|&&(lo, hi, _)| at >= lo && at < hi).map(|(_, _, w)| w.clone())
-            })
-        };
-        if let Some(w) = waiter {
-            DEMOTE_WAIT_HITS.hit();
-            w.wait();
-            return -1;
-        }
-        let is_write = r.ExceptionInformation[0] == 1;
-        let (committed, now) = page_protection(at & !(SYS_PAGE - 1));
-        if committed && (now == PAGE_READWRITE || (!is_write && now == PAGE_READONLY)) && is_tracked_range(at as u64) {
-            return -1;
-        }
-        return 0;
-    }
-
     let r = unsafe { &*(*p).ExceptionRecord };
     if r.ExceptionCode != NTSTATUS(EXCEPTION_ACCESS_VIOLATION.0)
         || r.NumberParameters < 2
@@ -1133,6 +1111,14 @@ unsafe extern "system" fn o3_veh(p: *mut EXCEPTION_POINTERS) -> i32 {
     }
     let is_write = r.ExceptionInformation[0] == 1;
     let at = r.ExceptionInformation[1];
+    // Fast-reject non-O3 faults (such as bufguard/census/streaming VEH) without locking `O3`.
+    // Never skip `s.pages` on `GUARDED_PAGES == 0` when `at` falls in a tracked O3 range: a
+    // concurrent `arm_pool_observers` / `register_moved_area` / `promote_pool_chain` may have
+    // just called `VirtualProtect` under `O3.write()` before publishing `GUARDED_PAGES`, or a
+    // concurrent `demote_va` / `buffer_released` may be in flight.
+    if GUARDED_PAGES.load(Ordering::Acquire) == 0 && !range_overlaps_tracked(at, at.saturating_add(1)) {
+        return 0;
+    }
     let page = at & !(SYS_PAGE - 1);
     let rip = r.ExceptionAddress as usize;
 
@@ -1209,7 +1195,7 @@ unsafe extern "system" fn o3_veh(p: *mut EXCEPTION_POINTERS) -> i32 {
             // If another thread just finished disarming this page (Observing -> RW on release)
             // after our fault occurred, the PTE is already accessible and we can retry cleanly.
             let (committed, now) = page_protection(page);
-            if committed && (now == PAGE_READWRITE || (!is_write && now == PAGE_READONLY)) && is_tracked_range(at as u64) {
+            if committed && (now == PAGE_READWRITE || (!is_write && now == PAGE_READONLY)) && range_overlaps_tracked(at, at.saturating_add(1)) {
                 Action::Retry
             } else {
                 Action::NotOurs
@@ -1519,13 +1505,8 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
     let should_run = {
         let mut g = O3.write().unwrap_or_else(|e| e.into_inner());
         let s = g.get_or_insert_with(O3State::default);
-        let due = !s.world_promoted_once
-            || s.last_promote_poll.is_none_or(|t| now.saturating_duration_since(t) >= PROMOTE_POLL_EVERY);
-        if due {
-            s.world_promoted_once = true;
-            s.last_promote_poll = Some(now);
-        }
-        due
+        !s.world_promoted_once
+            || s.last_promote_poll.is_none_or(|t| now.saturating_duration_since(t) >= PROMOTE_POLL_EVERY)
     };
     if !should_run {
         return 0;
@@ -1533,7 +1514,9 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
 
     let chains = snapshot_pool_chains(now, ws);
     let mut promoted_c = 0usize;
+    let mut promoted_chains = 0usize;
     let mut spent_vram = 0u64;
+    let mut deferred_more = false;
 
     if any_chain_fits_headroom(&chains) {
         // Strictly drain every submitted GPU queue once before staging any chain (while
@@ -1543,8 +1526,33 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
             return 0;
         }
         install_veh();
+        let pass_t0 = Instant::now();
+        #[cfg(test)]
+        let test_cap = TEST_MAX_CHAINS_PER_PASS.load(Ordering::Relaxed);
 
-        for chain in chains {
+        for (idx, chain) in chains.iter().enumerate() {
+            let over_budget = promoted_chains > 0 && {
+                let time_hit = pass_t0.elapsed() >= PROMOTE_PRESENT_BUDGET;
+                #[cfg(test)]
+                let cap_hit = test_cap > 0 && promoted_chains >= test_cap;
+                #[cfg(not(test))]
+                let cap_hit = false;
+                time_hit || cap_hit
+            };
+            if over_budget {
+                let more_fit = match crate::budget::card_headroom() {
+                    None => true,
+                    Some(headroom) => chains[idx..].iter().any(|rem| {
+                        let rb: u64 = rem.iter().map(|x| x.1 as u64).sum();
+                        headroom >= spent_vram.saturating_add(rb).saturating_add(MIN_VRAM_HEADROOM)
+                    }),
+                };
+                if more_fit {
+                    deferred_more = true;
+                    break;
+                }
+            }
+
             let chain_bytes: u64 = chain.iter().map(|x| x.1 as u64).sum();
             if let Some(headroom) = crate::budget::card_headroom() {
                 if headroom < spent_vram.saturating_add(chain_bytes).saturating_add(MIN_VRAM_HEADROOM) {
@@ -1574,7 +1582,7 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
                 if !still_eligible {
                     false
                 } else {
-                    for &(va, _, _) in &chain {
+                    for &(va, _, _) in chain {
                         s.promoting_aborted.remove(&va);
                         if let Some(obs) = s.observing.get_mut(&va) {
                             if obs.guard_hi > obs.guard_lo {
@@ -1590,7 +1598,7 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
                     let ok = ro_ranges.iter().map(|&(a, b)| b - a).sum::<usize>() == chain_hi - chain_lo;
                     if ok {
                         let mut promo_added = 0usize;
-                        for &(va, width, _) in &chain {
+                        for &(va, width, _) in chain {
                             let p_lo = va & !(SYS_PAGE - 1);
                             let p_hi = va.saturating_add(width).next_multiple_of(SYS_PAGE);
                             for p in (p_lo..p_hi).step_by(SYS_PAGE) {
@@ -1615,7 +1623,7 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
             if !armed_ro {
                 continue;
             }
-            for &(va, _, _) in &chain {
+            for &(va, _, _) in chain {
                 crate::bufguard::buffer_released(va);
                 crate::bufdetect::buffer_released(va);
             }
@@ -1624,7 +1632,7 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
             // chain_hi)` is `PAGE_READONLY` (reads succeed; any CPU write traps and aborts).
             let mut staged_tokens = Vec::with_capacity(chain.len());
             let mut stage_ok = true;
-            for &(va, width, uav) in &chain {
+            for &(va, width, uav) in chain {
                 match (cb.stage_pool_card)(va, width, uav) {
                     Ok(tok) => staged_tokens.push(tok),
                     Err(e) => {
@@ -1651,7 +1659,7 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
                     let na_ok = na_ranges.iter().map(|&(a, b)| b - a).sum::<usize>() == chain_hi - chain_lo;
                     if na_ok {
                         let waiter = DemoteWaiter::new();
-                        for &(va, width, _) in &chain {
+                        for &(va, width, _) in chain {
                             s.observing.remove(&va);
                             s.promoting_aborted.remove(&va);
                             let p_lo = va & !(SYS_PAGE - 1);
@@ -1693,7 +1701,7 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
                             promo_cleared += 1;
                         }
                     }
-                    for &(va, _, _) in &chain {
+                    for &(va, _, _) in chain {
                         s.promoting_aborted.remove(&va);
                     }
                     GUARDED_PAGES.store(s.pages.len(), Ordering::Release);
@@ -1728,7 +1736,7 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
             {
                 let mut g = O3.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(s) = g.as_mut() {
-                    for &(va, _, _) in &chain {
+                    for &(va, _, _) in chain {
                         s.demoting.remove(&va);
                     }
                 }
@@ -1736,12 +1744,29 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
             waiter.finish();
 
             trim_64k_range(chain_lo, chain_hi);
-            for _ in &chain {
+            for _ in chain {
                 POOL_CARD_PROMOTED.hit();
                 promoted_c += 1;
             }
+            promoted_chains += 1;
             spent_vram = spent_vram.saturating_add(chain_bytes);
         }
+    }
+
+    if deferred_more {
+        // Re-arm `PROMOTE_DUE` immediately so remaining chains promote across the next `Present`
+        // boundaries in bounded <= 4 ms slices without stalling a single frame for 100+ ms.
+        PROMOTE_DUE.store(true, Ordering::Release);
+        if promoted_c > 0 {
+            publish_gauges();
+            let (a_cnt, a_b, c_cnt, c_b, dem) = live_totals();
+            host::log!(
+                "mem o3: frame-budgeted promotion slice moved +{promoted_c} pool-card (continuing next present) | live: o3b {a_cnt} ({} MB), o3c {c_cnt} ({} MB) | demotions {dem}",
+                a_b >> 20,
+                c_b >> 20,
+            );
+        }
+        return promoted_c;
     }
 
     // Mark world promotion complete and prune unpromoted pool buffers + transient ring slots from
@@ -1751,6 +1776,8 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
     {
         let mut g = O3.write().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g.as_mut() {
+            s.world_promoted_once = true;
+            s.last_promote_poll = Some(now);
             for b in s.observing.values_mut() {
                 if !b.view_pruned && now.saturating_duration_since(b.created) >= NEW_BUF_SETTLE {
                     b.view_pruned = true;
@@ -1976,6 +2003,7 @@ pub(crate) fn reset_for_test() {
         unprotect_chunks(lo, hi);
     }
     *CALLBACKS.write().unwrap_or_else(|e| e.into_inner()) = None;
+    TEST_MAX_CHAINS_PER_PASS.store(0, Ordering::SeqCst);
     AREA_LO.store(0, Ordering::SeqCst);
     AREA_HI.store(0, Ordering::SeqCst);
     POOL_LO.store(0, Ordering::SeqCst);
@@ -2435,6 +2463,68 @@ mod tests {
             "periodic background poll must not arm PROMOTE_DUE when exact_4k_chains is empty"
         );
         assert_eq!(MOCK_WAIT_QUEUES_CALLS.load(Ordering::SeqCst), 0);
+
+        unsafe { let _ = VirtualFree(pool_ptr, 0, MEM_RELEASE); }
+        reset_for_test();
+        restore_flags_for_test(prev);
+    }
+
+    #[test]
+    fn o3c_promotion_budget_slices_chains_and_rearms_promote_due() {
+        let _s = crate::serial();
+        crate::card::set_in_pc();
+        reset_for_test();
+        let prev = set_flags_for_test(BIT_POOL_CARD);
+        MOCK_WAIT_QUEUES_CALLS.store(0, Ordering::SeqCst);
+        MOCK_STAGE_CALLS.store(0, Ordering::SeqCst);
+        MOCK_COMMIT_CALLS.store(0, Ordering::SeqCst);
+        static PRUNE_CALLS: AtomicU64 = AtomicU64::new(0);
+        PRUNE_CALLS.store(0, Ordering::SeqCst);
+
+        // 3 disjoint exact-4K chains separated by 64 KiB gaps.
+        let pool_len = 6 * PAGE;
+        let pool_ptr = unsafe { VirtualAlloc(None, pool_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!pool_ptr.is_null());
+        let base = pool_ptr as usize;
+        note_region_bounds("write-only pool", base, pool_len);
+
+        register_callbacks(O3Callbacks {
+            stage_pool_card: mock_stage_card,
+            commit_pool_card: mock_commit_card,
+            abort_pool_card: mock_abort_card,
+            wait_submitted_queues: mock_wait_queues,
+            demote_to_pc: mock_demote,
+            prune_views: || {
+                PRUNE_CALLS.fetch_add(1, Ordering::SeqCst);
+            },
+        });
+
+        pool_buffer_made(base, PAGE, true);
+        pool_buffer_made(base + 2 * PAGE, PAGE, true);
+        pool_buffer_made(base + 4 * PAGE, PAGE, true);
+        arm_pool_observers(false);
+
+        TEST_MAX_CHAINS_PER_PASS.store(1, Ordering::SeqCst);
+        let t0 = Instant::now() + Duration::from_secs(6);
+
+        // Slice 1: promotes 1 chain, leaves WORLD_PROMOTED false, and re-arms PROMOTE_DUE.
+        assert_eq!(run_due_promotions_inner(t0, Some(3.0)), 1);
+        assert!(!WORLD_PROMOTED.load(Ordering::Acquire), "WORLD_PROMOTED must remain false while chains remain");
+        assert!(take_promote_due(), "deferred chains must re-arm PROMOTE_DUE for the next Present");
+        assert_eq!(PRUNE_CALLS.load(Ordering::SeqCst), 0);
+
+        // Slice 2: promotes 2nd chain, re-arms PROMOTE_DUE again.
+        assert_eq!(run_due_promotions_inner(t0 + Duration::from_millis(33), Some(3.03)), 1);
+        assert!(!WORLD_PROMOTED.load(Ordering::Acquire));
+        assert!(take_promote_due());
+        assert_eq!(PRUNE_CALLS.load(Ordering::SeqCst), 0);
+
+        // Slice 3: promotes 3rd (final) chain, marks WORLD_PROMOTED, and prunes views once.
+        assert_eq!(run_due_promotions_inner(t0 + Duration::from_millis(66), Some(3.06)), 1);
+        assert!(WORLD_PROMOTED.load(Ordering::Acquire), "final slice must set WORLD_PROMOTED");
+        assert!(!take_promote_due(), "no remaining chains: PROMOTE_DUE must stay clear");
+        assert_eq!(PRUNE_CALLS.load(Ordering::SeqCst), 1, "prune_views must fire once on completion");
+        assert_eq!(MOCK_COMMIT_CALLS.load(Ordering::SeqCst), 3);
 
         unsafe { let _ = VirtualFree(pool_ptr, 0, MEM_RELEASE); }
         reset_for_test();

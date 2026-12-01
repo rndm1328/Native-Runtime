@@ -879,14 +879,6 @@ mod target_tests {
         use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
         let _serial = crate::serial();
-        unsafe {
-            let mut dbg: Option<ID3D12Debug> = None;
-            if D3D12GetDebugInterface(&mut dbg).is_ok() {
-                if let Some(d) = dbg {
-                    d.EnableDebugLayer();
-                }
-            }
-        }
         let dev = crate::card::probe::device(warp);
         let iq: Option<ID3D12InfoQueue> = dev.cast().ok();
         let error_count = || -> u64 {

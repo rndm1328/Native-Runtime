@@ -136,13 +136,13 @@ static TEXTURE_BASES: RwLock<BTreeMap<usize, Entry>> = RwLock::new(BTreeMap::new
 const SLAB_UNSIZED_TAIL: u64 = 256 << 10;
 
 /// Slab size in bytes for lazy section-slab D3D12 heap opening (`VICTORY_OPENED_SLAB_MB`, default
-/// `16` MiB; `0` disables slabbing and opens the whole region at once).
+/// `2` MiB; `0` disables slabbing and opens the whole region at once).
 pub(crate) fn slab_bytes() -> usize {
     static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
         let mb = match std::env::var("VICTORY_OPENED_SLAB_MB") {
-            Ok(s) => s.trim().parse::<usize>().unwrap_or(16),
-            Err(_) => 16,
+            Ok(s) => s.trim().parse::<usize>().unwrap_or(2),
+            Err(_) => 2,
         };
         if mb == 0 {
             host::log!("mem: lazy slabbed PC heap opening disabled (VICTORY_OPENED_SLAB_MB=0: whole regions opened)");
@@ -162,6 +162,7 @@ pub(crate) fn wants_slab_section_backing(what: &str, size: usize) -> bool {
     let sb = slab_bytes();
     sb != 0
         && size > sb
+        && size >= (8 << 20)
         && matches!(what, "write-only pool" | "coherent pool" | "graphics read-write commit")
 }
 
@@ -202,7 +203,7 @@ struct OpenedEntry {
     groups: Vec<(u16, u16)>,
     heaps: Vec<Option<OpenedHeap>>,
     /// Which of the parent region/section's 64 KiB pages the card has been given (`opened`).
-    used: crate::opened::Used,
+    used: std::sync::Arc<crate::opened::Used>,
 }
 
 impl OpenedEntry {
@@ -214,7 +215,7 @@ impl OpenedEntry {
             slots: Box::new([]),
             groups: Vec::new(),
             heaps: vec![Some(heap_item)],
-            used: crate::opened::Used::new(total_size),
+            used: std::sync::Arc::new(crate::opened::Used::new(total_size)),
         }
     }
 
@@ -226,7 +227,7 @@ impl OpenedEntry {
             slots: vec![u16::MAX; n].into_boxed_slice(),
             groups,
             heaps: Vec::new(),
-            used: crate::opened::Used::new(total_size),
+            used: std::sync::Arc::new(crate::opened::Used::new(total_size)),
         }
     }
 
@@ -408,6 +409,241 @@ struct Opened {
 }
 
 static OPENED_HEAPS: RwLock<Option<Opened>> = RwLock::new(None);
+static FAST_GH_PUBLISHED: host::Counter = host::Counter::new("mem: contiguous PC graphics heap published on lock-free bind path");
+
+/// Lock-free snapshot of an opened, end-to-end 1:1 laid-out PC `graphics heap` when no
+/// registered (`INNER`), texture (`TEXTURE_BASES`), or enclosing (`OUTER`) home overlaps it.
+/// Eliminates 5 `RwLock` acquisitions per bind across ~365M per-run graphics-heap binds/views.
+struct FastGraphicsHeap {
+    base: usize,
+    size: usize,
+    gpu_base: u64,
+    res: ID3D12Resource,
+    used: std::sync::Arc<crate::opened::Used>,
+    parts: [(u32, u8); 8],
+    parts_len: u8,
+}
+unsafe impl Send for FastGraphicsHeap {}
+unsafe impl Sync for FastGraphicsHeap {}
+
+impl FastGraphicsHeap {
+    #[inline(always)]
+    fn class_at(&self, off: u32) -> u8 {
+        let mut i = 0usize;
+        let n = self.parts_len as usize;
+        while i < n {
+            let (end_off, cls) = self.parts[i];
+            if off < end_off {
+                return cls;
+            }
+            i += 1;
+        }
+        self.parts[0].1
+    }
+}
+
+static FAST_GH: std::sync::atomic::AtomicPtr<FastGraphicsHeap> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static FAST_GH_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FAST_GH_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FAST_GH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAST_GH_PUB: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static FAST_GH_RETIRED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn invalidate_fast_gh() {
+    FAST_GH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let old = FAST_GH.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+    FAST_GH_SIZE.store(0, std::sync::atomic::Ordering::Release);
+    if !old.is_null() {
+        FAST_GH_RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push(old as usize);
+    }
+}
+
+#[inline]
+pub(crate) fn invalidate_fast_gh_if_overlaps(va: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let size = FAST_GH_SIZE.load(std::sync::atomic::Ordering::Acquire);
+    if size == 0 {
+        return;
+    }
+    let base = FAST_GH_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    if va < base.saturating_add(size) && va.saturating_add(len) > base {
+        invalidate_fast_gh();
+    }
+}
+
+fn try_publish_fast_gh(va: usize, sec: usize) {
+    if !FAST_GH.load(std::sync::atomic::Ordering::Relaxed).is_null() {
+        return;
+    }
+    let Ok(_pub_guard) = FAST_GH_PUB.try_lock() else { return };
+    if !FAST_GH.load(std::sync::atomic::Ordering::Acquire).is_null() {
+        return;
+    }
+    let regs = crate::regions();
+    let Some(gh) = regs.iter().find(|r| r.what == "graphics heap" && r.home == Home::Placeholder && va >= r.base && va < r.base + r.size) else {
+        return;
+    };
+    let (gh_base, gh_size) = (gh.base, gh.size);
+    if gh_size == 0 || gh_size > u32::MAX as usize {
+        return;
+    }
+    // Publish candidate bounds BEFORE sampling `epoch0` so any concurrent home/map/unmap mutation
+    // overlapping `[gh_base, gh_base + gh_size)` bumps `FAST_GH_EPOCH`.
+    FAST_GH_BASE.store(gh_base, std::sync::atomic::Ordering::Relaxed);
+    FAST_GH_SIZE.store(gh_size, std::sync::atomic::Ordering::Release);
+    let epoch0 = FAST_GH_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let abort = || {
+        FAST_GH_SIZE.store(0, std::sync::atomic::Ordering::Release);
+    };
+
+    let regs = crate::regions();
+    let mut sub: Vec<(usize, usize, u8, bool)> = regs
+        .iter()
+        .filter(|r| r.home == Home::Part && r.base >= gh_base && r.base + r.size <= gh_base + gh_size)
+        .map(|r| (r.base, r.size, crate::class_index(r.what).min(31) as u8, crate::resources::card_only(r.what)))
+        .collect();
+    sub.sort_by_key(|x| x.0);
+    let mut parts = [(0u32, 0u8); 8];
+    let parts_len: u8;
+    if sub.is_empty() {
+        if crate::resources::card_only(gh.what) {
+            abort();
+            return;
+        }
+        parts[0] = (gh_size as u32, crate::class_index(gh.what).min(31) as u8);
+        parts_len = 1;
+    } else {
+        if sub.len() > 8 || sub.iter().any(|x| x.3) {
+            abort();
+            return;
+        }
+        let mut cursor = gh_base;
+        for (i, &(b, sz, cls, _)) in sub.iter().enumerate() {
+            if b != cursor {
+                abort();
+                return;
+            }
+            cursor = b + sz;
+            parts[i] = ((cursor - gh_base) as u32, cls);
+        }
+        if cursor != gh_base + gh_size {
+            abort();
+            return;
+        }
+        parts_len = sub.len() as u8;
+    }
+
+    if crate::pages::view_at_cached(gh_base) != Some((sec, 0, gh_size)) {
+        abort();
+        return;
+    }
+    if any_over(gh_base, gh_size)
+        || TEXTURE_BASES.read().unwrap().range(gh_base..gh_base + gh_size).next().is_some()
+    {
+        abort();
+        return;
+    }
+    let Some((res, gpu_base, used)) = ({
+        let g = OPENED_HEAPS.read().unwrap();
+        g.as_ref().and_then(|h| {
+            let e = h.sections.get(&sec)?;
+            if e.slab_size != 0 {
+                return None;
+            }
+            let sh = e.heaps.first()?.as_ref()?;
+            if sh.region_off != 0 || sh.size < gh_size as u64 {
+                return None;
+            }
+            let (r, gpu) = sh.phases[0].as_ref()?;
+            (*gpu != 0).then(|| (r.0.clone(), *gpu, std::sync::Arc::clone(&e.used)))
+        })
+    }) else {
+        abort();
+        return;
+    };
+
+    if FAST_GH_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch0 {
+        abort();
+        return;
+    }
+    let boxed = Box::into_raw(Box::new(FastGraphicsHeap {
+        base: gh_base,
+        size: gh_size,
+        gpu_base,
+        res,
+        used,
+        parts,
+        parts_len,
+    }));
+    FAST_GH.store(boxed, std::sync::atomic::Ordering::Release);
+    if FAST_GH_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch0 {
+        invalidate_fast_gh();
+        return;
+    }
+    FAST_GH_PUBLISHED.hit();
+}
+
+#[inline]
+fn fast_gh_gpu_at(va: usize, access: Access, bytes: u64) -> Option<(u64, u64)> {
+    let ptr = FAST_GH.load(std::sync::atomic::Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: published `FastGraphicsHeap` instances stay alive in `FAST_GH_RETIRED` if invalidated.
+    let gh = unsafe { &*ptr };
+    let off = va.wrapping_sub(gh.base);
+    if off >= gh.size {
+        return None;
+    }
+    let off64 = off as u64;
+    let left = (gh.size - off) as u64;
+    let marked = bytes.min(left);
+    gh.used.mark(off64, marked, access);
+    let class_idx = gh.class_at(off as u32);
+    slow_bind_idx(va, class_idx as usize, access);
+    let pc = class_idx + 1;
+    if access == Access::Write {
+        crate::note_gpu_write(va as u64, bytes, 4);
+    }
+    reads(pc, bytes, Use::Bind);
+    Some((gh.gpu_base + off64, left))
+}
+
+#[inline]
+fn fast_gh_home(va: usize, access: Access, bytes: u64, write_len: u64) -> Option<GpuHome> {
+    let ptr = FAST_GH.load(std::sync::atomic::Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: published `FastGraphicsHeap` instances stay alive in `FAST_GH_RETIRED` if invalidated.
+    let gh = unsafe { &*ptr };
+    let off = va.wrapping_sub(gh.base);
+    if off >= gh.size {
+        return None;
+    }
+    let off64 = off as u64;
+    let left = (gh.size - off) as u64;
+    if bytes > left {
+        return None;
+    }
+    let marked = bytes.min(left);
+    gh.used.mark(off64, marked, access);
+    let class_idx = gh.class_at(off as u32);
+    slow_bind_idx(va, class_idx as usize, access);
+    if access == Access::Write {
+        crate::note_gpu_write(va as u64, write_len, 4);
+    }
+    Some(GpuHome {
+        resource: gh.res.clone(),
+        offset: off64,
+        gpu: gh.gpu_base + off64,
+        contiguous: left,
+        pc: class_idx + 1,
+        used_marked_bytes: if access == Access::Unknown { 0 } else { marked },
+    })
+}
 static UNFILLED: host::Counter = host::Counter::new("mem: binds into the streaming window over tiles with no bytes yet (they read zeros)");
 static UNFILLED_BYTES: host::Counter = host::Counter::new("mem: of those, binds where the game's own memory at the address holds bytes that are not zero (bytes the card never got: the first 48 logged)");
 static UNFILLED_ZERO: host::Counter = host::Counter::new("mem: of those, binds where the game's own memory at the address is zeros too, or not readable (nothing lost)");
@@ -476,13 +712,16 @@ pub enum Access {
     Unknown,
 }
 
+#[repr(align(64))]
+struct SlowRow([std::sync::atomic::AtomicU64; 3]);
+
 /// Binds the card made into PC memory, by region class and access (read, write, unknown).
-static SLOW: [[std::sync::atomic::AtomicU64; 3]; 32] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 32];
+static SLOW: [SlowRow; 32] = [const { SlowRow([const { std::sync::atomic::AtomicU64::new(0) }; 3]) }; 32];
 
 #[inline]
 fn slow_bind_idx(va: usize, k: usize, a: Access) {
     SLOW_BINDS.hit();
-    SLOW[k.min(31)][a as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SLOW[k.min(31)].0[a as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::ownership::note_slow_bind(va, a);
 }
 
@@ -492,8 +731,8 @@ fn slow_bind_idx(va: usize, k: usize, a: Access) {
 pub fn slow_line() -> String {
     let mut out = Vec::new();
     for (k, c) in SLOW.iter().enumerate() {
-        let n: Vec<u64> = c.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
-        let b: Vec<u64> = READ_BYTES[k].iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        let n: Vec<u64> = c.0.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        let b: Vec<u64> = READ_BYTES[k].0.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
         if n.iter().chain(&b).any(|&x| x > 0) {
             out.push(format!("{} reads {}, writes {}, unknown {}, bound {} MB, views {} MB", crate::class_name(k), n[0], n[1], n[2], b[0] >> 20, b[1] >> 20));
         }
@@ -512,14 +751,17 @@ pub enum Use {
     View,
 }
 
+#[repr(align(64))]
+struct ReadRow([std::sync::atomic::AtomicU64; 2]);
+
 /// Bytes bound in PC memory by class and use (bind, view).
-static READ_BYTES: [[std::sync::atomic::AtomicU64; 2]; 32] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 32];
+static READ_BYTES: [ReadRow; 32] = [const { ReadRow([const { std::sync::atomic::AtomicU64::new(0) }; 2]) }; 32];
 static UNSIZED: host::Counter = host::Counter::new("mem: card binds of PC memory with no size given (root views: bytes not counted)");
 
 /// Bytes counted so far for class `k`: (bound, in views written).
 #[cfg(test)]
 pub(crate) fn read_bytes(k: usize) -> (u64, u64) {
-    (READ_BYTES[k][0].load(std::sync::atomic::Ordering::Relaxed), READ_BYTES[k][1].load(std::sync::atomic::Ordering::Relaxed))
+    (READ_BYTES[k].0[0].load(std::sync::atomic::Ordering::Relaxed), READ_BYTES[k].0[1].load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The class of PC memory at `va`, as `GpuHome::pc` holds it (1 + the region's class).
@@ -594,7 +836,7 @@ fn reads(pc: u8, bytes: u64, use_: Use) {
         return;
     }
     let k = (pc - 1) as usize;
-    READ_BYTES[k][use_ as usize].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    READ_BYTES[k].0[use_ as usize].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
     static NAMES: [[std::sync::OnceLock<&'static str>; 2]; 32] = [const { [const { std::sync::OnceLock::new() }; 2] }; 32];
     let name = NAMES[k][use_ as usize].get_or_init(|| {
         let what = if use_ == Use::Bind { "bound" } else { "in views written" };
@@ -667,6 +909,7 @@ pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
     // (the replaced homes' ranges too: their pages past this one's lose their home)
     let mut ranges: Vec<(usize, usize)> = gone.iter().map(|(b, x)| (*b, x.len)).collect();
     drop(gone); // outside the lock: a dropped home's resource goes to gfx's deferred release
+    invalidate_fast_gh_if_overlaps(va, len);
     crate::ownership::note_home_set(va, len, on_card);
     ranges.push((va, len));
     changed(&ranges);
@@ -707,6 +950,7 @@ pub fn set_outer_homes_filled(parts: &[(usize, usize, ID3D12Resource)], filled: 
     let mut ranges: Vec<(usize, usize)> = gone.iter().map(|(b, e)| (*b, e.len)).collect();
     drop(gone);
     for &(va, len, _) in parts {
+        invalidate_fast_gh_if_overlaps(va, len);
         crate::ownership::note_home_set(va, len, true);
     }
     ranges.extend(parts.iter().map(|(va, len, _)| (*va, *len)));
@@ -725,6 +969,7 @@ fn set_outer(va: usize, e: Entry) {
     };
     let mut ranges: Vec<(usize, usize)> = gone.iter().map(|(b, e)| (*b, e.len)).collect();
     drop(gone);
+    invalidate_fast_gh_if_overlaps(va, len);
     crate::ownership::note_home_set(va, len, on_card);
     ranges.push((va, len));
     changed(&ranges);
@@ -804,6 +1049,7 @@ pub(crate) fn forget_range(va: usize, len: usize) -> usize {
     let n = inner.len() + outer.len() + opened.len();
     let ranges: Vec<(usize, usize)> = inner.iter().chain(outer.iter()).map(|(b, e)| (*b, e.len)).collect();
     drop((inner, outer, opened));
+    invalidate_fast_gh_if_overlaps(va, len);
     changed(&ranges);
     n
 }
@@ -904,6 +1150,9 @@ fn check_filled(filled: Option<fn(u64) -> bool>, base: usize, entry_len: usize, 
 /// zero address with a size).
 pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
     let va = game as usize;
+    if let Some(hit) = fast_gh_gpu_at(va, access, bytes) {
+        return Some(hit);
+    }
     let mut texture = false;
     if let Some((&b, e)) = INNER.read().unwrap().range(..=va).next_back() {
         if va < b + e.len {
@@ -989,6 +1238,9 @@ fn region_gpu_at(va: usize, access: Access, texture: bool, bytes: u64) -> Option
 /// card-only commit under a texture: its only home is the texture).
 pub fn buffer_home(game: u64, access: Access) -> Option<GpuHome> {
     let va = game as usize;
+    if let Some(h) = fast_gh_home(va, access, 0, 0) {
+        return Some(h);
+    }
     let inner = INNER.read().unwrap().range(..=va).next_back().filter(|(b, e)| va < *b + e.len).map(|(&b, e)| (e.at(b, va), b + e.len));
     if let Some((h, _)) = inner.as_ref().filter(|(h, _)| h.is_buffer()) {
         return Some(h.clone());
@@ -1021,6 +1273,9 @@ pub fn gpu_address(game: u64) -> Option<u64> {
 }
 
 fn find(va: usize, access: Access) -> Option<GpuHome> {
+    if let Some(h) = fast_gh_home(va, access, 0, 0) {
+        return Some(h);
+    }
     if let Some(e) = TEXTURE_BASES.read().unwrap().get(&va) {
         return Some(e.at(va, va));
     }
@@ -1076,7 +1331,7 @@ fn region_home(va: usize, access: Access, bytes: u64) -> Option<GpuHome> {
                 let sb = slab_bytes();
                 let made_ok = if let Some(sec_h) = crate::bufguard::section_for(base) {
                     let handle = windows::Win32::Foundation::HANDLE(sec_h as _);
-                    if sb != 0 && size > sb && section_by_view() {
+                    if sb != 0 && size > sb && size >= (8 << 20) && section_by_view() {
                         opened_region_slab(base, size as u64, sb as u64, off, need, handle, &dev)
                     } else {
                         opened(false, base, || open_section_range(&dev, handle, 0, 0, size), size as u64, &dev, "from a guarded section's view", base).is_some()
@@ -1115,6 +1370,9 @@ fn region_home(va: usize, access: Access, bytes: u64) -> Option<GpuHome> {
                 out.and_then(|_| opened_fast(true, sec, off, marked, given))
             })?;
             let contiguous = sh_contig.min(contiguous);
+            if FAST_GH.load(std::sync::atomic::Ordering::Relaxed).is_null() {
+                try_publish_fast_gh(va, sec);
+            }
             Some(GpuHome {
                 resource: r,
                 offset: local_off,
@@ -1162,6 +1420,11 @@ pub fn registered_covering(game: u64, len: u64) -> Option<GpuHome> {
 
 fn covering(game: u64, len: u64, access: Option<Access>) -> Option<GpuHome> {
     let va = game as usize;
+    if let Some(a) = access {
+        if let Some(h) = fast_gh_home(va, a, len, len) {
+            return Some(h);
+        }
+    }
     let inner = INNER.read().unwrap().range(..=va).next_back().filter(|(b, e)| va < *b + e.len).map(|(&b, e)| e.at(b, va));
     if let Some(h) = &inner {
         // A texture's home is no buffer's: a buffer the game places in the rest of a texture's
@@ -1263,7 +1526,7 @@ pub fn aligned_home(game: u64, elem: u64) -> Option<GpuHome> {
         if needs_open_or_prev {
             if let (Some(dev), Some(sec_h)) = (crate::card::device(), crate::bufguard::section_for(base)) {
                 let sb = slab_bytes();
-                if sb != 0 && size > sb && section_by_view() {
+                if sb != 0 && size > sb && size >= (8 << 20) && section_by_view() {
                     let s0 = (base_off / sb as u64) as usize;
                     let anchor = if s0 > 0 && (base_off % sb as u64) < 2 * STEP {
                         (s0 - 1) as u64 * sb as u64
@@ -1781,6 +2044,7 @@ mod tests {
     /// the game's view of it can still be protected, and our view goes once the heap has.
     #[test]
     fn a_section_is_opened_for_the_card_at_a_view_of_our_own() {
+        let _serial = crate::serial();
         use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::*;

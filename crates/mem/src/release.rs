@@ -760,6 +760,7 @@ mod tests {
     /// Stream's `pool_page_wholly` bitset tracks which sent pages hold every byte on the card.
     #[test]
     fn wholly_bitset_tracks_pages_marked_and_unmarked_by_stream() {
+        let _serial = crate::serial();
         pool_page_wholly(77, true);
         pool_page_wholly(78, false);
         assert!(is_wholly(77));

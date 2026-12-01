@@ -304,6 +304,11 @@ fn listeners_hear_maps_and_unmaps() {
     assert!(map_pages(a, &p));
     unmap_pages(a, 1);
     assert_eq!(SEEN.load(Ordering::Relaxed), 2);
+    freed(a, 1 << 20, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(1, p.as_ptr());
+        let _ = VirtualFree(a as _, 0, MEM_RELEASE);
+    }
 }
 
 #[test]
@@ -325,6 +330,9 @@ fn the_graphics_heap_sits_below_4_gib_in_parts() {
         map_physical_pages(gh + (2 << 20), 96, std::ptr::null());
         map_physical_pages(gh, 32, std::ptr::null());
         free_physical_pages(128, p.as_ptr());
+    }
+    freed(gh, 8 << 20, MEM_RELEASE.0);
+    unsafe {
         // On the card (a device attached by another test) the heap is a card mapping, which
         // VirtualFree cannot release; the game does not check this result either (X-551).
         let _ = VirtualFree(gh as _, 0, MEM_RELEASE);
@@ -644,6 +652,7 @@ fn card_reads_of_pc_memory_are_counted_by_class() {
 /// pair), never one another thread made meanwhile (a parallel test's).
 #[test]
 fn a_gpu_window_does_not_share_another_threads_window() {
+    let _serial = crate::serial();
     let theirs = std::thread::spawn(|| va(1 << 20, 0x20402000, 0x21, 0x4)).join().unwrap();
     let mine = va(1 << 20, 0x20402000, 0x3, 0x801);
     assert_ne!(mine, theirs);
@@ -651,6 +660,14 @@ fn a_gpu_window_does_not_share_another_threads_window() {
     let gpu = va(1 << 20, 0x20402000, 0x3, 0x801);
     // Two windows unless VICTORY_MEM_ONE_POOL_WINDOW=1.
     assert_eq!(gpu == cpu, crate::streaming::one_window(), "its own thread's twin only with one window");
+    for addr in [theirs, mine, cpu] {
+        freed(addr, 1 << 20, MEM_RELEASE.0);
+        unsafe { let _ = VirtualFree(addr as _, 0, MEM_RELEASE); }
+    }
+    if gpu != cpu {
+        freed(gpu, 1 << 20, MEM_RELEASE.0);
+        unsafe { let _ = VirtualFree(gpu as _, 0, MEM_RELEASE); }
+    }
 }
 
 /// Runs `f` on a thread and fails the test if it has not finished in 10 s (a stall).
@@ -668,6 +685,7 @@ fn within_10s(what: &str, f: impl FnOnce() + Send + 'static) {
 /// of its own held, so neither waits for the other.
 #[test]
 fn a_listener_that_locks_does_not_stall_a_thread_holding_its_lock() {
+    let _serial = crate::serial();
     use std::sync::atomic::AtomicBool;
     static THEIRS: Mutex<()> = Mutex::new(());
     static IN_LISTENER: AtomicBool = AtomicBool::new(false);
@@ -684,6 +702,7 @@ fn a_listener_that_locks_does_not_stall_a_thread_holding_its_lock() {
     AT.store(a, Ordering::Relaxed);
     on_map(takes_theirs);
     let p = pages(1);
+    let p_cleanup = p.clone();
     within_10s("a map's listener against a thread holding the listener's lock", move || {
         let held = THEIRS.lock().unwrap();
         let mapper = std::thread::spawn(move || assert!(map_pages(a, &p)));
@@ -694,12 +713,19 @@ fn a_listener_that_locks_does_not_stall_a_thread_holding_its_lock() {
         drop(held);
         mapper.join().unwrap();
     });
+    unmap_pages(a, 1);
+    freed(a, 1 << 20, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(1, p_cleanup.as_ptr());
+        let _ = VirtualFree(a as _, 0, MEM_RELEASE);
+    }
 }
 
 /// A dropped home's resource goes to gfx's deferred release, which takes gfx's lock; a thread
 /// holding that lock looks a home up at the same moment. mem drops homes outside its locks.
 #[test]
 fn a_released_home_does_not_stall_a_lookup_from_the_release_hooks_lock_holder() {
+    let _serial = crate::serial();
     use std::sync::atomic::AtomicBool;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -742,6 +768,7 @@ fn a_released_home_does_not_stall_a_lookup_from_the_release_hooks_lock_holder() 
 /// come back before a new region lands there); a placeholder split changes nothing.
 #[test]
 fn a_game_virtual_free_forgets_the_region_and_its_homes() {
+    let _serial = crate::serial();
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -764,6 +791,7 @@ fn a_game_virtual_free_forgets_the_region_and_its_homes() {
     freed(base, 0, 0x8000);
     assert!(region_at(base).is_none(), "the region goes at the release");
     assert!(home(base as u64 + 0x10000).is_none(), "and the home over it");
+    unsafe { let _ = VirtualFree(base as _, 0, MEM_RELEASE); }
 }
 
 /// XMemVirtualQuery(process, address, info) as the header declares it: Windows' answer for the
@@ -787,6 +815,7 @@ fn virtual_query_answers_the_consoles_shape() {
 /// home as itself, and none where no buffer holds the bytes (no enclosing home, no region).
 #[test]
 fn a_buffers_home_under_a_texture_is_never_the_texture() {
+    let _serial = crate::serial();
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -830,6 +859,7 @@ fn a_buffers_home_under_a_texture_is_never_the_texture() {
 /// small home.
 #[test]
 fn a_covering_home_holds_the_whole_range_past_an_inner_one() {
+    let _serial = crate::serial();
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -882,6 +912,7 @@ fn a_covering_home_holds_the_whole_range_past_an_inner_one() {
 /// card memory.
 #[test]
 fn card_memory_is_counted_by_owner_until_released() {
+    let _serial = crate::serial();
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -960,6 +991,7 @@ fn over_the_budget_with_no_giver_nothing_happens() {
 /// game's targets, the pool and any buffer keep the normal one.
 #[test]
 fn only_streamed_textures_are_marked_for_demotion_first() {
+    let _serial = crate::serial();
     assert!(residency::streamed_texture("stream: tile heaps", true));
     assert!(residency::streamed_texture("stream: textures", true));
     assert!(!residency::streamed_texture("stream: buffers", false));
@@ -1265,6 +1297,10 @@ fn pool_page_bytes_matches_page_bytes_and_honors_card_pages() {
     card_pages_gone(fake_card_va, PAGE);
     assert_eq!(CARD_PAGES_COUNT.load(Ordering::Acquire), 0);
     assert_eq!(pool_page_bytes(2), pool_page_number(2).and_then(page_bytes));
+    freed(cpu, 4 * PAGE, MEM_RELEASE.0);
+    if gpu != cpu {
+        freed(gpu, 4 * PAGE, MEM_RELEASE.0);
+    }
     unsafe {
         free_physical_pages(4, pages.as_ptr());
         let _ = VirtualFree(cpu as _, 0, MEM_RELEASE);
@@ -1305,6 +1341,9 @@ fn cached_readers_do_not_block_on_mem_state_lock() {
     unsafe {
         let _ = map_physical_pages(a, 2, std::ptr::null());
         free_physical_pages(2, p.as_ptr());
+    }
+    freed(a, 2 * PAGE, MEM_RELEASE.0);
+    unsafe {
         let _ = VirtualFree(a as _, 0, MEM_RELEASE);
     }
 }
@@ -1354,6 +1393,35 @@ fn virtual_gpu_window_skips_vm_calls_and_veh_materializes_on_touch() {
     freed(cpu, 4 * PAGE, MEM_RELEASE.0);
     unsafe {
         free_physical_pages(4, pg.as_ptr());
+        let _ = VirtualFree(gpu as _, 0, MEM_RELEASE);
+        let _ = VirtualFree(cpu as _, 0, MEM_RELEASE);
+    }
+}
+
+/// If a streaming window was released without going through `freed`, recording a new non-part
+/// region overlapping its range clears stale streaming-window bounds and placeholder tracking so
+/// later maps into the reused address are never mistaken for virtual GPU or deferred CPU windows.
+#[test]
+fn reused_va_after_unseen_free_clears_stale_streaming_window_bounds() {
+    let _serial = crate::serial();
+    let cpu = va(4 * PAGE, 0x2040_2000, 0x21, 0x04);
+    let gpu = va(4 * PAGE, 0x2040_2000, 0x03, 0x801);
+    assert!(cpu != 0 && gpu != 0 && gpu != cpu);
+    assert!(streaming::is_virtual_gpu_window(gpu, PAGE));
+    assert!(streaming::is_deferred_cpu_window(cpu, PAGE));
+
+    // Record replacement regions over both ranges without calling `freed` first.
+    {
+        let mut s = state();
+        s.record(Region { base: gpu, size: 4 * PAGE, ty: 0x2040_2000, flags: 0x23, protect: 0x2404, kind: Kind::PerFrame, home: Home::Placeholder, what: "write-only placeholder area" });
+        s.record(Region { base: cpu, size: 4 * PAGE, ty: 0x2040_2000, flags: 0x23, protect: 0x2404, kind: Kind::PerFrame, home: Home::Placeholder, what: "write-only placeholder area" });
+    }
+    assert!(!streaming::is_virtual_gpu_window(gpu, PAGE), "overlapping region must clear stale GPU window bounds");
+    assert!(!streaming::is_deferred_cpu_window(cpu, PAGE), "overlapping region must clear stale CPU window bounds");
+
+    freed(gpu, 4 * PAGE, MEM_RELEASE.0);
+    freed(cpu, 4 * PAGE, MEM_RELEASE.0);
+    unsafe {
         let _ = VirtualFree(gpu as _, 0, MEM_RELEASE);
         let _ = VirtualFree(cpu as _, 0, MEM_RELEASE);
     }
@@ -2252,5 +2320,82 @@ fn the_pool_trim_drops_parked_and_own_addresses_with_no_unmap_and_leaves_live_pa
         free_physical_pages(7, p.as_ptr());
         assert!(VirtualFree(cpu as _, 0, MEM_RELEASE).is_ok(), "VirtualFree on drained CPU window must succeed");
         assert!(VirtualFree(gpu as _, 0, MEM_RELEASE).is_ok(), "VirtualFree on GPU window must succeed");
+    }
+}
+
+/// A laid-out PC `graphics heap` publishes `FAST_GH` on its first slow-form lookup, answers
+/// `gpu_at`, `home_covering`, `home_for`, and `buffer_home` across sub-parts with exact per-part
+/// `pc` classes and contiguous spans, and immediately invalidates when an inner home or unmap
+/// touches `[gh_base, gh_base + gh_size)`.
+#[test]
+fn contiguous_pc_graphics_heap_uses_lock_free_fast_path_and_invalidates_on_override_or_unmap() {
+    let _serial = crate::serial();
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::Common::DXGI_SAMPLE_DESC, Dxgi::*};
+
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    card::set_in_pc();
+    attach_device(&dev);
+
+    // Reserve a 4-page `graphics heap` placeholder and split it into two `Part` sub-regions.
+    let gh_size = 4 * PAGE;
+    let gh_base = va(gh_size, 0x42000, 0x7, 0x1);
+    assert_ne!(gh_base, 0);
+    unsafe {
+        VirtualFree(gh_base as _, 2 * PAGE, pages::SPLIT).unwrap();
+    }
+    assert_eq!(virtual_alloc(gh_base, 2 * PAGE, 0x20406000, 0x27, 0x8404), gh_base); // tables and constants
+    assert_eq!(virtual_alloc(gh_base + 2 * PAGE, 2 * PAGE, 0x20406000, 0x27, 0x2004), gh_base + 2 * PAGE); // cached
+
+    let mut pages = [0u64; 4];
+    let mut n = 4u64;
+    assert_eq!(unsafe { allocate_physical_pages(0, &mut n, pages.as_mut_ptr()) }, 1);
+    // Map in reverse part order so `lay_out` places pages 1:1 by VA offset `[0..4 * PAGE)`.
+    assert_eq!(unsafe { map_physical_pages(gh_base + 2 * PAGE, 2, pages[..2].as_ptr()) }, gh_base + 2 * PAGE);
+    assert_eq!(unsafe { map_physical_pages(gh_base, 2, pages[2..].as_ptr()) }, gh_base);
+
+    // First lookup opens the section and publishes `FAST_GH`.
+    let h0 = home_for((gh_base + 0x200) as u64, Access::Read).expect("graphics heap opened");
+    let h1 = home_covering((gh_base + 2 * PAGE + 0x100) as u64, 512, Access::Read).expect("part 2 covered via FAST_GH");
+    assert_eq!(h0.contiguous, (gh_size - 0x200) as u64);
+    assert_eq!(h1.gpu - h0.gpu, (2 * PAGE + 0x100 - 0x200) as u64);
+    assert_ne!(h0.pc, h1.pc, "each Part sub-region preserves its exact class index");
+    assert_eq!(gpu_at((gh_base + PAGE) as u64, Access::Read, 256), Some((h0.gpu - 0x200 + PAGE as u64, (3 * PAGE) as u64)));
+
+    // Registering an inner card buffer inside `gh_base` immediately invalidates `FAST_GH` and wins.
+    let card_buf: ID3D12Resource = unsafe {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: PAGE as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut r = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+        r.unwrap()
+    };
+    let card_va = unsafe { card_buf.GetGPUVirtualAddress() };
+    set_home(gh_base + PAGE, PAGE, &card_buf, 0);
+    assert_eq!(gpu_at((gh_base + PAGE + 64) as u64, Access::Read, 64), Some((card_va + 64, (PAGE - 64) as u64)));
+    clear_home(gh_base + PAGE, PAGE);
+
+    // Unmapping pages drops backing cleanly.
+    assert_eq!(unsafe { map_physical_pages(gh_base + 2 * PAGE, 2, std::ptr::null()) }, gh_base + 2 * PAGE);
+    assert_eq!(unsafe { map_physical_pages(gh_base, 2, std::ptr::null()) }, gh_base);
+    assert!(gpu_at(gh_base as u64, Access::Read, 64).is_none());
+    freed(gh_base, gh_size, MEM_RELEASE.0);
+    unsafe {
+        free_physical_pages(4, pages.as_ptr());
+        let _ = VirtualFree(gh_base as _, 0, MEM_RELEASE);
+        let _ = VirtualFree((gh_base + 2 * PAGE) as _, 0, MEM_RELEASE);
     }
 }

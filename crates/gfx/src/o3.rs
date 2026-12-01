@@ -374,6 +374,7 @@ static RESOURCES: Mutex<Option<BTreeMap<usize, LiveRes>>> = Mutex::new(None);
 /// after world-entry promotion) and transient ring slots once world promotion has completed, so
 /// the 51k copies/frame descriptor ring path incurs zero O3 shard locks during world gameplay.
 fn prune_views() {
+    release_copy_staging();
     if VIEW_LIVE.0.load(Relaxed) == 0 {
         return;
     }
@@ -491,11 +492,13 @@ struct CopyEngine {
     fence: ID3D12Fence,
     next_val: u64,
     event: HANDLE,
+    upload_buf: Option<(ID3D12Resource, *mut u8, usize)>,
 }
 unsafe impl Send for CopyEngine {}
 
 impl Drop for CopyEngine {
     fn drop(&mut self) {
+        self.release_staging();
         if !self.event.is_invalid() {
             let _ = unsafe { CloseHandle(self.event) };
         }
@@ -523,7 +526,13 @@ impl CopyEngine {
                 .CreateFence(0, D3D12_FENCE_FLAG_NONE)
                 .map_err(|e| format!("CreateFence(COPY): {e}"))?;
             let event = CreateEventW(None, false, false, None).map_err(|e| format!("CreateEventW: {e}"))?;
-            Ok(Self { dev: dev.clone(), queue, alloc, list, fence, next_val: 0, event })
+            Ok(Self { dev: dev.clone(), queue, alloc, list, fence, next_val: 0, event, upload_buf: None })
+        }
+    }
+
+    fn release_staging(&mut self) {
+        if let Some((up, _, _)) = self.upload_buf.take() {
+            unsafe { up.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
         }
     }
 
@@ -562,19 +571,34 @@ impl CopyEngine {
         if width == 0 {
             return Ok(());
         }
-        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-        let desc = buffer_desc(width as u64, D3D12_RESOURCE_FLAG_NONE);
-        let mut up: Option<ID3D12Resource> = None;
         unsafe {
-            self.dev
-                .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut up)
-                .map_err(|e| format!("staging UPLOAD ({} KiB): {e}", width >> 10))?;
-            let up = up.unwrap();
-            let mut p = std::ptr::null_mut();
-            up.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p))
-                .map_err(|e| format!("staging Map: {e}"))?;
-            std::ptr::copy_nonoverlapping(src_ptr, p as *mut u8, width);
-            up.Unmap(0, None);
+            if self.upload_buf.as_ref().is_none_or(|(_, _, cap)| *cap < width) {
+                self.release_staging();
+                let cap = width.checked_next_power_of_two().unwrap_or(width).max(4 << 20);
+                let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+                let desc = buffer_desc(cap as u64, D3D12_RESOURCE_FLAG_NONE);
+                let mut up: Option<ID3D12Resource> = None;
+                let res = self.dev.CreateCommittedResource(
+                    &props,
+                    D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut up,
+                );
+                if res.is_err() {
+                    self.dev
+                        .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut up)
+                        .map_err(|e| format!("staging UPLOAD ({} KiB): {e}", cap >> 10))?;
+                }
+                let up = up.unwrap();
+                let mut p = std::ptr::null_mut();
+                up.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p))
+                    .map_err(|e| format!("staging Map: {e}"))?;
+                self.upload_buf = Some((up, p as *mut u8, cap));
+            }
+            let (up, ptr, _) = self.upload_buf.as_ref().map(|(u, p, c)| (u.clone(), *p, *c)).unwrap();
+            std::ptr::copy_nonoverlapping(src_ptr, ptr, width);
             self.run_copy(dst, &up, width as u64)
         }
     }
@@ -613,6 +637,13 @@ fn with_copy_engine<R>(dev: &ID3D12Device, f: impl FnOnce(&mut CopyEngine) -> Re
     f(g.as_mut().unwrap())
 }
 
+fn release_copy_staging() {
+    let mut g = COPY_ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ce) = g.as_mut() {
+        ce.release_staging();
+    }
+}
+
 fn buffer_desc(width: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -646,8 +677,18 @@ fn stage_pool_card(va: usize, width: usize, uav: bool) -> Result<usize, String> 
     let desc = buffer_desc(width as u64, flags);
     let mut res: Option<ID3D12Resource> = None;
     unsafe {
-        dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res)
-            .map_err(|e| format!("CreateCommittedResource(DEFAULT, {} KiB): {e}", width >> 10))?;
+        let r = dev.CreateCommittedResource(
+            &props,
+            D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut res,
+        );
+        if r.is_err() {
+            dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res)
+                .map_err(|e| format!("CreateCommittedResource(DEFAULT, {} KiB): {e}", width >> 10))?;
+        }
     }
     let res = res.unwrap();
     with_copy_engine(&dev, |ce| ce.upload_bytes(&res, va as *const u8, width))?;

@@ -1242,14 +1242,20 @@ fn prewarmer() {
         let r = std::panic::catch_unwind(|| {
             let plan = {
                 let mut g = wire_lock!(bg);
-                live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| c.plan_shell_prewarm(crate::card::PREWARM_BATCH))
+                live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| {
+                    c.plan_shell_prewarm(crate::card::PREWARM_BATCH)
+                        .map(|p| (p, c.urgent_gate()))
+                })
             };
-            let Some((dev, items, has_more)) = plan else { return false };
+            let Some(((dev, items, has_more), gate)) = plan else { return false };
             let t0 = std::time::Instant::now();
             let mut made = Vec::with_capacity(crate::card::PREWARM_BATCH);
             let mut failed = Vec::new();
             for (k, desc, count) in items {
                 for _ in 0..count {
+                    if gate.is_active() {
+                        gate.yield_briefly();
+                    }
                     match crate::card::make_reserved(&dev, &desc) {
                         Ok(res) => made.push((k, res)),
                         Err(_) => {

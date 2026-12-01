@@ -41,6 +41,68 @@ static SPLIT_OVERLAP_1D: host::Counter = host::Counter::new("stream: UpdateTileM
 static SPLIT_OVERLAP_ND: host::Counter = host::Counter::new("stream: UpdateTileMappings batch splits on 2D/3D tile overlap");
 static SWEEP_CALLS: host::Counter = host::Counter::new("stream: UpdateTileMappings calls from idle zero-tile sweep");
 static SWEEP_TILES: host::Counter = host::Counter::new("stream: window tiles zero-mapped by idle background sweep");
+static UNMAP_YIELDED_URGENT: host::Counter = host::Counter::new("stream: q_unmap tile batches yielded WDDM lock to urgent q_sync/q_tex work");
+
+/// Per-`D3dCard` coordinator allowing background `q_unmap` NULL sweeps and 0-VRAM shell
+/// pre-warming to yield WDDM's adapter page-table lock whenever `q_sync` or `q_tex` has active
+/// work, while immediately resuming full speed if `q_sync`/`q_tex` waits on `q_unmap`.
+#[derive(Default)]
+pub(crate) struct UrgentGate {
+    urgent_queued: AtomicUsize,
+    unmap_waiters: AtomicUsize,
+    mu: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl UrgentGate {
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.urgent_queued.load(Ordering::Acquire) > 0 && self.unmap_waiters.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
+    fn on_urgent_push(&self, n: usize) {
+        if n > 0 {
+            self.urgent_queued.fetch_add(n, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn on_urgent_done(&self, n: usize) {
+        if n > 0 && self.urgent_queued.fetch_sub(n, Ordering::AcqRel) == n {
+            let _g = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+            self.cvar.notify_all();
+        }
+    }
+
+    pub(crate) fn yield_briefly(&self) {
+        if !self.is_active() {
+            return;
+        }
+        let g = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_active() {
+            UNMAP_YIELDED_URGENT.hit();
+            let _ = self.cvar.wait_timeout(g, std::time::Duration::from_micros(400));
+        }
+    }
+}
+
+struct UrgentWaiterGuard<'a>(&'a UrgentGate);
+
+impl<'a> UrgentWaiterGuard<'a> {
+    fn new(gate: &'a UrgentGate) -> Self {
+        gate.unmap_waiters.fetch_add(1, Ordering::AcqRel);
+        let _g = gate.mu.lock().unwrap_or_else(|p| p.into_inner());
+        gate.cvar.notify_all();
+        Self(gate)
+    }
+}
+
+impl Drop for UrgentWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unmap_waiters.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// One call on a copy queue.
 pub(crate) enum Op {
@@ -123,6 +185,10 @@ struct Shared {
     track_redundant_nulls: bool,
     /// Whether this submitter is the primary sync copy queue (updates `IN`/`COPY_SIGNALLED`).
     is_primary_sync: bool,
+    /// Whether this submitter is the background NULL-unmap queue (`q_unmap`).
+    is_unmap: bool,
+    /// Optional per-`D3dCard` WDDM priority coordinator shared across `q_sync`, `q_tex`, `q_unmap`.
+    urgent_gate: Option<Arc<UrgentGate>>,
     /// How long barrier-free pure tile ops linger to coalesce before draining (`500 us` for
     /// latency-sensitive queues; `2 ms` for background NULL unmaps).
     linger_timeout: std::time::Duration,
@@ -239,10 +305,12 @@ pub(crate) struct Submitter {
 }
 
 impl Submitter {
+    #[cfg(test)]
     pub(crate) fn new(queue: ID3D12CommandQueue) -> Submitter {
-        Self::new_with(queue, "stream card submitter", true, true, true)
+        Self::new_with_gate(queue, "stream card submitter", true, true, true, None)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn new_with(
         queue: ID3D12CommandQueue,
         thread_name: &'static str,
@@ -250,6 +318,18 @@ impl Submitter {
         participate_page_batch: bool,
         is_primary_sync: bool,
     ) -> Submitter {
+        Self::new_with_gate(queue, thread_name, track_redundant_nulls, participate_page_batch, is_primary_sync, None)
+    }
+
+    pub(crate) fn new_with_gate(
+        queue: ID3D12CommandQueue,
+        thread_name: &'static str,
+        track_redundant_nulls: bool,
+        participate_page_batch: bool,
+        is_primary_sync: bool,
+        urgent_gate: Option<Arc<UrgentGate>>,
+    ) -> Submitter {
+        let is_unmap = thread_name.contains("unmap");
         let wait_metric = if is_primary_sync {
             "stream: microseconds q_sync submitter waited for cross-queue fence completion"
         } else if thread_name.contains("tex") {
@@ -257,7 +337,7 @@ impl Submitter {
         } else {
             "stream: microseconds q_unmap submitter waited for cross-queue fence completion"
         };
-        let linger_timeout = if thread_name.contains("unmap") {
+        let linger_timeout = if is_unmap {
             std::time::Duration::from_millis(2)
         } else {
             LINGER_TIMEOUT
@@ -268,6 +348,8 @@ impl Submitter {
             sweep_pending: AtomicUsize::new(0),
             track_redundant_nulls,
             is_primary_sync,
+            is_unmap,
+            urgent_gate,
             linger_timeout,
             wait_metric,
             queued: AtomicUsize::new(0),
@@ -305,6 +387,11 @@ impl Submitter {
         g.0.push_back(op);
         self.shared.queued.fetch_add(1, Ordering::Relaxed);
         QUEUED.fetch_add(1, Ordering::Relaxed);
+        if !self.shared.is_unmap {
+            if let Some(gate) = self.shared.urgent_gate.as_ref() {
+                gate.on_urgent_push(1);
+            }
+        }
         if should_wake(&g, was_empty) {
             self.shared.more.notify_one();
         }
@@ -326,6 +413,11 @@ impl Submitter {
         if added > 0 {
             self.shared.queued.fetch_add(added, Ordering::Relaxed);
             QUEUED.fetch_add(added, Ordering::Relaxed);
+            if !self.shared.is_unmap {
+                if let Some(gate) = self.shared.urgent_gate.as_ref() {
+                    gate.on_urgent_push(added);
+                }
+            }
             if should_wake(&g, was_empty) {
                 self.shared.more.notify_one();
             }
@@ -816,6 +908,11 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
                 set_in(s, 0);
                 s.queued.fetch_sub(1, Ordering::Relaxed);
                 QUEUED.fetch_sub(1, Ordering::Relaxed);
+                if !s.is_unmap {
+                    if let Some(gate) = s.urgent_gate.as_ref() {
+                        gate.on_urgent_done(1);
+                    }
+                }
             }
             Work::Op(op) => {
                 let kind = op.kind();
@@ -829,6 +926,11 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
                 set_in(s, 0);
                 s.queued.fetch_sub(1, Ordering::Relaxed);
                 QUEUED.fetch_sub(1, Ordering::Relaxed);
+                if !s.is_unmap {
+                    if let Some(gate) = s.urgent_gate.as_ref() {
+                        gate.on_urgent_done(1);
+                    }
+                }
             }
             Work::TileBatch => {
                 let n = batch.len();
@@ -837,8 +939,16 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
                 set_in(s, 0);
                 s.queued.fetch_sub(n, Ordering::Relaxed);
                 QUEUED.fetch_sub(n, Ordering::Relaxed);
+                if !s.is_unmap {
+                    if let Some(gate) = s.urgent_gate.as_ref() {
+                        gate.on_urgent_done(n);
+                    }
+                }
             }
             Work::Sweep => {
+                if let Some(gate) = s.urgent_gate.as_ref() {
+                    gate.yield_briefly();
+                }
                 set_in(s, 1);
                 sweep_chunk(q, &mut sweep, &mut tracker, s);
                 last_sweep = Some(std::time::Instant::now());
@@ -1187,7 +1297,12 @@ fn make_tile_batch(
         }
     };
 
-    for rptr in order {
+    for (res_idx, rptr) in order.into_iter().enumerate() {
+        if s.is_unmap && (res_idx & 7) == 0 {
+            if let Some(gate) = s.urgent_gate.as_ref() {
+                gate.yield_briefly();
+            }
+        }
         let mut ops = by_res.remove(&rptr).unwrap();
         if opt {
             prune_superseded(&mut ops);
@@ -1411,6 +1526,7 @@ fn make(q: &ID3D12CommandQueue, op: Op, s: &Shared, wait_ev: Option<windows::Win
             if fence.GetCompletedValue() >= value {
                 return;
             }
+            let _waiter_guard = (!s.is_unmap).then(|| s.urgent_gate.as_deref().map(UrgentWaiterGuard::new)).flatten();
             let t = std::time::Instant::now();
             if let Some(ev) = wait_ev {
                 if fence.SetEventOnCompletion(value, ev).is_ok() {
@@ -2524,5 +2640,35 @@ mod heap_tests {
         drop(sub);
         let errs = crate::testdev::errors(&dev);
         assert!(errs.is_empty(), "debug layer errors: {errs:?}");
+    }
+
+    #[test]
+    fn urgent_gate_yields_when_active_and_wakes_immediately_on_done_or_waiter() {
+        let gate = Arc::new(UrgentGate::default());
+        assert!(!gate.is_active());
+
+        gate.on_urgent_push(2);
+        assert!(gate.is_active());
+
+        // When an urgent submitter enters `WaitComplete`, `is_active()` clears immediately so
+        // `q_unmap` never stalls a waiting `q_sync`/`q_tex`.
+        {
+            let _w = UrgentWaiterGuard::new(&gate);
+            assert!(!gate.is_active(), "waiter guard must suppress unmap yielding");
+            gate.yield_briefly();
+        }
+        assert!(gate.is_active(), "dropping waiter guard restores active state while urgent ops remain");
+
+        let g2 = Arc::clone(&gate);
+        let waiter = std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            g2.yield_briefly();
+            t0.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_micros(50));
+        gate.on_urgent_done(2);
+        let elapsed = waiter.join().unwrap();
+        assert!(!gate.is_active());
+        assert!(elapsed < std::time::Duration::from_millis(50), "yield_briefly stayed bounded: {elapsed:?}");
     }
 }

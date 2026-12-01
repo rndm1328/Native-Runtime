@@ -518,6 +518,7 @@ mod tests {
 
     #[test]
     fn writers_and_object_fields_are_written_out() {
+        let _serial = crate::serial();
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         TEST_ON.store(true, std::sync::atomic::Ordering::Relaxed);
         std::env::set_var("VICTORY_RUN", format!("census-test-{}", std::process::id()));
@@ -548,6 +549,7 @@ mod tests {
         for off in ["0x18", "0x30"] {
             assert!(a.lines().any(|l| l.contains(&format!("\ttest object\t{off}\tread\t1\t"))), "{off}: {a}");
         }
+        TEST_ON.store(false, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::remove_file(dir.join(format!("{}.writers.tsv", host::run_name())));
         let _ = std::fs::remove_file(dir.join(format!("{}.objects.tsv", host::run_name())));
     }
@@ -556,6 +558,7 @@ mod tests {
     /// or a new one of the kind), and the file marks the counts that stopped.
     #[test]
     fn an_object_page_past_its_budget_is_let_go_and_said_so() {
+        let _serial = crate::serial();
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         TEST_ON.store(true, std::sync::atomic::Ordering::Relaxed);
         TEST_BUDGET.store(3, std::sync::atomic::Ordering::Relaxed);
@@ -576,6 +579,7 @@ mod tests {
         assert_eq!(rows.len(), 1, "only the counts before the budget: {a}");
         assert!(rows[0].contains("\tbudget test\t0x8\tread\t3\t") && rows[0].ends_with("\tto budget"), "{a}");
         TEST_BUDGET.store(0, std::sync::atomic::Ordering::Relaxed);
+        TEST_ON.store(false, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::remove_file(p);
     }
 
@@ -583,6 +587,7 @@ mod tests {
     /// file marks the writer's counts that stopped.
     #[test]
     fn a_written_page_past_its_budget_is_let_go_and_said_so() {
+        let _serial = crate::serial();
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         TEST_ON.store(true, std::sync::atomic::Ordering::Relaxed);
         TEST_WRITER_BUDGET.store(3, std::sync::atomic::Ordering::Relaxed);
@@ -605,6 +610,7 @@ mod tests {
         let b = rows.iter().find(|c| c[4] == "0x1008").expect(&w);
         assert_eq!((b[2], b[6]), ("1", "all"), "the write to the page let go is not counted: {w}");
         TEST_WRITER_BUDGET.store(0, std::sync::atomic::Ordering::Relaxed);
+        TEST_ON.store(false, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::remove_file(p);
     }
 }

@@ -415,6 +415,15 @@ pub(crate) fn shows_a_page(va: usize) -> bool {
     VIEWS_CACHE.read().unwrap_or_else(|e| e.into_inner()).range(..=va).next_back().is_some_and(|(&b, v)| va < b + v.len)
 }
 
+/// If `va` is backed by a mapped physical-page view (`Placeholder` or `Part`, including the
+/// virtual-only streaming GPU window), returns `Some((section_id, section_byte_offset))` without
+/// taking `mem::STATE`.
+pub(crate) fn page_backing_cached(va: usize) -> Option<(usize, u64)> {
+    let g = VIEWS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let (&b, v) = g.range(..=va).next_back()?;
+    (va < b + v.len).then(|| (v.section, v.offset + (va - b) as u64))
+}
+
 /// The parts of `kernel` (the Windows views really mapped in the processor window, in address
 /// order) where no view of `logical` (every view the game has, in address order) shows a page:
 /// the parked spans, whose unmap was deferred. Each as (address, length, section, offset).
@@ -1285,6 +1294,8 @@ impl Pages {
                 self.views.remove(&b);
                 vc.remove(&b);
             }
+            drop(vc);
+            crate::homes::invalidate_fast_gh_if_overlaps(addr, len);
         }
         let mut secs = Vec::new();
         for (kb, kv) in hit {
@@ -1326,8 +1337,10 @@ impl Pages {
 
     /// Map `pages` at `va`, one 64 KiB page each, replacing whatever was there.
     pub(crate) fn map(&mut self, va: usize, pages: &[u64], ev: &mut Vec<MapEvent>) -> bool {
-        let virtual_only = crate::streaming::is_virtual_gpu_window(va, pages.len() * PAGE);
-        let defer_cpu = !virtual_only && crate::streaming::is_deferred_cpu_window(va, pages.len() * PAGE);
+        let total_len = pages.len() * PAGE;
+        crate::homes::invalidate_fast_gh_if_overlaps(va, total_len);
+        let virtual_only = crate::streaming::is_virtual_gpu_window(va, total_len);
+        let defer_cpu = !virtual_only && crate::streaming::is_deferred_cpu_window(va, total_len);
         let skip_noop = !crate::bufguard::on() && !crate::residue::is_active();
         let mut i = 0;
         while i < pages.len() {
@@ -1397,6 +1410,7 @@ impl Pages {
         }
         if !pages.is_empty() {
             PAGES_MAPPED.add(pages.len() as u64);
+            crate::homes::invalidate_fast_gh_if_overlaps(va, total_len);
         }
         true
     }
@@ -1483,6 +1497,7 @@ impl Pages {
 
     /// Unmap `[va, va+len)`. Views reaching outside it are cut: the parts outside are mapped again.
     pub(crate) fn unmap(&mut self, va: usize, len: usize, ev: &mut Vec<MapEvent>) {
+        crate::homes::invalidate_fast_gh_if_overlaps(va, len);
         let end = va + len;
         let hit: Vec<(usize, View)> = self
             .views
@@ -1574,6 +1589,7 @@ impl Pages {
                 self.close(v.section);
             }
         }
+        crate::homes::invalidate_fast_gh_if_overlaps(va, len);
     }
 
     /// Put the placeholder pieces of `[base, base+size)` back together once nothing is mapped in it,

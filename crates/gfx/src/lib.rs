@@ -9631,7 +9631,33 @@ pub(crate) static GLOBAL_ONLY: host::Counter = host::Counter::new("gfx: slot-146
 pub(crate) static GLOBAL_JOINABLE: host::Counter = host::Counter::new("gfx: global barriers with the same sync and access as their list's last one and no draw, dispatch or indirect call between (what joining them would save; copies are not traced: an upper bound)");
 static BUFFER_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
 pub(crate) static BUFFER_BARRIERS_PC: host::Counter = host::Counter::new("gfx: the game's enhanced buffer barriers on a home in PC memory, sent as global barriers with their sync and access (the home is shared by many game buffers and by gfx's legacy moves)");
+pub(crate) static GLOBAL_MERGED_IN_CALL: host::Counter = host::Counter::new("gfx: PC-home global barriers coalesced into an existing global barrier in the same call");
 static ENHANCED_BARRIERS: host::Counter =host::Counter::new("gfx: enhanced barriers (list slot 146)");
+
+#[inline]
+fn can_merge_global(a: [u64; 2], b: [u64; 2]) -> bool {
+    const NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+    let (ab, aa) = (a[1] as u32, (a[1] >> 32) as u32);
+    let (bb, ba) = (b[1] as u32, (b[1] >> 32) as u32);
+    if (ab | aa | bb | ba) & NO_ACCESS != 0 {
+        return a == b;
+    }
+    (ab == 0) == (bb == 0) && (aa == 0) == (ba == 0)
+}
+
+#[inline]
+fn push_or_merge_global(globals: &mut Vec<u64>, g: [u64; 2]) -> bool {
+    for cur in globals.chunks_exact_mut(2) {
+        let prev = [cur[0], cur[1]];
+        if can_merge_global(prev, g) {
+            cur[0] |= g[0];
+            cur[1] |= g[1];
+            return prev != g;
+        }
+    }
+    globals.extend_from_slice(&g);
+    false
+}
 
 /// Diag: once per resource and direction, a barrier with layout 31 on either side, as the game
 /// gave it and as sent to the card.
@@ -9778,8 +9804,8 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                                 g[0] |= (D3D12_BARRIER_SYNC_ALL.0 as u32 as u64) << side;
                             }
                         }
-                        if !sc.globals.chunks(2).any(|x| x == g) {
-                            sc.globals.extend_from_slice(&g);
+                        if push_or_merge_global(&mut sc.globals, g) {
+                            GLOBAL_MERGED_IN_CALL.hit();
                         }
                     }
                     continue;

@@ -945,6 +945,11 @@ pub struct D3dCard {
     /// Card memory for window tiles: tile runs from heaps that hold buffers.
     page_tiles: Runs,
     page_heaps: Vec<Option<ID3D12Heap>>,
+    /// Sticky preferred `page_tiles` chunk so sequential 1-tile window arrivals coalesce into one
+    /// `ID3D12Heap` instead of splitting `UpdateTileMappings` across fragmented heaps.
+    last_page_chunk: Option<usize>,
+    /// Shared per-card WDDM priority coordinator across `q_sync`, `q_tex`, `q_unmap`, and shell pre-warmer.
+    urgent_gate: std::sync::Arc<crate::submit::UrgentGate>,
     /// Window tiles whose bytes are to be copied, for a stream worker: (tile, generation,
     /// pool page, first byte, end byte in the tile).
     page_queue: Vec<(u32, u64, u32, u64, u64)>,
@@ -2339,7 +2344,8 @@ impl D3dCard {
             let _ = queue.SetName(windows::core::w!("stream copy queue"));
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
-        let sub = crate::submit::Submitter::new(queue);
+        let urgent_gate = std::sync::Arc::new(crate::submit::UrgentGate::default());
+        let sub = crate::submit::Submitter::new_with_gate(queue, "stream card submitter", true, true, true, Some(urgent_gate.clone()));
         let _ = COPY_FENCE.set(fence.clone());
         if let Ok(mut g) = SYNC_SUB_STATS.lock() {
             *g = Some(sub.stats());
@@ -2353,7 +2359,7 @@ impl D3dCard {
                 let _ = tq.SetName(windows::core::w!("stream tex copy queue"));
                 let _ = tf.SetName(windows::core::w!("stream tex copy fence"));
             }
-            let tsub = crate::submit::Submitter::new_with(tq, "stream tex submitter", false, false, false);
+            let tsub = crate::submit::Submitter::new_with_gate(tq, "stream tex submitter", false, false, false, Some(urgent_gate.clone()));
             let _ = TEX_FENCE.set(tf.clone());
             if let Ok(mut g) = TEX_SUB_STATS.lock() {
                 *g = Some(tsub.stats());
@@ -2393,7 +2399,7 @@ impl D3dCard {
                 let _ = uq.SetName(windows::core::w!("stream unmap copy queue"));
                 let _ = uf.SetName(windows::core::w!("stream unmap copy fence"));
             }
-            let usub = crate::submit::Submitter::new_with(uq, "stream unmap submitter", false, true, false);
+            let usub = crate::submit::Submitter::new_with_gate(uq, "stream unmap submitter", false, true, false, Some(urgent_gate.clone()));
             let _ = UNMAP_FENCE.set(uf.clone());
             if let Ok(mut g) = UNMAP_SUB_STATS.lock() {
                 *g = Some(usub.stats());
@@ -2413,7 +2419,11 @@ impl D3dCard {
             None
         };
 
-        Ok(D3dCard { sub, tex, unmap, tile_buf: Vec::new(), sync_waited_tex: 0, sync_waited_unmap: 0, sync_gpu_waited_tex: 0, sync_gpu_waited_unmap: 0, staging_last_over1: None, staging_idle_grace: std::time::Duration::from_secs(10), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, reserved_seen: HashMap::new(), open: None, batched: 0, open_wait: false, open_class: 0, open_tiles: 0, open_since: None, open_res: Vec::new(), open_win_tiles: Vec::new(), open_unknown: false, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), compact_buf: None, last_compact: None, last_empty_compact: None, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_fits_cache: HashMap::new(), small_ok: small_on(), placed_tiles: Runs::new(TILE_CHUNK), placed_heaps: Vec::new(), placed_fits_cache: HashMap::new(), placed_ok: placed_on(), shape_cache: HashMap::new(), mapped_seen: [0; 3], stale_jobs: 0, #[cfg(test)] heaps_inline: std::sync::atomic::AtomicU64::new(0), retire_small: VecDeque::new(), retire_placed: VecDeque::new(), known: Known::default(), dropper: Dropper::new() })
+        Ok(D3dCard { sub, tex, unmap, tile_buf: Vec::new(), sync_waited_tex: 0, sync_waited_unmap: 0, sync_gpu_waited_tex: 0, sync_gpu_waited_unmap: 0, staging_last_over1: None, staging_idle_grace: std::time::Duration::from_secs(10), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, reserved_seen: HashMap::new(), open: None, batched: 0, open_wait: false, open_class: 0, open_tiles: 0, open_since: None, open_res: Vec::new(), open_win_tiles: Vec::new(), open_unknown: false, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), last_page_chunk: None, urgent_gate, page_queue: Vec::new(), retire_pages: VecDeque::new(), compact_buf: None, last_compact: None, last_empty_compact: None, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_fits_cache: HashMap::new(), small_ok: small_on(), placed_tiles: Runs::new(TILE_CHUNK), placed_heaps: Vec::new(), placed_fits_cache: HashMap::new(), placed_ok: placed_on(), shape_cache: HashMap::new(), mapped_seen: [0; 3], stale_jobs: 0, #[cfg(test)] heaps_inline: std::sync::atomic::AtomicU64::new(0), retire_small: VecDeque::new(), retire_placed: VecDeque::new(), known: Known::default(), dropper: Dropper::new() })
+    }
+
+    pub(crate) fn urgent_gate(&self) -> std::sync::Arc<crate::submit::UrgentGate> {
+        self.urgent_gate.clone()
     }
 
     /// Backpressure pacer for the live background texture copy queue, if enabled.
@@ -3199,7 +3209,8 @@ impl D3dCard {
 
     /// One tile of card memory for the window, from a heap that holds buffers.
     fn page_run(&mut self) -> windows::core::Result<Run> {
-        if let Some((c, s)) = self.page_tiles.take(1, 1) {
+        if let Some((c, s)) = self.page_tiles.take_prefer(1, 1, self.last_page_chunk) {
+            self.last_page_chunk = Some(c);
             if self.page_tiles.free_now() < TILE_CHUNK / 2 {
                 HEAPS_LOW.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -3209,7 +3220,8 @@ impl D3dCard {
         self.page_heaps.push(Some(self.heap_of(size, WINDOW_HEAP)?));
         TILE_HEAPS.hit();
         let c = self.page_tiles.add(size);
-        let (c2, s) = self.page_tiles.take(1, 1).filter(|r| r.0 == c).expect("a new heap holds the tile");
+        let (c2, s) = self.page_tiles.take_prefer(1, 1, Some(c)).filter(|r| r.0 == c).expect("a new heap holds the tile");
+        self.last_page_chunk = Some(c2);
         Ok((c2, s, 1))
     }
 

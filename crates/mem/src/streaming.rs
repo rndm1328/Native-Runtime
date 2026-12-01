@@ -79,6 +79,18 @@ pub(crate) fn defer_cpu_unmap_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_MEM_DEFER_CPU_UNMAP").as_deref() != Ok("0"))
 }
 
+/// Whether `[va, va + len)` lies inside the separate processor-only streaming page window (`w.cpu`
+/// when `w.cpu != w.gpu`, lock-free). GPU resources and acceleration structures never live there.
+#[inline]
+pub(crate) fn is_cpu_only_window(va: usize, len: usize) -> bool {
+    let base = CPU_WIN_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    let size = CPU_WIN_SIZE.load(Ordering::Relaxed);
+    va >= base && va.checked_add(len).is_some_and(|end| end <= base + size)
+}
+
 /// Whether `[va, va + len)` lies inside the separate processor-only streaming page window with
 /// deferred `UnmapViewOfFile2` active (lock-free).
 #[inline]
@@ -86,12 +98,7 @@ pub(crate) fn is_deferred_cpu_window(va: usize, len: usize) -> bool {
     if !defer_cpu_unmap_on() || crate::bufguard::on() || crate::residue::is_active() {
         return false;
     }
-    let base = CPU_WIN_BASE.load(Ordering::Acquire);
-    if base == 0 {
-        return false;
-    }
-    let size = CPU_WIN_SIZE.load(Ordering::Relaxed);
-    va >= base && va.checked_add(len).is_some_and(|end| end <= base + size)
+    is_cpu_only_window(va, len)
 }
 
 /// Virtual-only GPU window (no Windows `MapViewOfFile3` / `UnmapViewOfFile2` for the CPU-no-access
@@ -574,6 +581,7 @@ fn a_calls_changes_are_told_in_runs_of_tiles() {
 #[cfg(test)]
 #[test]
 fn on_pool_batch_receives_all_events_of_one_translate_call_together() {
+    let _serial = crate::serial();
     use std::sync::Mutex;
     static SEEN: Mutex<Vec<Vec<PoolEvent>>> = Mutex::new(Vec::new());
     fn cap(ev: &[PoolEvent]) {

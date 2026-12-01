@@ -198,6 +198,7 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
 /// placement fail (then the pool stays in PC memory). Best called before the game starts its
 /// worker threads.
 pub fn attach_device(dev: &ID3D12Device) {
+    crate::homes::invalidate_fast_gh();
     *DEVICE.lock().unwrap() = Some(Dev(dev.clone()));
     HAS_DEVICE.store(true, std::sync::atomic::Ordering::Release);
     static TIER: std::sync::Once = std::sync::Once::new();

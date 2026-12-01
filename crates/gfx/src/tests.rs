@@ -6367,3 +6367,131 @@ fn pipeline_pending_condvar_wakes_promptly_without_lost_wakeup() {
     }
     assert!(t0.elapsed() < std::time::Duration::from_secs(2), "64 condvar handoffs took {:?}", t0.elapsed());
 }
+
+/// Multiple distinct PC-homed enhanced buffer barriers in a single `Barrier` call coalesce into one
+/// legal `D3D12_GLOBAL_BARRIER` (preserving `NO_ACCESS` and `COMMON == 0` separation), validated
+/// on WARP with zero D3D12 debug-layer errors.
+#[test]
+fn multiple_pc_home_buffer_barriers_coalesce_into_single_global_barrier_on_warp() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+    let errors_before = debug_errors();
+    let mut q: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0, 0, 0, 1], &NO_IID, &mut q).is_ok());
+    let (mut a, mut l): (P, P) = (std::ptr::null_mut(), std::ptr::null_mut());
+    assert!(call!(dev, 9, fn(u32, *const GUID, *mut P) -> HRESULT, 0, &NO_IID, &mut a).is_ok());
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0, 2, 1, 0], a, std::ptr::null_mut(), &NO_IID, &mut l).is_ok());
+
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let buf = |w: u64, f: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: w,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: f,
+        ..Default::default()
+    };
+    let len = 1usize << 16;
+    let mem_at = unsafe {
+        windows::Win32::System::Memory::VirtualAlloc(
+            None,
+            len,
+            windows::Win32::System::Memory::MEM_RESERVE | windows::Win32::System::Memory::MEM_COMMIT,
+            windows::Win32::System::Memory::PAGE_READWRITE,
+        )
+    };
+    let heap: ID3D12Heap = unsafe { dev12.cast::<ID3D12Device3>().unwrap().OpenExistingHeapFromAddress(mem_at) }.unwrap();
+    let home: ID3D12Resource = {
+        let d = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | uav, ..buf(len as u64, uav) };
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev12.CreatePlacedResource(&heap, 0, &d, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let home_va = 0x5340_0000_0000usize;
+    mem::set_home(home_va, len, &home, 0);
+
+    let d = buf(256, uav);
+    let d1 = D3D12_RESOURCE_DESC1 {
+        Dimension: d.Dimension,
+        Width: d.Width,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: d.SampleDesc,
+        Layout: d.Layout,
+        Flags: d.Flags,
+        ..Default::default()
+    };
+    let (mut w1, mut w2, mut w3): (P, P, P) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, (home_va + 0x100) as u64, &d1, -1, std::ptr::null(), &NO_IID, &mut w1).is_ok());
+    assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, (home_va + 0x400) as u64, &d1, -1, std::ptr::null(), &NO_IID, &mut w2).is_ok());
+    assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const c_void, *const GUID, *mut P) -> HRESULT, (home_va + 0x800) as u64, &d1, -1, std::ptr::null(), &NO_IID, &mut w3).is_ok());
+
+    let pc_before = crate::BUFFER_BARRIERS_PC.get();
+    let merged_before = crate::GLOBAL_MERGED_IN_CALL.get();
+    // Three distinct buffer barriers in one call:
+    // 1) COMPUTE_SHADING / UAV -> ALL_SHADING / SRV
+    // 2) COMPUTE_SHADING / UAV -> EXECUTE_INDIRECT / INDIRECT_ARGUMENT
+    // 3) COPY / COPY_DEST -> INDEX_INPUT / INDEX_BUFFER
+    let entries: [[u64; 5]; 3] = [
+        [
+            (D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32 as u64) | ((D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32 as u64) << 32),
+            (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32 as u64) | ((D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32 as u64) << 32),
+            w1 as u64,
+            0,
+            u64::MAX,
+        ],
+        [
+            (D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32 as u64) | ((D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32 as u64) << 32),
+            (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32 as u64) | ((D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32 as u64) << 32),
+            w2 as u64,
+            0,
+            u64::MAX,
+        ],
+        [
+            (D3D12_BARRIER_SYNC_COPY.0 as u32 as u64) | ((D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32 as u64) << 32),
+            (D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32 as u64) | ((D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32 as u64) << 32),
+            w3 as u64,
+            0,
+            u64::MAX,
+        ],
+    ];
+    call!(l, 146, fn(u32, *const [u64; 2]), 1, &[2u64 | (3u64 << 32), entries.as_ptr() as u64]);
+    assert_eq!(crate::BUFFER_BARRIERS_PC.get() - pc_before, 3);
+    assert_eq!(crate::GLOBAL_MERGED_IN_CALL.get() - merged_before, 2, "2nd and 3rd PC-home barriers must merge into 1st");
+
+    // Verify `NO_ACCESS` and `COMMON == 0` are never merged into non-zero access barriers.
+    let mut gvec = Vec::new();
+    let nz = [0x1000u64 | (0x200u64 << 32), 0x80u64 | (0x400u64 << 32)];
+    let common_side = [0x1000u64 | (0x200u64 << 32), 0u64 | (0x400u64 << 32)];
+    let no_access = [0u64 | (0x1000u64 << 32), (D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 as u64) | (0x80u64 << 32)];
+    assert!(!crate::push_or_merge_global(&mut gvec, nz));
+    assert!(!crate::push_or_merge_global(&mut gvec, common_side));
+    assert!(!crate::push_or_merge_global(&mut gvec, no_access));
+    assert_eq!(gvec.len(), 6, "incompatible COMMON/NO_ACCESS globals must remain separate");
+
+    assert!(call!(l, 9, fn() -> HRESULT,).is_ok());
+    call!(q, 35, fn(u32, *const P, u64, u32), 1, [l].as_ptr(), 0, 0);
+    let mut f: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, u32, *const GUID, *mut P) -> HRESULT, 0, 0, &NO_IID, &mut f).is_ok());
+    let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    assert!(call!(q, 16, fn(P, u64) -> HRESULT, f, 1).is_ok());
+    assert!(call!(f, 9, fn(u64, HANDLE) -> HRESULT, 1, event).is_ok());
+    assert_eq!(unsafe { WaitForSingleObject(event, 10_000) }, windows::Win32::Foundation::WAIT_OBJECT_0);
+    if debug_layer_on() {
+        assert_eq!(debug_errors(), errors_before, "coalesced global barrier must produce zero debug-layer errors");
+    }
+    mem::clear_home(home_va, len);
+    unsafe {
+        let _ = windows::Win32::System::Memory::VirtualFree(mem_at, 0, windows::Win32::System::Memory::MEM_RELEASE);
+    }
+}

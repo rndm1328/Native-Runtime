@@ -469,8 +469,11 @@ static DXIL_CACHE_HITS: host::Counter = host::Counter::new("gfx: engine DXIL hot
 static DXIL_CACHE_LOADS: host::Counter = host::Counter::new("gfx: engine DXIL hot cache first loads from shader.pack / loose files");
 static DXIL_CACHE_RELOADS: host::Counter = host::Counter::new("gfx: engine DXIL hot cache reloads after bounded eviction");
 static DXIL_CACHE_EVICTIONS: host::Counter = host::Counter::new("gfx: engine DXIL hot cache evictions (VICTORY_DXIL_CACHE_MB)");
+static DXIL_CACHE_IDLE_TRIMS: host::Counter = host::Counter::new("gfx: engine DXIL hot cache idle trims after pipeline compilation bursts");
 static DXIL_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static DXIL_CACHE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+const DXIL_IDLE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 fn hash_rel(rel: &str) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -505,6 +508,7 @@ enum CacheLoadKind {
 /// `Fade`, `Variants`, or `Bounded` compilation).
 struct DxilHotCache {
     budget: usize,
+    explicit_budget: bool,
     bytes: usize,
     hot: HashMap<String, Arc<[u8]>>,
     order: VecDeque<String>,
@@ -513,15 +517,44 @@ struct DxilHotCache {
 }
 
 impl DxilHotCache {
-    fn new(budget: usize) -> Self {
+    fn new(budget: usize, explicit_budget: bool) -> Self {
         Self {
             budget,
+            explicit_budget,
             bytes: 0,
             hot: HashMap::new(),
             order: VecDeque::new(),
             weak: HashMap::new(),
             ever_loaded: HashSet::new(),
         }
+    }
+
+    fn trim_to(&mut self, target_bytes: usize) -> u64 {
+        let mut evicted = 0u64;
+        while self.bytes > target_bytes {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(old_arc) = self.hot.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(old_arc.len());
+                drop(old_arc);
+                evicted += 1;
+                if self.weak.get(&old).is_some_and(|w| w.strong_count() == 0) {
+                    self.weak.remove(&old);
+                }
+            }
+        }
+        if evicted > 0 {
+            self.weak.retain(|_, w| w.strong_count() > 0);
+            let keep_cap = self.hot.len().max(256);
+            self.hot.shrink_to(keep_cap);
+            self.order.shrink_to(keep_cap);
+            self.weak.shrink_to(self.weak.len().max(256));
+        }
+        evicted
+    }
+
+    #[cfg(test)]
+    fn entries_for_test(&self) -> usize {
+        self.hot.len()
     }
 
     /// Fast lookup under the lock without doing I/O.
@@ -599,6 +632,7 @@ fn dxil_cache() -> &'static Mutex<DxilHotCache> {
     static CACHE: OnceLock<Mutex<DxilHotCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
         let raw = std::env::var("VICTORY_DXIL_CACHE_MB").ok();
+        let explicit_budget = raw.as_deref().is_some_and(|s| !s.trim().is_empty());
         let budget = parse_dxil_cache_budget(raw.as_deref());
         if !cfg!(test) {
             if budget == usize::MAX {
@@ -607,8 +641,27 @@ fn dxil_cache() -> &'static Mutex<DxilHotCache> {
                 host::log!("gfx: engine DXIL hot cache budget: {} MiB (VICTORY_DXIL_CACHE_MB)", budget >> 20);
             }
         }
-        Mutex::new(DxilHotCache::new(budget))
+        Mutex::new(DxilHotCache::new(budget, explicit_budget))
     })
+}
+
+/// Trim the DXIL hot cache down to `16 MiB` once background pipeline workers have gone idle
+/// after a compilation burst (unless `VICTORY_DXIL_CACHE_MB` was explicitly configured).
+pub(crate) fn trim_idle_dxil_cache() {
+    let (evicted, bytes, entries) = {
+        let mut g = dxil_cache().lock().unwrap();
+        if g.explicit_budget || g.bytes <= DXIL_IDLE_CACHE_BYTES {
+            return;
+        }
+        let evicted = g.trim_to(DXIL_IDLE_CACHE_BYTES);
+        (evicted, g.bytes, g.hot.len())
+    };
+    if evicted > 0 {
+        DXIL_CACHE_EVICTIONS.add(evicted);
+        DXIL_CACHE_IDLE_TRIMS.hit();
+        DXIL_CACHE_BYTES.store(bytes, Relaxed);
+        DXIL_CACHE_ENTRIES.store(entries, Relaxed);
+    }
 }
 
 fn load_dxil_cached(rel: &str) -> Option<Arc<[u8]>> {
@@ -1778,7 +1831,7 @@ mod tests {
         assert_eq!(super::parse_dxil_cache_budget(Some("unbounded")), usize::MAX);
         assert_eq!(super::parse_dxil_cache_budget(Some("INF")), usize::MAX);
 
-        let cache = Mutex::new(super::DxilHotCache::new(100));
+        let cache = Mutex::new(super::DxilHotCache::new(100, false));
         let load = |rel: &str, len: usize, tag: u8| {
             super::DxilHotCache::load_with(&cache, rel, |_| Some(vec![tag; len])).unwrap()
         };
@@ -1817,8 +1870,19 @@ mod tests {
         assert!(bytes_big <= 100 && entries_big == 1);
         drop(big);
 
+        // Idle trim evicts hot entries down to target without disturbing subsequent reloads.
+        {
+            let mut g = cache.lock().unwrap();
+            assert_eq!(g.entries_for_test(), 1);
+            let ev_trim = g.trim_to(0);
+            assert_eq!((ev_trim, g.bytes, g.entries_for_test()), (1, 0, 0));
+        }
+        let (_, k_after_trim, _, bytes_after_trim, _) = load("dxil/d.dxil", 60, 4);
+        assert_eq!(k_after_trim, super::CacheLoadKind::Reload);
+        assert_eq!(bytes_after_trim, 60);
+
         // Budget 0 keeps zero pinned bytes while still deduplicating live concurrent refs via Weak.
-        let zero = Mutex::new(super::DxilHotCache::new(0));
+        let zero = Mutex::new(super::DxilHotCache::new(0, true));
         let (z1, kz1, _, bz1, nz1) = super::DxilHotCache::load_with(&zero, "dxil/z.dxil", |_| Some(vec![7; 64])).unwrap();
         assert_eq!((kz1, bz1, nz1), (super::CacheLoadKind::FirstLoad, 0, 0));
         let (z2, kz2, _, bz2, nz2) = super::DxilHotCache::load_with(&zero, "dxil/z.dxil", |_| Some(vec![8; 64])).unwrap();

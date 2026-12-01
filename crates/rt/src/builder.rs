@@ -60,6 +60,7 @@ static REHYD_GEOM_PTR: host::Counter = host::Counter::new("rt: rehydrate bottom 
 static REHYD_VB: host::Counter = host::Counter::new("rt: rehydrate bottom levels whose first vertex address is not 0");
 static REHYD_IB: host::Counter = host::Counter::new("rt: rehydrate bottom levels whose first index address is not 0");
 static EVICTED: host::Counter = host::Counter::new("rt: structures evicted by a new one over their range");
+static EVICTED_UNMAPPED: host::Counter = host::Counter::new("rt: structures evicted when their game memory was unmapped or freed");
 static TOP_SAMPLED: host::Counter = host::Counter::new("rt: top levels of 64 instances or more built");
 static EVICTED_PLANNED: host::Counter = host::Counter::new("rt: builds not recorded: a later description of the same batch was placed over their destination");
 static GROWTH: host::Counter = host::Counter::new("rt: buffer growth");
@@ -155,6 +156,8 @@ struct Structure {
     size: u64,
     /// The game's range we know it reserved at the key (what it was told), for eviction.
     span: u64,
+    /// Mapped physical-page `(section, offset)` at `key` when placed (`None` for plain commits).
+    backing: Option<(usize, u64)>,
     tlas: bool,
     updatable: bool,
     geom: (u32, u32),
@@ -267,7 +270,7 @@ struct ScratchPool {
 }
 
 impl ScratchPool {
-    const MAX_BYTES: u64 = 192 << 20;
+    const MAX_BYTES: u64 = 64 << 20;
     const MAX_BUFS: usize = 256;
 
     fn new() -> std::sync::Arc<Self> {
@@ -286,7 +289,7 @@ impl ScratchPool {
             }
         }
         let alloc = if need <= 4 << 20 { need.next_power_of_two().max(64 << 10) } else { need.next_multiple_of(4 << 20) };
-        let buf = buffer(dev, &heap(D3D12_HEAP_TYPE_DEFAULT), alloc, true, D3D12_RESOURCE_STATE_COMMON)?;
+        let buf = buffer_unzeroed(dev, &heap(D3D12_HEAP_TYPE_DEFAULT), alloc, true, D3D12_RESOURCE_STATE_COMMON)?;
         GROWTH.hit();
         Some((buf, alloc))
     }
@@ -317,7 +320,7 @@ struct UploadPool {
 }
 
 impl UploadPool {
-    const MAX_BYTES: u64 = 128 << 20;
+    const MAX_BYTES: u64 = 48 << 20;
     const MAX_SLABS: usize = 64;
 
     fn new() -> std::sync::Arc<Self> {
@@ -326,7 +329,7 @@ impl UploadPool {
 
     unsafe fn take(self: &std::sync::Arc<Self>, dev: &ID3D12Device5, need: u64) -> Option<std::sync::Arc<UploadSlab>> {
         let need = align(need).max(256);
-        let ceiling = need.saturating_mul(4).max(4 << 20);
+        let ceiling = need.saturating_mul(4).max(256 << 10);
         {
             let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((idx, _)) = g.0.iter().enumerate().filter(|(_, s)| s.size >= need && s.size <= ceiling).min_by_key(|(_, s)| s.size) {
@@ -341,8 +344,8 @@ impl UploadPool {
                 }));
             }
         }
-        let alloc = if need <= 4 << 20 { 4 << 20 } else { need.next_multiple_of(4 << 20) };
-        let buf = buffer(dev, &heap(D3D12_HEAP_TYPE_UPLOAD), alloc, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let alloc = if need <= 4 << 20 { need.next_power_of_two().max(256 << 10) } else { need.next_multiple_of(4 << 20) };
+        let buf = buffer_unzeroed(dev, &heap(D3D12_HEAP_TYPE_UPLOAD), alloc, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         let mut ptr = std::ptr::null_mut();
         if buf.Map(0, None, Some(&mut ptr)).is_err() || ptr.is_null() {
             return host::stop!("rt: a pooled upload slab could not be mapped", None);
@@ -516,6 +519,7 @@ pub struct Builder {
     scratch_pool: std::sync::Arc<ScratchPool>,
     upload_pool: std::sync::Arc<UploadPool>,
     upload_arena: UploadArena,
+    header_arena: UploadArena,
     readback_pool: std::sync::Arc<ReadbackPool>,
     retired_uav: Vec<SendBuf>,
     retired_uploads: Vec<std::sync::Arc<UploadSlab>>,
@@ -561,9 +565,8 @@ pub struct Builder {
     registry: Option<std::sync::Arc<UploadSlab>>,
     registry_changed: bool,
     /// Top-level image headers and trees in upload memory (`GENERIC_READ`, immediately visible to
-    /// every queue), by instance count.
-    // ponytail: one buffer per distinct count for the run; an LRU if a counter shows many counts.
-    headers: std::collections::HashMap<u32, ID3D12Resource>,
+    /// every queue), sub-allocated out of `header_arena` by instance count.
+    headers: std::collections::HashMap<u32, (std::sync::Arc<UploadSlab>, u64)>,
     /// A structure no ray hits, for instances naming one we never built; built synchronously once
     /// in `Builder::new` so it is complete on the card before any command list references it.
     empty: ID3D12Resource,
@@ -593,6 +596,22 @@ unsafe fn transition(list: &ID3D12GraphicsCommandList4, r: &ID3D12Resource, befo
 /// A buffer, or None when the device refuses it (the run goes on: the work that needed it is
 /// skipped, its structure reads empty).
 unsafe fn buffer(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+    buffer_with(dev, hp, D3D12_HEAP_FLAG_NONE, size, uav, state, true)
+}
+
+unsafe fn buffer_unzeroed(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+    buffer_with(dev, hp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, size, uav, state, true)
+}
+
+unsafe fn buffer_with(
+    dev: &ID3D12Device5,
+    hp: &D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    size: u64,
+    uav: bool,
+    state: D3D12_RESOURCE_STATES,
+    on_frame_thread: bool,
+) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(256),
@@ -605,8 +624,16 @@ unsafe fn buffer(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav
         ..Default::default()
     };
     let mut r: Option<ID3D12Resource> = None;
-    host::frames::add_rt_alloc();
-    if let Err(e) = dev.CreateCommittedResource(hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) {
+    if on_frame_thread {
+        host::frames::add_rt_alloc();
+    }
+    let res = dev.CreateCommittedResource(hp, heap_flags, &desc, state, None, &mut r);
+    let res = if res.is_err() && heap_flags != D3D12_HEAP_FLAG_NONE {
+        dev.CreateCommittedResource(hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r)
+    } else {
+        res
+    };
+    if let Err(e) = res {
         host::log!("rt: buffer of {size} bytes refused by the device: {e}");
         return host::stop!("rt: the device refused a buffer", None);
     }
@@ -683,11 +710,15 @@ struct PoolChunk {
 /// fence-recycled in-chunk free-list reuse so long-lived allocations do not pin fragmented 64 MiB
 /// chunks indefinitely. A chunk is released (after the card is past the lists recorded so far)
 /// once nothing in it lives and it is no longer the tail chunk being carved.
+static POOL_SPARES_WARMED: host::Counter = host::Counter::new("rt: pool chunks pre-warmed asynchronously off recording threads");
+static POOL_SPARES_USED: host::Counter = host::Counter::new("rt: pool chunk allocations served from pre-warmed background spares");
+
 struct Pool {
     chunks: Vec<Option<PoolChunk>>,
     head: u64,
     chunk_min: u64,
     state: D3D12_RESOURCE_STATES,
+    heap_flags: D3D12_HEAP_FLAGS,
     /// Non-zero for the side-image pool: next unused title VA inside `memdir` (128 GiB window).
     next_title_va: u64,
     title_limit: u64,
@@ -698,6 +729,11 @@ struct Pool {
     clear_homes_pending: Vec<(u64, u64)>,
     /// Ranges whose GPU fence has completed and are safe to reuse in place.
     recycled: std::sync::Arc<std::sync::Mutex<Vec<(usize, u64, u64)>>>,
+    /// Pre-warmed `chunk_min` card buffers allocated off recording threads so chunk growth never
+    /// blocks `build_spans` in `CreateCommittedResource`.
+    spare: std::sync::Arc<std::sync::Mutex<Vec<SendBuf>>>,
+    spare_target: usize,
+    warming: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for Pool {
@@ -716,26 +752,35 @@ impl Drop for Pool {
 }
 
 impl Pool {
-    /// Each new acceleration-structure chunk holds at least 64 MiB.
-    const AS_CHUNK: u64 = 64 << 20;
+    /// Each new acceleration-structure chunk holds at least 32 MiB.
+    const AS_CHUNK: u64 = 32 << 20;
     /// Each new side-image chunk holds at least 32 MiB (64 KiB page aligned for `memdir`).
     const SIDE_CHUNK: u64 = 32 << 20;
     /// Unused title VA window inside `memdir`'s 128 GiB table (`[96 GiB .. 120 GiB)`).
     const SIDE_TITLE_BASE: u64 = 0x18_0000_0000;
     const SIDE_TITLE_LIMIT: u64 = 0x1E_0000_0000;
 
-    fn new_as() -> Self {
+    fn new_as_with_spares(spare_target: usize) -> Self {
         Self {
             chunks: Vec::new(),
             head: 0,
             chunk_min: Self::AS_CHUNK,
             state: D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            heap_flags: D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
             next_title_va: 0,
             title_limit: 0,
             freed_pending: Vec::new(),
             clear_homes_pending: Vec::new(),
             recycled: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            spare: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            spare_target,
+            warming: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(test)]
+    fn new_as() -> Self {
+        Self::new_as_with_spares(1)
     }
 
     fn new_side() -> Self {
@@ -744,11 +789,74 @@ impl Pool {
             head: 0,
             chunk_min: Self::SIDE_CHUNK,
             state: D3D12_RESOURCE_STATE_COMMON,
+            heap_flags: D3D12_HEAP_FLAG_NONE,
             next_title_va: Self::SIDE_TITLE_BASE,
             title_limit: Self::SIDE_TITLE_LIMIT,
             freed_pending: Vec::new(),
             clear_homes_pending: Vec::new(),
             recycled: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            spare: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            spare_target: 1,
+            warming: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Spawn a low-priority background refill up to `spare_target` when spare capacity is low.
+    /// Holds only `Weak` references to `spare` so dropping `Builder` immediately cancels work.
+    fn warm_spare(&self, dev: &ID3D12Device5) {
+        use std::sync::atomic::Ordering::*;
+        if self.spare_target == 0 {
+            return;
+        }
+        if self.spare.lock().unwrap_or_else(|e| e.into_inner()).len() >= self.spare_target {
+            return;
+        }
+        if self.warming.compare_exchange(false, true, AcqRel, Relaxed).is_err() {
+            return;
+        }
+        let weak_spare = std::sync::Arc::downgrade(&self.spare);
+        let warming = std::sync::Arc::clone(&self.warming);
+        let dev_c = dev.clone();
+        let chunk_min = self.chunk_min;
+        let state = self.state;
+        let heap_flags = self.heap_flags;
+        let target = self.spare_target;
+        let spawned = std::thread::Builder::new().name("rt-pool-warm".into()).spawn(move || {
+            struct ClearWarm(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for ClearWarm {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _guard = ClearWarm(warming);
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetThreadPriority(
+                    windows::Win32::System::Threading::GetCurrentThread(),
+                    windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                );
+            }
+            while let Some(spare_arc) = weak_spare.upgrade() {
+                if spare_arc.lock().unwrap_or_else(|e| e.into_inner()).len() >= target {
+                    break;
+                }
+                drop(spare_arc);
+                let Some(buf) = (unsafe { buffer_with(&dev_c, &heap(D3D12_HEAP_TYPE_DEFAULT), heap_flags, chunk_min, true, state, false) }) else {
+                    break;
+                };
+                let Some(spare_arc) = weak_spare.upgrade() else {
+                    break;
+                };
+                let mut g = spare_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if g.len() < target {
+                    g.push(SendBuf { buf, size: chunk_min });
+                    POOL_SPARES_WARMED.hit();
+                } else {
+                    break;
+                }
+            }
+        });
+        if spawned.is_err() {
+            self.warming.store(false, Release);
         }
     }
 
@@ -821,13 +929,31 @@ impl Pool {
                     tva += n;
                 }
                 if tva + n > self.title_limit {
-                    return host::stop!("rt: side-image title VA window exhausted", None);
+                    tva = Self::SIDE_TITLE_BASE;
+                    while tva + n <= self.next_title_va && mem::registered_covering(tva, n).is_some() {
+                        tva += n;
+                    }
+                    if tva + n > self.title_limit || mem::registered_covering(tva, n).is_some() {
+                        return host::stop!("rt: side-image title VA window exhausted", None);
+                    }
                 }
                 tva
             } else {
                 0
             };
-            let b = buffer(dev, &heap(D3D12_HEAP_TYPE_DEFAULT), n, true, self.state)?;
+            let popped_spare = if n == self.chunk_min {
+                self.spare.lock().unwrap_or_else(|e| e.into_inner()).pop().map(|sb| sb.buf)
+            } else {
+                None
+            };
+            let b = match popped_spare {
+                Some(buf) => {
+                    POOL_SPARES_USED.hit();
+                    buf
+                }
+                None => buffer_with(dev, &heap(D3D12_HEAP_TYPE_DEFAULT), self.heap_flags, n, true, self.state, true)?,
+            };
+            self.warm_spare(dev);
             let va = b.GetGPUVirtualAddress();
             if title_va != 0 {
                 mem::set_home(title_va as usize, n as usize, &b, 0);
@@ -847,6 +973,10 @@ impl Pool {
         let title_va = if c.title_va != 0 { c.title_va + off } else { 0 };
         self.head += size;
         c.used += size;
+        let should_prewarm = self.head >= c.size / 2;
+        if should_prewarm {
+            self.warm_spare(dev);
+        }
         Some((k, off, va, title_va))
     }
 
@@ -1510,6 +1640,7 @@ impl Builder {
                 scratch_pool: ScratchPool::new(),
                 upload_pool,
                 upload_arena,
+                header_arena: UploadArena::new(256 << 10),
                 readback_pool: ReadbackPool::new(),
                 retired_uav: Vec::new(),
                 retired_uploads,
@@ -1520,7 +1651,7 @@ impl Builder {
                 rows_free: Vec::new(),
                 rows_changed: false,
                 keys_last: None,
-                pool: [Pool::new_as(), Pool::new_as()],
+                pool: [Pool::new_as_with_spares(2), Pool::new_as_with_spares(1)],
                 side_images: Pool::new_side(),
                 root,
                 pso,
@@ -1533,8 +1664,85 @@ impl Builder {
                 empty,
             };
             b.flush_registry();
+            b.start_background_prewarm();
             Some(b)
         }
+    }
+
+    /// Pre-warm AS/side-image spare chunks plus common per-call scratch, upload, and readback
+    /// buffers asynchronously at `BELOW_NORMAL` priority during menu/loading so the first world
+    /// RT frame (`300+` builds) never stalls recording threads in `CreateCommittedResource`.
+    fn start_background_prewarm(&self) {
+        if std::env::var("VICTORY_RT_PREWARM").as_deref() == Ok("0") {
+            return;
+        }
+        self.pool[0].warm_spare(&self.dev);
+        self.pool[1].warm_spare(&self.dev);
+        self.side_images.warm_spare(&self.dev);
+
+        let dev_c = self.dev.clone();
+        let weak_scratch = std::sync::Arc::downgrade(&self.scratch_pool);
+        let weak_upload = std::sync::Arc::downgrade(&self.upload_pool);
+        let weak_readback = std::sync::Arc::downgrade(&self.readback_pool);
+        let _ = std::thread::Builder::new().name("rt-scratch-warm".into()).spawn(move || unsafe {
+            let _ = windows::Win32::System::Threading::SetThreadPriority(
+                windows::Win32::System::Threading::GetCurrentThread(),
+                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+            const SCRATCH_TIERS: &[(u64, usize)] = &[
+                (64 << 10, 6),
+                (256 << 10, 6),
+                (1 << 20, 4),
+                (4 << 20, 3),
+                (16 << 20, 1),
+            ];
+            for &(sz, count) in SCRATCH_TIERS {
+                for _ in 0..count {
+                    if weak_scratch.strong_count() == 0 {
+                        return;
+                    }
+                    let Some(buf) = buffer_with(&dev_c, &heap(D3D12_HEAP_TYPE_DEFAULT), D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, sz, true, D3D12_RESOURCE_STATE_COMMON, false) else {
+                        break;
+                    };
+                    let Some(sp) = weak_scratch.upgrade() else {
+                        return;
+                    };
+                    sp.give_back(vec![SendBuf { buf, size: sz }]);
+                }
+            }
+            for &sz in &[4 << 20, 4 << 20, 256 << 10, 256 << 10] {
+                if weak_upload.strong_count() == 0 {
+                    return;
+                }
+                let Some(buf) = buffer_with(&dev_c, &heap(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, sz, false, D3D12_RESOURCE_STATE_GENERIC_READ, false) else {
+                    break;
+                };
+                let mut ptr = std::ptr::null_mut();
+                if buf.Map(0, None, Some(&mut ptr)).is_ok() && !ptr.is_null() {
+                    let va = buf.GetGPUVirtualAddress();
+                    let Some(up) = weak_upload.upgrade() else {
+                        return;
+                    };
+                    up.give_back(SendUpload { buf, ptr: ptr as *mut u8, va, size: sz });
+                }
+            }
+            for _ in 0..8 {
+                if weak_readback.strong_count() == 0 {
+                    return;
+                }
+                let Some(buf) = buffer_with(&dev_c, &heap(D3D12_HEAP_TYPE_READBACK), D3D12_HEAP_FLAG_NONE, 4096, false, D3D12_RESOURCE_STATE_COPY_DEST, false) else {
+                    break;
+                };
+                let mut ptr = std::ptr::null_mut();
+                if buf.Map(0, None, Some(&mut ptr)).is_ok() && !ptr.is_null() {
+                    std::ptr::write_bytes(ptr as *mut u8, 0, 4096);
+                    let Some(rp) = weak_readback.upgrade() else {
+                        return;
+                    };
+                    rp.give_back(SendReadback { buf, ptr: ptr as *mut u8, size: 4096 });
+                }
+            }
+        });
     }
 
     /// The registry's new version to the card (in a pooled upload slab the card reads, never
@@ -1698,10 +1906,41 @@ impl Builder {
         self.drop_key(k);
     }
 
+    /// Reclaim acceleration structures (and their side-pool images and geometry rows) whose game
+    /// virtual memory was unmapped (`is_free == false`) or released (`is_free == true`).
+    pub fn evict_unmapped(&mut self, ranges: &[(u64, u64, bool)]) {
+        for &(va, len, is_free) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let end = va.saturating_add(len);
+            let dead = overlapping_keys(&self.map, va, end, |s| s.span);
+            for k in dead {
+                let stale = if is_free {
+                    true
+                } else if let Some(old_backing) = self.map[&k].backing {
+                    let probe = va.max(k);
+                    mem::mapped_page_backing(probe as usize).is_none()
+                        || mem::mapped_page_backing(k as usize) != Some(old_backing)
+                } else {
+                    false
+                };
+                if stale {
+                    EVICTED_UNMAPPED.hit();
+                    if self.lost.len() < 1 << 16 {
+                        self.lost.insert(k, "evicted when its game memory was unmapped or freed");
+                    }
+                    unsafe { self.drop_key(k) };
+                }
+            }
+        }
+    }
+
     /// The structure keyed at `key`, with room for `size` bytes: the one already there if it fits,
     /// else a new one, after evicting every structure whose game range meets [key, key + span).
     unsafe fn place(&mut self, key: u64, size: u64, span: u64, tlas: bool, short: bool) -> Option<&mut Structure> {
         let end = key.saturating_add(span.max(1));
+        let backing = mem::mapped_page_backing(key as usize);
         let fits = matches!(self.map.get(&key), Some(s) if s.size >= size && s.tlas == tlas);
         if fits {
             // Preserve the strict non-overlapping interval invariant if `span` grew at `key`.
@@ -1718,6 +1957,7 @@ impl Builder {
             }
             let s = self.map.get_mut(&key).unwrap();
             s.span = span;
+            s.backing = backing;
             return Some(s);
         }
         let dead = overlapping_keys(&self.map, key, end, |s| s.span);
@@ -1730,10 +1970,11 @@ impl Builder {
         }
         self.lost.remove(&key);
         // Pre-size top-level structures with growth headroom so instance-count growth rarely
-        // relocates `s.va` while an earlier command list is still recording against the registry.
-        let size = align(if tlas { size.saturating_add(size >> 2).max(2 << 20) } else { size });
+        // relocates `s.va` while an earlier command list is still recording against the registry,
+        // without wasting megabytes per small top-level structure.
+        let size = align(if tlas { size.saturating_add(size >> 1).max(64 << 10) } else { size });
         let (chunk, off, va, _) = self.pool[short as usize].alloc(&self.dev, size, &mut self.retired)?;
-        self.map.insert(key, Structure { chunk, off, short, va, size, span, tlas, updatable: false, geom: (0, 0), instance_table: None, compacted: None, image: None, view: None });
+        self.map.insert(key, Structure { chunk, off, short, va, size, span, backing, tlas, updatable: false, geom: (0, 0), instance_table: None, compacted: None, image: None, view: None });
         self.keys_changed();
         Some(self.map.get_mut(&key).unwrap())
     }
@@ -2055,8 +2296,8 @@ impl Builder {
             IMAGES.hit();
             if tlas {
                 let len = img::instance_offset(n, 0);
-                if let Some(h) = self.headers.get(&n) {
-                    return Fixed::Card(h.GetGPUVirtualAddress(), len);
+                if let Some(&(_, hva)) = self.headers.get(&n) {
+                    return Fixed::Card(hva, len);
                 }
                 let mut v = vec![0u8; len as usize];
                 img::write_tlas_header(&mut v, n);
@@ -2143,22 +2384,6 @@ impl Builder {
         if n != 0 {
             self.rows_free.push((base, n));
         }
-    }
-
-    /// `data` in a dedicated committed upload-heap buffer (`GENERIC_READ`), used only for
-    /// long-lived cached headers (`self.headers`) so permanent headers never pin transient slabs.
-    unsafe fn upload_ro_committed(&self, data: &[u8]) -> Option<ID3D12Resource> {
-        let n = data.len() as u64;
-        let b = buffer(&self.dev, &heap(D3D12_HEAP_TYPE_UPLOAD), n, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-        if n != 0 {
-            let mut ptr = std::ptr::null_mut();
-            if b.Map(0, None, Some(&mut ptr)).is_err() || ptr.is_null() {
-                return host::stop!("rt: a buffer of ours could not be mapped", None);
-            }
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
-            b.Unmap(0, None);
-        }
-        Some(b)
     }
 
     /// The geometry table's rows to the card, if any changed.
@@ -2377,16 +2602,16 @@ impl Builder {
                     Some((va, f.len() as u64))
                 }
                 Some(Fixed::Bytes(f, Some(n))) => {
-                    // One header per instance count, kept in read-only upload memory so every
-                    // queue sees it immediately without cross-list copy dependencies.
+                    // One header per instance count, sub-allocated from a dedicated read-only
+                    // upload arena so every queue sees it immediately without per-count committed
+                    // D3D12 resource allocations.
                     let va = match self.headers.get(n) {
-                        Some(h) => h.GetGPUVirtualAddress(),
+                        Some(&(_, hva)) => hva,
                         None => {
-                            let Some(b) = self.upload_ro_committed(f) else { continue };
-                            let va = b.GetGPUVirtualAddress();
-                            self.headers.insert(*n, b);
+                            let Some((slab, hva)) = self.header_arena.alloc(&self.dev, &self.upload_pool, f, &mut self.retired_uploads) else { continue };
+                            self.headers.insert(*n, (slab, hva));
                             HEADERS.hit();
-                            va
+                            hva
                         }
                     };
                     Some((va, f.len() as u64))
@@ -2921,6 +3146,74 @@ mod index_tests {
             assert_ne!(p3, p1, "in-place mutation must invalidate Unpacked cache entry");
             std::hint::black_box(&raw_buf);
             assert_ne!(super::hash128(&[0u8; 17]), super::hash128(&[0u8; 18]), "hash128 distinguishes lengths");
+        }
+    }
+
+    #[test]
+    fn pool_consumes_prewarmed_spare_chunk_and_refills_asynchronously() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device5};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+        let dev: ID3D12Device5 = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory1().expect("CreateDXGIFactory1");
+            let adapter: IDXGIAdapter1 = f.EnumWarpAdapter().expect("EnumWarpAdapter");
+            let mut d: Option<ID3D12Device5> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d).expect("D3D12CreateDevice WARP");
+            d.unwrap()
+        };
+        let mut pool = super::Pool::new_as();
+        pool.chunk_min = 64 << 10; // 64 KiB test chunk so WARP test runs in < 5 ms.
+        let used0 = super::POOL_SPARES_USED.get();
+        pool.warm_spare(&dev);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pool.spare.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(pool.spare.lock().unwrap().len(), 1, "background prewarmer must populate spare chunk");
+
+        let mut retired = Vec::new();
+        let alloc = unsafe { pool.alloc(&dev, 1024, &mut retired) };
+        assert!(alloc.is_some());
+        assert_eq!(super::POOL_SPARES_USED.get(), used0 + 1, "Pool::alloc must consume pre-warmed spare chunk");
+
+        // Consuming the spare immediately triggers an async refill for the next chunk rollover.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pool.spare.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(pool.spare.lock().unwrap().len(), 1, "Pool::alloc must trigger async spare refill");
+    }
+
+    #[test]
+    fn evict_unmapped_reclaims_only_structures_whose_mapped_backing_left() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device5};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+        let dev: ID3D12Device5 = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory1().expect("CreateDXGIFactory1");
+            let adapter: IDXGIAdapter1 = f.EnumWarpAdapter().expect("EnumWarpAdapter");
+            let mut d: Option<ID3D12Device5> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d).expect("D3D12CreateDevice WARP");
+            d.unwrap()
+        };
+        let Some(mut b) = super::Builder::new(dev) else { return };
+        unsafe {
+            // Plain/synthetic key (`backing == None`) survives unmap (`is_free == false`) and only leaves on `is_free == true`.
+            b.place(0x4000_0000, 1024, 1024, false, false).unwrap();
+            assert!(b.structure(0x4000_0000).is_some());
+            b.evict_unmapped(&[(0x4000_0000, 0x10000, false)]);
+            assert!(b.structure(0x4000_0000).is_some(), "plain-backed structure must ignore page-unmap events");
+            b.evict_unmapped(&[(0x4000_0000, 0x10000, true)]);
+            assert!(b.structure(0x4000_0000).is_none(), "freed region must evict structure");
+
+            // Page-backed structure with recorded `backing = Some((99, 0))` where `mapped_page_backing` is now `None` is evicted.
+            let s = b.place(0x5000_0000, 1024, 256, false, false).unwrap();
+            s.backing = Some((99, 0));
+            let before = super::EVICTED_UNMAPPED.get();
+            b.evict_unmapped(&[(0x5000_0000, 0x10000, false)]);
+            assert!(b.structure(0x5000_0000).is_none(), "unmapped page-backed structure must be reclaimed");
+            assert_eq!(super::EVICTED_UNMAPPED.get(), before + 1);
         }
     }
 }

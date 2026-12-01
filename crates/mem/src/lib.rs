@@ -152,7 +152,19 @@ const CLASSES: &[Class] = &[
 #[cfg(test)]
 pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
     static S: Mutex<()> = Mutex::new(());
-    S.lock().unwrap_or_else(|e| e.into_inner())
+    static DBG: std::sync::Once = std::sync::Once::new();
+    let g = S.lock().unwrap_or_else(|e| e.into_inner());
+    // Enable the D3D12 debug layer once before any test creates a process-singleton WARP device;
+    // calling `EnableDebugLayer` later after `attach_device` holds a live `ID3D12Device` removes it.
+    DBG.call_once(|| unsafe {
+        let mut dbg: Option<windows::Win32::Graphics::Direct3D12::ID3D12Debug> = None;
+        if windows::Win32::Graphics::Direct3D12::D3D12GetDebugInterface(&mut dbg).is_ok() {
+            if let Some(d) = dbg {
+                d.EnableDebugLayer();
+            }
+        }
+    });
+    g
 }
 
 /// Number of known console memory classes (`CLASSES.len()`).
@@ -609,19 +621,25 @@ impl State {
     fn record(&mut self, r: Region) {
         if r.home != Part {
             // Anything we still hold there was released by the game's own VirtualFree, which goes
-            // straight to Windows: forget it now.
+            // straight to Windows: forget it now, including any stale streaming-window bounds or
+            // placeholder tracking left behind at the reused address range.
             let before = self.regions.len();
             self.regions.retain(|o| o.base + o.size <= r.base || o.base >= r.base + r.size);
             if before > self.regions.len() {
                 GONE_UNSEEN.add((before - self.regions.len()) as u64);
+                self.pages.drain_deferred_cpu_views_in(r.base, r.size);
+                self.pages.unregister_placeholder(r.base, r.size);
+                streaming::clear_virtual_gpu_window_if_in(r.base, r.size);
             }
         }
         if self.regions.len() == self.regions.capacity() {
             GROWTH.hit();
         }
         REGIONS.hit();
+        let (r_base, r_size) = (r.base, r.size);
         self.regions.push(r);
         sync_regions_cache(&self.regions);
+        homes::invalidate_fast_gh_if_overlaps(r_base, r_size);
     }
 }
 
@@ -1395,6 +1413,19 @@ pub fn unmap_pages(va: usize, count: usize) {
 /// The section and byte offset showing at `va`, if a page is mapped there.
 pub fn page_at(va: usize) -> Option<(usize, u64)> {
     state().pages.page_at(va)
+}
+
+/// Fast read-mirror lookup (`VIEWS_CACHE`, no `STATE` mutex): returns `Some((section, offset))` if
+/// `va` is currently backed by a mapped physical-page view (`Placeholder` or `Part`, including the
+/// virtual-only streaming GPU window), or `None` for plain committed regions and unmapped addresses.
+pub fn mapped_page_backing(va: usize) -> Option<(usize, u64)> {
+    pages::page_backing_cached(va)
+}
+
+/// Whether `[va, va + len)` lies inside the separate processor-only streaming page window (`w.cpu`
+/// when `w.cpu != w.gpu`, lock-free).
+pub fn is_cpu_only_window(va: usize, len: usize) -> bool {
+    streaming::is_cpu_only_window(va, len)
 }
 
 /// A processor pointer to the 64 KiB page `page`, wherever (or whether) the game maps it:
