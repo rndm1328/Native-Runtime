@@ -10,26 +10,63 @@
 //! names no resource); the game barriers such a texture before another use, and that barrier is
 //! seen, but a lock with no barrier between the writing dispatch and it is not covered.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, ID3D12Resource};
 use windows::core::Interface;
 
-/// Real resources each real list wrote or moved, since its reset.
-static LISTS: Mutex<Option<HashMap<usize, HashSet<usize>>>> = Mutex::new(None);
+const LIST_SHARDS: usize = 32;
+
+#[repr(align(64))]
+struct ListShard(Mutex<Option<HashMap<usize, Vec<usize>>>>);
+
+/// Real resources each real list wrote or moved, since its reset (sharded by list pointer so
+/// concurrent render threads never contend on a single mutex during `list_enhanced_barriers`).
+static LISTS: [ListShard; LIST_SHARDS] = [const { ListShard(Mutex::new(None)) }; LIST_SHARDS];
 /// Each real resource's last such submission: (its queue's fence, the value after it).
 static LAST: Mutex<Option<HashMap<usize, (ID3D12Fence, u64)>>> = Mutex::new(None);
 /// Real resources behind real target and depth view handles.
 static VIEWS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+#[inline]
+fn shard_idx(list: usize) -> usize {
+    (list.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize & (LIST_SHARDS - 1)
+}
+
+#[inline]
+fn insert_unique(v: &mut Vec<usize>, r: usize) {
+    if !v.contains(&r) {
+        v.push(r);
+    }
+}
 
 /// Real list `list` writes or moves real resource `res`.
 pub(crate) fn touch(list: *mut c_void, res: *mut c_void) {
     if list.is_null() || res.is_null() {
         return;
     }
-    LISTS.lock().unwrap().get_or_insert_with(HashMap::new).entry(list as usize).or_default().insert(res as usize);
+    let l = list as usize;
+    let mut g = LISTS[shard_idx(l)].0.lock().unwrap();
+    let v = g.get_or_insert_with(HashMap::new).entry(l).or_default();
+    insert_unique(v, res as usize);
+}
+
+/// Batch version of [`touch`] for `list_enhanced_barriers`: acquires the list's shard lock once
+/// per barrier call instead of once per barrier entry.
+pub(crate) fn touch_batch(list: *mut c_void, resources: &[usize]) {
+    if list.is_null() || resources.is_empty() {
+        return;
+    }
+    let l = list as usize;
+    let mut g = LISTS[shard_idx(l)].0.lock().unwrap();
+    let v = g.get_or_insert_with(HashMap::new).entry(l).or_default();
+    for &r in resources {
+        if r != 0 {
+            insert_unique(v, r);
+        }
+    }
 }
 
 /// A target or depth view made at real handle `h` over real resource `res` (null: a null view).
@@ -49,27 +86,29 @@ pub(crate) fn through(list: *mut c_void, hs: &[usize]) {
         let g = VIEWS.lock().unwrap();
         hs.iter().filter_map(|h| g.as_ref()?.get(h).copied()).collect()
     };
-    for r in res {
-        touch(list, r as *mut c_void);
-    }
+    touch_batch(list, &res);
 }
 
 /// A game list's PC lists start again: what they noted goes.
 pub(crate) fn reset(lists: &[*mut c_void]) {
-    if let Some(m) = LISTS.lock().unwrap().as_mut() {
-        for l in lists {
-            m.remove(&(*l as usize));
+    for &l in lists {
+        let key = l as usize;
+        if let Some(m) = LISTS[shard_idx(key)].0.lock().unwrap().as_mut() {
+            m.remove(&key);
         }
     }
 }
 
 /// After a submission's own signal: what its lists noted was last written there.
 pub(crate) fn ran(lists: &[*mut c_void], fence: &ID3D12Fence, value: u64) {
-    let res: Vec<usize> = {
-        let g = LISTS.lock().unwrap();
-        let Some(m) = g.as_ref() else { return };
-        lists.iter().filter_map(|l| m.get(&(*l as usize))).flatten().copied().collect()
-    };
+    let mut res: Vec<usize> = Vec::new();
+    for &l in lists {
+        let key = l as usize;
+        let g = LISTS[shard_idx(key)].0.lock().unwrap();
+        if let Some(v) = g.as_ref().and_then(|m| m.get(&key)) {
+            res.extend_from_slice(v);
+        }
+    }
     if res.is_empty() {
         return;
     }

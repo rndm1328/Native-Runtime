@@ -2444,6 +2444,7 @@ pub(crate) fn before_draw_in_place(st: &mut ListState, root: &ID3D12RootSignatur
     // The root views first: their card addresses and the bytes behind each (RootLimit). One the
     // title had not bound is the sink buffer with 0 bytes (a program's read there gives 0).
     // (title parameter, our parameter, kind, title address, card address, bytes behind it)
+    let _part_views = crate::part_sampled(210, "part engine: views");
     let mut views = std::mem::take(&mut st.views_buf);
     let mut views_dirty = 0u64;
     if views_clean {
@@ -2501,6 +2502,8 @@ pub(crate) fn before_draw_in_place(st: &mut ListState, root: &ID3D12RootSignatur
         st.last_views_home_gen = cur_home_gen;
         st.last_views_all_aligned = all_aligned;
     }
+    drop(_part_views);
+    let _part_user = crate::part_sampled(211, "part engine: user");
     let cur_mem_views = st.memory.map_or(0, |m| m.2);
     let dyn_mask = layout.user_has_dynamic;
     let dyn_unchanged = (dyn_mask == 0)
@@ -2633,8 +2636,12 @@ pub(crate) fn before_draw_in_place(st: &mut ListState, root: &ID3D12RootSignatur
     if st.other & reads != 0 {
         PLACES_OTHER.hit();
     }
+    drop(_part_user);
     contract::check(st, layout, &views);
-    fill_holes(st, layout);
+    {
+        let _part_fh = crate::part_sampled(212, "part engine: fill_holes");
+        fill_holes(st, layout);
+    }
     let remainders_val = layout.remainders.map(|i| {
         (i, crate::views::remainders_va().unwrap_or_else(|| {
             ROOTS_ZERO.hit();

@@ -1041,6 +1041,9 @@ pub(crate) struct ResourcePre {
     /// Textures: packed immutable subresource shape `(mips | slices << 6 | planes << 19)` once
     /// registered in `layouts::SUBMITTED` (0: not cached yet), avoiding `SUBMITTED.lock()` per barrier.
     layout_shape: AtomicU32,
+    /// Cached `D3D12_RESOURCE_DESC::Flags.0 + 1` (0: uncached) so `list_enhanced_barriers` avoids
+    /// repeated `ID3D12Resource::GetDesc()` COM calls on every RT/UAV texture barrier.
+    desc_flags: AtomicU32,
     /// Textures `stream` made for a streamed address (slot 133): only stream writes them, and they
     /// stay in the common layout, so the game's barriers on them are dropped (agreed with lane E).
     streamed: AtomicBool,
@@ -1120,6 +1123,11 @@ pub(crate) struct ListPre {
     pub(crate) ceng: Mutex<engine::ListState>,
     /// Lists: mirrors `ceng.bounded` lock-free so `engine_apply` takes `ceng` once per compute call.
     ceng_bounded: AtomicBool,
+    /// Lists: cached `ID3D12GraphicsCommandList7` for the current `real_of(this)` so
+    /// `list_enhanced_barriers` avoids `QueryInterface`+`AddRef`+`Release` on every call.
+    list7_for: AtomicUsize,
+    list7_raw: AtomicPtr<c_void>,
+    list7_keep: Mutex<Option<ID3D12GraphicsCommandList7>>,
     /// Lists (diag): the last binding and draw calls (trace.rs).
     pub(crate) trace: trace::Ring,
     /// Lists: the layout this recording's own last texture barrier left each `(game texture, mip)` in.
@@ -5778,6 +5786,46 @@ pub(crate) fn ours_at(i: usize, name: &'static str) -> Entry {
     }
     e
 }
+/// 1-in-64 sampled part timer (`VICTORY_CALL_COSTS=1`) for hot inner sub-phases so profiling
+/// itself does not add QPC overhead on every draw.
+pub(crate) struct SampledPart {
+    t0: u64,
+    site: usize,
+    name: &'static str,
+}
+thread_local! {
+    static SAMPLED_PART_N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+#[inline]
+pub(crate) fn part_sampled(site: usize, name: &'static str) -> SampledPart {
+    if !call_costs() {
+        return SampledPart { t0: 0, site: 0, name: "" };
+    }
+    let n = SAMPLED_PART_N.get();
+    SAMPLED_PART_N.set(n.wrapping_add(1));
+    if (n & (OURS_SAMPLE_STRIDE as u32 - 1)) != 0 {
+        return SampledPart { t0: 0, site: 0, name: "" };
+    }
+    SampledPart { t0: host::frames::qpc().max(1), site, name }
+}
+impl Drop for SampledPart {
+    #[inline]
+    fn drop(&mut self) {
+        if self.t0 == 0 {
+            return;
+        }
+        let dt = host::frames::qpc().saturating_sub(self.t0);
+        let ns = host::frames::ticks_to_ns(dt);
+        let scaled = ns.saturating_mul(OURS_SAMPLE_STRIDE);
+        let _ = CALL_NAMES[self.site].set(self.name);
+        CALL_COSTS[self.site].0.fetch_add(OURS_SAMPLE_STRIDE, Relaxed);
+        CALL_COSTS[self.site].1.fetch_add(scaled, Relaxed);
+        if ns > 50_000 {
+            CALL_SLOW[self.site].fetch_add(OURS_SAMPLE_STRIDE, Relaxed);
+        }
+    }
+}
+
 /// A part of an entry's work timed on its own (`VICTORY_CALL_COSTS=1`), at table index `i` of
 /// 200 and up: listed with the entries, left out of their total (it is inside one of them).
 pub(crate) struct Timed(Option<(usize, std::time::Instant)>);
@@ -6419,44 +6467,102 @@ fn gfx_home(real: *mut c_void) -> bool {
 }
 
 /// M3 (`VICTORY_AREA_SHARED=1`): placed targets on the shared placeholder-area heap:
-/// `real -> (heap_raw, first_64k_page, end_64k_page)`, plus `(heap_raw, page) -> active_real`
-/// so legacy aliasing barriers pass through and overlapping enhanced-barrier activations re-discard.
+/// `real -> (heap_raw, first_64k_page, end_64k_page)`, plus per-heap dense 64 KiB page-owner
+/// arrays and an `active` set so repeated barriers on the same target hit O(1) without hashing
+/// hundreds of pages per barrier.
+struct SharedAreaOwners {
+    heaps: std::collections::HashMap<usize, Vec<usize>>,
+    active: std::collections::HashSet<usize>,
+}
+const SHARED_FILTER_LEN: usize = 1024;
+static SHARED_AREA_LIVE: AtomicUsize = AtomicUsize::new(0);
+static SHARED_AREA_FILTER: [AtomicU32; SHARED_FILTER_LEN] = [const { AtomicU32::new(0) }; SHARED_FILTER_LEN];
 static SHARED_AREA_SPANS: std::sync::RwLock<Option<std::collections::HashMap<usize, (usize, u32, u32)>>> = std::sync::RwLock::new(None);
-static SHARED_AREA_OWNERS: Mutex<Option<std::collections::HashMap<(usize, u32), usize>>> = Mutex::new(None);
+static SHARED_AREA_OWNERS: Mutex<Option<SharedAreaOwners>> = Mutex::new(None);
 static SHARED_AREA_ALIASING: host::Counter = host::Counter::new("gfx: legacy aliasing barriers passed through on shared-heap placeholder-area targets (VICTORY_AREA_SHARED=1)");
 static SHARED_AREA_REACQUIRED: host::Counter = host::Counter::new("gfx: shared-heap placeholder-area targets invalidated by an overlapping target's barrier (next UNDEFINED activation gets DISCARD)");
+
+#[inline]
+fn shared_filter_slot(real: usize) -> usize {
+    (real.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize & (SHARED_FILTER_LEN - 1)
+}
 
 fn shared_area_add(real: usize, heap_raw: usize, offset: u64, bytes: u64) {
     let lo = (offset >> 16) as u32;
     let hi = offset.saturating_add(bytes).div_ceil(1 << 16) as u32;
-    SHARED_AREA_SPANS.write().unwrap().get_or_insert_with(Default::default).insert(real, (heap_raw, lo, hi));
+    let mut g = SHARED_AREA_SPANS.write().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    let fresh = m.insert(real, (heap_raw, lo, hi)).is_none();
+    if fresh {
+        SHARED_AREA_FILTER[shared_filter_slot(real)].fetch_add(1, Release);
+        SHARED_AREA_LIVE.store(m.len(), Release);
+    }
+    drop(g);
+    if let Some(st) = SHARED_AREA_OWNERS.lock().unwrap().as_mut() {
+        st.active.remove(&real);
+    }
 }
 
 pub(crate) fn shared_area_remove(real: usize) {
-    if let Some(m) = SHARED_AREA_SPANS.write().unwrap().as_mut() {
-        m.remove(&real);
+    let removed = {
+        let mut g = SHARED_AREA_SPANS.write().unwrap();
+        if let Some(m) = g.as_mut() {
+            let r = m.remove(&real).is_some();
+            if r {
+                SHARED_AREA_FILTER[shared_filter_slot(real)].fetch_sub(1, Release);
+                SHARED_AREA_LIVE.store(m.len(), Release);
+            }
+            r
+        } else {
+            false
+        }
+    };
+    if removed {
+        if let Some(st) = SHARED_AREA_OWNERS.lock().unwrap().as_mut() {
+            st.active.remove(&real);
+        }
     }
 }
 
 fn shared_area_home(real: usize) -> bool {
+    if SHARED_AREA_LIVE.load(Relaxed) == 0 || SHARED_AREA_FILTER[shared_filter_slot(real)].load(Acquire) == 0 {
+        return false;
+    }
     SHARED_AREA_SPANS.read().unwrap().as_ref().is_some_and(|m| m.contains_key(&real))
 }
 
 pub(crate) fn note_shared_area_barrier(real: usize) {
+    if SHARED_AREA_LIVE.load(Relaxed) == 0 || SHARED_AREA_FILTER[shared_filter_slot(real)].load(Acquire) == 0 {
+        return;
+    }
     let Some((heap_raw, lo, hi)) = SHARED_AREA_SPANS.read().unwrap().as_ref().and_then(|m| m.get(&real).copied()) else {
         return;
     };
     let mut evicted: Vec<usize> = Vec::new();
     {
         let mut g = SHARED_AREA_OWNERS.lock().unwrap();
-        let owners = g.get_or_insert_with(Default::default);
-        for p in lo..hi {
-            if let Some(old) = owners.insert((heap_raw, p), real) {
-                if old != real && !evicted.contains(&old) {
-                    evicted.push(old);
+        let st = g.get_or_insert_with(|| SharedAreaOwners { heaps: Default::default(), active: Default::default() });
+        if st.active.contains(&real) {
+            return;
+        }
+        let pages = st.heaps.entry(heap_raw).or_default();
+        let (lo_u, hi_u) = (lo as usize, hi as usize);
+        if pages.len() < hi_u {
+            pages.resize(hi_u, 0);
+        }
+        for slot in &mut pages[lo_u..hi_u] {
+            let old = *slot;
+            if old != real {
+                if old != 0 {
+                    st.active.remove(&old);
+                    if !evicted.contains(&old) {
+                        evicted.push(old);
+                    }
                 }
+                *slot = real;
             }
         }
+        st.active.insert(real);
     }
     for old in evicted {
         SHARED_AREA_REACQUIRED.hit();
@@ -7925,7 +8031,7 @@ static ENGINE_ROOT_CBVS_OFF256: host::Counter = host::Counter::new("gfx: engine 
 /// An engine run's draw or dispatch: the pipeline's engine root signature, user data, slot table
 /// and root views on the PC list, from the title's root arguments kept for the list.
 fn engine_apply(list: *mut c_void, compute: bool) {
-    let _part = part(200, "part engine_apply");
+    let _part = part_sampled(200, "part engine_apply");
     let lp = pre_list(list);
     let p = lp.pipeline.load(Relaxed);
     let Some(pp) = try_pre_pipeline(p) else {
@@ -7988,6 +8094,7 @@ fn engine_apply(list: *mut c_void, compute: bool) {
     if !compute && texdump::on() {
         texdump::on_draw(list, pp.number.load(Relaxed), &st.user_buf);
     }
+    let _part_d3d = part_sampled(213, "part engine: d3d12 roots");
     unsafe {
         let (v, r) = pc::<List>(list);
         let (sig, consts, cbv, srv, uav) = if compute {
@@ -9734,6 +9841,9 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
     let track_own = cfg!(debug_assertions) || !layouts_active;
     let draw_facts_on = draw_facts_wanted();
     let real_this = real_of(this);
+    let mut touched_stack = [0usize; 16];
+    let mut touched_len = 0usize;
+    let mut touched_overflow: Vec<usize> = Vec::new();
     for g in groups {
         let (ty, count, at) = (g[0] as u32, (g[0] >> 32) as u32, g[1] as *const u64);
         let (words, res) = match ty {
@@ -9760,8 +9870,16 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             let o = raw_e[res] as *mut c_void;
             let is_res = kind_of(o) == Some(Kind::Resource);
             let real_o = real_of(o);
-            if is_res {
-                writers::touch(real_this, real_o);
+            if is_res && !real_o.is_null() {
+                let r_u = real_o as usize;
+                if !touched_stack[..touched_len].contains(&r_u) && !touched_overflow.contains(&r_u) {
+                    if touched_len < touched_stack.len() {
+                        touched_stack[touched_len] = r_u;
+                        touched_len += 1;
+                    } else {
+                        touched_overflow.push(r_u);
+                    }
+                }
             }
             still_home(o, "an enhanced barrier");
             if ty == 1 && is_res && pre_resource(o).streamed.load(Relaxed) {
@@ -9864,7 +9982,17 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                     // A target or unordered layout on a texture whose flag for it went in
                     // `pc_desc1` (the card cannot take it): a depth texture without a twin takes
                     // depth-write there, any other the common layout.
-                    let fl = unsafe { ID3D12Resource::from_raw_borrowed(&real_o) }.map_or(!0, |r| unsafe { r.GetDesc() }.Flags.0);
+                    let rp_flags = try_pre_resource(o);
+                    let cached = rp_flags.map_or(0, |r| r.desc_flags.load(Relaxed));
+                    let fl = if cached != 0 {
+                        (cached - 1) as i32
+                    } else {
+                        let f = unsafe { ID3D12Resource::from_raw_borrowed(&real_o) }.map_or(!0, |r| unsafe { r.GetDesc() }.Flags.0);
+                        if let Some(r) = rp_flags {
+                            r.desc_flags.store((f as u32).wrapping_add(1), Relaxed);
+                        }
+                        f
+                    };
                     let depth = fl & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
                     for (side, l) in [(0u32, &mut before), (32, &mut after)] {
                         let need = match *l {
@@ -10059,11 +10187,33 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
         sc.out.push([ty as u64 | (k as u64) << 32, unsafe { base_ptr.add(start) } as u64]);
     }
     ENHANCED_BARRIERS.add(total_barriers);
+    if touched_len > 0 {
+        writers::touch_batch(real_this, &touched_stack[..touched_len]);
+        if !touched_overflow.is_empty() {
+            writers::touch_batch(real_this, &touched_overflow);
+        }
+    }
     if sc.out.is_empty() {
         return;
     }
-    match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(l) => {
+    let lp = pre_list(this);
+    let l7_raw = if lp.list7_for.load(Acquire) == real_this as usize {
+        let p = lp.list7_raw.load(Relaxed);
+        (!p.is_null()).then_some(p)
+    } else {
+        match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList7>() {
+            Ok(l7) => {
+                let raw = l7.as_raw();
+                *lp.list7_keep.lock().unwrap() = Some(l7);
+                lp.list7_raw.store(raw, Relaxed);
+                lp.list7_for.store(real_this as usize, Release);
+                Some(raw)
+            }
+            Err(_) => None,
+        }
+    };
+    if let Some(raw) = l7_raw {
+        if let Some(l) = unsafe { ID3D12GraphicsCommandList7::from_raw_borrowed(&raw) } {
             if !twin_ops.is_empty() {
                 let leaves: Vec<(&ID3D12Resource, &twin::Twin, [u64; 3], &[([u64; 3], u32)])> = twin_ops
                     .iter()
@@ -10071,10 +10221,10 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                     .map(|(_, d, t, sub, leave_subs)| (d, t.as_ref(), *sub, leave_subs.as_slice()))
                     .collect();
                 if !leaves.is_empty() {
-                    twin::leave_batch(&l, &leaves);
+                    twin::leave_batch(l, &leaves);
                 }
             }
-            unsafe { (Interface::vtable(&l).Barrier)(l.as_raw(), sc.out.len() as u32, sc.out.as_ptr() as *const D3D12_BARRIER_GROUP) };
+            unsafe { (Interface::vtable(l).Barrier)(raw, sc.out.len() as u32, sc.out.as_ptr() as *const D3D12_BARRIER_GROUP) };
             if !twin_ops.is_empty() {
                 let enters: Vec<(&ID3D12Resource, &twin::Twin, [u64; 3])> = twin_ops
                     .iter()
@@ -10082,17 +10232,18 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                     .map(|(_, d, t, sub, _)| (d, t.as_ref(), *sub))
                     .collect();
                 if !enters.is_empty() {
-                    twin::enter_batch(&l, &enters);
+                    twin::enter_batch(l, &enters);
                 }
                 for (op, _, t, _, _) in &twin_ops {
                     if *op == twin::Op::Inside {
-                        twin::inside(&l, t);
+                        twin::inside(l, t);
                     }
                 }
             }
+            return;
         }
-        Err(_) => host::stop!("gfx: enhanced barriers on a list without ID3D12GraphicsCommandList7", ()),
     }
+    host::stop!("gfx: enhanced barriers on a list without ID3D12GraphicsCommandList7", ());
 }
 
 unsafe extern "system" fn list_compute_root_signature(this: *mut c_void, s: *mut c_void) {
@@ -10239,7 +10390,7 @@ static ROOT_VIEWS_SHORT: host::Counter = host::Counter::new("gfx: root views wit
 /// u32::MAX (lane G's USER_ROOT_LIMIT: no access of the program leaves them). No home, a
 /// texture's home or under 16 bytes: the sink buffer and 0 (every read gives 0, no write lands).
 pub(crate) fn root_view(addr: u64, access: mem::Access) -> (u64, u32) {
-    let _part = part(202, "part root view address (mem::gpu_at)");
+    let _part = part_sampled(202, "part root view address (mem::gpu_at)");
     let Some((gpu, bytes)) = mem::gpu_at(addr, access, 0).filter(|&(gpu, _)| gpu != 0) else {
         if host::go_on("gfx: a root view at an address with no home (bound to the sink buffer)") {
             host::log!("gfx: root view at {addr:#x} has no home");
