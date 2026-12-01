@@ -164,12 +164,11 @@ Game-derived data is never checked into git. Place your own title-matched site f
 ### Launching
 
 ```powershell
-.\scripts\run.ps1 -Name first_test -Profile release -Output 1440 -ExtraEnv @{ VICTORY_OWNERSHIP_O3 = "b,c" }
+.\scripts\run.ps1 -Name first_test -Profile release -Output 1440
 ```
 
 The script checks paths, free commit, the shader cache, and Agility DLLs, then launches with the recommended
-settings below. It sets all of them by default except `VICTORY_OWNERSHIP_O3`, which is passed through `-ExtraEnv` as
-shown. Set them all by hand when invoking `victory-native.exe` directly.
+settings below, all set by default. Set them by hand when invoking `victory-native.exe` directly.
 
 | Switch | Purpose |
 |---|---|
@@ -186,9 +185,10 @@ shown. Set them all by hand when invoking `victory-native.exe` directly.
 | `VICTORY_DRIVER_FAULTS=<path>` | AMD: skip the shaders listed in `driver-faults.txt` |
 | `VICTORY_MISSING_PROGRAMS=skip` | Skip draws and dispatches whose program is missing instead of stopping |
 
-`VICTORY_OWNERSHIP_O3=b,c` is opt-in. If the CPU touches a moved buffer, the runtime copies it back to PC memory for
-the rest of the run and logs a line starting `mem o3: DEMOTED`. The log's closing `mem o3 summary` line gives the
-count, which has been 0 in every release run so far.
+`VICTORY_OWNERSHIP_O3=b,c` is off in the runtime unless set; `run.ps1` sets it (`-OwnershipO3 0` turns it off). If the
+CPU touches a moved buffer, the runtime copies it back to PC memory for the rest of the run and logs a line starting
+`mem o3: DEMOTED`. The log's closing `mem o3 summary` line gives the count, which has been 0 in every release run so
+far.
 
 ## Licence
 

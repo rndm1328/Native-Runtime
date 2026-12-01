@@ -28,6 +28,8 @@ param(
     [bool]$RtOff = $true,
     [bool]$Sound = $true,
     [bool]$TrimCardResults = $true,
+    # Card-heap moves for buffers only the GPU uses (VICTORY_OWNERSHIP_O3). "0" turns them off.
+    [string]$OwnershipO3 = "b,c",
 
     [string]$PrebuildDir = "",
     [string]$DriverFaultsFile = "",
@@ -135,6 +137,9 @@ try {
         "VICTORY_SOUND" = $(if ($Sound) { "1" } else { "0" })
         "VICTORY_OUTPUT" = "$Output"
         "VICTORY_OWNERSHIP_TRIM_CARD_RESULTS" = $(if ($TrimCardResults) { "1" } else { "0" })
+    }
+    if (-not [string]::IsNullOrWhiteSpace($OwnershipO3)) {
+        $envMap["VICTORY_OWNERSHIP_O3"] = $OwnershipO3
     }
     if ($Profile -eq "diag") {
         $envMap["VICTORY_UNWRITTEN"] = "continue"
