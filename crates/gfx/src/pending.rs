@@ -176,22 +176,73 @@ fn homes_changed(va: usize, len: usize) {
 }
 
 /// A fresh write at `game` (a view made there): what was kept there is gone.
-/// Removes from `OVER` before `KEPT` so `homes_changed` cannot move `game` past us into `KEPT`.
+/// Holds `OVER` then `KEPT` (canonical lock order) when either may hold `game` so `FLAG_PENDING`
+/// is cleared atomically with removal and can never race a concurrent `made_over`/`homes_changed`.
 pub(crate) fn forget(game: usize) {
-    if over_maybe(game) {
-        over(|o| o.remove(game));
+    if !over_maybe(game) && !kept_maybe(game) {
+        if !crate::is_remaking() {
+            // Re-check under canonical locks if flat thinks this handle is pending.
+            if crate::views::flat_is_pending(game) {
+                over(|o| {
+                    o.remove(game);
+                    with(|m| {
+                        kept_remove(m, game);
+                        crate::views::flat_set_pending(game, false);
+                    });
+                });
+            }
+        }
+        return;
     }
-    if kept_maybe(game) {
-        with(|m| kept_remove(m, game));
-    }
+    over(|o| {
+        o.remove(game);
+        with(|m| {
+            kept_remove(m, game);
+            if !crate::is_remaking() {
+                crate::views::flat_set_pending(game, false);
+            }
+        });
+    });
 }
 
 /// A descriptor copy `src` -> `dst`: the kept view goes with it, or `dst`'s is gone.
-/// Returns `true` if `dst` is now tracked in `OVER` or `KEPT`.
+/// Holds `OVER` then `KEPT` (canonical lock order) so `FLAG_PENDING` on `dst` stays strictly
+/// synchronized with `(dst in OVER || dst in KEPT)` across all threads.
 pub(crate) fn carry(dst: usize, src: usize) -> bool {
-    let mut dst_tracked = false;
-    if over_maybe(src) || over_maybe(dst) {
-        dst_tracked |= over(|o| match o.by.get(&src).copied() {
+    if !over_maybe(src) && !over_maybe(dst) && !kept_maybe(src) && !kept_maybe(dst) {
+        if crate::views::flat_is_pending(dst) {
+            return over(|o| {
+                let in_over = match o.by.get(&src).copied() {
+                    Some(p) => {
+                        o.insert(dst, p);
+                        true
+                    }
+                    None => {
+                        o.remove(dst);
+                        false
+                    }
+                };
+                let in_kept = with(|m| match m.get(&src).copied() {
+                    Some(p) => {
+                        kept_insert(m, dst, p);
+                        true
+                    }
+                    None => {
+                        kept_remove(m, dst);
+                        false
+                    }
+                });
+                let tracked = in_over || in_kept;
+                if !tracked {
+                    crate::views::flat_set_pending(dst, false);
+                }
+                tracked
+            });
+        }
+        return false;
+    }
+    over(|o| {
+        let in_over = match o.by.get(&src).copied() {
             Some(p) => {
                 o.insert(dst, p);
                 true
@@ -200,10 +251,8 @@ pub(crate) fn carry(dst: usize, src: usize) -> bool {
                 o.remove(dst);
                 false
             }
-        });
-    }
-    if kept_maybe(src) || kept_maybe(dst) {
-        dst_tracked |= with(|m| match m.get(&src).copied() {
+        };
+        let in_kept = with(|m| match m.get(&src).copied() {
             Some(p) => {
                 kept_insert(m, dst, p);
                 true
@@ -213,8 +262,12 @@ pub(crate) fn carry(dst: usize, src: usize) -> bool {
                 false
             }
         });
-    }
-    dst_tracked
+        let tracked = in_over || in_kept;
+        if !tracked {
+            crate::views::flat_set_pending(dst, false);
+        }
+        tracked
+    })
 }
 
 /// The view kept at `game`, if it was not checked at present `now` (marked checked).

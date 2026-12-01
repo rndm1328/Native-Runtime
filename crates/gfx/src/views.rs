@@ -815,6 +815,14 @@ pub(crate) fn flat_set_pending(game: usize, on: bool) {
 }
 
 #[inline]
+pub(crate) fn flat_is_pending(game: usize) -> bool {
+    if flat::mode() == flat::FlatMode::Off {
+        return false;
+    }
+    flat_get_meta(game).is_some_and(|m| (m & flat::FLAG_PENDING) != 0)
+}
+
+#[inline]
 fn flat_get_meta(game: usize) -> Option<u32> {
     if let Some(v) = get() {
         if let Some(s) = v.slot_of(game) {
@@ -848,30 +856,6 @@ fn flat_set_twin_id(game: usize, tid: u32) -> bool {
         return true;
     }
     false
-}
-
-#[inline]
-fn flat_set_meta(game: usize, new_meta: u32) -> Option<u32> {
-    if let Some(v) = get() {
-        if let Some(s) = v.slot_of(game) {
-            let slot = &v.slot_meta[s];
-            let old = slot.load(Acquire);
-            if old != new_meta {
-                slot.store(new_meta, Release);
-            }
-            return Some(old);
-        }
-    }
-    if let Some(rec) = crate::heap_flat_record(game) {
-        let old = rec.read_meta();
-        if old != new_meta {
-            let mut snap = rec.read();
-            snap.meta = new_meta;
-            return Some(rec.write_all_and_old_meta(snap));
-        }
-        return Some(old);
-    }
-    None
 }
 
 #[inline]
@@ -923,10 +907,8 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
                 match meta {
                     Some(m) => {
                         if (m & flat::FLAG_PENDING) != 0 {
+                            // Clears FLAG_PENDING atomically under (OVER, KEPT) locks.
                             crate::pending::forget(game);
-                            if !crate::is_remaking() {
-                                flat_set_pending(game, false);
-                            }
                         }
                         let t_o3 = crate::descdiag::forget_view_begin();
                         crate::o3::forget_view(game);
@@ -972,10 +954,8 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
                         }
                     }
                 }
+                // Clears FLAG_PENDING atomically under (OVER, KEPT) locks.
                 crate::pending::forget(game);
-                if !crate::is_remaking() {
-                    flat_set_pending(game, false);
-                }
                 let t_o3 = crate::descdiag::forget_view_begin();
                 crate::o3::forget_view(game);
                 crate::descdiag::forget_view_end(t_o3);
@@ -1030,17 +1010,12 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
                 let src_pend = (sm & flat::FLAG_PENDING) != 0;
                 let dst_pend = (dm & flat::FLAG_PENDING) != 0;
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
-                if src_pend {
-                    let _ = flat_set_meta(dst, sm);
-                    let dst_tracked = crate::pending::carry(dst, src);
-                    if !dst_tracked {
-                        flat_set_pending(dst, false);
-                    }
-                } else if dst_pend {
-                    let dst_tracked = crate::pending::carry(dst, src);
-                    let _ = flat_set_meta(dst, if dst_tracked { sm | flat::FLAG_PENDING } else { sm });
+                if src_pend || dst_pend {
+                    // pending::carry updates FLAG_PENDING on dst atomically under (OVER, KEPT) locks.
+                    let _ = crate::pending::carry(dst, src);
+                    let _ = flat_set_twin_id(dst, sm & flat::TWIN_ID_MASK);
                 } else if dm != sm {
-                    let _ = flat_set_meta(dst, sm);
+                    let _ = flat_set_twin_id(dst, sm & flat::TWIN_ID_MASK);
                 }
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
@@ -1068,14 +1043,9 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
                         });
                     }
                 }
-                if (sm & flat::FLAG_PENDING) != 0 {
-                    flat_set_pending(dst, true);
-                }
             }
-            let dst_tracked = crate::pending::carry(dst, src);
-            if !dst_tracked {
-                flat_set_pending(dst, false);
-            }
+            // pending::carry updates FLAG_PENDING on dst atomically under (OVER, KEPT) locks.
+            let _ = crate::pending::carry(dst, src);
             crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
             let t_o3 = crate::descdiag::copy_sub_begin(crate::descdiag::Part::O3CarryView);
@@ -1683,21 +1653,36 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
                 let old_dst_meta = slot.load(Acquire);
                 let dst_pend = (old_dst_meta & flat::FLAG_PENDING) != 0;
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
-                if src_pend {
-                    if old_dst_meta != src_meta {
-                        slot.store(src_meta, Release);
+                if src_pend || dst_pend {
+                    let _ = crate::pending::carry(dst, src);
+                    // Preserve FLAG_PENDING managed under (OVER, KEPT); update twin_id bits only.
+                    let tid = src_meta & flat::TWIN_ID_MASK;
+                    let mut cur = slot.load(Relaxed);
+                    loop {
+                        let next = (cur & !flat::TWIN_ID_MASK) | tid;
+                        if next == cur {
+                            break;
+                        }
+                        match slot.compare_exchange_weak(cur, next, Release, Relaxed) {
+                            Ok(_) => break,
+                            Err(actual) => cur = actual,
+                        }
                     }
-                    if !crate::pending::carry(dst, src) {
-                        slot.fetch_and(!flat::FLAG_PENDING, Release);
+                } else if (old_dst_meta & flat::TWIN_ID_MASK) != (src_meta & flat::TWIN_ID_MASK) {
+                    // Fast path (99.5% of copies): neither src nor dst is pending; update twin_id
+                    // via CAS preserving FLAG_PENDING in case a concurrent made_over/keep sets it.
+                    let tid = src_meta & flat::TWIN_ID_MASK;
+                    let mut cur = old_dst_meta;
+                    loop {
+                        let next = (cur & !flat::TWIN_ID_MASK) | tid;
+                        if next == cur {
+                            break;
+                        }
+                        match slot.compare_exchange_weak(cur, next, Release, Relaxed) {
+                            Ok(_) => break,
+                            Err(actual) => cur = actual,
+                        }
                     }
-                } else if dst_pend {
-                    let dst_tracked = crate::pending::carry(dst, src);
-                    let final_meta = if dst_tracked { src_meta | flat::FLAG_PENDING } else { src_meta };
-                    if old_dst_meta != final_meta {
-                        slot.store(final_meta, Release);
-                    }
-                } else if old_dst_meta != src_meta {
-                    slot.store(src_meta, Release);
                 }
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
@@ -1722,23 +1707,12 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
             (None, Some((_, dst_rec))) => {
                 let old_dst_meta = dst_rec.read_meta();
                 let dst_pend = (old_dst_meta & flat::FLAG_PENDING) != 0;
-                let snap = flat::FlatSnapshot { rem: src_rem, facts: src_facts, va: src_va, meta: src_meta };
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
-                if src_pend {
-                    let _ = dst_rec.write_all_and_old_meta(snap);
-                    if !crate::pending::carry(dst, src) {
-                        dst_rec.set_pending(false);
-                    }
-                } else if dst_pend {
-                    let dst_tracked = crate::pending::carry(dst, src);
-                    let mut final_snap = snap;
-                    if dst_tracked {
-                        final_snap.meta |= flat::FLAG_PENDING;
-                    }
-                    let _ = dst_rec.write_all_and_old_meta(final_snap);
-                } else {
-                    let _ = dst_rec.write_all_and_old_meta(snap);
+                if src_pend || dst_pend {
+                    let _ = crate::pending::carry(dst, src);
                 }
+                // Write side fields + twin_id while preserving FLAG_PENDING managed by pending::*.
+                dst_rec.write_copy_preserve_pending(src_rem, src_facts, src_va, src_meta & flat::TWIN_ID_MASK);
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
                 let t_o3 = crate::descdiag::copy_sub_begin(crate::descdiag::Part::O3CarryView);

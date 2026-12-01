@@ -190,6 +190,21 @@ impl FlatRecord {
         old_meta
     }
 
+    /// Write side metadata + `twin_id` coherently while preserving `FLAG_PENDING` (managed
+    /// exclusively under `(OVER, KEPT)` locks in `pending.rs`).
+    #[inline]
+    pub(crate) fn write_copy_preserve_pending(&self, rem: u32, facts: [u32; FACT_WORDS], va: u64, twin_id: u32) {
+        let v = self.lock_write();
+        let cur = self.meta.load(Relaxed);
+        self.rem.store(rem, Relaxed);
+        self.meta.store((cur & !TWIN_ID_MASK) | (twin_id & TWIN_ID_MASK), Relaxed);
+        self.va.store(va, Relaxed);
+        for i in 0..FACT_WORDS {
+            self.facts[i].store(facts[i], Relaxed);
+        }
+        self.unlock_write(v);
+    }
+
     #[inline]
     pub(crate) fn write_rem(&self, rem: u32) {
         let v = self.lock_write();
