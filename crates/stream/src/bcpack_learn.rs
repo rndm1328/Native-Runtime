@@ -3,6 +3,7 @@
 //! and statistical/algebraic analysis of the user's own `.ttpf` texture stores under
 //! `VICTORY_GAME`. No external libraries or proprietary data are required.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -936,122 +937,399 @@ impl CircVote {
     }
 }
 
-/// Fits a plain-format 255-entry endpoint dictionary (`bc1`, `bc3`, `bc4`, `bc5`) from Morton
-/// neighbors (`i ^ 1`, `i ^ 2`) inside decoded lane chunks.
-fn fit_plain_dict<const NE: usize>(
-    chunks: &[Vec<u8>],
-    stride: usize,
-    paired: bool,
-    ep_bits: [u32; NE],
-    extract_res: impl Fn(&[u8]) -> [u8; NE],
-) -> (Vec<[u8; NE]>, usize) {
-    let mut dict = vec![[0u8; NE]; DICT];
-    let mut fitted_slots = 0usize;
+#[inline]
+fn circ_dist(a: usize, b: usize, m: usize) -> usize {
+    let d = a.abs_diff(b);
+    d.min(m - d)
+}
 
-    // Two passes: pass 0 uses only blocks whose endpoint chain doesn't touch the dictionary;
-    // pass 1 refines using pass 0's dictionary estimates for all neighbors.
-    for pass in 0..2 {
-        let mut votes = vec![[CircVote::default(); NE]; DICT];
-        for recs in chunks {
-            let nblocks = (recs.len() / stride).min(512);
-            let mut eps = vec![[0u8; NE]; nblocks];
-            let mut from_dict = vec![false; nblocks];
-            for i in 0..nblocks {
-                let s = &recs[i * stride..(i + 1) * stride];
-                let (er, _) = refs(s, paired);
-                let res = extract_res(s);
-                let (base, is_d) = if er == 0 {
-                    ([0u8; NE], false)
-                } else if er <= i {
-                    (eps[i - er], from_dict[i - er])
-                } else {
-                    (dict[er - i - 1], true)
-                };
-                from_dict[i] = is_d;
+/// Streaming full-chunk graph + non-wrapping solver for a 255-entry endpoint dictionary
+/// (`bc1`, `bc3`, `bc4`, `bc5`, and `bc7` row 0).
+///
+/// Tracks exact per-block delta-chain roots `(root[i], acc[i])` across every block of every
+/// sampled chunk, combining three signals per channel (modulus `M = 2^bits`):
+/// 1. Direct anchored histograms (`root[u] = Some(s)` adjacent to exact `root[v] = None`).
+/// 2. Pairwise relative edges (`root[u] = Some(s1)` adjacent to `root[v] = Some(s2)`).
+/// 3. Same-chain non-wrapping penalties (smooth steps along a chain or between adjacent blocks
+///    in the same chain must not cross the physical `M-1 <-> 0` wraparound boundary).
+struct DictGraphAcc<const NE: usize> {
+    ep_bits: [u32; NE],
+    wrap_xor: [u8; NE],
+    uses: [u64; DICT],
+    anchor: Vec<[[u32; 256]; NE]>,
+    wrap_pen: Vec<[[u32; 256]; NE]>,
+    wrap_steps: Vec<[u64; NE]>,
+    rel: HashMap<(u8, u8), [CircVote; NE]>,
+}
+
+impl<const NE: usize> DictGraphAcc<NE> {
+    fn new(ep_bits: [u32; NE], wrap_xor: [u8; NE]) -> Self {
+        Self {
+            ep_bits,
+            wrap_xor,
+            uses: [0; DICT],
+            anchor: vec![[[0u32; 256]; NE]; DICT],
+            wrap_pen: vec![[[0u32; 256]; NE]; DICT],
+            wrap_steps: vec![[0u64; NE]; DICT],
+            rel: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn note_smooth_step(&mut self, slot: usize, k: usize, a: u8, b: u8) {
+        let bits = self.ep_bits[k];
+        let m = 1usize << bits;
+        let mask = m - 1;
+        let diff = (usize::from(b).wrapping_sub(usize::from(a))) & mask;
+        let max_step = (m / 8).max(2);
+        let (lo, len) = if diff >= 1 && diff <= max_step {
+            (usize::from(a), diff)
+        } else if diff >= m - max_step && diff < m {
+            (usize::from(b), m - diff)
+        } else {
+            return;
+        };
+        let xor = usize::from(self.wrap_xor[k]) & mask;
+        self.wrap_steps[slot][k] += 1;
+        let wp = &mut self.wrap_pen[slot][k];
+        for t in 1..=len {
+            let forbid = (m - ((lo + xor + t) & mask)) & mask;
+            wp[forbid] = wp[forbid].saturating_add(1);
+        }
+    }
+
+    fn feed_plain(&mut self, recs: &[u8], stride: usize, paired: bool, extract_res: impl Fn(&[u8]) -> [u8; NE]) {
+        let n = recs.len() / stride;
+        if n == 0 {
+            return;
+        }
+        let mut root: Vec<Option<u8>> = vec![None; n];
+        let mut acc = vec![[0u8; NE]; n];
+        for i in 0..n {
+            let s = &recs[i * stride..(i + 1) * stride];
+            let (er, _) = refs(s, paired);
+            let res = extract_res(s);
+            if er == 0 {
+                root[i] = None;
+                acc[i] = res;
+            } else if er <= i {
+                let p = i - er;
+                root[i] = root[p];
                 for k in 0..NE {
-                    let mask = ((1u32 << ep_bits[k]) - 1) as u8;
-                    eps[i][k] = base[k].wrapping_add(res[k]) & mask;
+                    let mask = ((1u32 << self.ep_bits[k]) - 1) as u8;
+                    acc[i][k] = acc[p][k].wrapping_add(res[k]) & mask;
                 }
-            }
-            for i in 0..nblocks.min(DICT) {
-                let s = &recs[i * stride..(i + 1) * stride];
-                let (er, _) = refs(s, paired);
-                if er <= i {
-                    continue;
-                }
-                let slot = er - i - 1;
-                let res = extract_res(s);
-                for nbr in [i ^ 1, i ^ 2] {
-                    if nbr >= nblocks || (pass == 0 && from_dict[nbr]) {
-                        continue;
-                    }
+                if let Some(sl) = root[i] {
                     for k in 0..NE {
-                        let mask = ((1u32 << ep_bits[k]) - 1) as u8;
-                        let est = eps[nbr][k].wrapping_sub(res[k]) & mask;
-                        votes[slot][k].add(u32::from(est), ep_bits[k]);
+                        self.note_smooth_step(usize::from(sl), k, acc[p][k], acc[i][k]);
                     }
                 }
+            } else {
+                let sl = (er - i - 1) as u8;
+                root[i] = Some(sl);
+                acc[i] = res;
+            }
+            if let Some(sl) = root[i] {
+                self.uses[usize::from(sl)] += 1;
             }
         }
-        fitted_slots = 0;
-        for d in 0..DICT {
-            if votes[d][0].n > 0 {
-                fitted_slots += 1;
-                for k in 0..NE {
-                    dict[d][k] = votes[d][k].solve(ep_bits[k]) as u8;
+        for u in 0..n {
+            for v in [u ^ 1, u ^ 2] {
+                if v >= n || v <= u {
+                    continue;
+                }
+                match (root[u], root[v]) {
+                    (Some(su), None) => {
+                        let su_i = usize::from(su);
+                        for k in 0..NE {
+                            let mask = ((1u32 << self.ep_bits[k]) - 1) as u8;
+                            let est = acc[v][k].wrapping_sub(acc[u][k]) & mask;
+                            let cell = &mut self.anchor[su_i][k][usize::from(est)];
+                            *cell = cell.saturating_add(1);
+                        }
+                    }
+                    (None, Some(sv)) => {
+                        let sv_i = usize::from(sv);
+                        for k in 0..NE {
+                            let mask = ((1u32 << self.ep_bits[k]) - 1) as u8;
+                            let est = acc[u][k].wrapping_sub(acc[v][k]) & mask;
+                            let cell = &mut self.anchor[sv_i][k][usize::from(est)];
+                            *cell = cell.saturating_add(1);
+                        }
+                    }
+                    (Some(su), Some(sv)) if su == sv => {
+                        let si = usize::from(su);
+                        for k in 0..NE {
+                            self.note_smooth_step(si, k, acc[u][k], acc[v][k]);
+                        }
+                    }
+                    (Some(su), Some(sv)) => {
+                        let (s1, s2, au, av) = if su < sv { (su, sv, acc[u], acc[v]) } else { (sv, su, acc[v], acc[u]) };
+                        let entry = self.rel.entry((s1, s2)).or_insert([CircVote::default(); NE]);
+                        for k in 0..NE {
+                            let bits = self.ep_bits[k];
+                            let mask = ((1u32 << bits) - 1) as u8;
+                            // dict[s1] - dict[s2] ~= av - au (mod 2^bits)
+                            let diff = av[k].wrapping_sub(au[k]) & mask;
+                            entry[k].add(u32::from(diff), bits);
+                        }
+                    }
+                    (None, None) => {}
                 }
             }
         }
     }
-    (dict, fitted_slots)
-}
 
-/// Fits BC7's 255-entry single-subset endpoint dictionary (top 8 bits of each of the 8 channel
-/// columns in `rows[0][0..8]`) via Morton neighbor circular voting.
-fn fit_bc7_dict(chunks: &[Vec<u8>], ctrl7: &[u16; 512]) -> (Vec<(u16, [[u16; 8]; 3])>, usize) {
-    let mut dict = vec![(0x46u16, [[0u16; 8]; 3]); DICT];
-    let mut fitted = 0usize;
-    let bc7_bits: [[u8; 4]; 8] = [[4, 4, 4, 0], [6, 6, 6, 0], [5, 5, 5, 0], [7, 7, 7, 0], [5, 5, 5, 6], [7, 7, 7, 8], [7, 7, 7, 7], [5, 5, 5, 5]];
+    fn solve(&self) -> (Vec<[u8; NE]>, usize) {
+        let mut dict = vec![[0u8; NE]; DICT];
+        let mut any_solved = [false; DICT];
 
-    let prec_of = |c: u16| -> [u8; 4] {
-        let mode = c & 7;
-        let rot = if matches!(mode, 4 | 5) { usize::from((c >> 3) & 3) } else { 0 };
-        let mut p = bc7_bits[usize::from(mode)];
-        if rot != 0 {
-            p.swap(3, rot - 1);
-        } else if matches!(mode, 0 | 1 | 3 | 6 | 7) {
-            p[0] += 1;
-        }
-        p
-    };
+        for k in 0..NE {
+            let bits = self.ep_bits[k];
+            let m = 1usize << bits;
+            let mask = m - 1;
+            let cap = (m / 4).max(4);
+            let xor = usize::from(self.wrap_xor[k]) & mask;
 
-    for pass in 0..2 {
-        let mut votes = vec![[CircVote::default(); 8]; DICT];
-        for recs in chunks {
-            let nblocks = (recs.len() / 32).min(512);
-            let mut row0 = vec![[0u16; 8]; nblocks];
-            let mut from_dict = vec![false; nblocks];
-            for i in 0..nblocks {
-                let s = &recs[i * 32..(i + 1) * 32];
-                let (er, _) = refs(s, true);
-                let c = ctrl7[(usize::from(s[31] & 15) << 5) | usize::from(s[30] & 31)];
-                if c == 0 {
-                    from_dict[i] = true;
+            let mut adj: Vec<Vec<(usize, usize, f64)>> = vec![Vec::new(); DICT];
+            for (&(s1, s2), votes) in &self.rel {
+                let v = votes[k];
+                if v.n < 2 {
                     continue;
                 }
-                let prec = prec_of(c);
-                let three = ((c & 0xff) >> 6) == 3;
-                let cols = if prec[3] > 0 { 8 } else { 6 };
-                let a = |v: u8| if three { 0 } else { v };
-                let st = [s[4], s[5], s[6], s[7], s[8], s[9], a(s[10]), a(s[11])];
-                let (base, is_d) = if er == 0 {
-                    ([0u16; 8], false)
-                } else if er <= i {
-                    (row0[i - er], from_dict[i - er])
-                } else {
-                    (dict[er - i - 1].1[0], true)
-                };
-                from_dict[i] = is_d;
+                let conf = (v.cos.hypot(v.sin) / f64::from(v.n)).clamp(0.0, 1.0);
+                if conf < 0.35 {
+                    continue;
+                }
+                let diff = v.solve(bits) as usize;
+                let w = f64::from(v.n.min(400)) * conf * conf;
+                adj[usize::from(s1)].push((usize::from(s2), diff, w));
+                adj[usize::from(s2)].push((usize::from(s1), (m - diff) & mask, w));
+            }
+
+            let mut anchor_tot = [0u64; DICT];
+            for s in 0..DICT {
+                anchor_tot[s] = self.anchor[s][k][..m].iter().map(|&c| u64::from(c)).sum();
+            }
+
+            let eval = |s: usize, x: usize, cur: &[u8; DICT], solved: &[bool; DICT]| -> f64 {
+                let mut cost = 0.0f64;
+                let mut tw = 0.0f64;
+                let atot = anchor_tot[s];
+                if atot > 0 {
+                    let eff = (atot.min(600)) as f64;
+                    let scale = eff / (atot as f64);
+                    let hist = &self.anchor[s][k];
+                    for v in 0..m {
+                        let c = hist[v];
+                        if c != 0 {
+                            cost += f64::from(c) * scale * (circ_dist(x, v, m).min(cap) as f64);
+                        }
+                    }
+                    tw += eff;
+                }
+                for &(t, diff, w) in &adj[s] {
+                    if solved[t] {
+                        let tgt = (usize::from(cur[t]) + diff) & mask;
+                        cost += w * (circ_dist(x, tgt, m).min(cap) as f64);
+                        tw += w;
+                    }
+                }
+                let ws = self.wrap_steps[s][k];
+                if ws > 0 {
+                    let rate = f64::from(self.wrap_pen[s][k][x]) / (ws as f64);
+                    cost += tw.max(10.0) * (m as f64) * 12.0 * rate;
+                }
+                cost
+            };
+
+            let mut cur = [0u8; DICT];
+            let mut solved = [false; DICT];
+
+            // Phase 1: strongly anchored seeds (never polluted by unsolved slots).
+            for s in 0..DICT {
+                if anchor_tot[s] >= 4 {
+                    let mut best_x = 0usize;
+                    let mut best_c = f64::INFINITY;
+                    for x in 0..m {
+                        let c = eval(s, x, &cur, &solved);
+                        if c < best_c {
+                            best_c = c;
+                            best_x = x;
+                        }
+                    }
+                    cur[s] = best_x as u8;
+                    solved[s] = true;
+                }
+            }
+
+            // Phase 2: expand outward through relative graph edges, only reading from solved nodes.
+            for _ in 0..32 {
+                let mut added = 0usize;
+                for s in 0..DICT {
+                    if solved[s] {
+                        continue;
+                    }
+                    let has_nbr = adj[s].iter().any(|&(t, _, _)| solved[t]);
+                    if anchor_tot[s] == 0 && !has_nbr {
+                        continue;
+                    }
+                    let mut best_x = 0usize;
+                    let mut best_c = f64::INFINITY;
+                    for x in 0..m {
+                        let c = eval(s, x, &cur, &solved);
+                        if c < best_c {
+                            best_c = c;
+                            best_x = x;
+                        }
+                    }
+                    cur[s] = best_x as u8;
+                    solved[s] = true;
+                    added += 1;
+                }
+                if added == 0 {
+                    break;
+                }
+            }
+
+            // Phase 3: joint coordinate descent refinement across all solved nodes.
+            for _ in 0..16 {
+                let mut changed = false;
+                for s in 0..DICT {
+                    if !solved[s] {
+                        continue;
+                    }
+                    let mut best_x = usize::from(cur[s]);
+                    let mut best_c = eval(s, best_x, &cur, &solved);
+                    for x in 0..m {
+                        let c = eval(s, x, &cur, &solved);
+                        if c + 1e-9 < best_c {
+                            best_c = c;
+                            best_x = x;
+                        }
+                    }
+                    if best_x != usize::from(cur[s]) {
+                        cur[s] = best_x as u8;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+
+            // Phase 4: isolated seen slots with wraparound constraints only (no anchors or edges).
+            let mid = ((m / 2) ^ xor) & mask;
+            for s in 0..DICT {
+                if !solved[s] && self.wrap_steps[s][k] > 0 {
+                    let mut best_x = mid;
+                    let mut best_p = u32::MAX;
+                    let mut best_d = usize::MAX;
+                    for x in 0..m {
+                        let p = self.wrap_pen[s][k][x];
+                        let d = circ_dist(x, mid, m);
+                        if p < best_p || (p == best_p && d < best_d) {
+                            best_p = p;
+                            best_d = d;
+                            best_x = x;
+                        }
+                    }
+                    cur[s] = best_x as u8;
+                    solved[s] = true;
+                }
+            }
+
+            for s in 0..DICT {
+                dict[s][k] = cur[s];
+                any_solved[s] |= solved[s];
+            }
+        }
+
+        let fitted = any_solved.iter().filter(|&&b| b).count();
+        (dict, fitted)
+    }
+}
+
+/// Streaming full-chunk BC7 dictionary solver: fits all 255 endpoint entries (`rows[0]` top 8 bits
+/// with rotation-clean Morton comparisons, graph propagation, and non-wrapping cuts) and primary
+/// 4-bit index entries (enforcing exact BC7 anchor MSB=0 invariants plus `ir == 0` anchoring).
+struct Bc7DictAcc {
+    ep: DictGraphAcc<8>,
+    /// Per `(dict_slot, pixel)` anchor MSB=0 violation count for each 4-bit candidate `x in 0..16`.
+    ix_anchor_viol: Vec<[[u32; 16]; 16]>,
+    /// Per `(dict_slot, pixel)` direct `ir == 0` neighbor estimate histogram on `0..16`.
+    ix_direct: Vec<[[u32; 16]; 16]>,
+}
+
+impl Bc7DictAcc {
+    fn new() -> Self {
+        Self {
+            ep: DictGraphAcc::new([8; 8], [0; 8]),
+            ix_anchor_viol: vec![[[0u32; 16]; 16]; DICT],
+            ix_direct: vec![[[0u32; 16]; 16]; DICT],
+        }
+    }
+
+    fn feed(&mut self, recs: &[u8], ctrl7: &[u16; 512]) {
+        const BC7_BITS: [[u8; 4]; 8] = [[4, 4, 4, 0], [6, 6, 6, 0], [5, 5, 5, 0], [7, 7, 7, 0], [5, 5, 5, 6], [7, 7, 7, 8], [7, 7, 7, 7], [5, 5, 5, 5]];
+        const BC7_IX_BITS: [u8; 8] = [3, 3, 2, 2, 3, 2, 4, 2];
+
+        let prec_of = |c: u16| -> [u8; 4] {
+            let mode = c & 7;
+            let rot = if matches!(mode, 4 | 5) { usize::from((c >> 3) & 3) } else { 0 };
+            let mut p = BC7_BITS[usize::from(mode)];
+            if rot != 0 {
+                p.swap(3, rot - 1);
+            } else if matches!(mode, 0 | 1 | 3 | 6 | 7) {
+                p[0] += 1;
+            }
+            p
+        };
+
+        let n = recs.len() / 32;
+        if n == 0 {
+            return;
+        }
+        let mut root_ep: Vec<Option<u8>> = vec![None; n];
+        let mut valid_ep: Vec<bool> = vec![false; n];
+        let mut rot_of: Vec<u8> = vec![0; n];
+        let mut has_alpha: Vec<bool> = vec![false; n];
+        let mut row0: Vec<[u16; 8]> = vec![[0u16; 8]; n];
+
+        let mut root_ir: Vec<Option<u8>> = vec![None; n];
+        let mut valid_ir: Vec<bool> = vec![false; n];
+        let mut ix_acc: Vec<[u8; 16]> = vec![[0u8; 16]; n];
+        let mut ix_bits_v: Vec<u8> = vec![0; n];
+        let mut ctrl_v: Vec<u16> = vec![0; n];
+
+        for i in 0..n {
+            let s = &recs[i * 32..(i + 1) * 32];
+            let (er, ir) = refs(s, true);
+            let c = ctrl7[(usize::from(s[31] & 15) << 5) | usize::from(s[30] & 31)];
+            ctrl_v[i] = c;
+            if c == 0 {
+                continue;
+            }
+            let mode = usize::from(c & 7);
+            let rot = if matches!(mode, 4 | 5) { ((c >> 3) & 3) as u8 } else { 0 };
+            rot_of[i] = rot;
+            let prec = prec_of(c);
+            let three = ((c & 0xff) >> 6) == 3;
+            let cols = if prec[3] > 0 { 8 } else { 6 };
+            has_alpha[i] = cols == 8;
+            let a = |v: u8| if three { 0 } else { v };
+            let st = [s[4], s[5], s[6], s[7], s[8], s[9], a(s[10]), a(s[11])];
+
+            let (base, r_ep, ok_ep) = if er == 0 {
+                ([0u16; 8], None, true)
+            } else if er <= i {
+                (row0[i - er], root_ep[i - er], valid_ep[i - er])
+            } else {
+                ([0u16; 8], Some((er - i - 1) as u8), true)
+            };
+            root_ep[i] = r_ep;
+            valid_ep[i] = ok_ep;
+            if ok_ep {
                 for col in 0..cols {
                     let p = u32::from(prec[col / 2]);
                     if p == 0 { continue; }
@@ -1060,44 +1338,175 @@ fn fit_bc7_dict(chunks: &[Vec<u8>], ctrl7: &[u16; 512]) -> (Vec<(u16, [[u16; 8];
                     let res = (u16::from(v >> 1) ^ if v & 1 != 0 { 0xffff } else { 0 }) << (16 - p);
                     row0[i][col] = (base[col] & mask).wrapping_add(res);
                 }
+                if let Some(sl) = r_ep {
+                    self.ep.uses[usize::from(sl)] += 1;
+                    if er > 0 && er <= i && rot == 0 && rot_of[i - er] == 0 {
+                        let p_idx = i - er;
+                        let col_lim = if has_alpha[i] && has_alpha[p_idx] { 8 } else { 6 };
+                        for col in 0..col_lim {
+                            self.ep.note_smooth_step(usize::from(sl), col, (row0[p_idx][col] >> 8) as u8, (row0[i][col] >> 8) as u8);
+                        }
+                    }
+                }
             }
-            for i in 0..nblocks.min(DICT) {
-                let s = &recs[i * 32..(i + 1) * 32];
-                let (er, _) = refs(s, true);
-                if er <= i { continue; }
-                let slot = er - i - 1;
-                let c = ctrl7[(usize::from(s[31] & 15) << 5) | usize::from(s[30] & 31)];
-                if c == 0 { continue; }
-                let prec = prec_of(c);
-                let three = ((c & 0xff) >> 6) == 3;
-                let cols = if prec[3] > 0 { 8 } else { 6 };
-                let a = |v: u8| if three { 0 } else { v };
-                let st = [s[4], s[5], s[6], s[7], s[8], s[9], a(s[10]), a(s[11])];
-                for nbr in [i ^ 1, i ^ 2] {
-                    if nbr >= nblocks || (pass == 0 && from_dict[nbr]) { continue; }
-                    for col in 0..cols {
-                        let p = u32::from(prec[col / 2]);
-                        if p == 0 { continue; }
-                        let v = st[col];
-                        let res = (u16::from(v >> 1) ^ if v & 1 != 0 { 0xffff } else { 0 }) << (16 - p);
-                        let est = row0[nbr][col].wrapping_sub(res) >> 8;
-                        votes[slot][col].add(u32::from(est), 8);
+
+            // Primary 4-bit top-nibble index chain tracking.
+            let b0 = BC7_IX_BITS[mode];
+            ix_bits_v[i] = b0;
+            let shift = 4 - b0;
+            let mask4 = (0x0fu8 << shift) & 0x0f;
+            let mut pix = [0u8; 16];
+            for (ki, o) in [22usize, 24, 26, 28].into_iter().enumerate() {
+                for bb in 0..2 {
+                    let pair = nibbles(s[o + bb], ki < 3);
+                    for h in 0..2 {
+                        let p = 4 * ki + 2 * bb + h;
+                        pix[p] = ((pair[h] as i32 as u8) << shift) & mask4;
+                    }
+                }
+            }
+            let (base_ix, r_ir, ok_ir) = if ir == 0 {
+                ([0u8; 16], None, true)
+            } else if ir <= i {
+                (ix_acc[i - ir], root_ir[i - ir], valid_ir[i - ir])
+            } else {
+                ([0u8; 16], Some((ir - i - 1) as u8), true)
+            };
+            root_ir[i] = r_ir;
+            valid_ir[i] = ok_ir;
+            if ok_ir {
+                for p in 0..16 {
+                    ix_acc[i][p] = (base_ix[p] & mask4).wrapping_add(pix[p]) & mask4;
+                }
+                if let Some(sl) = r_ir {
+                    let sl_i = usize::from(sl);
+                    let subs = usize::from((c & 0xff) >> 6);
+                    let part = usize::from((c >> 8) & 63);
+                    let anchors: &[u8] = match subs {
+                        2 => &[0, ANCHOR2[part]],
+                        3 => &[0, ANCHOR3A[part], ANCHOR3B[part]],
+                        _ => &[0],
+                    };
+                    for &ap in anchors {
+                        let a_val = ix_acc[i][usize::from(ap)];
+                        let viol = &mut self.ix_anchor_viol[sl_i][usize::from(ap)];
+                        for cand in 0..16u8 {
+                            let sum = ((cand & mask4).wrapping_add(a_val)) & mask4;
+                            if sum >= 8 {
+                                viol[usize::from(cand)] = viol[usize::from(cand)].saturating_add(1);
+                            }
+                        }
                     }
                 }
             }
         }
-        fitted = 0;
-        for d in 0..DICT {
-            if votes[d][0].n > 0 {
-                fitted += 1;
-                for col in 0..8 {
-                    let v = (votes[d][col].solve(8) as u16) << 8;
-                    dict[d].1[0][col] = v;
+
+        // Spatial Morton-neighbor comparisons for endpoints (only unrotated pairs so alpha never
+        // mixes with RGB!) and for primary indices.
+        for u in 0..n {
+            for v in [u ^ 1, u ^ 2] {
+                if v >= n || v <= u {
+                    continue;
+                }
+                if valid_ep[u] && valid_ep[v] && rot_of[u] == 0 && rot_of[v] == 0 {
+                    let cols = if has_alpha[u] && has_alpha[v] { 8 } else { 6 };
+                    match (root_ep[u], root_ep[v]) {
+                        (Some(su), None) => {
+                            let si = usize::from(su);
+                            for k in 0..cols {
+                                let est = ((row0[v][k] >> 8) as u8).wrapping_sub((row0[u][k] >> 8) as u8);
+                                let cell = &mut self.ep.anchor[si][k][usize::from(est)];
+                                *cell = cell.saturating_add(1);
+                            }
+                        }
+                        (None, Some(sv)) => {
+                            let si = usize::from(sv);
+                            for k in 0..cols {
+                                let est = ((row0[u][k] >> 8) as u8).wrapping_sub((row0[v][k] >> 8) as u8);
+                                let cell = &mut self.ep.anchor[si][k][usize::from(est)];
+                                *cell = cell.saturating_add(1);
+                            }
+                        }
+                        (Some(su), Some(sv)) if su == sv => {
+                            let si = usize::from(su);
+                            for k in 0..cols {
+                                self.ep.note_smooth_step(si, k, (row0[u][k] >> 8) as u8, (row0[v][k] >> 8) as u8);
+                            }
+                        }
+                        (Some(su), Some(sv)) => {
+                            let (s1, s2, ru, rv) = if su < sv { (su, sv, row0[u], row0[v]) } else { (sv, su, row0[v], row0[u]) };
+                            let entry = self.ep.rel.entry((s1, s2)).or_insert([CircVote::default(); 8]);
+                            for k in 0..cols {
+                                let diff = ((rv[k] >> 8) as u8).wrapping_sub((ru[k] >> 8) as u8);
+                                entry[k].add(u32::from(diff), 8);
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+                if valid_ir[u] && valid_ir[v] && ix_bits_v[u] == 4 && ix_bits_v[v] == 4 {
+                    match (root_ir[u], root_ir[v]) {
+                        (Some(su), None) => {
+                            let si = usize::from(su);
+                            for p in 0..16 {
+                                let est = ix_acc[v][p].wrapping_sub(ix_acc[u][p]) & 15;
+                                let c = &mut self.ix_direct[si][p][usize::from(est)];
+                                *c = c.saturating_add(1);
+                            }
+                        }
+                        (None, Some(sv)) => {
+                            let si = usize::from(sv);
+                            for p in 0..16 {
+                                let est = ix_acc[u][p].wrapping_sub(ix_acc[v][p]) & 15;
+                                let c = &mut self.ix_direct[si][p][usize::from(est)];
+                                *c = c.saturating_add(1);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
     }
-    (dict, fitted)
+
+    fn solve(&self) -> (Vec<(u16, [[u16; 8]; 3], [i16; 16])>, usize) {
+        let (ep_bytes, fitted) = self.ep.solve();
+        let mut out = Vec::with_capacity(DICT);
+        for d in 0..DICT {
+            let mut rows = [[0u16; 8]; 3];
+            for col in 0..8 {
+                rows[0][col] = u16::from(ep_bytes[d][col]) << 8;
+            }
+            let mut ix = [0i16; 16];
+            for p in 0..16 {
+                let viol = &self.ix_anchor_viol[d][p];
+                let dir = &self.ix_direct[d][p];
+                let dtot: u64 = dir.iter().map(|&c| u64::from(c)).sum();
+                let mut best_x = 0usize;
+                let mut best_cost = f64::INFINITY;
+                for x in 0..16 {
+                    let mut cost = f64::from(viol[x]) * 1000.0;
+                    if dtot > 0 {
+                        for v in 0..16 {
+                            if dir[v] != 0 {
+                                cost += f64::from(dir[v]) * (circ_dist(x, v, 16).min(4) as f64);
+                            }
+                        }
+                    } else {
+                        // Prefer 0 when no direct neighbor evidence (preserving anchor MSB=0).
+                        cost += circ_dist(x, 0, 16) as f64 * 0.01;
+                    }
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_x = x;
+                    }
+                }
+                ix[p] = if best_x >= 8 { best_x as i16 - 16 } else { best_x as i16 };
+            }
+            out.push((0x46u16, rows, ix));
+        }
+        (out, fitted)
+    }
 }
 
 /// Learns a complete 77,982-byte `stream.bcpack.bin` table file purely from the user's own
@@ -1113,7 +1522,7 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
     // Sampling budgets per BC format: decode all chunks for rare formats (BC3/4/5/6), and a rich
     // representative sample spread across all stores for BC1 and BC7 so learning completes in a few
     // seconds while seeing every BC7 control code and every rank/dictionary entry.
-    let limits: [usize; 8] = [0, 800, 0, 128, 128, 400, 300, 2000];
+    let limits: [usize; 8] = [0, 4500, 0, 512, 512, 1000, 300, 2000];
     let mut sampled_counts = [0usize; 8];
 
     // Co-occurrence, frequency, and residual transition accumulators.
@@ -1158,12 +1567,13 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
     let bc7_mode_bits: [u8; 8] = [3, 3, 2, 2, 3, 2, 4, 2];
     let edges4: Vec<(usize, usize)> = grid4_edges().into_iter().map(|(a, b, _)| (a.min(b), a.max(b))).collect();
 
-    // Kept lane prefixes (first <= 512 blocks of each sampled chunk) for dictionary fitting.
-    let mut keep1: Vec<Vec<u8>> = Vec::new();
-    let mut keep3: Vec<Vec<u8>> = Vec::new();
-    let mut keep4: Vec<Vec<u8>> = Vec::new();
-    let mut keep5: Vec<Vec<u8>> = Vec::new();
-    let mut keep7: Vec<Vec<u8>> = Vec::new();
+    // Streaming full-chunk graph + non-wrapping dictionary accumulators (zero prefix truncation).
+    let mut acc1 = DictGraphAcc::<6>::new([5, 6, 5, 5, 6, 5], [0; 6]);
+    let mut acc3 = DictGraphAcc::<8>::new([5, 6, 5, 5, 6, 5, 8, 8], [0, 0, 0, 0, 0, 0, 0x80, 0x80]);
+    let mut acc4 = DictGraphAcc::<2>::new([8, 8], [0x80, 0x80]);
+    let mut acc5 = DictGraphAcc::<4>::new([8, 8, 8, 8], [0x80; 4]);
+    // Sampled BC7 chunk descriptors re-streamed once `ctrl7` is solved so all blocks feed `Bc7DictAcc`.
+    let mut bc7_refs: Vec<(usize, u64, usize, usize)> = Vec::new();
 
     // First collect per-file indices so we can sample evenly across all stores.
     let mut per_file: Vec<(PathBuf, Vec<TtpfChunk>)> = Vec::new();
@@ -1190,7 +1600,7 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
     let mut seen_by_kind = [0usize; 8];
     let mut src_buf = Vec::new();
 
-    for (path, cs) in &per_file {
+    for (file_idx, (path, cs)) in per_file.iter().enumerate() {
         let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         for c in cs {
             let k = c.kind as usize;
@@ -1216,7 +1626,6 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
             };
             sampled_counts[k] += 1;
 
-            let prefix_len = (blocks.min(512)) * stride;
             match k {
                 1 => {
                     let mut hist = [[0u8; 4]; 256];
@@ -1243,7 +1652,9 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
                             is_ir0[bi & 255] = false;
                         }
                     }
-                    keep1.push(recs[..prefix_len].to_vec());
+                    acc1.feed_plain(&recs, stride, false, |s| {
+                        [zz(s[2], 5), zz(s[3], 6), zz(s[4], 5), zz(s[5], 5), zz(s[6], 6), zz(s[7], 5)]
+                    });
                 }
                 3 => {
                     let mut hist_c = [[0u8; 4]; 256];
@@ -1305,7 +1716,9 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
                             is_ir0_c[bi & 255] = false;
                         }
                     }
-                    keep3.push(recs[..prefix_len].to_vec());
+                    acc3.feed_plain(&recs, stride, true, |s| {
+                        [zz(s[14], 5), zz(s[16], 6), zz(s[18], 5), zz(s[15], 5), zz(s[17], 6), zz(s[19], 5), zz(s[4], 8), zz(s[5], 8)]
+                    });
                 }
                 4 => {
                     let mut ep_hist = [[0u8; 2]; 256];
@@ -1346,7 +1759,7 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
                             }
                         }
                     }
-                    keep4.push(recs[..prefix_len].to_vec());
+                    acc4.feed_plain(&recs, stride, false, |s| [zz(s[2], 8), zz(s[3], 8)]);
                 }
                 5 => {
                     let mut ep_hist = [[0u8; 4]; 256];
@@ -1390,7 +1803,7 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
                             }
                         }
                     }
-                    keep5.push(recs[..prefix_len].to_vec());
+                    acc5.feed_plain(&recs, stride, true, |s| [zz(s[4], 8), zz(s[5], 8), zz(s[6], 8), zz(s[7], 8)]);
                 }
                 6 => {
                     // BC6H needs no rank or control table; rANS lane validation already succeeded.
@@ -1492,9 +1905,7 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
                             }
                         }
                     }
-                    if keep7.len() < 400 {
-                        keep7.push(recs[..prefix_len].to_vec());
-                    }
+                    bc7_refs.push((file_idx, c.file_off, c.src_len, blocks));
                 }
                 _ => {}
             }
@@ -1510,15 +1921,32 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
     let bc7_arr: &[Bc7CodeStats; 512] = bc7_stats.as_slice().try_into().unwrap();
     let (ctrl7, bc7_codes_mapped) = solve_ctrl7(bc7_arr);
 
-    let (d1, n1) = fit_plain_dict::<6>(&keep1, 12, false, [5, 6, 5, 5, 6, 5], |s| {
-        [zz(s[2], 5), zz(s[3], 6), zz(s[4], 5), zz(s[5], 5), zz(s[6], 6), zz(s[7], 5)]
-    });
-    let (d3, n3) = fit_plain_dict::<8>(&keep3, 24, true, [5, 6, 5, 5, 6, 5, 8, 8], |s| {
-        [zz(s[14], 5), zz(s[16], 6), zz(s[18], 5), zz(s[15], 5), zz(s[17], 6), zz(s[19], 5), zz(s[4], 8), zz(s[5], 8)]
-    });
-    let (d4, n4) = fit_plain_dict::<2>(&keep4, 12, false, [8, 8], |s| [zz(s[2], 8), zz(s[3], 8)]);
-    let (d5, n5) = fit_plain_dict::<4>(&keep5, 24, true, [8, 8, 8, 8], |s| [zz(s[4], 8), zz(s[5], 8), zz(s[6], 8), zz(s[7], 8)]);
-    let (d7, n7) = fit_bc7_dict(&keep7, &ctrl7);
+    let (d1, n1) = acc1.solve();
+    let (d3, n3) = acc3.solve();
+    let (d4, n4) = acc4.solve();
+    let (d5, n5) = acc5.solve();
+
+    // Stream full sampled BC7 chunks through `Bc7DictAcc` using the solved `ctrl7`.
+    let mut acc7 = Bc7DictAcc::new();
+    let mut cur_file: Option<(usize, File)> = None;
+    for &(file_idx, file_off, src_len, blocks) in &bc7_refs {
+        let f = match &mut cur_file {
+            Some((idx, f)) if *idx == file_idx => f,
+            _ => {
+                let Ok(opened) = File::open(&per_file[file_idx].0) else { continue };
+                cur_file = Some((file_idx, opened));
+                &mut cur_file.as_mut().unwrap().1
+            }
+        };
+        src_buf.resize(src_len, 0);
+        if f.seek(SeekFrom::Start(file_off)).is_err() || f.read_exact(&mut src_buf).is_err() {
+            continue;
+        }
+        if let Ok((recs, _)) = bcpack::decode_lanes(7, &src_buf, blocks) {
+            acc7.feed(&recs, &ctrl7);
+        }
+    }
+    let (d7, n7) = acc7.solve();
 
     // Serialize into exact 77,982-byte stream.bcpack.bin layout (matches `bcpack::Tables::parse`).
     let mut out = Vec::with_capacity(TABLES_SIZE);
@@ -1563,7 +1991,7 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
         out.extend_from_slice(&[0u8; 32]); // 16 i16 indices
     }
     // BC7: 255 x (u16 ctrl + 24 u16 rows + 2 u8 bits + u16 widths_dup + 31 i16 ix) = 255 x 116 bytes
-    for (c, rows) in &d7 {
+    for (c, rows, ix) in &d7 {
         out.extend_from_slice(&c.to_le_bytes());
         for row in rows {
             for &v in row {
@@ -1572,7 +2000,10 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
         }
         out.extend_from_slice(&[4u8, 0u8]); // mode 6: 4-bit primary indices, 0 secondary
         out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&[0u8; 62]); // 31 i16 indices
+        for &v in ix {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&[0u8; 30]); // 15 remaining secondary i16 indices
     }
 
     assert_eq!(out.len(), TABLES_SIZE, "serialized table length mismatch");
@@ -1627,6 +2058,83 @@ mod tests {
     #[test]
     fn embedded_silicon_rans_models_parse_cleanly() {
         let _ = bcpack::Tables::models_only();
+    }
+
+    /// Verifies that `DictGraphAcc` recovers exact dictionary entries across deep chains (past
+    /// block 255), relative-only slots with zero direct anchors, and near-boundary values via
+    /// non-wrapping cuts without collapsing unsolved slots to zero.
+    #[test]
+    fn dict_graph_solver_recovers_anchored_relative_and_non_wrapping_slots() {
+        let true_dict: [[u8; 6]; 3] = [
+            [18, 37, 15, 16, 32, 15], // slot 0: anchored via chain past block 255
+            [22, 28, 13, 20, 32, 14], // slot 1: zero direct anchors, only relative to slot 0
+            [1, 2, 0, 1, 2, 0],       // slot 2: near-zero boundary (must not wrap to 31/63)
+        ];
+        let ep_bits = [5u32, 6, 5, 5, 6, 5];
+        let enc_zz = |d: u8, bits: u32| -> u8 {
+            let m = 1u32 << bits;
+            let s = if u32::from(d) >= m / 2 { (d as i32) - (m as i32) } else { d as i32 };
+            if s >= 0 { (s as u8) << 1 } else { (((-s - 1) as u8) << 1) | 1 }
+        };
+        let enc_ref = |er: u8| -> (u8, u8) { (enc_zz(er, 8), 0) };
+
+        let mut acc = DictGraphAcc::<6>::new(ep_bits, [0; 6]);
+        let n = 320usize;
+        let stride = 12usize;
+        for chunk in 0..8u8 {
+            let mut recs = vec![0u8; n * stride];
+            let mut eps = vec![[0u8; 6]; n];
+            for i in 0..n {
+                // Blocks 0..300: even = chain from slot 0 (smooth ramp), odd = chain from slot 1
+                // (nearby colors); blocks 300..312: exact `er = 0` anchors matching even chain;
+                // blocks 312..320 (at i=2..10 in second sub-case): slot 2 near-zero ramp.
+                let (er, target): (usize, [u8; 6]) = if i == 0 {
+                    (1, true_dict[0]) // slot 0 (er - i - 1 = 0)
+                } else if i == 1 {
+                    (3, true_dict[1]) // slot 1 (er - i - 1 = 1)
+                } else if i == 2 && chunk >= 4 {
+                    (5, [0, 1, 0, 0, 1, 0]) // slot 2 (er - i - 1 = 2), stepped near 0
+                } else if chunk >= 4 && i < 20 && i % 2 == 0 {
+                    let step = ((i / 2) as u8).min(6);
+                    (2, [step, step + 1, step, step, step + 1, step])
+                } else if i >= 300 && i % 2 == 1 {
+                    // Exact `er = 0` anchors sitting at Morton neighbor of even `slot 0` chain.
+                    let c = (chunk % 3) as u8;
+                    (0, [18 + c, 37 + c, 15, 16 + c, 32 + c, 15])
+                } else if i % 2 == 0 {
+                    let c = (chunk % 3) as u8;
+                    (2, [18 + c, 37 + c, 15, 16 + c, 32 + c, 15])
+                } else {
+                    let c = (chunk % 3) as u8;
+                    (2, [18 + c, 37 + c, 15, 16 + c, 32 + c, 15])
+                };
+                let base = if er == 0 {
+                    [0u8; 6]
+                } else if er <= i {
+                    eps[i - er]
+                } else {
+                    true_dict[er - i - 1]
+                };
+                eps[i] = target;
+                let s = &mut recs[i * stride..(i + 1) * stride];
+                let (d0, d1) = enc_ref(er as u8);
+                s[0] = d0;
+                s[1] = d1;
+                for k in 0..6 {
+                    let mask = ((1u32 << ep_bits[k]) - 1) as u8;
+                    let diff = target[k].wrapping_sub(base[k]) & mask;
+                    s[2 + k] = enc_zz(diff, ep_bits[k]);
+                }
+            }
+            acc.feed_plain(&recs, stride, false, |s| {
+                [zz(s[2], 5), zz(s[3], 6), zz(s[4], 5), zz(s[5], 5), zz(s[6], 6), zz(s[7], 5)]
+            });
+        }
+        let (solved, fitted) = acc.solve();
+        assert_eq!(fitted, 3);
+        assert_eq!(solved[0], true_dict[0], "anchored slot 0 must recover exact endpoints past block 255");
+        assert_eq!(solved[1], true_dict[1], "relative-only slot 1 must recover exact endpoints via slot 0");
+        assert_eq!(solved[2], true_dict[2], "near-zero slot 2 must not wrap across 0 <-> M-1");
     }
 
     /// Optional local benchmark/check when VICTORY_GAME is set: learns `stream.bcpack.bin` purely
