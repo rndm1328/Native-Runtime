@@ -139,10 +139,15 @@ unsafe extern "system" fn build_batched(this: *mut c_void, game_list: *mut c_voi
     release(this);
 }
 
-/// Buffers no longer ours go to gfx, which releases them once the card is past the lists so far.
+/// Buffers no longer ours go to gfx, which releases (or recycles) them once the card is past
+/// the lists recorded so far.
 unsafe fn release(this: *mut c_void) {
     if let Some(mut b) = this_builder(this) {
-        gfx::release_after_recorded(b.drain_retired());
+        let (retired, then) = b.drain_for_release();
+        match then {
+            Some(cb) => gfx::release_after_recorded_then(retired, cb),
+            None => gfx::release_after_recorded(retired),
+        }
     }
 }
 

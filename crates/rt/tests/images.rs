@@ -301,6 +301,178 @@ fn images_at_each_destination_hold_the_layouts_and_the_geometrys_vertices() {
     }
     assert_eq!(count("rt: images not written: the destination has no card buffer with unordered access holding all of it (the structure reads empty)"), 0);
     assert_eq!(count("rt: image vertex passes (a bottom level's triangle nodes, every build and refit)"), 2);
+
+    // Regression: 16-bit indices placed at the exact tail of a 64 KiB buffer (zero slack bytes
+    // past the last u16), alongside a 32-bit indexed geometry and an emptied geometry whose
+    // vertex buffer has no home. Before branching `image.hlsl::vertices`, the flattened ternary
+    // read 4*n bytes past the end of 16-bit index buffers (GPU page fault on real hardware) and
+    // touched the transform/vertex buffers for emptied geometries.
+    {
+        const PRIMS: usize = 512;
+        const IB16_BYTES: usize = PRIMS * 3 * 2;
+        const BUF_SIZE: usize = 65536;
+        let tail_off = BUF_SIZE - IB16_BYTES;
+        let mut ib16_buf = vec![0u8; BUF_SIZE];
+        for p in 0..PRIMS {
+            let tri: [u16; 3] = [(p % 4) as u16, ((p + 1) % 4) as u16, ((p + 2) % 4) as u16];
+            let at = tail_off + p * 6;
+            ib16_buf[at..at + 6].copy_from_slice(&bytes(&tri));
+        }
+        let (ib16_g, _) = g.game_buffer(&ib16_buf, BUF_SIZE as u64);
+        let ib32: [u32; 6] = [0, 1, 2, 2, 1, 3];
+        let (ib32_g, _) = g.game_buffer(&bytes(&ib32), 0);
+        let mut g16 = tri(vb0, DXGI_FORMAT_R32G32B32_FLOAT, 12, 4);
+        g16.IndexFormat = DXGI_FORMAT_R16_UINT;
+        g16.IndexCount = (PRIMS * 3) as u32;
+        g16.IndexBuffer = ib16_g + tail_off as u64;
+        let mut g32 = tri(vb0, DXGI_FORMAT_R32G32B32_FLOAT, 12, 4);
+        g32.IndexFormat = DXGI_FORMAT_R32_UINT;
+        g32.IndexCount = 6;
+        g32.IndexBuffer = ib32_g;
+        let g_missing = tri(0xDEAD_0000, DXGI_FORMAT_R32G32B32_FLOAT, 12, 30);
+        let geoms_tail = [
+            D3D12_RAYTRACING_GEOMETRY_DESC { Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 { Triangles: g16 } },
+            D3D12_RAYTRACING_GEOMETRY_DESC { Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 { Triangles: g32 } },
+            D3D12_RAYTRACING_GEOMETRY_DESC { Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 { Triangles: g_missing } },
+        ];
+        let blas_tail_in = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            NumDescs: 3,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geoms_tail.as_ptr() },
+            ..Default::default()
+        };
+        let sz = prebuild(&blas_tail_in);
+        let (blas_tail, btp) = g.game_buffer(&[], sz);
+        unsafe { rt::at::build(this_p, &g.list, &[batched(blas_tail, blas_tail_in, &[])], &home) };
+        g.submit();
+        let base = img::first_triangle_byte(3) as usize;
+        // Verify last triangle of the tail-aligned 16-bit geometry.
+        let last_at = base + 64 * (PRIMS - 1);
+        for (k, &vi) in [(PRIMS - 1) % 4, PRIMS % 4, (PRIMS + 1) % 4].iter().enumerate() {
+            for c in 0..3 {
+                let x = f32::from_bits(word(btp, (last_at + 12 * k + 4 * c) as u64));
+                assert!((x - v0[vi][c]).abs() < 1e-5, "tail 16-bit prim vertex {k}.{c}: {x} not {}", v0[vi][c]);
+            }
+        }
+        // Verify 32-bit indexed geometry triangle 1 ([2, 1, 3]).
+        let g32_at = base + 64 * (PRIMS + 1);
+        for (k, &vi) in [2usize, 1, 3].iter().enumerate() {
+            for c in 0..3 {
+                let x = f32::from_bits(word(btp, (g32_at + 12 * k + 4 * c) as u64));
+                assert!((x - v0[vi][c]).abs() < 1e-5, "32-bit prim vertex {k}.{c}: {x} not {}", v0[vi][c]);
+            }
+        }
+        // Verify emptied geometry writes zeroed degenerate vertices (never NaN or OOB).
+        let emp_at = base + 64 * (PRIMS + 2);
+        for w in 0..9 {
+            assert_eq!(word(btp, (emp_at + 4 * w) as u64), 0, "emptied geometry vertex word {w} must be zero");
+        }
+    }
+
+    // Regression: rehydrated static world BLAS whose stored blob leaves less room than
+    // `blas_image_size` must be hosted in our `memdir`-mapped side-image pool instead of being
+    // dropped as empty, with `patch.hlsl` writing `side_title_va >> 8` into the TLAS record +60.
+    {
+        let mut g_rehyd = tri(vb0, DXGI_FORMAT_R32G32B32_FLOAT, 12, 4);
+        let ib32: [u32; 6] = [0, 1, 2, 2, 1, 3];
+        let (ib32_g, _) = g.game_buffer(&bytes(&ib32), 0);
+        g_rehyd.IndexFormat = DXGI_FORMAT_R32_UINT;
+        g_rehyd.IndexCount = 6;
+        g_rehyd.IndexBuffer = ib32_g;
+        let geoms_r = [D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 { Triangles: g_rehyd },
+        }];
+        let rehyd_in = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geoms_r.as_ptr() },
+            ..Default::default()
+        };
+        let (rehyd_dest, _) = g.game_buffer(&[], 256);
+        // Stored serialized header whose DeserializedSizeInBytes (64) is smaller than blas_image_size (256).
+        let hdr = D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER {
+            SerializedSizeInBytesIncludingHeader: 128,
+            DeserializedSizeInBytes: 64,
+            ..Default::default()
+        };
+        let blob_addr = &hdr as *const _ as u64;
+        let rd = [D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: rehyd_dest,
+            Inputs: rehyd_in,
+            SourceAccelerationStructureData: blob_addr,
+            ScratchAccelerationStructureData: 0,
+        }];
+        let (hr, changed) = unsafe { rt::at::rehydrate(this_p, &g.list, &rd, &blob_addr, &home) };
+        assert_eq!(hr.0, 0);
+        assert!(changed);
+        // Build a TLAS referencing the rehydrated BLAS.
+        let mut inst = [0u8; 64];
+        for (i, v) in [1.0f32, 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.].iter().enumerate() {
+            inst[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        inst[48..52].copy_from_slice(&(0xffu32 << 24).to_le_bytes());
+        inst[56..64].copy_from_slice(&rehyd_dest.to_le_bytes());
+        let (inst_g, _) = g.game_buffer(&inst, 0);
+        let tlas_in = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: inst_g },
+            ..Default::default()
+        };
+        let tsz = prebuild(&tlas_in);
+        let (tlas_r, trp) = g.game_buffer(&[], tsz);
+        unsafe { rt::at::build(this_p, &g.list, &[batched(tlas_r, tlas_in, &[])], &home) };
+        g.submit();
+
+        let rec_at = img::instance_offset(1, 0);
+        let blas_ptr = word(trp, rec_at + 56);
+        let blas_sh8 = word(trp, rec_at + 60);
+        assert_eq!(blas_ptr, img::BLAS_POINTER);
+        let side_title_va = u64::from(blas_sh8) << 8;
+        assert_ne!(side_title_va, rehyd_dest, "overflow rehydrate BLAS must redirect to side-image pool");
+        assert!(side_title_va >= 0x18_0000_0000 && side_title_va < 0x1E_0000_0000, "side_title_va {side_title_va:#x} must lie inside memdir side window");
+        let sh = mem::registered_covering(side_title_va, img::blas_image_size(&[2])).expect("side-image pool chunk must be registered in mem");
+        // Copy side-image bytes to a readback buffer and verify V_B marker + triangle 0 vertices.
+        let img_bytes = img::blas_image_size(&[2]);
+        let rb = unsafe {
+            let mut r: Option<ID3D12Resource> = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: img_bytes.max(256),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            g.dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut r).unwrap();
+            let r = r.unwrap();
+            g.list.CopyBufferRegion(&r, 0, &sh.resource, sh.offset, img_bytes);
+            r
+        };
+        g.submit();
+        let rb_ptr = unsafe {
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            p as *const u8
+        };
+        assert_eq!(word(rb_ptr, 16), img::MARKER[0]);
+        assert_eq!(word(rb_ptr, 20), img::MARKER[1]);
+        let t0_at = img::first_triangle_byte(1);
+        for (k, &vi) in [0usize, 1, 2].iter().enumerate() {
+            for c in 0..3 {
+                let x = f32::from_bits(word(rb_ptr, t0_at + 12 * k as u64 + 4 * c as u64));
+                assert!((x - v0[vi][c]).abs() < 1e-5, "side-image rehydrate vertex {k}.{c}: {x} not {}", v0[vi][c]);
+            }
+        }
+    }
+
     unsafe {
         let words = this_p as *mut *mut std::sync::Mutex<rt::Builder>;
         drop(Box::from_raw(words.read()));

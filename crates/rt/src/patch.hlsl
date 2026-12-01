@@ -53,11 +53,16 @@ void main(uint3 id : SV_DispatchThreadID)
         if (less(keys.Load2(mid * 32), want)) lo = mid + 1; else hi = mid;
     }
     uint4 hit = uint4(empty, 0, 0); // our address, geometry base, found
-    if (lo < entries) {
+    uint img_sh8 = (r3.z >> 8) | (r3.w << 24);
+    [branch] if (lo < entries) {
         uint4 e = keys.Load4(lo * 32);
-        if (e.x == want.x && e.y == want.y) hit = uint4(e.zw, keys.Load(lo * 32 + 16), 1);
+        [branch] if (e.x == want.x && e.y == want.y) {
+            uint3 meta = keys.Load3(lo * 32 + 16);
+            hit = uint4(e.zw, meta.x, 1);
+            if (meta.z != 0) img_sh8 = meta.z;
+        }
     }
-    if (hit.w == 0 && (want.x | want.y) != 0) { uint old; post.InterlockedAdd(0, 1, old); }
+    [branch] if (hit.w == 0 && (want.x | want.y) != 0) { uint old; post.InterlockedAdd(0, 1, old); }
     dst.Store4(o, r0);
     dst.Store4(o + 16, r1);
     dst.Store4(o + 32, r2);
@@ -65,7 +70,7 @@ void main(uint3 id : SV_DispatchThreadID)
     uint idmask = hit.w != 0 ? r3.x : (r3.x & 0x00ffffff);
     uint flags = (r3.y & 0x00ffffff) | (r3.y & (records != 0 ? 0x0d000000 : 0x0f000000));
     dst.Store4(o + 48, uint4(idmask, flags, hit.xy));
-    if (records != 0) {
+    [branch] if (records != 0) {
         uint q = i * 128;
         float4 m[3] = { asfloat(r0), asfloat(r1), asfloat(r2) };
         float w[12];
@@ -73,8 +78,8 @@ void main(uint3 id : SV_DispatchThreadID)
         rec.Store4(q, r0);
         rec.Store4(q + 16, r1);
         rec.Store4(q + 32, r2);
-        // +56 the BLAS root (V_B), +60 the game's BLAS address >> 8.
-        rec.Store4(q + 48, uint4(r3.x, r3.y, 5, (r3.z >> 8) | (r3.w << 24)));
+        // +56 the BLAS root (V_B), +60 the BLAS image's title address >> 8.
+        rec.Store4(q + 48, uint4(r3.x, r3.y, 5, img_sh8));
         rec.Store4(q + 64, asuint(float4(w[0], w[1], w[2], w[3])));
         rec.Store4(q + 80, asuint(float4(w[4], w[5], w[6], w[7])));
         rec.Store4(q + 96, asuint(float4(w[8], w[9], w[10], w[11])));

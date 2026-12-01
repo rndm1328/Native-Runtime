@@ -1109,3 +1109,109 @@ fn batched2x_and_morton_codes_by_their_exports() {
     assert_eq!(count(name), before + 2, "each call counted");
     assert_eq!(this, [0; 3], "the object is left as it was");
 }
+
+/// Multi-list / multi-queue regression: recording two batched builds on separate command lists
+/// (one Direct, one Compute) before submitting either, then submitting the second list first on
+/// the Compute queue (out of recording order, concurrent with the Direct queue) must not corrupt
+/// scratch, key snapshots, empty BLAS, instance descriptions, or postbuild buffers, and must pass
+/// the D3D12 debug layer cleanly.
+#[test]
+fn concurrent_lists_and_out_of_order_submit_stay_clean() {
+    const BLAS_A: u64 = DEST + 0x300_0000;
+    const BLAS_B: u64 = DEST + 0x310_0000;
+    const BLAS_C: u64 = DEST + 0x320_0000;
+    const BLAS_D: u64 = DEST + 0x330_0000;
+    const TLAS_1: u64 = DEST + 0x340_0000;
+    const TLAS_2: u64 = DEST + 0x350_0000;
+
+    let _l = LOCK.lock().unwrap();
+    let mut g = Gpu::new();
+    let game = Game::new(&g);
+
+    let ma = quad(1.0);
+    let mb = quad(2.0);
+    let (ga, _) = geometry(&mut g, &ma);
+    let (gb, _) = geometry(&mut g, &mb);
+    let (vba, vbb) = unsafe { (ga.Anonymous.Triangles.VertexBuffer.StartAddress, gb.Anonymous.Triangles.VertexBuffer.StartAddress) };
+    let ga_arr = [ga];
+    let gb_arr = [gb];
+
+    // Step 1: build BLAS_A and BLAS_B on the direct list so they are complete before TLAS builds.
+    game.build(&g, &[batched(BLAS_A, 0, blas_inputs(&ga_arr, 0), &[]), batched(BLAS_B, 0, blas_inputs(&gb_arr, 0), &[])]);
+    g.submit();
+
+    // Prepare separate Direct and Compute command lists recorded BEFORE either is submitted.
+    let (q_comp, alloc_c, list_c, fence_c): (ID3D12CommandQueue, ID3D12CommandAllocator, ID3D12GraphicsCommandList4, ID3D12Fence) = unsafe {
+        let q = g.dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).unwrap();
+        let a = g.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+        let l = g.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &a, None).unwrap();
+        let f = g.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        (q, a, l, f)
+    };
+    let inst1 = [instance_desc(BLAS_A, [0., 0., 5.], 0), instance_desc(BLAS_B, [3., 0., 7.], 1), instance_desc(NOWHERE, [0., 0., 1.], 2)];
+    let inst2 = [instance_desc(BLAS_B, [0., 0., 5.], 0), instance_desc(BLAS_A, [3., 0., 7.], 1), instance_desc(NOWHERE, [0., 0., 1.], 2)];
+    let inst1_va = g.game_buffer(&bytes(&inst1), 0).0;
+    let inst2_va = g.game_buffer(&bytes(&inst2), 0).0;
+    let (post1_va, post1_ptr) = g.game_buffer(&[], 256);
+    let (post2_va, post2_ptr) = g.game_buffer(&[], 256);
+    let post1 = [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC { DestBuffer: post1_va, InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE }];
+    let post2 = [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC { DestBuffer: post2_va, InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE }];
+
+    // Record Direct list FIRST (caches keys snapshot on first TLAS, allocates scratch/post/ours).
+    game.build(
+        &g,
+        &[
+            batched(BLAS_C, 0, blas_inputs(&ga_arr, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0), &post1),
+            batched(TLAS_1, 0, tlas_inputs(inst1_va, inst1.len() as u32), &[]),
+        ],
+    );
+    // Record Compute list SECOND (reuses cached keys snapshot, own scratch/post/ours/empty).
+    unsafe {
+        rt::at::build(
+            game.this(),
+            &list_c,
+            &[
+                batched(BLAS_D, 0, blas_inputs(&gb_arr, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0), &post2),
+                batched(TLAS_2, 0, tlas_inputs(inst2_va, inst2.len() as u32), &[]),
+            ],
+            &home,
+        );
+        list_c.Close().unwrap();
+    }
+
+    // Submit Compute list FIRST (reverse of recording order!), with the Direct queue waiting on
+    // the GPU fence before executing its own list (so both lists were recorded concurrently and
+    // run out of recording order across Direct and Compute queues).
+    unsafe {
+        let cmd_c: ID3D12CommandList = list_c.clone().into();
+        q_comp.ExecuteCommandLists(&[Some(cmd_c)]);
+        q_comp.Signal(&fence_c, 1).unwrap();
+        g.queue.Wait(&fence_c, 1).unwrap();
+    }
+    g.submit();
+    unsafe {
+        if fence_c.GetCompletedValue() < 1 {
+            let ev = CreateEventW(None, false, false, None).unwrap();
+            fence_c.SetEventOnCompletion(1, ev).unwrap();
+            WaitForSingleObject(ev, INFINITE);
+            let _ = windows::Win32::Foundation::CloseHandle(ev);
+        }
+        drop((list_c, alloc_c, q_comp, fence_c));
+    }
+
+    let c1 = unsafe { (post1_ptr as *const u64).read_volatile() };
+    let c2 = unsafe { (post2_ptr as *const u64).read_volatile() };
+    assert!(c1 > 0 && c2 > 0, "both queues wrote valid compacted sizes: c1={c1}, c2={c2}");
+
+    // Verify both TLAS_1 and TLAS_2 produce exact ray-hit agreement against CPU reference.
+    let q = Query::new(&mut g, &rays(), QUERY);
+    let place1 = [(0usize, [0., 0., 5.]), (1usize, [3., 0., 7.])];
+    let place2 = [(1usize, [0., 0., 5.]), (0usize, [3., 0., 7.])];
+    let want1 = reference(&[&ma, &mb], &place1, &rays());
+    let want2 = reference(&[&ma, &mb], &place2, &rays());
+    agree(&q.run(&mut g, TLAS_1), &want1, &[vba, vbb]);
+    agree(&q.run(&mut g, TLAS_2), &want2, &[vbb, vba]);
+
+    drop(game);
+    g.submit();
+}
