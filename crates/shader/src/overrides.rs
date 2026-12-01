@@ -13,7 +13,7 @@
 //! `shader-tool show <key>` writes a program's readable form, the starting point for an
 //! `.hlsl` here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -29,6 +29,7 @@ pub struct Override {
 }
 
 static USED: host::Counter = host::Counter::new("shader: programs replaced from the override folder (mods\\shaders)");
+static INDEX_SKIPS: host::Counter = host::Counter::new("shader: override lookups short-circuited by directory index (0 filesystem reads)");
 
 /// The folder, or None when overrides are off.
 pub fn folder() -> Option<PathBuf> {
@@ -38,14 +39,59 @@ pub fn folder() -> Option<PathBuf> {
     Some(host::paths::mods_dir().join("shaders"))
 }
 
+/// Scans `dir` once for lowercase stems of `.dxil` / `.hlsl` files so misses never issue per-key
+/// `fs::read` syscalls or grow `SEEN`. Missing or empty folders return an empty set.
+fn scan_dir_stems(dir: &Path) -> HashSet<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return HashSet::new();
+    };
+    let mut stems = HashSet::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !(ext.eq_ignore_ascii_case("dxil") || ext.eq_ignore_ascii_case("hlsl")) {
+            continue;
+        }
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            if !stem.is_empty() && stem.chars().all(|c| c.is_ascii_hexdigit()) {
+                stems.insert(stem.to_ascii_lowercase());
+            }
+        }
+    }
+    stems
+}
+
+fn dir_has_candidate(dir: &Path, key: &str) -> bool {
+    static INDEX: OnceLock<Mutex<HashMap<PathBuf, Arc<HashSet<String>>>>> = OnceLock::new();
+    let idx = {
+        let mut g = INDEX.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+        g.entry(dir.to_path_buf()).or_insert_with(|| Arc::new(scan_dir_stems(dir))).clone()
+    };
+    if idx.is_empty() {
+        return false;
+    }
+    if key.bytes().all(|b| !b.is_ascii_uppercase()) {
+        idx.contains(key)
+    } else {
+        idx.contains(&key.to_ascii_lowercase())
+    }
+}
+
 /// The override for program `key` (its container digest, 32 hex digits: `digest`), for a
 /// stage compiled with `profile` (vs_6_6, ps_6_6, cs_6_6, ms_6_6, gs_6_6): looked up once per
 /// run per key.
 pub fn find(key: &str, profile: &str) -> Option<Override> {
-    static SEEN: OnceLock<Mutex<HashMap<String, Option<Override>>>> = OnceLock::new();
+    static SEEN: OnceLock<Mutex<HashMap<(PathBuf, String), Option<Override>>>> = OnceLock::new();
     let dir = folder()?;
+    if !dir_has_candidate(&dir, key) {
+        INDEX_SKIPS.hit();
+        return None;
+    }
     let m = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(o) = m.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
+    let cache_key = (dir.clone(), key.to_ascii_lowercase());
+    if let Some(o) = m.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key) {
         return o.clone();
     }
     let o = find_in(&dir, key, profile);
@@ -53,7 +99,7 @@ pub fn find(key: &str, profile: &str) -> Option<Override> {
         USED.hit();
         host::log!("shader: program {key} replaced by {}{}", o.from.display(), if o.bind.is_some() { " (with its .bind)" } else { "" });
     }
-    m.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), o.clone());
+    m.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, o.clone());
     o
 }
 
@@ -128,5 +174,30 @@ mod tests {
         assert!(folder().is_none());
         std::env::remove_var("VICTORY_SHADER_OVERRIDES");
         assert!(folder().is_some_and(|f| f.ends_with(r"mods\shaders")));
+    }
+
+    /// Directory stem index short-circuits missing/empty folders and non-matching keys without
+    /// growing `SEEN` or issuing per-key filesystem reads.
+    #[test]
+    fn directory_index_short_circuits_missing_and_empty_folders() {
+        let missing = std::env::temp_dir().join(format!("victory-overrides-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        assert!(scan_dir_stems(&missing).is_empty());
+        assert!(!dir_has_candidate(&missing, "00ab12cd34ef567800ab12cd34ef5678"));
+
+        let empty = dir("empty-index");
+        assert!(scan_dir_stems(&empty).is_empty());
+        assert!(!dir_has_candidate(&empty, "00ab12cd34ef567800ab12cd34ef5678"));
+
+        let populated = dir("populated-index");
+        std::fs::write(populated.join("AABBCCDD001122334455667788990011.DXIL"), b"dxil").unwrap();
+        std::fs::write(populated.join("11111111222222223333333344444444.bind"), b"bind-only").unwrap();
+        std::fs::write(populated.join("README.txt"), b"ignore").unwrap();
+        assert!(dir_has_candidate(&populated, "aabbccdd001122334455667788990011"));
+        assert!(dir_has_candidate(&populated, "AABBCCDD001122334455667788990011"));
+        assert!(!dir_has_candidate(&populated, "11111111222222223333333344444444"), ".bind without .dxil/.hlsl is not a candidate");
+        assert!(!dir_has_candidate(&populated, "deadbeefdeadbeefdeadbeefdeadbeef"));
+        let _ = std::fs::remove_dir_all(&empty);
+        let _ = std::fs::remove_dir_all(&populated);
     }
 }
