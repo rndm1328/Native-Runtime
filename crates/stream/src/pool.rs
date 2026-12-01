@@ -332,6 +332,24 @@ impl Pool {
     /// read (run as1: 837,263 binds into tiles whose arrived bytes had all been taken for
     /// described textures' and never reached the window; the game's memory held buffers' bytes
     /// there, the card read zeros). False: the tile is not in the GPU view, or holds no page.
+    /// Count how many window tiles in `wanted` currently have a mapped GPU page and lack card
+    /// memory in `card`, so `before_submits` can allocate a window heap off `wire_lock` first.
+    pub fn window_fill_need(&self, wanted: &[u64], card: &impl Card) -> u64 {
+        let mut need = 0u64;
+        for &gpu in wanted {
+            if gpu < self.gpu_base {
+                continue;
+            }
+            let t = ((gpu - self.gpu_base) / TILE) as u32;
+            if let Some(tile) = self.tiles.get(t as usize) {
+                if tile.gpu && tile.page != NONE && !card.window_holds(t) {
+                    need += 1;
+                }
+            }
+        }
+        need
+    }
+
     pub fn window_fill(&mut self, gpu: u64, card: &mut impl Card) -> bool {
         if gpu < self.gpu_base {
             return false;
@@ -478,6 +496,19 @@ impl Pool {
     /// Ensure every GPU-mapped tile of `[gpu, gpu + len)` has card memory in the window buffer,
     /// even if its arrived bytes were earlier skipped as described textures' (`WHY_TEXTURES`).
     /// Returns true if any tile was newly filled.
+    /// Count how many tiles in `[gpu, gpu + len)` currently have a mapped GPU page and lack card
+    /// memory in `card`, so `on_gpu_use(Buffer)` can allocate a window heap off `wire_lock` first.
+    pub fn fill_range_need(&self, gpu: u64, len: u64, card: &impl Card) -> u64 {
+        let mut need = 0u64;
+        for t in self.tiles_of(gpu, len) {
+            let tile = self.tiles[t as usize];
+            if tile.gpu && tile.page != NONE && !card.window_holds(t) {
+                need += 1;
+            }
+        }
+        need
+    }
+
     pub fn fill_range(&mut self, gpu: u64, len: u64, card: &mut impl Card) -> bool {
         let mut filled = false;
         for t in self.tiles_of(gpu, len) {

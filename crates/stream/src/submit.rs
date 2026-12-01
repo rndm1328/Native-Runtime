@@ -77,6 +77,9 @@ pub(crate) enum Op {
     /// non-simultaneous-access texture whose prior write/tilemapping ran on another queue (error
     /// 1047); runs off `wire_lock` on the background submitter thread.
     WaitComplete { fence: ID3D12Fence, value: u64 },
+    /// GPU-side `ID3D12CommandQueue::Wait(fence, value)` before subsequent command-list
+    /// executions (`Op::Run`), ordering GPU copy ops without CPU-blocking the submitter thread.
+    QueueWait { fence: ID3D12Fence, value: u64 },
 }
 
 impl Op {
@@ -87,17 +90,19 @@ impl Op {
             Op::Signal { .. } => 3,
             Op::ZeroSweepInit { .. } => 4,
             Op::WaitComplete { .. } => 5,
+            Op::QueueWait { .. } => 6,
         }
     }
 }
 
-const KINDS: [&str; 6] = [
+const KINDS: [&str; 7] = [
     "idle",
     "UpdateTileMappings",
     "ExecuteCommandLists and Signal",
     "a gate Signal",
     "zero-tile sweep init",
     "cross-queue fence wait",
+    "cross-queue GPU wait",
 ];
 
 /// Every submitter's (a run has one to three; a test process several): calls queued, not yet made.
@@ -118,6 +123,8 @@ struct Shared {
     track_redundant_nulls: bool,
     /// Whether this submitter is the primary sync copy queue (updates `IN`/`COPY_SIGNALLED`).
     is_primary_sync: bool,
+    /// Per-queue diagnostic counter name for `Op::WaitComplete` CPU wait time.
+    wait_metric: &'static str,
     /// Per-submitter lock-free diagnostics for hang/removal reports.
     queued: AtomicUsize,
     in_kind: AtomicU8,
@@ -240,12 +247,20 @@ impl Submitter {
         participate_page_batch: bool,
         is_primary_sync: bool,
     ) -> Submitter {
+        let wait_metric = if is_primary_sync {
+            "stream: microseconds q_sync submitter waited for cross-queue fence completion"
+        } else if thread_name.contains("tex") {
+            "stream: microseconds q_tex submitter waited for cross-queue fence completion"
+        } else {
+            "stream: microseconds q_unmap submitter waited for cross-queue fence completion"
+        };
         let shared = Arc::new(Shared {
             ops: Mutex::new((VecDeque::new(), false, 0)),
             more: Condvar::new(),
             sweep_pending: AtomicUsize::new(0),
             track_redundant_nulls,
             is_primary_sync,
+            wait_metric,
             queued: AtomicUsize::new(0),
             in_kind: AtomicU8::new(0),
             signalled: AtomicU64::new(0),
@@ -1337,7 +1352,17 @@ fn make(q: &ID3D12CommandQueue, op: Op, s: &Shared, wait_ev: Option<windows::Win
             while fence.GetCompletedValue() < value {
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
-            host::meter::count("stream: microseconds submitter waited for cross-queue fence completion", t.elapsed().as_micros() as u64, false);
+            let us = t.elapsed().as_micros() as u64;
+            host::meter::count("stream: microseconds submitter waited for cross-queue fence completion", us, false);
+            host::meter::count(s.wait_metric, us, false);
+        },
+        Op::QueueWait { fence, value } => unsafe {
+            if fence.GetCompletedValue() >= value {
+                return;
+            }
+            if let Err(e) = q.Wait(&fence, value) {
+                host::log!("stream: copy-queue GPU Wait({value}) refused: {e}");
+            }
         },
     }
 }

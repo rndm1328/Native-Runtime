@@ -36,6 +36,11 @@ impl Runs {
         (c, at)
     }
 
+    /// Whether `take(len, align)` can succeed immediately without adding a new chunk.
+    pub fn can_take(&self, len: u64, align: u64) -> bool {
+        self.free.iter().any(|&(_, s, l)| s.next_multiple_of(align) + len <= s + l)
+    }
+
     /// A run of `len` units starting at a multiple of `align`: (chunk, start). None when no
     /// chunk has room: make one of `chunk_for(len)` units and `add` it.
     pub fn take(&mut self, len: u64, align: u64) -> Option<(usize, u64)> {

@@ -775,29 +775,82 @@ fn watch_holds() {
     }
 }
 
+/// Per-heap-kind single-flight gates (`HeapKind` index 0..4) ensuring at most one thread per kind
+/// executes an off-lock 64 MiB `CreateHeap` at a time. Strict lock order: `HEAP_MAKING` -> brief
+/// `wire_lock` (re-check / install); NEVER acquire `HEAP_MAKING` while holding `wire_lock`.
+static HEAP_MAKING: [Mutex<()>; 4] = [Mutex::new(()), Mutex::new(()), Mutex::new(()), Mutex::new(())];
+
 /// e3: the heaps the card runs low on, made without the lock (a 64 MiB CreateHeap takes
 /// milliseconds) and then added under it: a mapping call of the game's never makes one.
+/// Uses `try_lock` on `HEAP_MAKING` per kind so `maintainer` never duplicates an in-flight
+/// off-lock `CreateHeap` already running on another thread.
 fn make_heaps_ahead() {
     let want = live(&mut wire_lock!(bg))
         .and_then(|l| l.card.as_ref())
-        .map(|c| (c.heaps_wanted(), c.small_heap_wanted()));
-    let Some(((dev, tiles, pages), small)) = want else { return };
-    let made: Vec<_> = [(tiles, false, crate::card::TEXTURE_TILES), (pages, true, crate::card::WINDOW_HEAP)]
-        .into_iter()
-        .filter_map(|(n, p, f)| n.and_then(|n| crate::card::make_heap(&dev, n, f).ok().map(|h| (h, n, p))))
-        .collect();
-    let made_small = small.and_then(|(sdev, n)| crate::card::make_heap(&sdev, n, crate::card::TEXTURE_TILES).ok().map(|h| (h, n)));
-    if made.is_empty() && made_small.is_none() {
-        return;
+        .map(|c| {
+            let (_, tiles, pages) = c.heaps_wanted();
+            (tiles.is_some(), pages.is_some(), c.small_heap_wanted().is_some(), c.placed_heap_wanted().is_some())
+        });
+    let Some((want_tile, want_page, want_small, want_placed)) = want else { return };
+
+    let try_make = |kind: crate::card::HeapKind, flags: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS, ask: fn(&D3dCard) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Device, u64)>, add: fn(&mut D3dCard, windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)| {
+        let Ok(_flight) = HEAP_MAKING[kind as usize].try_lock() else {
+            crate::card::D3dCard::note_heap_race_saved();
+            return;
+        };
+        let target = {
+            let mut g = wire_lock!(bg);
+            live(&mut g).and_then(|l| l.card.as_ref()).and_then(ask)
+        };
+        let Some((dev, tiles)) = target else {
+            crate::card::D3dCard::note_heap_race_saved();
+            return;
+        };
+        if let Ok(h) = crate::card::make_heap(&dev, tiles, flags) {
+            let mut g = wire_lock!(bg);
+            if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
+                add(c, h, tiles);
+            }
+        }
+    };
+
+    if want_tile {
+        try_make(
+            crate::card::HeapKind::Tile,
+            crate::card::TEXTURE_TILES,
+            |c| {
+                let (d, t, _) = c.heaps_wanted();
+                t.map(|n| (d, n))
+            },
+            |c, h, n| c.add_heap(h, n, false),
+        );
     }
-    let mut g = wire_lock!(bg);
-    if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-        for (h, n, p) in made {
-            c.add_heap(h, n, p);
-        }
-        if let Some((h, n)) = made_small {
-            c.add_small_heap(h, n);
-        }
+    if want_page {
+        try_make(
+            crate::card::HeapKind::Window,
+            crate::card::WINDOW_HEAP,
+            |c| {
+                let (d, _, p) = c.heaps_wanted();
+                p.map(|n| (d, n))
+            },
+            |c, h, n| c.add_heap(h, n, true),
+        );
+    }
+    if want_small {
+        try_make(
+            crate::card::HeapKind::Small,
+            crate::card::TEXTURE_TILES,
+            |c| c.small_heap_wanted(),
+            |c, h, n| c.add_small_heap(h, n),
+        );
+    }
+    if want_placed {
+        try_make(
+            crate::card::HeapKind::Placed,
+            crate::card::TEXTURE_TILES,
+            |c| c.placed_heap_wanted(),
+            |c, h, n| c.add_placed_heap(h, n),
+        );
     }
 }
 
@@ -916,9 +969,19 @@ fn before_submits() {
     if !wanted.is_empty() {
         let work = {
             let mut g = wire_lock!();
+            let fill_on = crate::card::fill_at_bind();
+            let need = if fill_on {
+                live(&mut g)
+                    .and_then(|l| l.card.as_ref().map(|c| l.pool.window_fill_need(&wanted, c)))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if need > 0 {
+                g = window_tiles_ahead(g, need);
+            }
             if let Some(l) = live(&mut g) {
                 if let Some(c) = l.card.as_mut() {
-                    let fill_on = crate::card::fill_at_bind();
                     let mut any_zeroed = false;
                     for va in wanted {
                         if fill_on && l.pool.window_fill(va, c) {
@@ -1038,6 +1101,12 @@ fn on_gpu_use(u: gfx::GpuUse) {
         gfx::GpuUse::Buffer { va, len } => {
             let work = {
                 let mut g = wire_lock!();
+                let need = live(&mut g)
+                    .and_then(|l| l.card.as_ref().map(|c| l.pool.fill_range_need(va, len, c)))
+                    .unwrap_or(0);
+                if need > 0 {
+                    g = window_tiles_ahead(g, need);
+                }
                 let Some(l) = live(&mut g) else { return };
                 let id = id_of(&mut l.ids, &mut l.keys, &mut l.next_id, (va, len, false));
                 match l.card.as_mut() {
@@ -1061,8 +1130,8 @@ fn on_gpu_use(u: gfx::GpuUse) {
                 KNOWN_USES.hit();
                 return;
             }
-            // The card texture a new description needs is made between two takes of the lock, not
-            // under it (run 17: this site held the lock 13.8 s, the texture's creation in it).
+            // The card texture or shared heap a new description needs is made between two takes of
+            // the lock, not under it (run 17: this site held the lock 13.8 s, creation inside it).
             let pre = {
                 let mut g = wire_lock!();
                 let Some(l) = live(&mut g) else { return };
@@ -1074,18 +1143,59 @@ fn on_gpu_use(u: gfx::GpuUse) {
                         work.dispatch();
                         return;
                     }
-                    crate::card::Pre::Make(p) => p,
+                    other => other,
                 }
             };
-            let t_mk = std::time::Instant::now();
-            let made = pre.make();
-            host::frames::add_tex_make_us(t_mk.elapsed().as_micros() as u64);
-            let work = {
-                let mut g = wire_lock!();
-                let Some(l) = live(&mut g) else { return };
-                describe_texture(l, va, desc, made)
-            };
-            work.dispatch();
+            match pre {
+                crate::card::Pre::Heap(h) => {
+                    let t_mk = std::time::Instant::now();
+                    let kind = h.kind();
+                    let is_placed = h.is_placed();
+                    let _flight = HEAP_MAKING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+                    // Re-check under single-flight gate: another thread may already have added a heap.
+                    let needed = {
+                        let mut g = wire_lock!();
+                        live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| h.recheck_needed(c))
+                    };
+                    let heap = match needed {
+                        Some((dev, tiles)) => crate::card::PreHeap::make_with(&dev, tiles, is_placed),
+                        None => {
+                            crate::card::D3dCard::note_heap_race_saved();
+                            None
+                        }
+                    };
+                    let made_us = t_mk.elapsed().as_micros() as u64;
+                    if heap.is_some() {
+                        host::frames::add_tex_make_us(made_us);
+                    }
+                    let work = {
+                        let mut g = wire_lock!();
+                        let Some(l) = live(&mut g) else { return };
+                        if let (Some((heap_obj, tiles, placed)), Some(c)) = (heap, l.card.as_mut()) {
+                            if placed {
+                                c.add_placed_heap(heap_obj, tiles);
+                            } else {
+                                c.add_small_heap(heap_obj, tiles);
+                            }
+                        }
+                        describe_texture(l, va, desc, None)
+                    };
+                    drop(_flight);
+                    work.dispatch();
+                }
+                crate::card::Pre::Make(p) => {
+                    let t_mk = std::time::Instant::now();
+                    let made = p.make();
+                    host::frames::add_tex_make_us(t_mk.elapsed().as_micros() as u64);
+                    let work = {
+                        let mut g = wire_lock!();
+                        let Some(l) = live(&mut g) else { return };
+                        describe_texture(l, va, desc, made)
+                    };
+                    work.dispatch();
+                }
+                crate::card::Pre::Nothing | crate::card::Pre::Here => unreachable!(),
+            }
         }
     }
 }
@@ -1178,13 +1288,12 @@ fn convert_batch(batch: Vec<(u64, u64, u64, u64)>) {
         let mut g = wire_lock!(task);
         let Some(l) = live(&mut g) else { return };
         let mut out = Vec::with_capacity(batch.len());
-        let mut free_budget = l.card.as_ref().map_or(0, |c| c.tiles_free_now());
         for (range, gpu, len, ticket) in batch {
             if !l.pool.complete(gpu, len) {
                 continue;
             }
             let (Some(pages), Some(c)) = (l.pool.pages_of(gpu, len), l.card.as_mut()) else { continue };
-            if let Some(p) = c.plan_with_budget(range, gpu, len, ticket, &mut free_budget) {
+            if let Some(p) = c.plan_no_heap(range, gpu, len, ticket) {
                 out.push((p, pages, gpu, len));
             }
         }
@@ -1206,8 +1315,35 @@ fn convert_batch(batch: Vec<(u64, u64, u64, u64)>) {
     }
     if !ready.is_empty() {
         let mut g = wire_lock!(task);
-        if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-            for job in ready {
+        for job in ready {
+            // Never call CreateHeap(64 MiB) inline under `wire_lock`, and serialize off-lock
+            // tile-heap creation through `HEAP_MAKING[Tile]` so concurrent `tex-conv` workers
+            // re-check and never spawn duplicate 64 MiB VRAM heaps.
+            while live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| c.tile_heap_needed_for(&job)).is_some() {
+                drop(g);
+                let _flight = HEAP_MAKING[crate::card::HeapKind::Tile as usize].lock().unwrap_or_else(|e| e.into_inner());
+                g = wire_lock!(task);
+                let Some((dev, tiles)) = live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| c.tile_heap_needed_for(&job)) else {
+                    crate::card::D3dCard::note_heap_race_saved();
+                    drop(_flight);
+                    break;
+                };
+                drop(g);
+                let heap = crate::card::make_heap(&dev, tiles, crate::card::TEXTURE_TILES);
+                g = wire_lock!(task);
+                match (heap, live(&mut g).and_then(|l| l.card.as_mut())) {
+                    (Ok(h), Some(c)) => {
+                        c.add_heap(h, tiles, false);
+                        crate::card::D3dCard::note_finish_heap_offlock();
+                    }
+                    _ => {
+                        drop(_flight);
+                        break;
+                    }
+                }
+                drop(_flight);
+            }
+            if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
                 c.finish(job);
             }
         }
@@ -1305,14 +1441,14 @@ static XG_UNMATCHED: host::Counter = host::Counter::new("xg: copies into an addr
 pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: usize) -> bool {
     // Textures are keyed by their GPU address: an address in the pool's processor window is the
     // same bytes at the GPU window's offset (two windows, mem 091c61b).
-    let (base, job) = {
+    let (base, plan) = {
         let mut g = wire_lock!();
         let Some(l) = live(&mut g) else { return false };
         let base = if l.cpu != l.gpu && (l.cpu..l.cpu + l.window).contains(&base) { base - l.cpu + l.gpu } else { base };
-        let job = l.card.as_mut().and_then(|c| c.begin_rows(base, sub));
+        let plan = l.card.as_mut().and_then(|c| c.plan_rows(base, sub));
         // No texture of ours, but one gfx made itself at the address: the rows go onto it.
         // ponytail: converted under the lock (the textures seen are small); a worker if one is not.
-        if job.is_none() {
+        if plan.is_none() {
             let gfx = mem::home(base).filter(|h| h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension != windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_BUFFER);
             if let (Some(c), Some(h)) = (l.card.as_mut(), gfx) {
                 // SAFETY: the caller vouches for `src`.
@@ -1321,9 +1457,9 @@ pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: 
                 }
             }
         }
-        (base, job)
+        (base, plan)
     };
-    let Some(mut job) = job else {
+    let Some(plan) = plan else {
         XG_UNMATCHED.hit();
         crate::card::note_fill(base, crate::card::XG_NO_TEXTURE, 0);
         // The first misses with mem's book of the address (lane B): a home of gfx's, the pool, or
@@ -1334,6 +1470,7 @@ pub unsafe fn xg_rows(base: u64, sub: u32, src: *const u8, pitch: usize, plane: 
         }
         return false;
     };
+    let Some(mut job) = plan.make() else { return true };
     // SAFETY: the caller vouches for `src`.
     unsafe { job.fill_rows(src, pitch, plane) };
     let mut g = wire_lock!();
@@ -1359,15 +1496,15 @@ fn texture_mapped_now(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D1
         return;
     };
     let cpu = if (l.gpu..l.gpu + l.window).contains(&va) { va - l.gpu + l.cpu } else { va };
-    let job = match l.card.as_mut() {
-        Some(c) => c.texture_mapped(va, cpu, res, d),
+    let plan = match l.card.as_mut() {
+        Some(c) => c.plan_texture_mapped(va, cpu, res, d),
         None => {
             host::stub!("stream: a texture mapped with no card (not converted)");
             None
         }
     };
     drop(g);
-    fill_and_finish(job.into_iter().collect(), false);
+    fill_and_finish_plans(plan.into_iter().collect(), false);
 }
 
 /// Once a frame (gfx, after a present; None: released ones dropped, nothing converted) and at a
@@ -1381,55 +1518,56 @@ fn mapped_frame(only: Option<u64>) {
 }
 
 fn mapped_frame_now(only: Option<u64>) {
-    let jobs = {
+    let plans = {
         let mut g = wire_lock!(bg);
         let t = std::time::Instant::now();
         let l = live(&mut g);
         host::meter::count("stream: microseconds entering the pool at an unmap (settle; under the wire lock)", t.elapsed().as_micros() as u64, false);
         let t = std::time::Instant::now();
-        let jobs = match l.and_then(|l| l.card.as_mut()) {
-            Some(c) => c.mapped_frame(only, &crate::bink::is_plane),
+        let plans = match l.and_then(|l| l.card.as_mut()) {
+            Some(c) => c.plan_mapped_frame(only, &crate::bink::is_plane),
             None => return,
         };
         if only.is_some() {
             host::meter::count("stream: microseconds beginning unmap conversions (under the wire lock)", t.elapsed().as_micros() as u64, false);
         }
-        jobs
+        plans
     };
-    fill_and_finish(jobs, only.is_some());
+    fill_and_finish_plans(plans, only.is_some());
 }
 
 static NOT_READABLE: host::Counter = host::Counter::new("stream: processor-written textures whose bytes were not all readable when converted (not converted; checked outside the wire lock)");
 
-/// Whole-texture conversions begun under the lock: filled from the game's bytes without it (on
-/// the calling thread: the console's card sees a processor write at once, so the game's next
-/// submit must find it converted), then copied in under it.
-fn fill_and_finish(jobs: Vec<(Job, u64, usize)>, at_unmap: bool) {
-    if jobs.is_empty() {
+/// Whole-texture conversion plans begun under `wire_lock`: readability check, staging allocation
+/// (`plan.make()`), and console->linear conversion all run outside `wire_lock`, then filled jobs
+/// are recorded on `q_sync` under a brief `wire_lock` hold.
+fn fill_and_finish_plans(plans: Vec<crate::card::WholePlan>, at_unmap: bool) {
+    if plans.is_empty() {
         return;
     }
-    // Readable checked here, outside the wire lock, just before the read (the game's memory is
-    // not under that lock). An unreadable one's job is dropped (its staging goes back).
     let mut gone = Vec::new();
-    let filled: Vec<Job> = jobs
+    let filled: Vec<Job> = plans
         .into_iter()
-        .filter_map(|(mut j, at, len)| {
+        .filter_map(|plan| {
+            let (at, len) = (plan.cpu, plan.cpu_len);
             if !crate::card::readable(at, len as u64) {
                 NOT_READABLE.hit();
                 host::log!("stream: a texture the processor wrote: its {len} bytes are not all readable at {at:#x} (not converted)");
                 host::stub!("stream: a processor-written texture whose bytes are not all readable (not converted)");
-                // At an unmap the mapped texture is converted no more (as when this was asked
-                // under the lock); at a first map or a Bink decode it is kept, as before.
                 if at_unmap {
                     gone.push(at);
                 }
                 return None;
             }
+            let (mut j, at, len) = plan.make()?;
             // SAFETY: readable just now; the game's own bytes.
             j.fill(unsafe { std::slice::from_raw_parts(at as *const u8, len) });
             Some(j)
         })
         .collect();
+    if gone.is_empty() && filled.is_empty() {
+        return;
+    }
     let mut g = wire_lock!(bg);
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         for at in gone {
@@ -1442,7 +1580,7 @@ fn fill_and_finish(jobs: Vec<(Job, u64, usize)>, at_unmap: bool) {
 }
 
 /// Bink decoded a frame into the planes at processor addresses `planes`: their textures are
-/// converted, the lock held only to make the uploads and record the copies.
+/// converted, with staging allocation and conversion both running outside `wire_lock`.
 pub fn bink_decoded(planes: &[u64]) {
     if let Err(Conv::Planes(planes)) = hand(Conv::Planes(planes.to_vec()), true) {
         bink_decoded_now(&planes);
@@ -1450,14 +1588,14 @@ pub fn bink_decoded(planes: &[u64]) {
 }
 
 fn bink_decoded_now(planes: &[u64]) {
-    let jobs = {
+    let plans = {
         let mut g = wire_lock!(bg);
         match live(&mut g).and_then(|l| l.card.as_mut()) {
-            Some(c) => c.begin_planes(planes),
+            Some(c) => c.plan_planes(planes),
             None => return,
         }
     };
-    fill_and_finish(jobs, false);
+    fill_and_finish_plans(plans, false);
 }
 
 /// A DirectStorage completion wrote `len` bytes at `va`.
@@ -1475,7 +1613,17 @@ static WINDOW_AHEAD: host::Counter = host::Counter::new("stream: window tile hea
 /// lock (run 19: 44 heaps made inline). Only when short; the guard is handed back.
 fn window_tiles_ahead(mut g: WireGuard, n: u64) -> WireGuard {
     let caller = g.caller;
-    let Some((dev, tiles)) = live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| c.window_heap_wanted(n)) else { return g };
+    if live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| c.window_heap_wanted(n)).is_none() {
+        return g;
+    }
+    drop(g);
+    let _flight = HEAP_MAKING[crate::card::HeapKind::Window as usize].lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = wire_lock!(caller);
+    let Some((dev, tiles)) = live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| c.window_heap_wanted(n)) else {
+        crate::card::D3dCard::note_heap_race_saved();
+        drop(_flight);
+        return g;
+    };
     drop(g);
     let heap = crate::card::make_heap(&dev, tiles, crate::card::WINDOW_HEAP);
     let mut g = wire_lock!(caller);
@@ -1483,6 +1631,7 @@ fn window_tiles_ahead(mut g: WireGuard, n: u64) -> WireGuard {
         WINDOW_AHEAD.hit();
         c.add_heap(h, tiles, true);
     }
+    drop(_flight);
     g
 }
 
