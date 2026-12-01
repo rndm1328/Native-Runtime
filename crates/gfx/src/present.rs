@@ -264,7 +264,9 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
     } else {
         unsafe { *p.source_rects }
     };
-    let presents = PRESENTS.hit();
+    static PRESENT_SEQ: AtomicU64 = AtomicU64::new(0);
+    PRESENTS.hit();
+    let presents = PRESENT_SEQ.fetch_add(1, Relaxed) + 1;
     {
         static LAST_DRAWS: AtomicU64 = AtomicU64::new(0);
         let d = crate::TALLIED[crate::DRAW].get();

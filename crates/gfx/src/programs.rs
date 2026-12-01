@@ -86,6 +86,13 @@ fn kept_container(c: &[u8]) -> std::sync::Arc<[u8]> {
 }
 
 pub(crate) static PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made (slot 86)");
+/// Globally unique, monotonic pipeline ID sequence (`host::Counter::hit` shards across threads past 64).
+static NEXT_PIPELINE: AtomicU64 = AtomicU64::new(0);
+
+fn next_pipeline_number() -> u64 {
+    PIPELINES.hit();
+    NEXT_PIPELINE.fetch_add(1, Relaxed) + 1
+}
 pub(crate) static MISSING_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines with a program missing (made with no real pipeline: skip mode)");
 static DRIVER_FAULTS: host::Counter = host::Counter::new("gfx: pipelines not made: the driver's compiler faults on a program of theirs (VICTORY_DRIVER_FAULTS names it; their draws and dispatches are left out and counted)");
 
@@ -253,7 +260,7 @@ pub(crate) fn make(dev: &ID3D12Device, stream: &[u8], real_root: *mut std::ffi::
 
 /// The game's stream made ready for the PC (lane B's prebuild makes it with pipelib the same way).
 pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut std::ffi::c_void, root_key: u64) -> Result<Prepared<'a>, Lacks> {
-    let n = PIPELINES.hit();
+    let n = next_pipeline_number();
     LAST.set(n);
     describe(n, stream, root_key);
     let mut s = stream.to_vec();
@@ -578,7 +585,7 @@ fn record(n: u64, progs: &[(&'static str, [u8; 16], usize, &[u8])], refused: Opt
 
 /// A compute pipeline (slot 62's standard description): the real one, or (skip mode) its lack.
 pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D12RootSignature>, root_key: u64) -> Result<ID3D12PipelineState, Lacks> {
-    let n = PIPELINES.hit();
+    let n = next_pipeline_number();
     LAST.set(n);
     describe_compute(n, cs, root_key);
     let entry = [("CS", digest(cs), cs.len(), cs)];
@@ -703,4 +710,23 @@ pub(crate) fn frame_done() {
 /// The work list as (stage, pipelines, draws skipped), for the tests.
 pub(crate) fn missing_rows() -> Vec<(&'static str, u64, u64)> {
     MISSING.lock().unwrap().iter().map(|m| (m.stage, m.pipelines, m.draws)).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn pipeline_numbers_are_globally_unique_across_threads() {
+    use std::collections::HashSet;
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 128;
+    let handles: Vec<_> = (0..THREADS)
+        .map(|_| std::thread::spawn(|| (0..PER_THREAD).map(|_| next_pipeline_number()).collect::<Vec<_>>()))
+        .collect();
+    let mut seen = HashSet::with_capacity(THREADS * PER_THREAD);
+    for h in handles {
+        for id in h.join().unwrap() {
+            assert!(id > 0);
+            assert!(seen.insert(id), "duplicate pipeline number {id}");
+        }
+    }
+    assert_eq!(seen.len(), THREADS * PER_THREAD);
 }
