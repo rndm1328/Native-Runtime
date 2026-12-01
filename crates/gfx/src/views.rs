@@ -924,7 +924,9 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
                     Some(m) => {
                         if (m & flat::FLAG_PENDING) != 0 {
                             crate::pending::forget(game);
-                            flat_set_pending(game, false);
+                            if !crate::is_remaking() {
+                                flat_set_pending(game, false);
+                            }
                         }
                         let t_o3 = crate::descdiag::forget_view_begin();
                         crate::o3::forget_view(game);
@@ -962,11 +964,18 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
             if t.is_none() {
                 if let Some(m) = flat_get_meta(game) {
                     if (m & flat::FLAG_PENDING) == 0 && crate::pending::is_tracked(game) {
-                        flat::note_mismatch("set_twin:pending", game, || "flat FLAG_PENDING=0 while pending tracks handle".into());
+                        let m2 = flat_get_meta(game).unwrap_or(0);
+                        if (m2 & flat::FLAG_PENDING) != 0 {
+                            flat::SHADOW_PENDING_RACES.hit();
+                        } else {
+                            flat::note_mismatch("set_twin:pending", game, || "flat FLAG_PENDING=0 while pending tracks handle".into());
+                        }
                     }
                 }
                 crate::pending::forget(game);
-                flat_set_pending(game, false);
+                if !crate::is_remaking() {
+                    flat_set_pending(game, false);
+                }
                 let t_o3 = crate::descdiag::forget_view_begin();
                 crate::o3::forget_view(game);
                 crate::descdiag::forget_view_end(t_o3);
@@ -1046,9 +1055,15 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
             if let (Some(sm), Some(dm)) = (sm, dm) {
                 let flat_any = ((sm | dm) & flat::FLAG_PENDING) != 0;
                 if !flat_any && (crate::pending::is_tracked(src) || crate::pending::is_tracked(dst)) {
-                    flat::note_mismatch("carry_twin:pending", dst, || {
-                        format!("src={src:#x} flat_any=false while pending tracks src or dst")
-                    });
+                    let sm2 = flat_get_meta(src).unwrap_or(0);
+                    let dm2 = flat_get_meta(dst).unwrap_or(0);
+                    if ((sm2 | dm2) & flat::FLAG_PENDING) != 0 {
+                        flat::SHADOW_PENDING_RACES.hit();
+                    } else {
+                        flat::note_mismatch("carry_twin:pending", dst, || {
+                            format!("src={src:#x} flat_any=false while pending tracks src or dst")
+                        });
+                    }
                 }
                 if (sm & flat::FLAG_PENDING) != 0 {
                     flat_set_pending(dst, true);

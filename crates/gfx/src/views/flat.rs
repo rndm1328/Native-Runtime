@@ -79,6 +79,9 @@ const TWIN_GEN_MAX: u32 = 1023;
 pub(crate) static SHADOW_MISMATCHES: host::Counter = host::Counter::new(
     "gfx: I1 flat-descriptor shadow mismatches (old map vs flat record; must be 0)",
 );
+pub(crate) static SHADOW_PENDING_RACES: host::Counter = host::Counter::new(
+    "gfx: I1 shadow benign concurrent pending::keep/made_over races between flat read and pending check",
+);
 pub(crate) static FLAT_FALLBACKS: host::Counter = host::Counter::new(
     "gfx: I1 flat-descriptor handles outside view table and ordinary heaps (fell back to old map; expected 0)",
 );

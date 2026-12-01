@@ -4189,6 +4189,10 @@ thread_local! {
     /// A kept view is being made again (`remake_pending`).
     static REMAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+#[inline]
+pub(crate) fn is_remaking() -> bool {
+    REMAKING.get()
+}
 static REMADE_OUTSIDE: host::Counter = host::Counter::new("gfx: views made again over a texture whose format family is not the view's (made null and kept: the PC refuses the view)");
 
 /// A view made again (`remake_pending`) over a texture whose cast class does not hold the view's
