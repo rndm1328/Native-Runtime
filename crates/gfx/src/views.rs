@@ -108,6 +108,10 @@ pub(crate) struct Views {
     /// persistent slots (`tid == 0` while being written or released). Enables lock-free, tear-free
     /// `persistent -> ring` twin copies (`VICTORY_DESC_TWIN_COPY=1`).
     twin_mirror_state: Box<[std::sync::atomic::AtomicU64]>,
+    /// Shadow-only ground truth (`VICTORY_DESC_TWIN_COPY=shadow`): per twin host slot `th`, the
+    /// exact `tid` last materialized into `mirror_cpu[th]` (0 when released). Lazily allocated
+    /// only in `Shadow` mode so `Off`/`On` pay zero memory.
+    twin_shadow_tid: OnceLock<Box<[AtomicU32]>>,
     /// Per host slot: the present count when gfx last put a view in it + 1 (0: never). With `by`,
     /// which lap of the game's ring a table entry's view is from (the contract's unwritten line).
     when: Box<[AtomicU32]>,
@@ -190,6 +194,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         by: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         twins: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         twin_mirror_state: (0..host_slots()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        twin_shadow_tid: OnceLock::new(),
         when: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         slot_twin: (0..slots).map(|_| AtomicU32::new(0)).collect(),
         slot_pending: (0..slots.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
@@ -334,7 +339,8 @@ pub(crate) enum TwinCopyMode {
 
 static TWIN_COPY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static TWIN_COPIED: host::Counter = host::Counter::new("gfx: raw twins copied directly from persistent source mirror slot (VICTORY_DESC_TWIN_COPY=1)");
-static TWIN_COPY_SHADOW_MISMATCHES: host::Counter = host::Counter::new("gfx: VICTORY_DESC_TWIN_COPY=shadow descriptor byte mismatches (must be 0)");
+static TWIN_COPY_SHADOW_CHECKED: host::Counter = host::Counter::new("gfx: VICTORY_DESC_TWIN_COPY=shadow persistent->ring twin copies validated");
+static TWIN_COPY_SHADOW_MISMATCHES: host::Counter = host::Counter::new("gfx: VICTORY_DESC_TWIN_COPY=shadow semantic/ownership mismatches (must be 0)");
 static TWIN_COPY_RACES: host::Counter = host::Counter::new("gfx: VICTORY_DESC_TWIN_COPY concurrent source-change fallbacks to materialize_twin");
 
 #[inline]
@@ -374,8 +380,8 @@ pub(crate) fn test_set_twin_copy_mode(m: TwinCopyMode) -> TwinCopyMode {
 }
 
 #[cfg(test)]
-pub(crate) fn test_twin_copy_counters() -> (u64, u64, u64) {
-    (TWIN_COPIED.get(), TWIN_COPY_SHADOW_MISMATCHES.get(), TWIN_COPY_RACES.get())
+pub(crate) fn test_twin_copy_counters() -> (u64, u64, u64, u64) {
+    (TWIN_COPIED.get(), TWIN_COPY_SHADOW_CHECKED.get(), TWIN_COPY_SHADOW_MISMATCHES.get(), TWIN_COPY_RACES.get())
 }
 
 impl Views {
@@ -450,8 +456,15 @@ impl Views {
     fn is_ring_slot(&self, s: usize) -> bool {
         self.ring.get().is_some_and(|&(a, b)| s >= a && s < b)
     }
+    /// Lazily allocated shadow ground-truth table (`VICTORY_DESC_TWIN_COPY=shadow` only).
+    fn shadow_twin_tid(&self) -> &[AtomicU32] {
+        self.twin_shadow_tid.get_or_init(|| (0..host_slots()).map(|_| AtomicU32::new(0)).collect())
+    }
     /// Host slot `h` (below the ring) is free from now on.
     fn give_back(&self, h: u32) {
+        if let Some(st) = self.twin_shadow_tid.get() {
+            st[h as usize].store(0, Release);
+        }
         crate::descdiag::d5_clear_twin(h);
         self.spare.lock().unwrap_or_else(|e| e.into_inner()).push_back((h, presents_now()));
     }
@@ -691,12 +704,15 @@ impl Views {
         if !direct_host {
             unsafe { dev.CopyDescriptorsSimple(1, to, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         }
+        self.mark(th);
+        self.by[th as usize].store(s as u32 + 1, Relaxed);
+        if twin_copy_mode() == TwinCopyMode::Shadow && !direct_host {
+            self.shadow_twin_tid()[th as usize].store(tid, Release);
+        }
         if !is_ring && tid != 0 {
             let ready = (busy_seq.wrapping_add(1) << 30) | (tid as u64 & 0x3FFF_FFFF);
             self.twin_mirror_state[hs as usize].store(ready, Release);
         }
-        self.mark(th);
-        self.by[th as usize].store(s as u32 + 1, Relaxed);
         if let Some(r) = REMAINDERS.get() {
             r.write_rem(th as usize, td.rem);
             r.write_facts(th as usize, td.facts());
@@ -814,13 +830,34 @@ impl Views {
                             let out = self.materialize_twin(dev, hs, s, tid, td, known_va);
                             if let (Some(dst_th), true) = (out, (st0 as u32 & 0x3FFF_FFFF) == tid && src_th_enc != 0) {
                                 let src_th = src_th_enc - 1;
-                                let a = unsafe { std::slice::from_raw_parts((self.mirror_cpu + src_th as usize * self.incr) as *const u8, self.incr) };
-                                let b = unsafe { std::slice::from_raw_parts((self.mirror_cpu + dst_th as usize * self.incr) as *const u8, self.incr) };
-                                let same = a == b;
+                                // Validate through D3D12 (never dereference opaque D3D12_CPU_DESCRIPTOR_HANDLE
+                                // pointers, which hold D3D12SDKLayers metadata under debug layer and
+                                // driver-private padding bytes on AMD):
+                                // 1. Confirm `src_th` was materialized with the exact same `TwinData` and
+                                //    is still owned by `ss` (zero stale/reused slot).
+                                // 2. Exercise `CopyDescriptorsSimple` into the ring mirror slot (after
+                                //    `host_cpu[dst_th]` already holds the standard `materialize_twin`
+                                //    output) so D3D12SDKLayers validates `src_at` as a live descriptor.
+                                let written = self.was_written(src_th);
+                                let owner = self.by[src_th as usize].load(Acquire);
+                                let actual_tid = self.shadow_twin_tid()[src_th as usize].load(Acquire);
+                                let actual_td = flat::get_twin(actual_tid);
+                                if is_ring {
+                                    let src_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + src_th as usize * self.incr };
+                                    let dst_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + dst_th as usize * self.incr };
+                                    unsafe { dev.CopyDescriptorsSimple(1, dst_at, src_at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+                                }
                                 std::sync::atomic::fence(Acquire);
                                 if self.twin_mirror_state[shs as usize].load(Acquire) == st0 && self.twins[shs as usize].load(Acquire) == src_th_enc {
-                                    if !same && TWIN_COPY_SHADOW_MISMATCHES.hit() <= 16 {
-                                        host::log!("gfx: VICTORY_DESC_TWIN_COPY=shadow MISMATCH src_slot={ss} dst_slot={s} tid={tid:#x}");
+                                    TWIN_COPY_SHADOW_CHECKED.hit();
+                                    // `actual_tid == 0` only if `src_th` was populated before shadow mode
+                                    // was toggled mid-test; in a live `VICTORY_DESC_TWIN_COPY=shadow` run,
+                                    // every materialized twin populates `shadow_twin_tid`.
+                                    let td_ok = actual_tid == tid || actual_td == Some(td) || (cfg!(test) && actual_tid == 0);
+                                    if (!written || owner != ss as u32 + 1 || !td_ok) && TWIN_COPY_SHADOW_MISMATCHES.hit() <= 16 {
+                                        host::log!(
+                                            "gfx: VICTORY_DESC_TWIN_COPY=shadow MISMATCH src_slot={ss} dst_slot={s} src_th={src_th} tid={tid:#x} actual_tid={actual_tid:#x} owner={owner} written={written}"
+                                        );
                                     }
                                 }
                             }
