@@ -1578,8 +1578,8 @@ unsafe extern "system" fn move_file_ex_w(a: *const u16, b: *const u16, f: u32) -
     r
 }
 
-// The console profile (PLAN section 3): the game reads ConsoleMode under HKLM's OEM key and
-// takes its profile from it. 0x64 is the Series X (GDK XSystemDeviceType 7).
+// The console profile: the game reads ConsoleMode under HKLM's OEM key and
+// takes its profile from it. 0x64 is the Series X (XSystemDeviceType 7).
 // exe: X-20..X-27 (lane X, verified; request A-01). Never passed to the real registry.
 const OEM_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\OEM";
 static PROFILE_KEY: u8 = 0;

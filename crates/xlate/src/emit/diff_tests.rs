@@ -2,7 +2,7 @@
 //! translated, against the same HLSL compiled for PC, both drawn (or
 //! dispatched) on the host GPU with the same inputs.
 //!
-//! Needs `VICTORY_CONSOLE_DXC` (the console SDK's `dxc.exe`) and a PC
+//! Needs `VICTORY_CONSOLE_DXC` (an external console-target `dxc.exe`) and a PC
 //! `dxc.exe` (`VICTORY_PC_DXC`, else the newest Windows SDK's); skipped
 //! without them. Set `VICTORY_WARP=1` to draw on WARP.
 
@@ -740,12 +740,12 @@ fn a_title_geometry_pipeline_links_on_warp() {
 }
 
 /// A geometry shader of our own (`gs`: two triangles of each one drawn, a cut between them, a
-/// flat id from the primitive id, per-vertex colours), compiled by the kit to the console's
+/// flat id from the primitive id, per-vertex colours), compiled to the console's
 /// legacy form (the hardware GS stage: its inputs and outputs in the LDS rings, `s_sendmsg`
 /// emits) and translated (`legacy_gs`), draws as the PC compile of the same source between the
 /// same vertex and pixel programs. WARP only (never the card).
 #[test]
-fn a_kit_geometry_shader_draws_as_the_pc_one() {
+fn a_console_geometry_shader_draws_as_the_pc_one() {
     use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_VERTEX};
     const SRC: &str = r#"
 struct G { float4 pos : SV_Position; nointerpolation uint face : TEXCOORD0; float4 col : TEXCOORD1; };
@@ -775,16 +775,16 @@ float4 ps(G g) : SV_Target { return float4(g.col.xyz, g.face / 128.0); }
     };
     let dir = std::env::temp_dir().join(format!("victory-gs-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let kit_gs = compile(&console, &dir, SRC, "gs", "gs_6_5");
+    let console_gs = compile(&console, &dir, SRC, "gs", "gs_6_5");
     // the legacy form: the hardware GS stage, its vertices sent by message
-    let c = crate::Container::parse(&kit_gs).unwrap();
+    let c = crate::Container::parse(&console_gs).unwrap();
     let programs = crate::native_programs(c.part(crate::FourCC::DXIL).unwrap().data).unwrap();
-    let g = programs.iter().find(|p| p.stage == crate::HwStage::Gs).expect("the kit's legacy geometry stage");
+    let g = programs.iter().find(|p| p.stage == crate::HwStage::Gs).expect("console legacy geometry stage");
     let emits = crate::gfx10::decode(&g.code).unwrap().iter().filter(|i| i.name() == Some("s_sendmsg")).count();
     assert!(emits >= 6, "{emits} messages");
     let (vs_c, gs_c, ps_c) = (
         translate(&compile(&console, &dir, SRC, "vs", "vs_6_5")).unwrap(),
-        translate(&kit_gs).unwrap(),
+        translate(&console_gs).unwrap(),
         translate(&compile(&console, &dir, SRC, "ps", "ps_6_5")).unwrap(),
     );
     if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
@@ -956,7 +956,7 @@ void cs(uint3 t : SV_DispatchThreadID) { outb.Store(4 * (t.y * 16 + t.x), t.x * 
     let dir = std::env::temp_dir().join(format!("victory-tc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let asks = |h: &HostShader| h.user_data.iter().any(|u| u.root == RootType::Other(USER_DISPATCH_THREADS));
-    // (as for the card: waves of 32 lanes, which WARP runs; the kit's program is a wave64 one)
+    // (as for the card: waves of 32 lanes, which WARP runs; the console program is a wave64 one)
     super::lower::set_thread_max_wave(Some(32));
     // (the program meeting at a barrier: a group of one console wave in lane H's group form,
     // which a software device's 4-lane waves run; the other in its first form)

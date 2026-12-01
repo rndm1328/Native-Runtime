@@ -88,7 +88,7 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "d3d12_xs.dll", name: "D3D12ConfigureVirtualMemoryX", addr: configure_virtual_memory as *const c_void },
     host::Export { dll: "d3d12_xs.dll", name: "D3D12SerializeVersionedRootSignature", addr: serialize_root_signature as *const c_void },
     host::Export { dll: "d3d12_xs.dll", name: "D3D12SerializeRootSignature", addr: serialize_root_signature_1_0 as *const c_void },
-    // A data import: the game reads the id at this address (kit d3d12_xs.h: the PC's id).
+    // A data import: the game reads the id at this address (same GUID as PC ID3D12Device).
     host::Export { dll: "d3d12_xs.dll", name: "IID_ID3D12Device", addr: &DEVICE_IID as *const GUID as *const c_void },
     // The shipped upscaler DLL imports it from the console runtime (lane X, ANSWERS shipped DLL).
     host::Export { dll: "d3d12_xs.dll", name: "D3D12CreateRootSignatureDeserializer", addr: create_root_signature_deserializer as *const c_void },
@@ -3156,13 +3156,13 @@ static SAMPLERS_MADE: host::Counter = host::Counter::new("gfx: samplers made fro
 /// standard or comparison, 1 minimum, 2 maximum); address U/V/W at +0x18; LOD range at +0x24;
 /// the two biases at +0x2c and +0x30; anisotropy at +0x34; comparison at +0x40 (1 when the
 /// filter has none); border colour at +0x44.
-/// The kit's header names +0x2c MipLODBias and +0x30 MipLODBiasSecondary, and its own helper
-/// puts a PC bias in the first; the game's builder puts its bias in the second (X-351) and
+/// Console sampler descriptor holds MipLODBias at +0x2c and MipLODBiasSecondary at +0x30;
+/// standard helper puts a PC bias in the first; the game's builder puts its bias in the second and
 /// leaves the first 0. The PC has one bias: their sum, so that neither form is lost (that the
 /// card adds the two is not read anywhere: each form sets one of them only, counted).
 fn console_sampler(c: *const u8) -> D3D12_SAMPLER_DESC {
-    static BIAS_FIRST: host::Counter = host::Counter::new("gfx: console samplers with a bias in the kit's MipLODBias (+0x2c)");
-    static BIAS_SECOND: host::Counter = host::Counter::new("gfx: console samplers with a bias in the kit's MipLODBiasSecondary (+0x30: where the game's builder puts its own, X-351)");
+    static BIAS_FIRST: host::Counter = host::Counter::new("gfx: console samplers with a bias in MipLODBias (+0x2c)");
+    static BIAS_SECOND: host::Counter = host::Counter::new("gfx: console samplers with a bias in MipLODBiasSecondary (+0x30)");
     static UNREAD: host::Counter = host::Counter::new("gfx: console samplers with a field set that the PC sampler does not carry (flags, Z filter, anisotropy bias or threshold, performance or min-mip words: the first forms logged)");
     let u = |o: usize| unsafe { std::ptr::read_unaligned(c.add(o) as *const u32) };
     let f = |o: usize| f32::from_bits(u(o));
@@ -3910,7 +3910,7 @@ static NULL_TEXTURE_VIEWS: host::Counter = host::Counter::new("gfx: texture view
 /// told first for the streaming window).
 pub(crate) static STRUCTURE_VIEWS: host::Counter = host::Counter::new("gfx: acceleration-structure views (the structure's title address kept for the view-address words rt's registry is keyed by; the PC slot a null view)");
 
-// kit: d3d12_xs.h D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE = 11 (the PC's number);
+// D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE = 11 (same enum value as PC D3D12);
 // scratch\nativedxr\FINDINGS.md section 3 and CONTRACT.md "Descriptors".
 /// An acceleration-structure view (slots 18 and 70) names the game's top level by its title
 /// address. The title's tracing programs read that address out of the table entry; xlate gives it
@@ -4881,7 +4881,7 @@ fn caller() -> usize {
 static MEMORY_WAITS: host::Counter = host::Counter::new("gfx: GPU waits on memory (list slot 74), queue waits on the cell's fence at their place in the list (sched.rs)");
 
 // exe: X-441, X-442, X-470
-/// List slot 74, the kit's Wait64BitValueX(address, compare, value, flags): the card's front end
+/// List slot 74, console Wait64BitValueX(address, compare, value, flags): the card's front end
 /// stops at this point of the list until the u64 at the address compares true. The game passes
 /// compare 7 (greater or equal) with flags 1 (the PFP engine: X-441, the frame gate and a compute
 /// pass's cell on the direct list) or 0 (a direct pass's cell on the compute list); flags 2 (also
@@ -4903,7 +4903,7 @@ unsafe extern "system" fn list_wait_memory(this: *mut c_void, at: usize, op: u32
     }
     drop(seen);
     if flags & 0xfffc != 0 {
-        host::stop!("gfx: a memory wait with flags the kit does not name (waited as the plain wait)", ());
+        host::stop!("gfx: a memory wait with unknown flags (waited as the plain wait)", ());
     }
     unsafe { sched::wait(this, at, value) };
 }
@@ -5102,7 +5102,7 @@ unsafe extern "system" fn list_slot71(_this: *mut c_void, _at: u64, _value: u32,
 }
 
 // exe: X-439, X-440, X-467
-/// List slot 72 (the kit's Write64BitValueBottomOfPipeX: destination, value, flush, flags). The
+/// List slot 72 (console Write64BitValueBottomOfPipeX: destination, value, flush, flags). The
 /// game passes flags GPU_TIMESTAMP (1) at its timestamp queries (X-439; the value ignored) and
 /// flags 0 with the frame number and flush 0x800 after a pass (two sites, a pass object's cell
 /// that another queue's slot 74 waits for: sched.rs). SYSTEM_TIMESTAMP (2) is a named stop: no
@@ -5973,7 +5973,7 @@ unsafe extern "system" fn dev_create_command_signature(this: *mut c_void, desc: 
     let mut args: Vec<[u32; 4]> = unsafe { std::slice::from_raw_parts(d.pArgumentDescs as *const [u32; 4], d.NumArgumentDescs as usize) }.to_vec();
     for a in &mut args {
         if a[0] == 0x69 {
-            // The kit's DISPATCH_SINGLE (L2): three group counts and the dispatch flags of the
+            // Console DISPATCH_SINGLE (L2): three group counts and the dispatch flags of the
             // signature (0x20: the counts are threads, as DispatchX's).
             host::log!("gfx: console indirect argument type 0x69 (stride {}, dispatch flags {:#x}) answered as a dispatch", d.ByteStride, a[1]);
             a[0] = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
@@ -7360,7 +7360,6 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
         (v.Dispatch)(r, x, y, z)
     }
 }
-// exe: kit d3d12_xs.h (D3D12GraphicsCommandList_Function_Table), the old layer's reading
 /// List slot 80: DispatchX(x, y, z, flags): a dispatch with the console's flags (the console's
 /// wave and ordering hints; the PC dispatch has none), as slot 14 otherwise.
 static DISPATCH_CUT: host::Counter = host::Counter::new("gfx: dispatches past the PC's 65,535 groups in a dimension it cannot run in parts (cut there)");
@@ -7434,7 +7433,6 @@ static PARTIAL_WHOLE: host::Counter = host::Counter::new("gfx: DispatchX calls i
 static PARTIAL_GROUPS: host::Counter = host::Counter::new("gfx: DispatchX calls in threads whose last group is partial (the console masks its extra threads; the PC runs them until lane D's bounded form is bound)");
 static THREAD_DISPATCHES: host::Counter = host::Counter::new("gfx: DispatchX calls in threads (flag 0x20), made groups of the program's size (the last group runs whole)");
 
-// exe: kit d3d12_xs.h (ID3D12GraphicsCommandList6::DispatchMesh)
 /// List slot 129: DispatchMesh(x, y, z): the mesh path of a draw, the same rules (a mesh pipeline
 /// without its programs is skipped and counted, as draws are); lane G owns the mesh programs.
 unsafe extern "system" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
@@ -7696,7 +7694,6 @@ fn left_out(list: *mut c_void) -> bool {
 }
 
 static TIMESTAMP_BEGINS: host::Counter = host::Counter::new("gfx: BeginQuery of a timestamp (nothing to begin; left out)");
-// exe: kit d3d12_xs.h (BeginQuery(heap, type, index)), X-670
 /// List slot 28: BeginQuery(query heap, type, index), Direct3D 12's shape at the console's place.
 unsafe extern "system" fn list_begin_query(this: *mut c_void, heap: *mut c_void, ty: D3D12_QUERY_TYPE, i: u32) {
     let _ours = crate::ours_at(65, "list_begin_query");
@@ -7717,8 +7714,7 @@ unsafe extern "system" fn list_begin_query(this: *mut c_void, heap: *mut c_void,
     }
 }
 
-// exe: kit d3d12_xs.h (Set{Compute,Graphics}Root32BitConstant(index, value, offset))
-/// List slots 37/38: one root constant; the game's parameters keep their indices (roots.rs).
+/// List slots 37/38: Set{Compute,Graphics}Root32BitConstant(index, value, offset); parameters keep their indices (roots.rs).
 unsafe extern "system" fn list_compute_constant(this: *mut c_void, i: u32, value: u32, off: u32) {
     let _ours = crate::ours_at(66, "list_compute_constant");
     trace::note(this, trace::What::Constants { compute: true }, i as u64 | (off as u64) << 8 | 1 << 16, value as u64, 0);
@@ -7742,7 +7738,6 @@ unsafe extern "system" fn list_graphics_constant(this: *mut c_void, i: u32, valu
     }
 }
 
-// exe: kit d3d12_xs.h (CopyMemoryToMemoryX(destination, source, bytes, flags)); X-527, X-622
 /// List slot 62: CopyMemoryToMemoryX(destination, source, bytes, flags): a copy between two game
 /// GPU addresses, on the card in the list's order, from the source's home to the destination's
 /// (the texture readback helper copies into a processor buffer this way, then waits on its fence).
@@ -7814,7 +7809,6 @@ unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64
     }
 }
 
-// exe: kit d3d12_xs.h (AllocateFromCommandAllocatorX(bytes, alignment) -> pointer)
 /// List slot 148: AllocateFromCommandAllocatorX(bytes, alignment): memory the list owns until its
 /// next reset, written by the processor and read by the card at the same address (the game's
 /// acceleration-structure builder puts its instance records there). Ours: upload buffers of the
@@ -8995,7 +8989,7 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             // m14 and m16; NVIDIA's cards run it).
             // Once for each range of a texture, at its first such barrier: the console keeps a
             // texture's bytes across a barrier out of the undefined layout wherever it holds no
-            // compression data for it (the kit's enhanced-barriers notes: a layout only decides
+            // compression data for it (on console enhanced barriers, a layout only decides
             // what is decompressed; the game denies compression on many textures, flags
             // 0x100000 and up), so a discard at every one throws away what the game may still
             // read. Later ones go as the game sent them.

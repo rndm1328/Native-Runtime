@@ -217,8 +217,8 @@ pub(crate) unsafe extern "system" fn hal_create(out: *mut usize) -> i32 {
     0
 }
 
-// XApuConnect(parameters, out {base, result-ready event}, out handle) -> HRESULT, as the kit's
-// header declares it. The parameters are the game's own (packed dwords: process type, streams
+// XApuConnect(parameters, out {base, result-ready event}, out handle) -> HRESULT.
+// The parameters are the game's own (packed dwords: process type, streams
 // at most, commands queued a stream, the bytes the base must hold, frames an output, options:
 // 8 asks for the event) and are only read. The game copies audio to base + slot * 0x280 and
 // points commands at base + 0x14000 + slot * 0x1e00 (X-261).
@@ -250,11 +250,11 @@ static READY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::n
 pub(crate) unsafe extern "system" fn apu_disconnect(_h: usize) -> i32 {
     0
 }
-/// The command's id as the game enqueued it (the kit's XApuCommandId, packed): type at +0,
+/// The command's id as the game enqueued it (XApuCommandId, packed): type at +0,
 /// stream at +4, sequence at +8, options at +0xc (1: signal the event at completion), the
 /// game's context at +0x10. A result hands it back as it came.
 pub(super) const ID_BYTES: usize = 0x18;
-/// The result record the game hands XApuDequeueResult (the kit's XApuResult, packed): the
+/// The result record the game hands XApuDequeueResult (XApuResult, packed): the
 /// command's id at +0, state +0x18, state data +0x1c, execution time +0x24, error +0x2c,
 /// output frames +0x30, output bytes +0x34 (exe: X-495), the output +0x38, the pitch +0x40,
 /// input bytes +0x44, the input +0x48.
@@ -355,7 +355,7 @@ fn silent(head: [u8; ID_BYTES]) {
         host::log!("sys: audio command type {kind} voice {id} (silent)");
     }
     match kind {
-        // 2 deactivate and 4 notify (the kit's five kinds: activate, deactivate, process,
+        // 2 deactivate and 4 notify (the five command kinds: activate, deactivate, process,
         // notify, reset): one result each, as every command gets.
         // (5, the reset, is not a stop: the game's own type 2 frees the id, as with sound on.)
         1 | 2 | 3 | 4 | 5 => post(done),
@@ -601,8 +601,8 @@ mod tests {
     }
 
     /// Each command's result hands its id back whole (type, stream, sequence, options, the
-    /// game's context), in the kit's 0x50-byte record; a submit's carries its frames, bytes,
-    /// output, pitch and input at the kit's places; the event the game was handed at the
+    /// game's context), in the 0x50-byte record; a submit's carries its frames, bytes,
+    /// output, pitch and input at their ABI offsets; the event the game was handed at the
     /// connect is set by a command that asks for it. The connect only reads its parameters.
     #[test]
     fn every_voice_command_gets_the_results_the_game_handles() {

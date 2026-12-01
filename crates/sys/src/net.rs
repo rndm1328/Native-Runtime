@@ -11,7 +11,7 @@
 use crate::asyncs::{self, Block, E_INVALIDARG, S_OK};
 
 const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
-/// The GDK's default preferred local UDP multiplayer port.
+/// Default preferred local UDP multiplayer port.
 const UDP_PORT: u16 = 3074;
 
 unsafe fn put<T>(out: *mut T, v: T) -> i32 {
@@ -143,7 +143,7 @@ pub(crate) struct AnalyticsInfo {
     family: [u8; 64],
     form: [u8; 64],
 }
-/// The OS of this build's era, the GXDK it was built with (exe: X-611): a console of the time
+/// Console OS version of this build's era: a console of the time
 /// reports it for both versions. The game compares it at device creation; only a newer OS than
 /// 10.0.26100.9627 turns on a device feature (device slot 49), so the console's path asks nothing.
 const OS_VERSION: [u16; 4] = [10, 0, 26100, 7901];

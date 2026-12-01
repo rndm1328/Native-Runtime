@@ -95,7 +95,7 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
     if let Some(l) = crate::lacking(this) {
         return crate::programs::skipped(l, !shape.draws());
     }
-    // The console takes at most 65,535 commands a call (the kit's limit): a larger count is a
+    // The console takes at most 65,535 commands a call: a larger count is a
     // wrong read of the game's call (named, the first 8).
     if max > 65535 && BIG_COUNTS.hit() <= 8 {
         host::log!("gfx: ExecuteIndirect {shape:?} with at most {max} commands (over the console's 65,535), count buffer {}", !count.is_null());

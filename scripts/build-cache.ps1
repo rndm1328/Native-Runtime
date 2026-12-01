@@ -69,7 +69,7 @@ if (-not (Test-Path $rpf)) {
 }
 $packSites = Join-Path $SitesDir "shader.pack.txt"
 if (-not (Test-Path $packSites)) {
-    throw "shader.pack.txt not found in VICTORY_SITES ($SitesDir)."
+    throw "shader.pack.txt not found in VICTORY_SITES ($SitesDir). Run .\scripts\setup-sites.ps1 first to generate VICTORY_SITES from your own dump."
 }
 
 if ($Threads -le 0) {

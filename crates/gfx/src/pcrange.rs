@@ -2,8 +2,8 @@
 //! Each is checked here before it reaches the PC driver. A value the PC lacks is a named
 //! translation or a named stop, never passed raw: a raw rect-list topology hung the card.
 //!
-//! The console's values are the kit header's enums set against the Windows SDK's, by value and
-//! by meaning (lane X's table, X-654). Some numbers the PC has mean something else on the console
+//! The console's enum values mapped against the Windows SDK's, by value and
+//! by meaning. Some numbers the PC has mean something else on the console
 //! (formats 189..191, resource flag 0x80 and 0x100, query heap type 7, descriptor heap type 4,
 //! resource state 0x100000), so being in the PC's range is not enough.
 //!

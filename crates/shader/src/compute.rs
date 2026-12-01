@@ -64,8 +64,8 @@ pub(super) fn setup(c: &mut Ctx, rsrc2: u32, code: &[u8]) {
 
 /// The compiler parks scalar registers in the lanes of a VGPR it keeps for that: v_writelane
 /// into lane k (a constant) and v_readlane back from lane k, the VGPR touched by nothing else.
-/// No HLSL wave intrinsic compiles to v_writelane on the kit's compiler, at either wave size
-/// (lane H's probes, MASK-MODEL-NOTES.md). Each (VGPR, lane) is then one plain variable.
+/// No HLSL wave intrinsic compiles to v_writelane on the console shader compiler, at either wave size.
+/// Each (VGPR, lane) is then one plain variable.
 fn spill_vgprs(code: &[Inst]) -> std::collections::BTreeSet<u32> {
     let lane_const = |i: &Inst| i.enc == crate::isa::Enc::Vop3 && (128..=192).contains(&i.f(49, 41)) && i.f(15, 8) == 0 && i.f(63, 59) == 0;
     let spill_op = |i: &Inst| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32")) && lane_const(i);
@@ -1107,8 +1107,8 @@ fn table_slot(c: &mut Ctx, b: usize, want: Range) -> Result<String, String> {
 
 /// Dword k (1 to 7) of an image descriptor read as a number: the T# words a program takes its
 /// view's size from, rebuilt from lane C's view facts (a texture: 2 width, 3 height, 4 depth or
-/// array size, 5 mip levels in the view, 6 most detailed mip). Field places as the kit's
-/// compiler reads them for GetDimensions (dword1[31:30] and dword2[13:0] width - 1, dword2[29:14]
+/// array size, 5 mip levels in the view, 6 most detailed mip). Field places match how the console
+/// shader compiler reads them for GetDimensions (dword1[31:30] and dword2[13:0] width - 1, dword2[29:14]
 /// height - 1, dword3[15:12] base level, dword4[15:0] depth - 1); dword3[19:16] last level is the
 /// guide's image descriptor (inferred). Every other field reads 0: format, swizzle, tiling and
 /// type are the host view's business.

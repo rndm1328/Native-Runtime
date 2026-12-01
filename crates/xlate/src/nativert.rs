@@ -60,7 +60,7 @@ pub const PREFIX_IN_ROOT: usize = 12;
 /// With the prefix table in V_B, the parent table (V_B's two slots) is at V_B's bytes 24-31.
 const PARENTS_IN_ROOT_AT: usize = 24;
 
-/// The kit's header words for its parent table (`XboxBvh4Node_GetParentTableOffset`): +52 the
+/// Console BVH4 header words for its parent table: +52 the
 /// offset to the elements, +56 the offset to the parents. A walk whose stack runs empty climbs
 /// to the parent of its last node through this table (HT's per-lane BLAS stack, ShortStack's
 /// restart): parent of slot c at `parents + 4 * (c - elements / 64)`. Our images answer "none"
@@ -201,15 +201,14 @@ pub fn instance_record(desc: &[u8; 64], index: u32) -> [u8; 128] {
         put(&mut out, 64 + 4 * k, (*v as f32).to_bits());
     }
     put(&mut out, 112, index);
-    // The kit's ParentNode: where a walk whose stack ran empty in this instance's BLAS goes back
+    // ParentNode: where a walk whose stack ran empty in this instance's BLAS goes back
     // to in the TLAS (ShortStack's restart). R next: what would have been popped.
     put(&mut out, INSTANCE_PARENT_AT, NEXT_POINTER);
     out
 }
 
 /// A row-major 3x4 world-to-object transform in the console record's order (+64): the translation
-/// column, then the 3x3 by rows (the kit's `XdxrMatrix_PackInstanceWorldToObject`; the title's
-/// walks add the first three dwords after the multiply).
+/// column, then the 3x3 by rows (the title's walks add the first three dwords after the multiply).
 pub fn pack_world_to_object(m: &[f64; 12]) -> [f64; 12] {
     [m[3], m[7], m[11], m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]]
 }
@@ -410,7 +409,7 @@ mod tests {
         }
     }
 
-    /// The kit's parent lookup (`XboxBvh4Node_LoadParentPointer`) through the header words:
+    /// Parent lookup through the BVH4 header words:
     /// none for every slot a walk climbs from.
     fn parent(img: &[u8], slot: u32) -> u32 {
         let off = (word(img, ELEMENTS_AT as u64) / 64).wrapping_sub(word(img, PARENTS_AT as u64) / 4);

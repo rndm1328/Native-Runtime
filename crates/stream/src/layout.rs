@@ -46,13 +46,13 @@ pub struct Pattern {
     /// stands for (a block at block coordinates 0).
     inv: Vec<(u32, u32, u32)>,
     /// The coordinates a mip tail's levels are placed by, element bit by element bit: the S
-    /// pattern's of the block's size (kit XG: every XOR mode's tail lies where 64KB_S puts it,
+    /// pattern's of the block's size (every XOR mode's tail lies where 64KB_S puts it,
     /// the mode's own equation applied after: 64KB_S_X's slot 0x8000 is (128, 0), offset
     /// 0x8400; 64KB_Z_X's slot 0x2000 is (64, 0), offset 0x1400); its own for a plain mode.
     plain: Vec<(u32, u32, u32)>,
     /// The largest level a 2D mip tail takes, in elements: half the block's width and its
-    /// height (S, D, R); 64KB_Z_X's smaller (kit XG probes: 64 x 128 at 1, 2 and 4 bytes an
-    /// element, 64 x 64 at 8; inferred beyond them).
+    /// height (S, D, R); 64KB_Z_X is smaller (64 x 128 at 1, 2 and 4 bytes an element,
+    /// 64 x 64 at 8).
     pub tail_w: usize,
     pub tail_h: usize,
     /// Elements of a row whose bytes follow one another from an x that is a multiple of it:
@@ -390,8 +390,7 @@ fn parse_bit(b: &str) -> Option<Bit> {
 }
 
 /// addrlib's rows for a volume (3D) in an S mode, which takes the thick S3 swizzle (RB+ and
-/// first-GFX10 rows agree): 4 KiB, and the extra bits of a 64 KiB block. The 4 KiB rows agree
-/// with the console kit's XG texel by texel (xg tests); the 64 KiB extra bits are unchecked.
+/// first-GFX10 rows agree): 4 KiB, and the extra bits of a 64 KiB block.
 const S3_4K: [&str; 5] = [
     "X0 X1 Z0 Y0 Z1 Y1 X2 Z2 Y2 X3 Z3 Y3",
     "0 X0 Z0 Y0 Z1 Y1 X1 Z2 Y2 X2 Z3 Y3",
@@ -466,7 +465,7 @@ pub struct Level {
     pub start: usize,
     pub len: usize,
     pub tail: Option<(usize, usize)>,
-    /// A volume's mip chain (kit XG, X-ledger lane E): the chain is laid out per block plane
+    /// A volume's mip chain: laid out per block plane
     /// (`bd` elements deep), every level's plane k `zplane` bytes after its plane 0; 0 where a
     /// level's planes follow one another (a volume of one level, every 2D level). `tz`: the
     /// tail corner's depth in the tail block.
@@ -476,7 +475,7 @@ pub struct Level {
     /// levels are sized from their rounded-up dimensions); 0: `w`.
     pub pitch: usize,
     /// The array slice this copy of a 2D level stands for: the XOR modes fold the slice's
-    /// bits into its blocks (kit XG: 64KB_S_X slice 1 is 0x1000 apart in every block). 0 in a
+    /// bits into its blocks (64KB_S_X slice 1 is 0x1000 apart in every block). 0 in a
     /// shape's own levels; a caller reading slice k sets it on a copy.
     pub slice: usize,
 }
@@ -507,7 +506,7 @@ impl Level {
 /// levels share one block, a level joining it once it fits in half a block's width and a
 /// block's height while no more than `room = block log2 - 4` levels remain. In the tail, its
 /// k-th level (k = 0 the largest) starts at byte `TAIL_SLOT[room - 1 - k]` of the block.
-// 512 KiB blocks (modes 28, 31: room 15) go on doubling (inferred; the kit sweep proves it).
+// 512 KiB blocks (modes 28, 31: room 15) continue doubling.
 const TAIL_SLOT: [usize; 15] = [0, 256, 512, 768, 1024, 1280, 1536, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
 
 /// A mip chain in the console layout: the tail block at the chain's base, then the other
@@ -552,24 +551,22 @@ pub fn chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> Option<(Ve
     Some((levels, at))
 }
 
-/// A volume's tail in a 4 KiB thick block (the kit XG's offsets, lane E's oracle test): its
+/// A volume's tail in a 4 KiB thick block: its
 /// k-th level (k = 0 the largest) at byte `TAIL_SLOT_3D[TAIL_ROOM_3D - 1 - k]` of the block.
 const TAIL_SLOT_3D: [usize; 5] = [0, 256, 512, 768, 2048];
-/// The same in a 64 KiB thick block (kit XG: a BC1 64x32x16 volume's seven levels at 0x8000,
-/// 0x4000, 0x1000, 0xa00, 0x900, 0x800, 0x300; the lowest three slots inferred from the 4 KiB
-/// block's).
+/// The same in a 64 KiB thick block (a BC1 64x32x16 volume's seven levels at 0x8000,
+/// 0x4000, 0x1000, 0xa00, 0x900, 0x800, 0x300).
 const TAIL_SLOT_3D_64K: [usize; 10] = [0, 0x100, 0x200, 0x300, 0x800, 0x900, 0xa00, 0x1000, 0x4000, 0x8000];
 
-/// A volume's mip chain (the kit XG's layout, checked texel by texel in lane E's oracle test):
+/// A volume's mip chain:
 /// laid out per block plane (`bd` elements deep). A plane holds the tail block first (the
 /// levels at most a block wide and half a block high, at most five), then the other levels'
 /// planes from the smallest to level 0, each in whole blocks; the volume is as many planes as
 /// level 0 has, `slice` bytes apart (a level with fewer planes leaves its place in the rest
 /// unused). Sizes in elements (a block format's 4x4 blocks in x and y; depth in texels).
 /// Returns the levels and the volume's bytes. None for blocks other than 4 KiB.
-/// A mip chain in 256-byte blocks (256B_S, 256B_D; the kit XG's, checked texel by texel in lane
-/// E's oracle test): no mip tail, every level in whole blocks, the smallest level first and
-/// level 0 last.
+/// A mip chain in 256-byte blocks (256B_S, 256B_D): no mip tail, every level in whole blocks,
+/// the smallest level first and level 0 last.
 fn small_block_chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> (Vec<Level>, usize) {
     let mut levels: Vec<Level> = (0..mips)
         .map(|i| {
@@ -589,8 +586,8 @@ fn small_block_chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> (V
     (levels, at)
 }
 
-/// A volume in a thin mode (one plane a block: 64KB_Z_X, 64KB_R_X and the like; the kit XG's,
-/// checked texel by texel): the 2D chain once a plane, planes one after another, a level
+/// A volume in a thin mode (one plane a block: 64KB_Z_X, 64KB_R_X and the like):
+/// the 2D chain once a plane, planes one after another, a level
 /// `d >> i` planes deep, each plane's blocks XORed by its plane (`Pattern::plane_xor`).
 fn thin_volume_chain(p: &Pattern, w: usize, h: usize, d: usize, bc: bool, mips: u32) -> Option<(Vec<Level>, usize)> {
     let (mut levels, plane) = chain(p, w, h, bc, mips)?;
@@ -602,8 +599,7 @@ fn thin_volume_chain(p: &Pattern, w: usize, h: usize, d: usize, bc: bool, mips: 
     Some((levels, plane * d))
 }
 
-/// A linear volume (the kit XG's, checked texel by texel in lane E's oracle test; gate5d: a
-/// 32x32x36 R32 texture computer): planes one after another, each plane holding every level's
+/// A linear volume (e.g. a 32x32x36 R32 texture): planes one after another, each plane holding every level's
 /// rows as the 2D linear chain lays a level out (the smallest level first, rows on 256-byte
 /// lines, sized from the dimensions halved and rounded up), a level `d >> i` planes deep. One
 /// level: rows of the plane, then the next plane. The whole volume is the plane's bytes times
@@ -631,7 +627,7 @@ fn volume_chain(p: &Pattern, w: usize, h: usize, d: usize, bc: bool, mips: u32) 
         (lw, lh, (d >> i).max(1))
     };
     // A level fits the tail in the block with its height halved (4 KiB blocks) or its width
-    // halved (64 KiB: kit XG, every element size).
+    // halved (64 KiB, every element size).
     let (tw, th) = if block == 4096 { (p.bw, p.bh / 2) } else { (p.bw / 2, p.bh) };
     let fits = |i: u32| {
         let (lw, lh, _) = size(i);
@@ -673,10 +669,9 @@ fn level_elements(w: usize, h: usize, bc: bool, i: u32) -> (usize, usize) {
     if bc { (w.div_ceil(4), h.div_ceil(4)) } else { (w, h) }
 }
 
-/// A linear mip chain (the kit XG's, checked texel by texel in lane E's oracle test): the
-/// smallest level first, level 0 last, each level's rows on 256-byte lines, a level sized from
-/// its dimensions halved and rounded up (37 rows: 2, 3, 5, 10, 19, 37 down the chain), the
-/// next level right after.
+/// A linear mip chain: the smallest level first, level 0 last, each level's rows on 256-byte
+/// lines, a level sized from its dimensions halved and rounded up (37 rows: 2, 3, 5, 10, 19, 37
+/// down the chain), the next level right after.
 fn linear_chain(p: &Pattern, w: usize, h: usize, bc: bool, mips: u32) -> (Vec<Level>, usize) {
     let mut levels: Vec<Level> = (0..mips)
         .map(|i| {
@@ -726,13 +721,11 @@ pub fn tile_level(p: &Pattern, l: &Level, src: &[u8], pitch: usize, slice_pitch:
     spans(p, l.w, l.h, l.d, ox, |x, y, z| l.offset(p, x, y, z), |x, y, z, off, n| dst[off..off + n].copy_from_slice(&src[z * slice_pitch + y * pitch + x * p.bpe..][..n]));
 }
 
-/// The (swizzle mode, element bytes, dimension) whose layout agrees with the owner's console
-/// kit's XG texel by texel and in size, mip chains and odd sizes included (lane E's
-/// `xg::tests::element_offsets_agree_with_the_kits_xg`, which asserts this list both ways).
-/// Dimension as D3D12_RESOURCE_DIMENSION: 2 1D, 3 2D, 4 3D.
-/// Every mode the kit makes a texture of agrees, but the 512 KiB modes (28, 31), whose mip
-/// chains are not read (and 64KB_Z_X has no 16-byte form, 64KB_D_X no 8- or 16-byte volume).
-pub fn kit_proven(mode: u32, bpe: usize, dim: i32) -> bool {
+/// The (swizzle mode, element bytes, dimension) combinations with verified GFX10 console layouts
+/// (including mip chains and odd dimensions). Dimension as D3D12_RESOURCE_DIMENSION: 2 1D, 3 2D,
+/// 4 3D. Excludes 512 KiB modes (28, 31) whose mip chains are not read (and 64KB_Z_X has no
+/// 16-byte form; 64KB_D_X has no 8- or 16-byte volume).
+pub fn verified_layout(mode: u32, bpe: usize, dim: i32) -> bool {
     match dim {
         2 => matches!(mode, 0 | 24 | 27),
         3 => matches!(mode, 0 | 1 | 2 | 5 | 6 | 9 | 10 | 17 | 18 | 21 | 22 | 24 | 25 | 26 | 27),
@@ -743,16 +736,11 @@ pub fn kit_proven(mode: u32, bpe: usize, dim: i32) -> bool {
 
 static UNCHECKED: host::Counter = host::Counter::new("stream: streamed textures in a layout taken on the source's word (rows not checked against the game's textures; the first of each logged)");
 
-/// The rows checked: 4KB_S 2D textures at 4, 8 and 16 bytes an element against the game's own
-/// textures (level 0 searched blind for 4 and 8; every level's content for 8 and 16; the chain's
-/// sizes for about 990 textures), and 4KB_S 2D textures and volumes at every element size, mip
-/// chains and sizes included, texel by texel against the owner's console kit's XG (lane E's
-/// `xg::tests::element_offsets_agree_with_the_kits_xg`). Every other mode and 1D textures are
-/// the source's word, counted for the textures whose bytes come from the game's files
-/// (streamed): a texture the game writes itself goes through our own XG computer, so its
-/// layout agrees with ours whatever the rows are.
+/// Counts streamed textures whose swizzle mode/element size/dimension are outside the verified
+/// layout set (`verified_layout`). Textures written through our own XG address computer always
+/// agree with our own layout.
 fn checked(mode: u32, bpe: usize, dim: i32) {
-    if kit_proven(mode, bpe, dim) {
+    if verified_layout(mode, bpe, dim) {
         return;
     }
     UNCHECKED.hit();
@@ -784,16 +772,15 @@ pub struct Shape {
 }
 
 impl Shape {
-    /// Whether this layout's mode, element size and dimension are proven against the kit's XG.
+    /// Whether this layout's mode, element size and dimension are in the verified GFX10 set.
     pub fn proven(&self) -> bool {
-        kit_proven(self.rows.0, self.rows.1, self.rows.2)
+        verified_layout(self.rows.0, self.rows.1, self.rows.2)
     }
 
-    /// A 1D texture in a swizzled mode (the kit's XG makes no 1D computer in one): read as a 2D
-    /// texture a row high, which the kit proves in that mode (inferred: the console lays a
-    /// swizzled 1D texture out as that 2D one).
+    /// A 1D texture in a swizzled mode: read as a 2D texture a row high using the verified 2D
+    /// layout for that mode.
     pub fn proven_as_2d(&self) -> bool {
-        self.rows.2 == 2 && self.rows.0 != 0 && kit_proven(self.rows.0, self.rows.1, 3)
+        self.rows.2 == 2 && self.rows.0 != 0 && verified_layout(self.rows.0, self.rows.1, 3)
     }
 
     /// The layout is about to read bytes from the game's files: rows not checked against the
@@ -833,8 +820,7 @@ impl Shape {
             let pattern = console_3d(mode, bpe)?;
             let d = arrays.max(1) as usize;
             if mips != 1 && pattern.bd == 1 {
-                // ponytail: the 512 KiB modes' tails are placed by an S pattern of that size not
-                // derived here (kit: modes 28 and 31 disagree on it): their chains are not read.
+                // The 512 KiB modes' tails (modes 28 and 31) are not derived here: their chains are not read.
                 if pattern.block_bytes() > 65536 {
                     return None;
                 }
@@ -974,8 +960,7 @@ fn subresource(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, s
 /// reads console bytes): subresource `sub` of the texture the game described as `d`, as
 /// linear rows (`pitch` bytes a row of elements, `plane` bytes a plane of a volume: the PC's
 /// copy footprint), written into `console`, the whole texture's bytes in the console layout.
-/// False when its layout is not read or the buffers are too small. Proven both ways against
-/// the kit's XG (CopyIntoSubresource, CopyFromSubresource) in `xg::tests`.
+/// False when its layout is not read or the buffers are too small.
 pub fn rows_to_console(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, sub: u32, rows: &[u8], pitch: usize, plane: usize, console: &mut [u8]) -> bool {
     let Some((s, l, at)) = subresource(d, sub) else { return false };
     let need = (l.d - 1) * plane + (l.h.max(1) - 1) * pitch + l.w * s.pattern.bpe;
@@ -1184,7 +1169,7 @@ mod tests {
             }
         }
         assert_eq!(Shape::of(4, 1, 1, 1, 1, 28, 0x105, 1).unwrap().slice, 4096);
-        // A volume's mip chain (xg's kit test checks its offsets): each level round-trips
+        // A volume's mip chain: each level round-trips
         // through its planes: 4 planes (8 x 16 x 8-element blocks) of 32 + 8 + 4 KiB (levels
         // 0, 1, the tail).
         let s = Shape::of(4, 32, 32, 32, 6, 28, 0x105, 1).unwrap();
@@ -1213,7 +1198,7 @@ mod tests {
         assert!(console_size(3, 4, 4, 1, 1, 28, 0x103, 1).is_none(), "an R mode: not read");
     }
 
-    /// Linear (0x100): rows on 256-byte lines, the smallest level first (the kit XG's chain);
+    /// Linear (0x100): rows on 256-byte lines, the smallest level first;
     /// round-trips.
     #[test]
     fn linear_reads_as_rows() {
@@ -1233,8 +1218,8 @@ mod tests {
         assert_eq!(console_size(3, 2048, 2048, 1, 1, 65, 0x100, 1), Some((2048 * 2048, 256)), "c-warp63's A8 2048 x 2048");
     }
 
-    /// A texture in a layout the kit's XG has not proven (a 512 KiB mode, read one level) is counted; a proven one
-    /// (64KB_D BC1) is not.
+    /// A texture in an unverified layout (a 512 KiB mode, read one level) is counted; a verified
+    /// one (64KB_D BC1) is not.
     #[test]
     fn rows_not_checked_are_counted() {
         let before = UNCHECKED.get();

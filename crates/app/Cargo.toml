@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "victory-prebuild"
 path = "src/prebuild.rs"
 
+[[bin]]
+name = "victory-setup"
+path = "src/setup.rs"
+
 [dependencies]
 host.workspace = true
 sys.workspace = true

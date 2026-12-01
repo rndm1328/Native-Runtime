@@ -1,8 +1,7 @@
-//! XAsync, written new from the GDK's public documentation: a call is an async block the
+//! XAsync, written from public Windows gaming API documentation: a call is an async block the
 //! caller owns ({queue, context, completion routine, system area}) and a provider that does the
 //! work (ops begin, do work, get result, cancel, cleanup). The game reaches it through runtime
-//! interface 073b7dcb, slots 3-11 (exe: forwarders read, A-05; the order is the GDK's XAsync
-//! functions, as the argument shapes show). Completion routines run on the block's queue's
+//! interface 073b7dcb, slots 3-11 (in standard XAsync function order). Completion routines run on the block's queue's
 //! completion port (the process queue when it has none).
 //!
 //! The runtime's own async calls (XUser, XGameSave) finish at once through `finish`, their
@@ -44,7 +43,7 @@ pub(crate) const E_PENDING: i32 = 0x8000_000Au32 as i32;
 pub(crate) const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const E_ABORT: i32 = 0x8000_4004u32 as i32;
 const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
-/// HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), as the kit's headers define E_NOT_SUPPORTED.
+/// HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) (E_NOT_SUPPORTED).
 const E_NOT_SUPPORTED: i32 = 0x8007_0032u32 as i32;
 
 #[derive(Clone)]
@@ -100,8 +99,8 @@ pub(crate) unsafe fn take(block: *mut Block, identity: *const u8, out: &mut [u8]
 }
 
 /// The provider's Cleanup, once per call, whichever path reaches it first: completion with no
-/// payload and no routine, the end of the completion routine, or XAsyncGetResult (after which,
-/// the kit's header says, the block "is no longer associated with the operation"). A second
+/// payload and no routine, the end of the completion routine, or XAsyncGetResult (after which
+/// the block is no longer associated with the operation). A second
 /// Cleanup would free the provider's context twice.
 unsafe fn cleanup_once(p: Provider, block: *mut Block, ctx: usize) {
     let first = with(|c| c.get_mut(&(block as usize)).map_or(true, |x| !std::mem::replace(&mut x.cleaned, true)));
@@ -274,7 +273,7 @@ pub(crate) unsafe extern "system" fn get_result(_this: usize, block: *mut Block,
             S_OK
         }
         Source::Provider(p, pc) => {
-            // No payload: the GDK's XAsyncGetResult page says the call returns E_NOT_SUPPORTED, and
+            // No payload: XAsyncGetResult returns E_NOT_SUPPORTED, and
             // there is nothing to ask the provider for (its context may already be cleaned up).
             let hr = if n == 0 { E_NOT_SUPPORTED } else { call(p, GET_RESULT, block, pc, size, buf) };
             cleanup_once(p, block, pc);
@@ -365,7 +364,7 @@ mod tests {
         assert_eq!(used, 0);
     }
 
-    /// A call with no payload: XAsyncGetResult answers E_NOT_SUPPORTED (the GDK's page), its
+    /// A call with no payload: XAsyncGetResult answers E_NOT_SUPPORTED, its
     /// provider's Cleanup runs once whether XAsyncGetResult comes after completion (no routine) or
     /// inside the completion routine, and the provider is never asked for a payload it does not have.
     #[test]
@@ -381,7 +380,7 @@ mod tests {
                 let mut used = 9;
                 assert_eq!(get_status(0, &mut b, false), S_OK);
                 let again = get_result(0, &mut b, std::ptr::null(), 0, std::ptr::null_mut(), &mut used);
-                assert_eq!((again, used), (E_NOT_SUPPORTED, 0), "the GDK's answer for no payload (routine {:?})", routine.is_some());
+                assert_eq!((again, used), (E_NOT_SUPPORTED, 0), "E_NOT_SUPPORTED for no payload (routine {:?})", routine.is_some());
                 assert_eq!(EMPTY_CLEANUPS.load(Ordering::SeqCst) - cleanups, 1, "one Cleanup (routine {:?})", routine.is_some());
                 assert_eq!(EMPTY_RESULTS.load(Ordering::SeqCst) - results, 0, "no GetResult op for no payload");
             }

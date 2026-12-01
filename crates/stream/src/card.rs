@@ -98,9 +98,9 @@ impl DescFields for D3D12_RESOURCE_DESC {
 
 fn proof(s: &layout::Shape) -> crate::ledger::Proof {
     if s.proven() {
-        crate::ledger::Proof::Kit
+        crate::ledger::Proof::Verified
     } else if s.proven_as_2d() {
-        crate::ledger::Proof::KitAs2D
+        crate::ledger::Proof::VerifiedAs2D
     } else {
         crate::ledger::Proof::SourceWord
     }

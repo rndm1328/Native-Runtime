@@ -1,6 +1,6 @@
 //! The console's waits on memory and its bottom-of-pipe values as PC fences (lane W).
 //!
-//! The kit (d3d12_xs.h): list slot 74 `Wait64BitValueX(Address, ComparisonFunc, ReferenceValue,
+//! Console D3D12 list slot 74 `Wait64BitValueX(Address, ComparisonFunc, ReferenceValue,
 //! Flags)` stops the card's front end at that point of the list until the u64 at the address
 //! compares true (the console driver emits WAIT_REG_MEM64 into that list's own stream; flags 1
 //! picks the PFP engine, 2 adds a CE wait: both are the same condition on the PC). List slot 72

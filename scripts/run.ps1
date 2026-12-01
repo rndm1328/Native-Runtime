@@ -67,7 +67,15 @@ if ($missing.Count -gt 0) {
 }
 
 if (-not (Test-Path $env:VICTORY_GAME)) { throw "VICTORY_GAME does not exist: $($env:VICTORY_GAME)" }
-if (-not (Test-Path $env:VICTORY_SITES)) { throw "VICTORY_SITES does not exist: $($env:VICTORY_SITES)" }
+if (-not (Test-Path $env:VICTORY_SITES)) {
+    throw "VICTORY_SITES does not exist: $($env:VICTORY_SITES). Run .\scripts\setup-sites.ps1 first."
+}
+foreach ($reqSite in @("gfx.patches.txt", "mem.patches.txt", "gfx.sites.txt", "mem.sites.txt", "stream.bcpack.bin")) {
+    $sitePath = Join-Path $env:VICTORY_SITES $reqSite
+    if (-not (Test-Path $sitePath)) {
+        throw "Required site file missing at $sitePath. Run .\scripts\setup-sites.ps1 first."
+    }
+}
 
 $engineIndex = Join-Path $env:VICTORY_ENGINE_CACHE "shader\index.tsv"
 if (-not (Test-Path $engineIndex)) {

@@ -1,4 +1,4 @@
-//! XSpeechSynthesizer, written new from the GDK's public documentation, in its PC form:
+//! XSpeechSynthesizer, written from public Windows gaming API documentation, in its PC form:
 //! Windows' own speech synthesizer (WinRT Windows.Media.SpeechSynthesis). The voices are the
 //! PC's installed ones, and a stream is the synthesized speech as WAV bytes, which the game
 //! plays as its narration. Runtime interface 3e241977/d722b373 (exe: SYSTEM-SLOTS.md, X-485,

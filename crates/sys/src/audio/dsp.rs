@@ -3,8 +3,8 @@
 //! exe: X-514..X-519 (lane X, request E-07).
 //!
 //! The game activates DSP streams with a description {process type, options, frames a block,
-//! channels, impulse response length in floats, impulse response}; the console's kit header
-//! names the types: 1 a convolution of the signal with the impulse response, 2 and 3 the
+//! channels, impulse response length in floats, impulse response}; the process
+//! types are: 1 a convolution of the signal with the impulse response, 2 and 3 the
 //! forward and inverse Fourier transforms. The game's four streams are type 1 (run s1: 0x400
 //! frames, one channel, an impulse response of 0x23800 floats): its reverbs. It then submits
 //! {f32 scale at the block's start, f32 scale at its end, input block A, output block B, an

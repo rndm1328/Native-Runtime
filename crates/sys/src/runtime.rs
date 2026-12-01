@@ -113,7 +113,7 @@ pub(crate) fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     use crate::user as u;
     match iface {
         // The task queue (exe: forwarders read, A-05).
-        // The order is the GDK's XAsync functions, then XTaskQueue's, as the argument shapes show.
+        // Standard XAsync functions followed by XTaskQueue functions.
         "073b7dcb-1fcf-4030-94be-e3c9eb623428" => v.extend([
             (3, a::get_status as *const () as usize),
             (4, a::get_result_size as *const () as usize),
@@ -151,7 +151,7 @@ pub(crate) fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (17, unregister_change as *const () as usize),
         ]),
         // XUser (exe: forwarders read, A-05; the game asks with the provider's id as the
-        // interface): the GDK's XUser functions in order, as the argument shapes show.
+        // interface): standard XUser functions in order.
         // The gamertag interface of the XUser provider (exe: X-666): its one method.
         "cef4fac0-7676-4a94-a119-4c43f9eb5b74" => v.extend([(3, u::gamertag as *const () as usize)]),
         "01acd177-91f9-4763-a38e-ccbb55ce32e0" => v.extend([
@@ -184,7 +184,7 @@ pub(crate) fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
             (4, sandbox_id as *const () as usize),
             (5, app_device_id as *const () as usize),
         ]),
-        // XStore (exe: SYSTEM-SLOTS.md; the GDK's XStore.h order): an offline store. The slots
+        // XStore (standard XStore slot order): an offline store. The slots
         // whose shapes the samples do not settle wait for request B-11.
         "b09d803c-2414-4a05-82c6-66dfdc9e9a44" | "0dd112ac-7c24-448c-b92b-3960fb5bd30c" => v.extend([
             (3, s::create_context as *const () as usize),
@@ -504,7 +504,7 @@ unsafe fn put_text(s: &str, size: usize, buf: *mut u8, used: *mut usize) -> i32 
     0
 }
 
-// XSystem (exe: X-590..X-593). One PC: fixed ids of the GDK's sizes (console id 0x27 and app
+// XSystem: fixed ids of the expected sizes (console id 0x27 and app
 // device id 0x2d bytes with the zero); the sandbox is retail.
 pub(crate) unsafe extern "system" fn console_id(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
     put_text(&"0".repeat(0x26), size, buf, used)
@@ -530,7 +530,7 @@ pub(crate) unsafe extern "system" fn hdr_mode(_this: usize, preference: u32, inf
 }
 
 /// XGameGetXboxTitleId(out): the title id from the game's own MicrosoftGame.config in its
-/// folder, where a PC GDK title's runtime reads it.
+/// folder, where the PC runtime reads it.
 static TITLE: host::Counter = host::Counter::new("sys: title id asked (answered from MicrosoftGame.config)");
 /// The title id from the game folder's MicrosoftGame.config (read once).
 pub(crate) fn title() -> Option<u32> {
@@ -567,8 +567,8 @@ fn title_in(config: &str) -> Option<u32> {
 
 /// XLaunchNewGame(exe path, arguments, user): as on PC, the current game closes and the new one
 /// starts. Here the game is this process, so this executable starts again with the same command
-/// line (the game's exe path names itself) and this one exits. The kit's XGame.h: "This function
-/// will always terminate the current game; it will never return." So a failure to start the new
+/// line (the game's exe path names itself) and this one exits. XGameLaunchUri/XLaunchRestartOnCrash
+/// always terminates the current process and never returns; so a failure to start the new
 /// process is a stop (the run ends, named), never a return into code that does not expect one.
 pub(crate) unsafe extern "system" fn launch_new_game(_this: usize, exe: *const i8, args: *const i8, _user: usize) {
     let s = |p: *const i8| if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() };

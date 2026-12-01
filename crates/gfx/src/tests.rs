@@ -450,10 +450,10 @@ fn the_game_start_runs_through_our_tables_on_warp() {
     cs[5] = 0;
     cs[16] = 4;
     assert_eq!(console_sampler(cs.as_ptr() as *const u8).Filter, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT);
-    // The bias, in either of the console's two fields: the kit's helper fills +0x2c, the
-    // game's builder +0x30 (X-351).
+    // The bias, in either of the console's two fields: standard helper fills +0x2c, the
+    // game's builder +0x30.
     cs[0x2c / 4] = (-1.0f32).to_bits();
-    assert_eq!(console_sampler(cs.as_ptr() as *const u8).MipLODBias, -1.0, "the kit's MipLODBias");
+    assert_eq!(console_sampler(cs.as_ptr() as *const u8).MipLODBias, -1.0, "console MipLODBias (+0x2c)");
     cs[0x2c / 4] = 0;
     cs[0x30 / 4] = (-0.5f32).to_bits();
     assert_eq!(console_sampler(cs.as_ptr() as *const u8).MipLODBias, -0.5, "the game's place for it");

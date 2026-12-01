@@ -22,8 +22,8 @@ instructions; treat them as historical leads to verify against the actual execut
 - **Profile**: `diag` = release + debug symbols + debug assertions + overflow checks. Use `--profile diag` for builds
   and tests (use `--profile release` / `run-nodiag.bat` for clean performance measurements).
 - **Build**: `cargo build --profile diag -p app` (add `--offline` when dependencies are cached). Produces
-  `victory-native` (the runner; also accepts `--prebuild`) and `victory-prebuild` (builds recorded `<run>.pipelines.tsv`
-  into the pipeline library cache).
+  `victory-native` (the runner; also accepts `--prebuild`), `victory-setup` (clean-room `VICTORY_SITES` generator),
+  and `victory-prebuild` (builds recorded `<run>.pipelines.tsv` into the pipeline library cache).
 - **DirectX 12 Agility SDK**: set `VICTORY_AGILITY_SDK=<version>` (e.g. `620` for package `1.620.x`) at build time.
   Optional on Windows 11 (pins a known `D3D12Core.dll`), required on Windows 10 (for enhanced barriers).
   `crates/host/build.rs` emits `D3D12SDKVersion` and `D3D12SDKPath` (`.\D3D12\`), and each binary / device-creating
@@ -73,10 +73,14 @@ instructions; treat them as historical leads to verify against the actual execut
 
 ## Rules that shape every change
 
-- **Nothing derived from the title enters git (hard rule)**: No game bytes, addresses, offsets, byte patterns,
-  shaders, decompiler output, console SDK material, logs, caches, or captures anywhere in git (code, comments, tests,
-  or commit messages). Game-derived data goes strictly in external `VICTORY_SITES` files loaded at runtime. Import
-  names, DLL names, interface slot numbers/argument layouts, and documented format constants are allowed.
+- **Clean-room boundary — nothing title-derived or console-kit-derived enters git (hard rule)**: No game bytes,
+  addresses, offsets, byte patterns, shaders, decompiler output, logs, caches, or captures anywhere in git (code,
+  comments, tests, docs, or commit messages). Likewise, never include or **mention** any proprietary console SDK /
+  development kit anywhere in git — no kit/SDK names or acronyms, header/tool/DLL citations, local install paths,
+  verbatim SDK text, or kit-harness environment variables/tests (public Windows SDK and DirectX 12 Agility SDK
+  references are fine). Game-derived data goes strictly in external `VICTORY_SITES` files loaded at runtime. Clean-room
+  runtime facts — import names, DLL names, interface slot numbers/argument layouts, struct sizes/field offsets, and
+  format constants — are allowed when written neutrally without citing proprietary kits.
 - **Evidence before claims**: Verify claims about what the executable expects against the binary (e.g. via Ghidra) or
   actual run traces rather than guessing.
 - **Proper fixes**: Fix a class of fault at the single layer all such calls pass through, with a test. Avoid timeouts,

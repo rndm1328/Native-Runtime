@@ -46,8 +46,8 @@ fn stream(id: &Id) -> u32 {
 
 enum Cmd {
     Start(Id),
-    /// `room`: the output buffer's bytes, as the record names them. `first` and `frames`: the
-    /// kit's firstFrameIndex and frameCount (the output is the packet's frames from `first`
+    /// `room`: the output buffer's bytes, as the record names them. `first` and `frames`:
+    /// firstFrameIndex and frameCount (the output is the packet's frames from `first`
     /// up to `frames`: a preroll packet names all of its frames as skipped and makes none;
     /// 0xffffffff frames: no cut). `pitch`: the record's target pitch, handed back.
     Submit { id: Id, src: usize, len: usize, out: usize, room: usize, first: usize, frames: usize, pitch: f32 },
@@ -118,7 +118,7 @@ fn run(voices: &mut HashMap<u32, Voice>, c: Cmd, post: &mut dyn FnMut(super::Don
             }
             post(super::Done::of(id));
         }
-        // The kit's Reset (type 5): the stream's decoder back in its activated state. Its one
+        // Reset (type 5): returns the stream's decoder to its activated state. Its one
         // result; the id is freed by the game's own Deactivate (type 2, answered in mod.rs),
         // which run bt1 shows it sends for every stream it activates (12,022 for 12,103).
         Cmd::Stop(id) => {

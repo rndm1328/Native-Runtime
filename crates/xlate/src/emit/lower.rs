@@ -2432,8 +2432,7 @@ fn packed_half(
 }
 
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` (bit 12; GFX10): the console program tests and writes
-/// depth and stencil before it runs, the hardware form of HLSL's `[earlydepthstencil]` (3,004 of
-/// the game's 12,046 pixel programs, the kit compiler's listings: lane S, round 3d). On the host
+/// depth and stencil before it runs, the hardware form of HLSL's `[earlydepthstencil]`. On the host
 /// that is the DXIL shader flag; without it the host tests after the program, and a program that
 /// writes views or kills pixels does so for pixels the console's early test rejected.
 pub(crate) fn early_depth(io: &StageIo) -> bool {

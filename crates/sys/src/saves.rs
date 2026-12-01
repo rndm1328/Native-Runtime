@@ -1,4 +1,4 @@
-//! XGameSave, written new from the GDK's public documentation, in its PC form: a container is
+//! XGameSave, written from public Windows gaming API documentation, in its PC form: a container is
 //! a folder under `paths::storage_dir()\saves`, a blob is a file in it; names are kept readable
 //! with anything outside [A-Za-z0-9_-] written %XX. An update's writes go to new files that
 //! are then renamed over the old ones. There is no cloud: nothing ever needs a sync, and the

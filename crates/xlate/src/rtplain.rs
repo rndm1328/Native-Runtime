@@ -2,7 +2,7 @@
 //! hardware ray query, and the title's own per-node code run on each candidate it gives, as a PC
 //! title's `Proceed` loop runs its any-hit test.
 //!
-//! The kit's per-lane walk (shape A, `crate::rtsites`) with an inline any-hit lambda has one
+//! Console per-lane walk (shape A, `crate::rtsites`) with an inline any-hit lambda has one
 //! loop: pop a node, test it, then the code for the node's kind: an instance (its setup: the
 //! ray into object space, the BLAS base, the instance's flags), a triangle (the range and face
 //! tests, opaque or the title's accept code, the commit), a box (push the children). Its code
@@ -75,8 +75,8 @@ pub struct Plan {
     /// The instance mask the title tests records against.
     pub mask: Mask,
     /// The walk stops at its first accepted hit: its node work sets the status to 0 (stop) or 3
-    /// by the accept (`v_cndmask_b32 S, 0, 3, _` past the node test), as the kit's code for
-    /// `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH` does.
+    /// by the accept (`v_cndmask_b32 S, 0, 3, _` past the node test), matching
+    /// `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH`.
     pub first_hit: bool,
 }
 
@@ -316,7 +316,7 @@ fn zeros(list: &[Instruction], wave64: bool, live: &LiveAfter, p: &Plan, committ
         if r == status || !writes(r, false) {
             continue;
         }
-        // Written by the per-node code too: a kit register it reuses as scratch on paths that go
+        // Written by the per-node code too: a register reused as scratch on paths that go
         // round again (the walk's own registers are what the rest writes), unless it is one of the
         // committed results.
         if writes(r, true) && matches!(r, Reg::V(v) if committed.contains(&v)) {

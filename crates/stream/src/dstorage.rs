@@ -212,7 +212,7 @@ fn file_vt() -> &'static VTable {
         v[0] = query::<DsFile> as *const c_void;
         v[1] = add_ref::<DsFile> as *const c_void;
         v[2] = release::<DsFile> as *const c_void;
-        // The kit header's IDStorageFileX (dstorage_xs.h): IUnknown, then Close and GetHandle only.
+        // Console IDStorageFileX layout: IUnknown, then Close and GetHandle only.
         // The PC's IDStorageFile has GetFileInformation between them; the console's has not.
         v[3] = file_close as *const c_void;
         v[4] = file_handle as *const c_void;
@@ -243,9 +243,8 @@ extern "system" fn file_close(_this: *mut c_void) {
 
 static HANDLES_REFUSED: host::Counter = host::Counter::new("stream: DirectStorage GetHandle calls whose duplicate handle could not be made (null given)");
 
-/// File +0x20 GetHandle: a new Win32 handle to the file, the caller's to close (the GDK's
-/// IDStorageFileX::GetHandle page: "Call CloseHandle to close the handle when it's no longer
-/// needed"), so a duplicate of ours: the game closing it never closes the file our reads use.
+/// File +0x20 GetHandle: returns a new Win32 handle to the file for the caller to close via
+/// `CloseHandle`, so a duplicate of ours: the game closing it never closes the file our reads use.
 extern "system" fn file_handle(this: *mut c_void) -> *mut c_void {
     use std::os::windows::io::IntoRawHandle;
     match unsafe { obj::<DsFile>(this) }.inner.file.try_clone() {
@@ -1974,10 +1973,10 @@ mod tests {
         }
     }
 
-    /// The kit header's IDStorageFileX order: +0x18 Close (counts, keeps the handle), +0x20
+    /// Console IDStorageFileX slot order: +0x18 Close (counts, keeps the handle), +0x20
     /// GetHandle (a handle of the caller's own, which it closes), and nothing past it.
     #[test]
-    fn the_file_slots_answer_in_the_kits_order() {
+    fn the_file_slots_answer_in_console_order() {
         use std::os::windows::io::FromRawHandle;
         unsafe {
             let mut factory = std::ptr::null_mut();

@@ -2678,7 +2678,7 @@ mod tests {
             io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: db, patches: vec![] },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        assert!(lower::early_depth(&native(0x1050).io), "0x1050 (the kit listings' most common early form)");
+        assert!(lower::early_depth(&native(0x1050).io), "0x1050 (most common early-Z form)");
         assert!(!lower::early_depth(&native(0x50).io), "0x50: early-then-late Z order, depth after");
         let el = SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 0xF, half: false };
         let osg1 = container::signature(&[el], false);

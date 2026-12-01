@@ -1,8 +1,8 @@
 //! Sound: the game's XMA2 voices, decoded as the console's audio unit decodes them, with
 //! `VICTORY_SOUND=1` (off: the contexts stay as the game wrote them and nothing sounds).
 //! exe: X-492 (the second decode path: 64-byte contexts, 2 KiB packets, kicked through the
-//! AcpHal object's third method); the unit's context words and commands as the kit's audio
-//! hardware documents them.
+//! AcpHal object's third method); context words and commands follow the console audio
+//! hardware layout.
 //!
 //! An XMA context (16 words in the context array the game was handed) names up to two input
 //! buffers of 2 KiB packets, a ring of 256-byte output blocks the unit fills with 16-bit PCM,

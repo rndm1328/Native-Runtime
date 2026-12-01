@@ -6,10 +6,7 @@
 //! (bits at or above the block's own size are the block's coordinates: the pipe and bank
 //! bits), and the block's size in elements.
 //!
-//! Measured on the owner's console kit's XG (GetSwizzlePatternInfo for the block, the texel
-//! offset of each coordinate bit alone for the rows; lane E's `xg::tests::kit_learn`), and
-//! proven texel by texel against it with mip chains and odd sizes by
-//! `xg::tests::element_offsets_agree_with_the_kits_xg`. Ledger: lane E, kit XG sweep.
+//! GFX10 console XOR swizzle equations and block dimensions across 2D/3D modes and element sizes.
 
 /// (mode, dimension, log2 element bytes, rows, block width, height, depth).
 pub(crate) const ROWS: &[(u32, i32, u32, &str, usize, usize, usize)] = &[

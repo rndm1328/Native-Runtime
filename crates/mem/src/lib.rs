@@ -1032,8 +1032,8 @@ fn status() -> MEMORYSTATUSEX {
     m
 }
 
-/// XMEM_WORKING_SET_STATISTICS (kit xmem.h), 0x78 bytes: the game hands a zeroed buffer of
-/// that size (exe: X-422).
+/// Console XMEM_WORKING_SET_STATISTICS (0x78 bytes): the game hands a zeroed buffer of
+/// that size.
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct WorkingSet {
@@ -1082,10 +1082,9 @@ fn statistics_calls_are_named_by_selector_and_module() {
     assert_ne!(a, ws_count_name(0x11, "other.exe+0x1234"));
 }
 
-/// Each field by the kit's meaning, from this PC: the game's limit and use are physical memory
-/// (B-01.7: the device-removed handler wants 100 MiB free); there is no tools partition (0 of 0:
-/// the tools-to-system transfer FUN_142215fd0 asks is 0 bytes, X-422); the kernel pool a fixed
-/// limit with nothing used; the physical page count and the peak are ours.
+/// Populates each working-set statistics field from this PC: the game's limit and use are physical memory
+/// (the device-removed handler wants 100 MiB free); there is no tools partition (0 of 0);
+/// the kernel pool has a fixed limit with nothing used; the physical page count and the peak are ours.
 unsafe extern "system" fn working_set_statistics(selector: u32, out: *mut u64) -> i32 {
     static PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let m = status();
@@ -1123,7 +1122,7 @@ extern "system" fn transfer_memory(dir: u32, bytes: u64) -> i32 {
     1
 }
 
-/// XMEM_BASIC_INFORMATION (kit xmem.h): Windows' MEMORY_BASIC_INFORMATION (its 0x30 bytes, the
+/// Console XMEM_BASIC_INFORMATION: Windows' MEMORY_BASIC_INFORMATION (its 0x30 bytes, the
 /// partition id in the console's padding), then the XMem flags and the tag.
 #[repr(C)]
 pub(crate) struct BasicInformation {
@@ -1141,7 +1140,7 @@ pub(crate) struct BasicInformation {
 
 static QUERIED: host::Counter = host::Counter::new("mem: XMemVirtualQuery calls (committed memory outside our regions reported as graphics memory)");
 
-// XMemVirtualQuery(process, address, info) -> BOOL (kit xmem.h; XboxBvhBuilder.dll imports it,
+// XMemVirtualQuery(process, address, info) -> BOOL (XboxBvhBuilder.dll imports it,
 // asking about its own allocations). Windows' answer for the address, then the XMem flags: the
 // class flags of a region of ours, and for other committed memory graphics memory (3, the old
 // layer's answer: every page here is reachable by the card), no tag.

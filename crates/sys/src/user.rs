@@ -1,8 +1,7 @@
-//! XUser, written new from the GDK's public documentation: one local user, signed in, not a
+//! XUser, written from public Windows gaming API documentation: one local user, signed in, not a
 //! guest, adult, with every privilege; adding a user finishes at once with it. Tokens come from
-//! the online service, which stays blocked (PLAN section 9), so asking for one fails as the
-//! GDK documents. The game reaches it through runtime interface 01acd177 (exe: forwarders
-//! read, A-05; the slot order is the GDK's XUser functions, as the argument shapes show).
+//! the online service, which stays blocked, so asking for one fails with offline status.
+//! The game reaches it through runtime interface 01acd177 (standard XUser slot order).
 
 use super::c_void;
 use crate::asyncs::{self, Block, E_INVALIDARG, S_OK};

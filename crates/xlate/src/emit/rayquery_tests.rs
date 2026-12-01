@@ -978,17 +978,17 @@ fn a_walk_query_keeps_facing_non_opaque_hits_as_far_on_warp() {
     eprintln!("walk query ok on {n} rays: facing kept as far {kept:?}, facing away committed");
 }
 
-/// (lane F) The kit's own walk, compiled by the console compiler from a probe of ours
-/// (`XLATE_KIT_PROBE=<container>`: `XboxRayQuery` over the ShortStack or HT traversal header, a
-/// Proceed loop that commits a non-opaque candidate when `Alpha[geometry + contribution] & 1`,
-/// then stores (status, t, primitive, instance) a thread for the ray from (x, 0, -3) along +z).
-/// With `VICTORY_NATIVE_RT` on, the title's walk runs as compiled over the images in title
-/// memory (read through the directory) and its marker nodes are answered from a ray query over
-/// the host's structure. Kit output stays out of the tree: the path comes from the environment.
+/// Console inline RT walk compiled from a probe shader (`XLATE_CONSOLE_PROBE=<container>`:
+/// inline traversal over the ShortStack or HT header, a Proceed loop that commits a non-opaque
+/// candidate when `Alpha[geometry + contribution] & 1`, then stores (status, t, primitive,
+/// instance) per thread for the ray from (x, 0, -3) along +z). With `VICTORY_NATIVE_RT` on, the
+/// title's walk runs as compiled over the images in title memory (read through the directory) and
+/// its marker nodes are answered from a ray query over the host's structure. External probes stay
+/// out of the tree: the path comes from the environment.
 #[test]
-fn the_kits_own_walk_over_images_finds_the_closest_accepted_triangle_on_the_card() {
+fn console_walk_over_images_finds_the_closest_accepted_triangle_on_the_card() {
     use super::{MEMORY_FAULTS, MEMORY_PAGES, USER_MEMORY_BASE, USER_VIEW_ADDRESS};
-    let Some(path) = std::env::var_os("XLATE_KIT_PROBE") else { return };
+    let Some(path) = std::env::var_os("XLATE_CONSOLE_PROBE") else { return };
     let bytes = std::fs::read(&path).expect("the probe");
     let scene = scene();
     let (memory, _) = title_memory(&scene);
@@ -1033,7 +1033,7 @@ fn the_kits_own_walk_over_images_finds_the_closest_accepted_triangle_on_the_card
         table[8] = TLAS_AT as u32;
         table[9] = (TLAS_AT >> 32) as u32;
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        // The kit's walks are 32 lanes wide: WARP's waves are 4, so this needs the card
+        // Console RT walks are 32 lanes wide: WARP's waves are 4, so this needs the card
         // (`VICTORY_CARD=1`, outside a card run).
         let Ok(host) = Host::new(false) else {
             eprintln!("no card allowed (VICTORY_CARD=1); skipped");
@@ -1089,15 +1089,15 @@ fn the_kits_own_walk_over_images_finds_the_closest_accepted_triangle_on_the_card
                 None => assert_eq!(r[0], 0, "lane {x} alpha {alpha:?}: a miss, {r:x?}"),
             }
         }
-        eprintln!("kit walk over images ok with alpha {alpha:?}");
+        eprintln!("console walk over images ok with alpha {alpha:?}");
     }
 }
 
-/// (lane F) The plain form (`crate::rtplain`) of a kit probe (`XLATE_PLAIN_PROBE=<container>`:
+/// Plain form (`crate::rtplain`) of a console RT probe (`XLATE_PLAIN_PROBE=<container>`:
 /// a walk with an inline any-hit lambda, as the game's are): every walk rewritten, and the
 /// translation validates. No device.
 #[test]
-fn the_plain_form_of_a_kit_walk_translates_and_validates() {
+fn the_plain_form_of_a_console_walk_translates_and_validates() {
     let Some(path) = std::env::var_os("XLATE_PLAIN_PROBE") else { return };
     let bytes = std::fs::read(&path).expect("the probe");
     let c = crate::Container::parse(&bytes).unwrap();
@@ -1152,16 +1152,16 @@ fn bench_scene(one: bool) -> Scene {
     }
 }
 
-/// (lane F) Card cost of the image form against the plain form, on the cost probe's scene and
-/// rays (`XLATE_BENCH_DIR=<folder>` holding `kit_ss.bin`, `kit_ht.bin` (the kit's walks, compiled
-/// by the console compiler) and `plain.cso` (the same source with a plain `RayQuery`, by the
-/// SDK's dxc): one ray a pixel of 1280 x 720, the alpha test in the Proceed loop). Prints the
-/// mean milliseconds of each over 20 dispatches, the candidates a ray, and whether the forms
-/// agree ray by ray. Card only (`VICTORY_CARD=1`).
+/// Card cost of the image form against the plain form, on the cost probe's scene and
+/// rays (`XLATE_BENCH_DIR=<folder>` holding `rt_ss.bin`, `rt_ht.bin` (console-compiled walks)
+/// and `plain.cso` (the same source with a plain `RayQuery`, compiled with PC dxc): one ray a
+/// pixel of 1280 x 720, the alpha test in the Proceed loop). Prints the mean milliseconds of each
+/// over 20 dispatches, the candidates a ray, and whether the forms agree ray by ray. Card only
+/// (`VICTORY_CARD=1`).
 ///
-/// (lane F) Then the same with `_m` probes (`kit_ss_ahs_m.bin`, `plain_m.cso`: the trace's
-/// instance mask 0x40, the instances' masks 0x40 and 0x80 in turn, so half are left out) and `_f`
-/// ones (`kit_ss_ahs_f.bin`, `plain_f.cso`: first hit, so only hit or miss is compared).
+/// Then the same with `_m` probes (`rt_ss_ahs_m.bin`, `plain_m.cso`: instance mask 0x40,
+/// instances' masks 0x40 and 0x80 in turn, so half are left out) and `_f` ones
+/// (`rt_ss_ahs_f.bin`, `plain_f.cso`: first hit, so only hit or miss is compared).
 #[test]
 fn the_image_form_against_a_plain_ray_query_on_the_card() {
     use super::host::{TIMED_MS, TIME_REPEATS};
@@ -1170,9 +1170,9 @@ fn the_image_form_against_a_plain_ray_query_on_the_card() {
     let (w, h) = (1280u32, 720u32);
     type Row = (&'static str, &'static str, Option<bool>);
     let variants: [(&str, &str, bool, Vec<Row>, bool); 3] = [
-        ("", "plain", false, vec![("kit_ss", "kit_ss", None), ("kit_ht", "kit_ht", None), ("kit_ss_ahs", "kit_ss_ahs", None), ("kit_ss_ahs plain", "kit_ss_ahs", Some(true))], false),
-        (", mask 0x40", "plain_m", true, vec![("kit_ss_ahs_m", "kit_ss_ahs_m", None), ("kit_ss_ahs_m plain", "kit_ss_ahs_m", Some(true))], false),
-        (", first hit", "plain_f", false, vec![("kit_ss_ahs_f", "kit_ss_ahs_f", None), ("kit_ss_ahs_f plain", "kit_ss_ahs_f", Some(false))], true),
+        ("", "plain", false, vec![("rt_ss", "rt_ss", None), ("rt_ht", "rt_ht", None), ("rt_ss_ahs", "rt_ss_ahs", None), ("rt_ss_ahs plain", "rt_ss_ahs", Some(true))], false),
+        (", mask 0x40", "plain_m", true, vec![("rt_ss_ahs_m", "rt_ss_ahs_m", None), ("rt_ss_ahs_m plain", "rt_ss_ahs_m", Some(true))], false),
+        (", first hit", "plain_f", false, vec![("rt_ss_ahs_f", "rt_ss_ahs_f", None), ("rt_ss_ahs_f plain", "rt_ss_ahs_f", Some(false))], true),
     ];
     for (variant, cso_name, masked, rows, hit_only) in variants {
     for one in [false, true] {
@@ -1207,7 +1207,7 @@ fn the_image_form_against_a_plain_ray_query_on_the_card() {
         })
         .expect("plain dispatch");
     results.push(("plain RayQuery", TIMED_MS.get(), out[0].clone()));
-    // (lane F) `kit_ss_ahs`: the game's form, the alpha test as the kit's inline any-hit lambda
+    // `rt_ss_ahs`: alpha test as an inline any-hit lambda
     // fused into the walk, over images and in plain form (`crate::rtplain`).
     for &(name, file, plain) in &rows {
         let Ok(bytes) = std::fs::read(dir.join(format!("{file}.bin"))) else {

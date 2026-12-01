@@ -16,7 +16,7 @@ fn census() -> Option<String> {
     Some(std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("census {}: {e}", p.display())))
 }
 
-/// Rows: interface or dll, slot or name, kit name, sites, old run, native run, status, ours, ...
+/// Rows: interface or dll, slot or name, symbol name, sites, old run, native run, status, ours, ...
 /// A console row with no answer (status "stop" or anything unknown) fails; an "ours" row this
 /// crate answers must resolve here: a runtime slot written, an AcpHal object slot written, an
 /// import exported. Rows another crate answers (gfx, stream) are its own tests'.

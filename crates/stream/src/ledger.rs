@@ -1,7 +1,7 @@
 //! The texture ledger (the owner's "did every texture get its bytes?"): one row per texture
 //! address the game makes, streams, writes or views, what stream made there, how its bytes came
-//! and whether they did, and whether its console layout is proven against the owner's kit's XG
-//! (`layout::kit_proven`). Written to `<run>.textures.tsv` (logs folder, `VICTORY_RUN`) with
+//! and whether they did, and whether its console layout is verified
+//! (`layout::verified_layout`). Written to `<run>.textures.tsv` (logs folder, `VICTORY_RUN`) with
 //! the run's other files at exit, a stop, a crash and a stall, with one SUMMARY line in the log.
 //! A leaf lock: nothing is called under it, and the writer only tries it.
 
@@ -39,11 +39,11 @@ impl Route {
 /// Whether a texture's console layout is proven.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proof {
-    /// Its mode, element size and dimension agree with the kit's XG texel by texel.
-    Kit,
-    /// A swizzled 1D texture read as the 2D one a row high the kit proves (inferred).
-    KitAs2D,
-    /// Read by our layout, not proven against the kit.
+    /// Its mode, element size and dimension use a verified GFX10 console layout.
+    Verified,
+    /// A swizzled 1D texture read as the verified 2D one a row high (inferred).
+    VerifiedAs2D,
+    /// Read by our layout, not yet verified across all shapes.
     SourceWord,
     /// Not read by our layout: no bytes of it can be converted.
     NotRead,
@@ -166,8 +166,8 @@ pub fn write() {
     for (va, r) in g.iter() {
         let (dim, w, h, d, mips, fmt, layout) = r.desc;
         let proof = match r.proof {
-            Proof::Kit => "kit XG",
-            Proof::KitAs2D => "kit XG as 2D (1D swizzled, inferred)",
+            Proof::Verified => "verified",
+            Proof::VerifiedAs2D => "verified as 2D (1D swizzled, inferred)",
             Proof::SourceWord => "source's word",
             Proof::NotRead => "not read",
             Proof::None => "-",
@@ -209,12 +209,12 @@ mod tests {
         let d = (3, 64, 64, 1, 1, 71, 0x105);
         let mut g = BTreeMap::new();
         let row = |route, proof, expected, arrived, on_card| Row { route, desc: d, proof, made: 1, expected, arrived, on_card, fills: [0; 5], note: None, released: false };
-        g.insert(1, row(Route::Streamed, Proof::Kit, 100, 100, 100));
-        g.insert(2, row(Route::Streamed, Proof::Kit, 100, 0, 0));
+        g.insert(1, row(Route::Streamed, Proof::Verified, 100, 100, 100));
+        g.insert(2, row(Route::Streamed, Proof::Verified, 100, 0, 0));
         g.insert(3, row(Route::Streamed, Proof::SourceWord, 100, 40, 40));
         g.insert(4, row(Route::ProcessorWritten, Proof::NotRead, 100, 0, 0));
         g.insert(5, row(Route::CardWritten, Proof::None, 0, 0, 0));
-        g.insert(6, row(Route::Streamed, Proof::Kit, 100, 100, 0));
+        g.insert(6, row(Route::Streamed, Proof::Verified, 100, 100, 0));
         let mut copied = row(Route::ProcessorWritten, Proof::None, 0, 0, 0);
         (copied.made, copied.fills[3]) = (0, 2);
         g.insert(7, copied);

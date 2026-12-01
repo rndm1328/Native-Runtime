@@ -1,9 +1,8 @@
-//! XStore, written new from the GDK's public documentation, in its PC form: an offline store.
+//! XStore, written from public Windows gaming API documentation, in its PC form: an offline store.
 //! This is the owner's own copy, so the game's license is active and full (not a trial, not
 //! a disc), and every product, entitlement and update query comes back empty. There is no
-//! store service to reach: the network stays blocked (PLAN section 9). The game reaches it
-//! through runtime interface 0dd112ac/b09d803c (exe: SYSTEM-SLOTS.md; the slot order is the
-//! GDK's XStore.h order, as the argument shapes show; request B-11 for the rest).
+//! store service to reach: the network stays blocked. The game reaches it
+//! through runtime interface 0dd112ac/b09d803c (standard XStore slot order).
 
 use super::c_void;
 use crate::asyncs::{self, Block, E_INVALIDARG, S_OK};

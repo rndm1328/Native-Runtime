@@ -1,4 +1,4 @@
-//! XPackage, written new from the GDK's public documentation, in its PC form: the game folder
+//! XPackage, written from public Windows gaming API documentation, in its PC form: the game folder
 //! is the whole install, every chunk is there, and nothing ever downloads. XPackageIsPackaged
 //! answers yes, as the old layer did on its road into the world (runtime.rs, VICTORY_PACKAGED;
 //! 0: no); the queries behind it answer as a complete install, so the answers agree whichever
@@ -12,7 +12,7 @@ use std::ffi::c_void;
 const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
 
 /// This install's package identifier: the title id in hex, as the old layer gave it on its road
-/// into the world (33 bytes at most, as the GDK).
+/// into the world (33 bytes at most).
 fn identifier() -> String {
     format!("{:08X}", crate::runtime::title().unwrap_or(0))
 }
@@ -225,7 +225,7 @@ pub(crate) unsafe extern "system" fn mount_path(_this: usize, _m: usize, size: u
 }
 
 // Slot 34 (package identifier) -> bool: false sends the game straight to its finished path (100%).
-// The GDK's order puts XPackageUninstallPackage here: nothing is uninstalled (exe: read by lane B,
+// Slot 34 maps to XPackageUninstallPackage: nothing is uninstalled.
 // to be validated (B-11)).
 pub(crate) unsafe extern "system" fn uninstall_package(_this: usize, _id: *const i8) -> bool {
     false

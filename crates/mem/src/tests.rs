@@ -335,7 +335,7 @@ fn the_graphics_heap_sits_below_4_gib_in_parts() {
 #[test]
 fn the_memory_questions_get_this_pcs_figures() {
     let _serial = crate::serial();
-    // The game's buffer: 0x78 zeroed bytes (X-422), read by the kit's offsets.
+    // The game's buffer: 0x78 zeroed bytes, read by console WorkingSet offsets.
     assert_eq!(std::mem::size_of::<crate::WorkingSet>(), 0x78);
     let mut s = [0u64; 15];
     assert_eq!(unsafe { working_set_statistics(0x2000000a, s.as_mut_ptr()) }, 1);

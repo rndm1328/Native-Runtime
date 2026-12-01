@@ -164,7 +164,7 @@ fn text(n: usize, size: usize) -> (i32, usize, Vec<u8>) {
 }
 
 #[test]
-fn system_slot_3_gives_a_console_id_of_the_gdk_size() {
+fn system_slot_3_gives_a_console_id_of_the_expected_size() {
     let (hr, used, buf) = text(3, 0x27);
     assert_eq!((hr, used, buf[0x26]), (0, 0x27, 0), "39 bytes with its terminator");
     assert_ne!(text(3, 4).0, 0, "a short buffer is refused, not overrun");

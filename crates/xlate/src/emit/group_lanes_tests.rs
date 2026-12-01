@@ -1,8 +1,7 @@
-//! Lane H: the group form ([`super::group_lanes`]) proved on WARP, whose waves are 4 lanes: the
-//! kit compiler's own code for each HLSL wave intrinsic at 64 lanes (lane H's probes, outside
-//! git: `LANEH_WAVE_PROBES`, default the kit work folder), translated in the group form, run as
-//! one group of 64 threads with chosen constants, every thread's result compared with what the
-//! HLSL source says for one 64-lane wave.
+//! Group form ([`super::group_lanes`]) proved on WARP, whose waves are 4 lanes: console-compiled
+//! wave64 containers (outside git, pointed to by `LANEH_WAVE_PROBES`), translated in the group
+//! form, run as one group of 64 threads with chosen constants, every thread's result compared with
+//! what the HLSL source says for one 64-lane wave.
 
 use super::host::{Dispatch, Host, Root, View};
 use crate::native::RootType;
@@ -28,7 +27,7 @@ fn console_sum(mut x: Vec<f32>) -> f32 {
     x[0]
 }
 
-/// Its inclusive scan (X-672, and the kit's listing of `prefixincf`): row_shr 1, 2, 4, 8 in each
+/// Inclusive scan (`prefixincf`): row_shr 1, 2, 4, 8 in each
 /// 16-lane row, lane 15 into each half's second row, lane 31 into lanes 32-63.
 fn console_scan(mut x: Vec<f32>) -> Vec<f32> {
     for d in [1, 2, 4, 8] {
@@ -81,9 +80,12 @@ fn expected(name: &str, gi: u32) -> Option<u32> {
 }
 
 #[test]
-#[ignore] // the kit's probe containers are outside git
+#[ignore] // external probe containers are outside git
 fn the_group_form_runs_each_wave_intrinsic_as_one_wave_of_64_on_warp() {
-    let dir = std::env::var("LANEH_WAVE_PROBES").unwrap_or_else(|_| r"C:\Claude\tools\gdkx\2026.10\work\laneh\wave".into());
+    let Ok(dir) = std::env::var("LANEH_WAVE_PROBES") else {
+        eprintln!("LANEH_WAVE_PROBES not set; not run");
+        return;
+    };
     let Ok(host) = Host::new(true) else {
         eprintln!("no SM 6.6 WARP device; not run");
         return;
@@ -91,7 +93,7 @@ fn the_group_form_runs_each_wave_intrinsic_as_one_wave_of_64_on_warp() {
     let mut failed = Vec::new();
     let mut ran = 0;
     for name in ["sum", "prefixsum", "maxf", "bitor", "readlane_k", "readlane_u", "readlane_nu", "readfirst", "allequal", "quadx", "countbits", "prefixcount", "anytrue", "lanecount", "sum_in_if", "prefix_in_if", "readfirst_in_if", "sumf"] {
-        // (`prefixincf`, WavePrefixSum(f) + f, which the kit compiles to the inclusive scan: the
+        // (`prefixincf`, WavePrefixSum(f) + f, compiles to the inclusive scan: the
         // engine's whole-wave simulation does not follow that scan in any form and refuses it)
         let Ok(bytes) = std::fs::read(format!(r"{dir}\{name}.64.bin")) else {
             eprintln!("{name}: no probe; not run");

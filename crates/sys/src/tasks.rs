@@ -1,9 +1,8 @@
-//! The GDK task queue (XTaskQueue), written new from its public documentation: a queue has a
+//! Task queue (XTaskQueue), written from public Windows gaming API documentation: a queue has a
 //! work port and a completion port, each with a dispatch mode (manual: the game calls
 //! Dispatch; thread pool; serialized thread pool; immediate). Callbacks are
 //! `fn(context, canceled)`. The game reaches it through the runtime interface
-//! 073b7dcb-1fcf-4030-94be-e3c9eb623428 (exe: slots read from the forwarders, A-05; the slot
-//! order is the GDK's XTaskQueue functions after the XAsync ones, as the argument shapes show).
+//! 073b7dcb-1fcf-4030-94be-e3c9eb623428 (standard XTaskQueue slot order after XAsync).
 //!
 //! PC form: thread-pool and serialized ports run on the Windows thread pool
 //! (`TrySubmitThreadpoolCallback`); a delayed callback on any port but a manual one waits on a
