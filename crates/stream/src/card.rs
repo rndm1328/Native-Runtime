@@ -191,9 +191,9 @@ static TEX_PACE_US: host::Counter = host::Counter::new("stream: microseconds bac
 /// Per-batch auto-flush thresholds on the background texture copy queue (`q_tex`) so a single
 /// streaming batch never queues hundreds of megabytes or thousands of tile updates at once,
 /// without fragmenting normal streaming into tiny batches.
-const TEX_BATCH_COPIES: u32 = 64;
-const TEX_BATCH_TILES: u32 = 256;
-const TEX_BATCH_TILE_OPS: u32 = 64;
+const TEX_BATCH_COPIES: u32 = 128;
+const TEX_BATCH_TILES: u32 = 512;
+const TEX_BATCH_TILE_OPS: u32 = 128;
 const TEX_BATCH_BYTES: u64 = 16 << 20;
 
 /// Maximum in-flight work allowed on `q_tex` before `convert_batch` workers pause off `wire_lock`.
@@ -201,10 +201,17 @@ const TEX_BATCH_BYTES: u64 = 16 << 20;
 /// mega-bursts stay bounded so game queues waiting on `q_tex.fence` never stall behind deep backlogs.
 /// Progress invariant: always allows work through when `in_flight` is empty so a single texture
 /// larger than any cap can never deadlock.
-const TEX_MAX_IN_FLIGHT_BATCHES: usize = 6;
-const TEX_MAX_IN_FLIGHT_TILES: u64 = 384;
-const TEX_MAX_IN_FLIGHT_TILE_OPS: u64 = 96;
-const TEX_MAX_IN_FLIGHT_BYTES: u64 = 24 << 20;
+const TEX_MAX_IN_FLIGHT_BATCHES: usize = 8;
+const TEX_MAX_IN_FLIGHT_TILES: u64 = 768;
+const TEX_MAX_IN_FLIGHT_TILE_OPS: u64 = 256;
+const TEX_MAX_IN_FLIGHT_BYTES: u64 = 32 << 20;
+
+/// Higher emergency caps for priority (actively view-described) texture batches so visible
+/// textures never stall behind speculative background streaming arrivals on `q_tex`.
+const TEX_PRIORITY_MAX_IN_FLIGHT_BATCHES: usize = 16;
+const TEX_PRIORITY_MAX_IN_FLIGHT_TILES: u64 = 2048;
+const TEX_PRIORITY_MAX_IN_FLIGHT_TILE_OPS: u64 = 768;
+const TEX_PRIORITY_MAX_IN_FLIGHT_BYTES: u64 = 64 << 20;
 
 fn batching() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -562,11 +569,16 @@ fn reserved_key(d: &D3D12_RESOURCE_DESC) -> ReservedKey {
 const MAX_RESERVED_POOL: usize = 12288;
 /// Strict pre-warm ceiling strictly below `MAX_RESERVED_POOL` so background pre-warming never
 /// collides with or thrashes against FIFO eviction of retired shells, and stops post-burst
-/// over-minting tails.
-const MAX_PREWARM_POOL: usize = 2048;
-/// Shells minted per background pre-warm pass before depositing them into `free_reserved` so
-/// fresh shells become available to game threads every few milliseconds during bursts.
+/// over-minting tails. 0-VRAM shells cost only virtual address metadata.
+const MAX_PREWARM_POOL: usize = 4096;
+/// Maximum pre-warmed 0-VRAM shells held per canonical shape (proportional to historical demand).
+const MAX_PREWARM_PER_SHAPE: usize = 512;
+/// Shells minted per background pre-warm pass during active streaming bursts before depositing
+/// into `free_reserved` so fresh shells become available quickly.
 pub(crate) const PREWARM_BATCH: usize = 16;
+/// Larger batch size when WDDM is uncontended (menu/idle window) so hot shapes finish warming
+/// ahead of world load.
+pub(crate) const PREWARM_BATCH_IDLE: usize = 32;
 
 struct ReservedDemand {
     desc: D3D12_RESOURCE_DESC,
@@ -575,11 +587,19 @@ struct ReservedDemand {
     failed: bool,
 }
 
-/// Deterministic warm-pool target per `ReservedKey` based solely on runtime observation count.
-/// Capped at 32 per canonical shape so background pre-warming cushions bursts without creating
-/// multi-second post-burst minting tails.
+/// Deterministic warm-pool target per `ReservedKey` scaled proportionally to runtime observation
+/// count. Every tier step satisfies `prev <= next / 2` so crossing a tier boundary automatically
+/// trips `note_reserved_seen`'s `have <= target / 2` wakeup hysteresis.
 fn prewarm_target(seen: u32) -> usize {
-    if seen >= 64 {
+    if seen >= 2000 {
+        512
+    } else if seen >= 800 {
+        256
+    } else if seen >= 300 {
+        128
+    } else if seen >= 100 {
+        64
+    } else if seen >= 48 {
         32
     } else if seen >= 16 {
         12
@@ -640,7 +660,9 @@ pub(crate) fn read_reserved_shells(path: &std::path::Path) -> Vec<(D3D12_RESOURC
         let Ok(samples) = c[6].parse::<u32>() else { continue };
         let Ok(flags) = c[7].parse::<i32>() else { continue };
         let Ok(target) = c[8].parse::<usize>() else { continue };
-        if width == 0 || height == 0 || depth == 0 || mips == 0 || samples == 0 || target == 0 {
+        let seen_target = c.get(9).and_then(|s| s.parse::<u32>().ok()).map_or(0, prewarm_target);
+        let eff_target = target.max(seen_target).min(MAX_PREWARM_PER_SHAPE);
+        if width == 0 || height == 0 || depth == 0 || mips == 0 || samples == 0 || eff_target == 0 {
             continue;
         }
         let d = reserved_desc(&D3D12_RESOURCE_DESC {
@@ -655,7 +677,7 @@ pub(crate) fn read_reserved_shells(path: &std::path::Path) -> Vec<(D3D12_RESOURC
             Flags: D3D12_RESOURCE_FLAGS(flags),
             ..Default::default()
         });
-        out.push((d, target.min(32)));
+        out.push((d, eff_target));
         if out.len() >= MAX_PERSISTED_SHELL_SHAPES {
             break;
         }
@@ -1113,15 +1135,37 @@ impl TexPacer {
 
     /// Pause the calling background worker off `wire_lock` until `q_tex` has headroom below its
     /// in-flight caps. Never blocks when `in_flight` is empty (guaranteed forward progress).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn wait_for_headroom(&self, flush_open: impl Fn()) {
+        self.wait_for_headroom_for(false, flush_open);
+    }
+
+    /// Priority-aware headroom check: `priority == true` (actively view-described textures) uses
+    /// higher emergency caps so live views never stall behind speculative background prefetch.
+    pub(crate) fn wait_for_headroom_for(&self, priority: bool, flush_open: impl Fn()) {
+        let (max_batches, max_tiles, max_tile_ops, max_bytes) = if priority {
+            (
+                TEX_PRIORITY_MAX_IN_FLIGHT_BATCHES,
+                TEX_PRIORITY_MAX_IN_FLIGHT_TILES,
+                TEX_PRIORITY_MAX_IN_FLIGHT_TILE_OPS,
+                TEX_PRIORITY_MAX_IN_FLIGHT_BYTES,
+            )
+        } else {
+            (
+                TEX_MAX_IN_FLIGHT_BATCHES,
+                TEX_MAX_IN_FLIGHT_TILES,
+                TEX_MAX_IN_FLIGHT_TILE_OPS,
+                TEX_MAX_IN_FLIGHT_BYTES,
+            )
+        };
         loop {
             let action = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 self.prune_locked(&mut st);
-                let over = st.in_flight.len() >= TEX_MAX_IN_FLIGHT_BATCHES
-                    || st.cur_tiles.saturating_add(st.open_tiles) >= TEX_MAX_IN_FLIGHT_TILES
-                    || st.cur_tile_ops.saturating_add(st.open_tile_ops) >= TEX_MAX_IN_FLIGHT_TILE_OPS
-                    || st.cur_bytes.saturating_add(st.open_bytes) >= TEX_MAX_IN_FLIGHT_BYTES;
+                let over = st.in_flight.len() >= max_batches
+                    || st.cur_tiles.saturating_add(st.open_tiles) >= max_tiles
+                    || st.cur_tile_ops.saturating_add(st.open_tile_ops) >= max_tile_ops
+                    || st.cur_bytes.saturating_add(st.open_bytes) >= max_bytes;
                 if !over {
                     None
                 } else if st.in_flight.is_empty() {
@@ -1959,6 +2003,18 @@ pub struct Job {
     len: u64,
     up: Upload,
     what: What,
+}
+
+impl Job {
+    /// Target texture address for grouping multi-mip uploads in `convert_batch` so all mips of
+    /// one reserved texture land consecutively in the same `q_tex` batch and coalesce into one
+    /// `UpdateTileMappings` call.
+    pub(crate) fn tex_group_key(&self) -> u64 {
+        match &self.what {
+            What::Levels { va, .. } | What::Whole { va, .. } | What::Rows { va, .. } => *va,
+            What::Buffer { .. } | What::Page { .. } => 0,
+        }
+    }
 }
 
 enum What {
@@ -4225,7 +4281,7 @@ impl D3dCard {
             let rd = reserved_desc(&desc);
             let key = reserved_key(&rd);
             let entry = self.reserved_seen.entry(key).or_insert(ReservedDemand { desc: rd, seen: 0, seed_target: 0, failed: false });
-            let t = target.min(32);
+            let t = target.min(MAX_PREWARM_PER_SHAPE);
             if t > entry.seed_target {
                 entry.seed_target = t;
                 seeded += 1;
@@ -9875,7 +9931,7 @@ mod fill_tests {
         use crate::card::tests::WINDOW_TESTS;
         let _one = WINDOW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // Verify tier hysteresis invariant mathematically.
-        let tiers = [0usize, 2, 4, 12, 32];
+        let tiers = [0usize, 2, 4, 12, 32, 64, 128, 256, 512];
         for w in tiers.windows(2) {
             assert!(w[0] <= w[1] / 2, "tier step {} -> {} must trip <= target/2 hysteresis", w[0], w[1]);
         }
@@ -9883,9 +9939,15 @@ mod fill_tests {
         assert_eq!(prewarm_target(2), 2);
         assert_eq!(prewarm_target(4), 4);
         assert_eq!(prewarm_target(16), 12);
+        assert_eq!(prewarm_target(48), 32);
         assert_eq!(prewarm_target(64), 32);
-        assert_eq!(prewarm_target(256), 32);
-        assert_eq!(prewarm_target(1024), 32);
+        assert_eq!(prewarm_target(100), 64);
+        assert_eq!(prewarm_target(256), 64);
+        assert_eq!(prewarm_target(300), 128);
+        assert_eq!(prewarm_target(800), 256);
+        assert_eq!(prewarm_target(1024), 256);
+        assert_eq!(prewarm_target(2000), 512);
+        assert_eq!(prewarm_target(4238), 512);
 
         let dev = crate::testdev::warp();
         let mut card = D3dCard::new(dev.clone(), |_, _| {}).unwrap();
@@ -11180,7 +11242,19 @@ mod fill_tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].0.Format, DXGI_FORMAT_BC1_UNORM, "canonicalized on persist/load");
-        assert_eq!(loaded[0].1, 32, "seen=128 caps at target 32");
+        assert_eq!(loaded[0].1, 64, "seen=128 maps to target 64");
+
+        // Legacy persisted TSV with old target=32 upgrades immediately from its `seen` column.
+        let legacy_path = std::env::temp_dir().join(format!("victory_reserved_shells_legacy_{}.tsv", std::process::id()));
+        std::fs::write(
+            &legacy_path,
+            "dim\twidth\theight\tdepth\tmips\tformat\tsamples\tflags\ttarget\tseen\n3\t1024\t1024\t1\t9\t71\t1\t0\t32\t4238\n",
+        )
+        .unwrap();
+        let upgraded = read_reserved_shells(&legacy_path);
+        let _ = std::fs::remove_file(&legacy_path);
+        assert_eq!(upgraded.len(), 1);
+        assert_eq!(upgraded[0].1, 512, "legacy target=32 upgrades to 512 from seen=4238");
 
         let dev = crate::testdev::warp();
         let mut card = D3dCard::new(dev, |_, _| {}).unwrap();
@@ -11190,5 +11264,22 @@ mod fill_tests {
         assert_eq!(plan[0].2, PREWARM_BATCH);
         assert!(has_more);
         mem::clear_home(0, 0);
+    }
+
+    #[test]
+    fn tex_pacer_priority_passes_above_background_caps() {
+        let dev = crate::testdev::warp();
+        let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let pacer = TexPacer::new(fence.clone());
+        // Saturate background tile-op cap without reaching the priority emergency cap.
+        pacer.note_flushed(1, TEX_MAX_IN_FLIGHT_TILES, TEX_MAX_IN_FLIGHT_TILE_OPS, TEX_MAX_IN_FLIGHT_BYTES);
+        // Priority batch must pass through immediately without waiting on fence value 1.
+        let t0 = std::time::Instant::now();
+        pacer.wait_for_headroom_for(true, || panic!("priority batch must not flush when below priority cap"));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50), "priority batch unexpectedly blocked");
+        // Complete fence 1 so background batch also passes cleanly.
+        unsafe { fence.Signal(1) }.unwrap();
+        pacer.wait_for_headroom_for(false, || {});
+        assert_eq!(pacer.in_flight_count(), 0);
     }
 }

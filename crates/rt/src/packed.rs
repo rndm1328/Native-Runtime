@@ -83,22 +83,19 @@ fn cluster_base(stream: &[u8], m: usize) -> Option<usize> {
     Some(((b & 0xffff) | (a << 2 & 0x1_0000)) as usize)
 }
 
-/// The plain 16-bit indices of a cluster stream's first `triangles` triangles, three each, in
-/// the stream's order (a triangle keeps its number). The stream: three words (clusters in the low
-/// 17 bits, triangles, pool entries), 16 bytes per cluster, a word per triangle (three 7-bit
-/// places in its cluster's part of the pool, then the cluster's number in the top 11 bits), then
-/// the pool of vertex numbers. `turned`: first and third index change places. None when the
-/// stream does not hold `triangles` triangles. The vertex numbers are the pool's as they are:
-/// the game's builder reads a vertex by its number and is told no vertex count.
-pub fn indices(stream: &[u8], triangles: usize, turned: bool) -> Option<(Vec<u16>, Wrong)> {
+/// Decode a cluster stream's first `triangles` triangles into `out` (reusing its allocation) and
+/// return `(max_vertex_index, wrong)` in a single pass.
+pub fn indices_into(stream: &[u8], triangles: usize, turned: bool, out: &mut Vec<u16>) -> Option<(u32, Wrong)> {
     let (clusters, in_stream, pool_at) = stream_head(stream)?;
     if triangles > in_stream || stream.len() < pool_at {
         return None;
     }
     let pool = &stream[pool_at..];
     let entry = |at: usize| pool.get(2 * at..2 * at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    let mut out = Vec::with_capacity(3 * triangles);
+    out.clear();
+    out.reserve(3 * triangles);
     let mut wrong = Wrong::default();
+    let mut top = 0u16;
     for t in 0..triangles {
         let e = word(stream, 12 + 16 * clusters + 4 * t)?;
         let m = (e >> 21) as usize;
@@ -109,7 +106,10 @@ pub fn indices(stream: &[u8], triangles: usize, turned: bool) -> Option<(Vec<u16
             let base = cluster_base(stream, m)?;
             let at = |shift: u32| entry(base + (e >> shift & 0x7f) as usize);
             match (at(0), at(7), at(14)) {
-                (Some(a), Some(b), Some(c)) => Some(if turned { [c, b, a] } else { [a, b, c] }),
+                (Some(a), Some(b), Some(c)) => {
+                    top = top.max(a).max(b).max(c);
+                    Some(if turned { [c, b, a] } else { [a, b, c] })
+                }
                 _ => {
                     wrong.pool += 1;
                     None
@@ -118,17 +118,24 @@ pub fn indices(stream: &[u8], triangles: usize, turned: bool) -> Option<(Vec<u16
         };
         out.extend_from_slice(&tri.unwrap_or([0; 3]));
     }
+    Some((u32::from(top), wrong))
+}
+
+/// The plain 16-bit indices of a cluster stream's first `triangles` triangles, three each, in
+/// the stream's order (a triangle keeps its number). The stream: three words (clusters in the low
+/// 17 bits, triangles, pool entries), 16 bytes per cluster, a word per triangle (three 7-bit
+/// places in its cluster's part of the pool, then the cluster's number in the top 11 bits), then
+/// the pool of vertex numbers. `turned`: first and third index change places. None when the
+/// stream does not hold `triangles` triangles. The vertex numbers are the pool's as they are:
+/// the game's builder reads a vertex by its number and is told no vertex count.
+pub fn indices(stream: &[u8], triangles: usize, turned: bool) -> Option<(Vec<u16>, Wrong)> {
+    let mut out = Vec::with_capacity(3 * triangles);
+    let (_, wrong) = indices_into(stream, triangles, turned, &mut out)?;
     Some((out, wrong))
 }
 
-/// The positions of `count` quantized vertices as three floats each. `header`: the [`HEADER`]
-/// bytes before the first vertex (three floats of origin, a word naming the axis order, three
-/// floats of scale); `data`: the vertices, `stride` bytes apart, 8 bytes each: 24 bits (the
-/// first word's upper three bytes), 24 bits (its low byte under the second word's low half) and
-/// 16 bits (the second word's upper half), each times its scale plus its origin. The axis word
-/// says which of the three is x: 0 the third (then second, first), 1 the second (then third,
-/// first), anything else the first.
-pub fn positions(header: &[u8], data: &[u8], stride: usize, count: usize) -> Option<Vec<f32>> {
+/// Decode `count` quantized vertices into `out` (reusing its allocation).
+pub fn positions_into(header: &[u8], data: &[u8], stride: usize, count: usize, out: &mut Vec<f32>) -> Option<()> {
     if header.len() < HEADER || stride == 0 {
         return None;
     }
@@ -136,7 +143,8 @@ pub fn positions(header: &[u8], data: &[u8], stride: usize, count: usize) -> Opt
     let origin = [f(0)?, f(4)?, f(8)?];
     let order = word(header, 12)?;
     let scale = [f(16)?, f(20)?, f(24)?];
-    let mut out = Vec::with_capacity(3 * count);
+    out.clear();
+    out.reserve(3 * count);
     for i in 0..count {
         let (w0, w1) = (word(data, i * stride)?, word(data, i * stride + 4)?);
         let q = [w0 >> 8, (w0 & 0xff) | (w1 & 0xffff) << 8, w1 >> 16];
@@ -147,6 +155,19 @@ pub fn positions(header: &[u8], data: &[u8], stride: usize, count: usize) -> Opt
             _ => p,
         });
     }
+    Some(())
+}
+
+/// The positions of `count` quantized vertices as three floats each. `header`: the [`HEADER`]
+/// bytes before the first vertex (three floats of origin, a word naming the axis order, three
+/// floats of scale); `data`: the vertices, `stride` bytes apart, 8 bytes each: 24 bits (the
+/// first word's upper three bytes), 24 bits (its low byte under the second word's low half) and
+/// 16 bits (the second word's upper half), each times its scale plus its origin. The axis word
+/// says which of the three is x: 0 the third (then second, first), 1 the second (then third,
+/// first), anything else the first.
+pub fn positions(header: &[u8], data: &[u8], stride: usize, count: usize) -> Option<Vec<f32>> {
+    let mut out = Vec::with_capacity(3 * count);
+    positions_into(header, data, stride, count, &mut out)?;
     Some(out)
 }
 

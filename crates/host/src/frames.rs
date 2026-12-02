@@ -267,6 +267,8 @@ static SYNC_UTM_CALLS: AtomicU64 = AtomicU64::new(0);
 static SYNC_UTM_TILES: AtomicU64 = AtomicU64::new(0);
 static SYNC_MEM_LOCK_HELD_US: AtomicU64 = AtomicU64::new(0);
 static SYNC_MEM_LOCK_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_DSTORAGE_IO_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_DSTORAGE_DECODE_US: AtomicU64 = AtomicU64::new(0);
 
 // The stages of a ray-tracing builder call (`rt`'s `stage`): every moment of a call is in
 // exactly one of them, so a frame's stage times add up to its `rt_ms`.
@@ -337,11 +339,32 @@ static SYNC_RT_MAX_CALL_US: AtomicU64 = AtomicU64::new(0);
 //    tile mappings, pipeline waits) rose within the gap.
 
 /// The wait sums whose rise within the gap is kept.
-const GAP_SUMS: usize = 7;
-const GAP_SUM_COLUMNS: [&str; GAP_SUMS] = ["gap_wire_game_ms", "gap_mem_lock_held_ms", "gap_mem_lock_wait_ms", "gap_tex_make_ms", "gap_rt_ms", "gap_utm_ms", "gap_pso_wait_ms"];
+const GAP_SUMS: usize = 9;
+const GAP_SUM_COLUMNS: [&str; GAP_SUMS] = [
+    "gap_wire_game_ms",
+    "gap_mem_lock_held_ms",
+    "gap_mem_lock_wait_ms",
+    "gap_tex_make_ms",
+    "gap_rt_ms",
+    "gap_utm_ms",
+    "gap_pso_wait_ms",
+    "gap_dstorage_io_ms",
+    "gap_dstorage_decode_ms",
+];
 
 fn gap_sums() -> [u64; GAP_SUMS] {
-    let mut v = [&SYNC_WIRE_GAME_US, &SYNC_MEM_LOCK_HELD_US, &SYNC_MEM_LOCK_WAIT_US, &SYNC_TEX_MAKE_US, &SYNC_RT_US, &SYNC_UTM_US, &SYNC_PSO_WAIT_US].map(|a| a.load(Relaxed));
+    let mut v = [
+        &SYNC_WIRE_GAME_US,
+        &SYNC_MEM_LOCK_HELD_US,
+        &SYNC_MEM_LOCK_WAIT_US,
+        &SYNC_TEX_MAKE_US,
+        &SYNC_RT_US,
+        &SYNC_UTM_US,
+        &SYNC_PSO_WAIT_US,
+        &SYNC_DSTORAGE_IO_US,
+        &SYNC_DSTORAGE_DECODE_US,
+    ]
+    .map(|a| a.load(Relaxed));
     v[4] += SYNC_RT_NS.load(Relaxed) / 1000;
     v
 }
@@ -610,6 +633,18 @@ pub fn add_utm_us(us: u64, tiles: u64) {
 pub fn add_mem_lock_us(held_us: u64, wait_us: u64) {
     if held_us > 0 { SYNC_MEM_LOCK_HELD_US.fetch_add(held_us, Relaxed); }
     if wait_us > 0 { SYNC_MEM_LOCK_WAIT_US.fetch_add(wait_us, Relaxed); }
+}
+
+/// Record DirectStorage file read wall time across worker threads (us) for gap diagnostics.
+#[inline]
+pub fn add_dstorage_io_us(us: u64) {
+    if us > 0 { SYNC_DSTORAGE_IO_US.fetch_add(us, Relaxed); }
+}
+
+/// Record DirectStorage decode (BCPack/zlib/plain) wall time across worker threads (us) for gap diagnostics.
+#[inline]
+pub fn add_dstorage_decode_us(us: u64) {
+    if us > 0 { SYNC_DSTORAGE_DECODE_US.fetch_add(us, Relaxed); }
 }
 
 /// Record blocking times inside frame `k`'s `present_now()` (ring fence wait, DXGI Present, O3 boundary).
@@ -951,6 +986,8 @@ pub fn present_called() -> u64 {
     let utm_tiles = SYNC_UTM_TILES.swap(0, Relaxed) as u32;
     let mem_lock_held_us = SYNC_MEM_LOCK_HELD_US.swap(0, Relaxed);
     let mem_lock_wait_us = SYNC_MEM_LOCK_WAIT_US.swap(0, Relaxed);
+    let _ = SYNC_DSTORAGE_IO_US.swap(0, Relaxed);
+    let _ = SYNC_DSTORAGE_DECODE_US.swap(0, Relaxed);
     let mut r = rows();
     let k = CALLS.fetch_add(1, Relaxed) + 1;
     let i = k as usize - 1;
@@ -1922,7 +1959,7 @@ mod tests {
         let names: Vec<&str> = header.split('\t').collect();
         assert_eq!((names[0], names[44], names[56], names[57]), ("frame", "rt_ms", "o3_present_ms", "rt_max_call_ms"));
         assert_eq!(names.len(), 57 + 1 + RT_STAGE_COLUMNS.len() + 7 + GAP_SUMS + 2);
-        assert!(names.contains(&"rt_unpack_ms") && names.contains(&"gap_thr_wait_on") && names.contains(&"gap_pso_wait_ms") && names.last() == Some(&"wire_game_max_site"));
+        assert!(names.contains(&"rt_unpack_ms") && names.contains(&"gap_thr_wait_on") && names.contains(&"gap_pso_wait_ms") && names.contains(&"gap_dstorage_io_ms") && names.contains(&"gap_dstorage_decode_ms") && names.last() == Some(&"wire_game_max_site"));
         let d_call = names.iter().position(|n| *n == "d_call_ms").unwrap();
         assert!(s.lines().count() >= 2 && o.lines().count() >= 2);
         for (file, late) in [(&s, true), (&o, false)] {

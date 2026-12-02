@@ -1343,26 +1343,33 @@ fn prewarmer() {
     }
     set_thread_known_prio(windows::Win32::System::Threading::THREAD_PRIORITY_IDLE.0);
     let mut more = false;
+    let mut idle_fast = true;
     loop {
         if !more && !crate::card::SHELLS_LOW.swap(false, std::sync::atomic::Ordering::AcqRel) {
             std::thread::park();
+            idle_fast = !crate::card::premake_reserved_active();
             continue;
         }
-        if more {
+        if more && !idle_fast {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         more = false;
+        let batch_cap = if idle_fast && !crate::card::premake_reserved_active() {
+            crate::card::PREWARM_BATCH_IDLE
+        } else {
+            crate::card::PREWARM_BATCH
+        };
         let r = std::panic::catch_unwind(|| {
             let plan = {
                 let mut g = wire_lock!(bg);
                 live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| {
-                    c.plan_shell_prewarm(crate::card::PREWARM_BATCH)
+                    c.plan_shell_prewarm(batch_cap)
                         .map(|p| (p, c.urgent_gate()))
                 })
             };
-            let Some(((dev, items, mut has_more), gate)) = plan else { return false };
+            let Some(((dev, items, mut has_more), gate)) = plan else { return (false, true) };
             let t0 = std::time::Instant::now();
-            let mut made = Vec::with_capacity(crate::card::PREWARM_BATCH);
+            let mut made = Vec::with_capacity(batch_cap);
             let mut failed = Vec::new();
             let mut backed_off = false;
             'outer: for (k, desc, count) in items {
@@ -1399,11 +1406,16 @@ fn prewarmer() {
             if backed_off {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            has_more
+            let next_idle = !backed_off && !gate.is_active() && !crate::card::premake_reserved_active();
+            (has_more, next_idle)
         });
         match r {
-            Ok(has_more) => more = has_more,
+            Ok((has_more, next_idle)) => {
+                more = has_more;
+                idle_fast = next_idle;
+            }
             Err(_) => {
+                idle_fast = false;
                 FLUSHER_PANICKED.hit();
                 host::log!("stream: the prewarmer's step panicked (it goes on)");
             }
@@ -1516,10 +1528,10 @@ fn before_submits() {
             }
         };
         work.page_priority = true;
-        // Inline small `WANTED` bursts (<= 16 tiles) directly on the render-submit thread:
+        // Inline small `WANTED` bursts (<= 32 tiles) directly on the render-submit thread:
         // staging + memcpy run off `wire_lock`, then `finish_page` + proactive `flush_sync()`
         // execute in one lock take without a worker thread wakeup or `SETTLE_CV` wait.
-        if work.page_queue.len() <= 16 && !work.page_queue.is_empty() {
+        if work.page_queue.len() <= 32 && !work.page_queue.is_empty() {
             if let Some(ctx) = work.page_ctx.take() {
                 let pages = std::mem::take(&mut work.page_queue);
                 convert_pages(ctx, pages, true);
@@ -1962,7 +1974,7 @@ pub(crate) fn convert_batch(batch: Vec<(u64, u64, u64, u64)>, priority: bool) {
     if crate::card::tex_pacing_on() {
         let pacer = LIVE_TEX_PACER.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(p) = pacer {
-            p.wait_for_headroom(flush_tex_task_step);
+            p.wait_for_headroom_for(priority, flush_tex_task_step);
         }
     }
     let planned: Vec<(crate::card::Plan, Vec<u32>, u64, u64)> = {
@@ -1996,6 +2008,12 @@ pub(crate) fn convert_batch(batch: Vec<(u64, u64, u64, u64)>, priority: bool) {
         ready.push(job);
     }
     if !ready.is_empty() {
+        // Group multi-mip uploads targeting the same reserved texture consecutively off-lock
+        // (preserving arrival order per texture via stable sort) so their `Op::Tiles` coalesce
+        // into one `UpdateTileMappings` call before any `q_tex` auto-flush barrier.
+        if ready.len() > 2 {
+            ready.sort_by_key(|j| j.tex_group_key());
+        }
         let mut g = wire_lock!(task);
         for job in ready {
             g = let_game_in(g);

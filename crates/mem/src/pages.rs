@@ -542,6 +542,115 @@ pub(crate) fn section_own_ptr_cached(id: usize, off: u64) -> Option<*const u8> {
     Some((s.own + off as usize) as *const u8)
 }
 
+/// Collect contiguous `(section_id, section_offset, byte_len)` runs covering `[va, va + len)`
+/// from `VIEWS_CACHE` under a shared read lock (no `STATE` mutex). Returns `None` if any byte in
+/// the range is unmapped.
+fn collect_mapped_runs(va: usize, len: usize, stack: &mut [(usize, u64, usize); 16], spill: &mut Vec<(usize, u64, usize)>) -> Option<usize> {
+    let end = va.checked_add(len)?;
+    let g = VIEWS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let mut cur = va;
+    let mut count = 0usize;
+    while cur < end {
+        let (&b, v) = g.range(..=cur).next_back()?;
+        let v_end = b.checked_add(v.len)?;
+        if cur >= v_end {
+            return None;
+        }
+        let sec = v.section;
+        let off = v.offset + (cur - b) as u64;
+        let take = (v_end - cur).min(end - cur);
+        if count > 0 {
+            let last = if spill.is_empty() { &mut stack[count - 1] } else { spill.last_mut().unwrap() };
+            if last.0 == sec && last.1 + last.2 as u64 == off {
+                last.2 += take;
+                cur += take;
+                continue;
+            }
+        }
+        if spill.is_empty() && count < stack.len() {
+            stack[count] = (sec, off, take);
+        } else {
+            if spill.is_empty() {
+                spill.extend_from_slice(&stack[..count]);
+            }
+            spill.push((sec, off, take));
+        }
+        count += 1;
+        cur += take;
+    }
+    Some(count)
+}
+
+/// Copy `[va, va + dst.len())` directly out of `mem`'s permanent per-section views (`s.own`)
+/// while holding `SECTIONS_CACHE.read()` across the copy (preventing `Pages::close` from
+/// unmapping `s.own` concurrently). Lock ordering is strictly `VIEWS_CACHE` then `SECTIONS_CACHE`
+/// (never nested, never taking `mem::STATE`). Returns `false` if any page is unmapped or its
+/// section's own view is not mapped yet (caller falls back cleanly).
+pub(crate) fn read_mapped_bytes_cached(va: usize, dst: &mut [u8]) -> bool {
+    if dst.is_empty() {
+        return true;
+    }
+    let mut stack = [(0usize, 0u64, 0usize); 16];
+    let mut spill = Vec::new();
+    let Some(count) = collect_mapped_runs(va, dst.len(), &mut stack, &mut spill) else {
+        return false;
+    };
+    let runs: &[(usize, u64, usize)] = if spill.is_empty() { &stack[..count] } else { &spill };
+    let c = SECTIONS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    for &(sec, off, take) in runs {
+        let Some(s) = c.sections.get(sec).and_then(|x| x.as_ref()) else {
+            return false;
+        };
+        let limit = s.pages.saturating_mul(PAGE as u64);
+        if s.own == 0 || off.checked_add(take as u64).is_none_or(|hi| hi > limit) {
+            return false;
+        }
+    }
+    let mut written = 0usize;
+    for &(sec, off, take) in runs {
+        let s = c.sections[sec].as_ref().unwrap();
+        // SAFETY: `SECTIONS_CACHE.read()` prevents `Pages::close` from unmapping `s.own`, and
+        // `off + take <= s.pages * PAGE` was verified above over `PAGE_READWRITE` section memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping((s.own + off as usize) as *const u8, dst.as_mut_ptr().add(written), take);
+        }
+        written += take;
+    }
+    true
+}
+
+/// Visit `[va, va + len)` as contiguous slices directly inside `mem`'s permanent per-section views
+/// (`s.own`) under `SECTIONS_CACHE.read()` with zero copies and zero syscalls. Returns `false`
+/// (invoking `f` zero times) if any page is unmapped or its section's own view is not mapped yet.
+pub(crate) fn visit_mapped_bytes_cached<F: FnMut(&[u8])>(va: usize, len: usize, mut f: F) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let mut stack = [(0usize, 0u64, 0usize); 16];
+    let mut spill = Vec::new();
+    let Some(count) = collect_mapped_runs(va, len, &mut stack, &mut spill) else {
+        return false;
+    };
+    let runs: &[(usize, u64, usize)] = if spill.is_empty() { &stack[..count] } else { &spill };
+    let c = SECTIONS_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    for &(sec, off, take) in runs {
+        let Some(s) = c.sections.get(sec).and_then(|x| x.as_ref()) else {
+            return false;
+        };
+        let limit = s.pages.saturating_mul(PAGE as u64);
+        if s.own == 0 || off.checked_add(take as u64).is_none_or(|hi| hi > limit) {
+            return false;
+        }
+    }
+    for &(sec, off, take) in runs {
+        let s = c.sections[sec].as_ref().unwrap();
+        // SAFETY: `SECTIONS_CACHE.read()` pins `s.own` for the duration of `f`; bounds verified above.
+        let slice = unsafe { std::slice::from_raw_parts((s.own + off as usize) as *const u8, take) };
+        f(slice);
+    }
+    true
+}
+
 /// Like `Pages::bytes_by_kind`, reading `SECTIONS_CACHE` then `VIEWS_CACHE` without taking
 /// `mem::STATE` (locks acquired sequentially, never nested).
 pub(crate) fn bytes_by_kind_cached(kind_at: impl Fn(usize) -> Option<usize>) -> ([usize; 4], usize) {
@@ -1641,6 +1750,81 @@ impl Pages {
                     self.placeholders.insert(base, (size, id));
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_mapped_tests {
+    use super::*;
+
+    #[test]
+    fn read_and_visit_mapped_bytes_across_contiguous_and_split_views() {
+        let mut backing_a = vec![0u8; 2 * PAGE];
+        for (i, b) in backing_a.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(17).wrapping_add(3) & 0xff) as u8;
+        }
+        let mut backing_b = vec![0u8; PAGE];
+        for (i, b) in backing_b.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31).wrapping_add(9) & 0xff) as u8;
+        }
+
+        // Insert synthetic test sections and views at a high non-colliding virtual range,
+        // then clean them up before returning so parallel unit tests stay completely isolated.
+        const TEST_VA: usize = 0x7000_1000_0000;
+        let (sec_a, sec_b) = {
+            let mut sc = SECTIONS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            let id_a = sc.sections.len();
+            sc.sections.push(Some(SectionSnap { first: 0x100_0000, pages: 2, live: 2, own: backing_a.as_ptr() as usize, slot: None }));
+            let id_b = sc.sections.len();
+            sc.sections.push(Some(SectionSnap { first: 0x100_0010, pages: 1, live: 1, own: backing_b.as_ptr() as usize, slot: None }));
+            (id_a, id_b)
+        };
+        {
+            let mut vc = VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            vc.insert(TEST_VA, View { len: PAGE, section: sec_a, offset: 0, virtual_only: true });
+            vc.insert(TEST_VA + PAGE, View { len: PAGE, section: sec_a, offset: PAGE as u64, virtual_only: true });
+            vc.insert(TEST_VA + 2 * PAGE, View { len: PAGE, section: sec_b, offset: 0, virtual_only: false });
+        }
+
+        // Crosses contiguous sec_a views + sec_b view at unaligned start/end offsets.
+        let off = 123usize;
+        let len = 2 * PAGE + 200;
+        let mut dst = vec![0u8; len];
+        assert!(read_mapped_bytes_cached(TEST_VA + off, &mut dst));
+        let mut expected = Vec::with_capacity(len);
+        expected.extend_from_slice(&backing_a[off..]);
+        expected.extend_from_slice(&backing_b[..len - (2 * PAGE - off)]);
+        assert_eq!(dst, expected);
+
+        // Zero-copy visitor sees the exact same byte stream coalesced into 2 slices (sec_a coalesced, then sec_b).
+        let mut visited = Vec::with_capacity(len);
+        let mut chunks = 0usize;
+        assert!(visit_mapped_bytes_cached(TEST_VA + off, len, |s| {
+            chunks += 1;
+            visited.extend_from_slice(s);
+        }));
+        assert_eq!(chunks, 2, "adjacent contiguous views in sec_a must coalesce");
+        assert_eq!(visited, expected);
+
+        // Extending past mapped end into an unmapped hole returns false without invoking visitor.
+        let mut bad = vec![0u8; PAGE];
+        assert!(!read_mapped_bytes_cached(TEST_VA + 2 * PAGE + 16, &mut bad));
+        let mut called = 0usize;
+        assert!(!visit_mapped_bytes_cached(TEST_VA + 2 * PAGE + 16, PAGE, |_| called += 1));
+        assert_eq!(called, 0, "visitor must not be called when range has an unmapped hole");
+
+        // Cleanup synthetic cache entries.
+        {
+            let mut vc = VIEWS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            vc.remove(&TEST_VA);
+            vc.remove(&(TEST_VA + PAGE));
+            vc.remove(&(TEST_VA + 2 * PAGE));
+        }
+        {
+            let mut sc = SECTIONS_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            sc.sections[sec_a] = None;
+            sc.sections[sec_b] = None;
         }
     }
 }

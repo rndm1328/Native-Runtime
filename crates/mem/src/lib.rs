@@ -1502,6 +1502,22 @@ pub fn mapped_page_backing(va: usize) -> Option<(usize, u64)> {
     pages::page_backing_cached(va)
 }
 
+/// Zero-syscall copy of `[va, va + dst.len())` from `mem`'s permanent per-section views (`s.own`)
+/// when every page in the range is mapped in `VIEWS_CACHE` (including virtual-only streaming GPU
+/// window views) and its section's own view is active. Holds `SECTIONS_CACHE.read()` across the
+/// copy so concurrent section closes cannot unmap `s.own` mid-read. Returns `false` if any page
+/// is unmapped or has no active own view (caller falls back cleanly).
+pub fn read_mapped_bytes(va: usize, dst: &mut [u8]) -> bool {
+    pages::read_mapped_bytes_cached(va, dst)
+}
+
+/// Zero-copy, zero-syscall visitor over contiguous slices of `[va, va + len)` backed by `mem`'s
+/// permanent per-section views (`s.own`). Invokes `f` zero times and returns `false` if any page
+/// is unmapped or has no active own view.
+pub fn visit_mapped_bytes<F: FnMut(&[u8])>(va: usize, len: usize, f: F) -> bool {
+    pages::visit_mapped_bytes_cached(va, len, f)
+}
+
 /// Whether `[va, va + len)` lies inside the separate processor-only streaming page window (`w.cpu`
 /// when `w.cpu != w.gpu`, lock-free).
 pub fn is_cpu_only_window(va: usize, len: usize) -> bool {

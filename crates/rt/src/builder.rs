@@ -68,6 +68,9 @@ static GROWTH: host::Counter = host::Counter::new("rt: buffer growth");
 static SCRATCH_TRIMMED: host::Counter = host::Counter::new("rt: idle scratch buffers trimmed (VRAM reclaimed)");
 static SCRATCH_TRIMMED_KB: host::Counter = host::Counter::new("rt: idle scratch KiB trimmed (VRAM reclaimed)");
 static UPLOAD_GROWTH: host::Counter = host::Counter::new("rt: upload pool slab allocations (misses)");
+static UPLOAD_SPARES_WARMED: host::Counter = host::Counter::new("rt: upload pool slabs pre-warmed asynchronously off recording threads");
+static UPLOAD_TRIMMED: host::Counter = host::Counter::new("rt: idle upload slabs trimmed (VRAM reclaimed)");
+static UPLOAD_TRIMMED_KB: host::Counter = host::Counter::new("rt: idle upload KiB trimmed (VRAM reclaimed)");
 static READBACK_GROWTH: host::Counter = host::Counter::new("rt: readback pool buffer allocations (misses)");
 static POOL_CHUNKS: host::Counter = host::Counter::new("rt: structure pool chunks made");
 static TABLE_VERSIONS: host::Counter = host::Counter::new("rt: geometry table or key snapshot versions sent to the card");
@@ -461,6 +464,45 @@ impl ScratchPool {
     }
 }
 
+/// Wakeup signal for the single persistent `BELOW_NORMAL` RT pre-warmer thread (replaces per-roll
+/// `std::thread::spawn` inside `RT_PLACE` and handles both pool spare chunks and `UploadPool`
+/// slab refills off recording threads).
+struct PrewarmSignal {
+    state: std::sync::Mutex<(bool, bool)>, // (pending, closed)
+    cv: std::sync::Condvar,
+}
+
+impl PrewarmSignal {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new((false, false)),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn wake(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.1 && !g.0 {
+            g.0 = true;
+            self.cv.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Owned handle on `Builder` that closes the persistent RT pre-warmer thread when `Builder` drops.
+struct PrewarmerHandle(std::sync::Arc<PrewarmSignal>);
+impl Drop for PrewarmerHandle {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// Persistently-mapped upload-heap slab returned to [`UploadPool`] once the last `Arc<UploadSlab>`
 /// drops (strictly after every CPU holder and GPU command list referencing it has completed).
 struct SendUpload {
@@ -471,34 +513,125 @@ struct SendUpload {
 }
 unsafe impl Send for SendUpload {}
 
+struct UploadEntry {
+    buf: SendUpload,
+    returned_present: u64,
+}
+
+struct UploadPoolState {
+    free: Vec<UploadEntry>,
+    bytes: u64,
+    first_active_present: Option<u64>,
+    last_trim_present: u64,
+}
+
 struct UploadPool {
-    free: std::sync::Mutex<(Vec<SendUpload>, u64)>,
+    free: std::sync::Mutex<UploadPoolState>,
+    bytes_hint: std::sync::atomic::AtomicU64,
+    last_trim_hint: std::sync::atomic::AtomicU64,
+    refill: std::sync::Mutex<Option<std::sync::Weak<PrewarmSignal>>>,
 }
 
 impl UploadPool {
-    const MAX_BYTES: u64 = 96 << 20;
-    const MAX_SLABS: usize = 96;
+    const MAX_BYTES: u64 = 160 << 20;
+    const MAX_SLABS: usize = 128;
+    const DECAY_FLOOR_BYTES: u64 = 32 << 20;
+    const DECAY_IDLE_PRESENTS: u64 = 180;
+    const DECAY_SCAN_INTERVAL: u64 = 30;
+    /// Minimum free slabs maintained asynchronously for hot 16 MiB unpacked and 4 MiB arena tiers.
+    const REFILL_16M_TARGET: usize = 2;
+    const REFILL_4M_TARGET: usize = 2;
 
     fn new() -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { free: std::sync::Mutex::new((Vec::new(), 0)) })
+        std::sync::Arc::new(Self {
+            free: std::sync::Mutex::new(UploadPoolState {
+                free: Vec::new(),
+                bytes: 0,
+                first_active_present: None,
+                last_trim_present: 0,
+            }),
+            bytes_hint: std::sync::atomic::AtomicU64::new(0),
+            last_trim_hint: std::sync::atomic::AtomicU64::new(0),
+            refill: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn set_refill_signal(&self, sig: &std::sync::Arc<PrewarmSignal>) {
+        *self.refill.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::downgrade(sig));
+    }
+
+    fn wake_refill(&self) {
+        if let Some(w) = self.refill.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if let Some(sig) = w.upgrade() {
+                sig.wake();
+            }
+        }
+    }
+
+    /// Next slab size needing asynchronous refill (when below target and within `MAX_BYTES` headroom).
+    fn next_refill_size(&self) -> Option<u64> {
+        let g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c16 = 0usize;
+        let mut c4 = 0usize;
+        for e in &g.free {
+            if e.buf.size == 16 << 20 {
+                c16 += 1;
+            } else if e.buf.size == 4 << 20 {
+                c4 += 1;
+            }
+        }
+        if c16 < Self::REFILL_16M_TARGET && g.bytes.saturating_add(16 << 20) <= Self::MAX_BYTES && g.free.len() < Self::MAX_SLABS {
+            return Some(16 << 20);
+        }
+        if c4 < Self::REFILL_4M_TARGET && g.bytes.saturating_add(4 << 20) <= Self::MAX_BYTES && g.free.len() < Self::MAX_SLABS {
+            return Some(4 << 20);
+        }
+        None
     }
 
     unsafe fn take(self: &std::sync::Arc<Self>, dev: &ID3D12Device5, need: u64) -> Option<std::sync::Arc<UploadSlab>> {
+        self.take_at(dev, need, host::meter::presents())
+    }
+
+    unsafe fn take_at(self: &std::sync::Arc<Self>, dev: &ID3D12Device5, need: u64, now: u64) -> Option<std::sync::Arc<UploadSlab>> {
         let need = align(need).max(256);
         let ceiling = need.saturating_mul(4).max(256 << 10);
-        {
+        let mut should_wake = false;
+        let hit = {
             let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((idx, _)) = g.0.iter().enumerate().filter(|(_, s)| s.size >= need && s.size <= ceiling).min_by_key(|(_, s)| s.size) {
-                let s = g.0.swap_remove(idx);
-                g.1 -= s.size;
-                return Some(std::sync::Arc::new(UploadSlab {
-                    buf: Some(s.buf),
-                    ptr: s.ptr,
-                    va: s.va,
-                    size: s.size,
-                    pool: std::sync::Arc::clone(self),
-                }));
+            if g.first_active_present.is_none() {
+                g.first_active_present = Some(now);
             }
+            if let Some((idx, _)) = g
+                .free
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.buf.size >= need && e.buf.size <= ceiling)
+                .min_by_key(|(_, e)| (e.buf.size, std::cmp::Reverse(e.returned_present)))
+            {
+                let e = g.free.swap_remove(idx);
+                g.bytes -= e.buf.size;
+                self.bytes_hint.store(g.bytes, std::sync::atomic::Ordering::Relaxed);
+                if e.buf.size == 16 << 20 || e.buf.size == 4 << 20 {
+                    let rem = g.free.iter().filter(|x| x.buf.size == e.buf.size).count();
+                    should_wake = rem <= 1;
+                }
+                Some(e.buf)
+            } else {
+                None
+            }
+        };
+        if let Some(s) = hit {
+            if should_wake {
+                self.wake_refill();
+            }
+            return Some(std::sync::Arc::new(UploadSlab {
+                buf: Some(s.buf),
+                ptr: s.ptr,
+                va: s.va,
+                size: s.size,
+                pool: std::sync::Arc::clone(self),
+            }));
         }
         let alloc = if need <= 4 << 20 { need.next_power_of_two().max(256 << 10) } else { need.next_multiple_of(4 << 20) };
         let _stage = stage::enter(stage::RT_ALLOC);
@@ -510,6 +643,9 @@ impl UploadPool {
             return host::stop!("rt: a pooled upload slab could not be mapped", None);
         }
         let va = buf.GetGPUVirtualAddress();
+        if alloc == 16 << 20 || alloc == 4 << 20 {
+            self.wake_refill();
+        }
         Some(std::sync::Arc::new(UploadSlab {
             buf: Some(buf),
             ptr: ptr as *mut u8,
@@ -520,11 +656,103 @@ impl UploadPool {
     }
 
     fn give_back(&self, s: SendUpload) {
-        let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        if g.0.len() < Self::MAX_SLABS && g.1.saturating_add(s.size) <= Self::MAX_BYTES {
-            g.1 += s.size;
-            g.0.push(s);
+        self.give_back_at(s, host::meter::presents(), ScratchPool::decay_on());
+    }
+
+    fn give_back_at(&self, s: SendUpload, now: u64, decay: bool) {
+        let mut evicted = Vec::new();
+        {
+            let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            if g.free.len() < Self::MAX_SLABS && g.bytes.saturating_add(s.size) <= Self::MAX_BYTES {
+                g.bytes += s.size;
+                g.free.push(UploadEntry { buf: s, returned_present: now });
+            } else {
+                evicted.push(s);
+            }
+            if decay && g.bytes > Self::DECAY_FLOOR_BYTES && now.saturating_sub(g.last_trim_present) >= Self::DECAY_SCAN_INTERVAL {
+                Self::trim_locked(&mut g, now, Self::DECAY_FLOOR_BYTES, Self::DECAY_IDLE_PRESENTS, &mut evicted);
+                self.last_trim_hint.store(g.last_trim_present, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.bytes_hint.store(g.bytes, std::sync::atomic::Ordering::Relaxed);
         }
+        drop(evicted);
+    }
+
+    fn maybe_trim_idle(&self) {
+        if !ScratchPool::decay_on() {
+            return;
+        }
+        let now = host::meter::presents();
+        if self.bytes_hint.load(std::sync::atomic::Ordering::Relaxed) <= Self::DECAY_FLOOR_BYTES
+            || now.saturating_sub(self.last_trim_hint.load(std::sync::atomic::Ordering::Relaxed)) < Self::DECAY_SCAN_INTERVAL
+        {
+            return;
+        }
+        self.trim_idle_at(now, Self::DECAY_FLOOR_BYTES, Self::DECAY_IDLE_PRESENTS);
+    }
+
+    fn trim_idle_at(&self, now: u64, floor_bytes: u64, idle_presents: u64) {
+        let mut evicted = Vec::new();
+        {
+            let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            Self::trim_locked(&mut g, now, floor_bytes, idle_presents, &mut evicted);
+            self.last_trim_hint.store(g.last_trim_present, std::sync::atomic::Ordering::Relaxed);
+            self.bytes_hint.store(g.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(evicted);
+    }
+
+    fn trim_locked(g: &mut UploadPoolState, now: u64, floor_bytes: u64, idle_presents: u64, evicted: &mut Vec<SendUpload>) {
+        let Some(active_since) = g.first_active_present else {
+            return;
+        };
+        g.last_trim_present = now;
+        if g.bytes <= floor_bytes {
+            return;
+        }
+        let mut cands: Vec<(usize, u64, u64)> = g
+            .free
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let effective = e.returned_present.max(active_since);
+                (now.saturating_sub(effective) >= idle_presents).then_some((i, effective, e.buf.size))
+            })
+            .collect();
+        if cands.is_empty() {
+            return;
+        }
+        cands.sort_unstable_by_key(|&(_, eff, sz)| (eff, std::cmp::Reverse(sz)));
+        let mut drop_flags = vec![false; g.free.len()];
+        let mut remaining = g.bytes;
+        let mut trimmed_count = 0u64;
+        let mut trimmed_bytes = 0u64;
+        for (idx, _, sz) in cands {
+            if remaining <= floor_bytes {
+                break;
+            }
+            drop_flags[idx] = true;
+            remaining -= sz;
+            trimmed_count += 1;
+            trimmed_bytes += sz;
+        }
+        if trimmed_count == 0 {
+            return;
+        }
+        let mut i = 0usize;
+        let old = std::mem::take(&mut g.free);
+        g.free.reserve(old.len() - trimmed_count as usize);
+        for e in old {
+            if drop_flags[i] {
+                evicted.push(e.buf);
+            } else {
+                g.free.push(e);
+            }
+            i += 1;
+        }
+        g.bytes = remaining;
+        UPLOAD_TRIMMED.add(trimmed_count);
+        UPLOAD_TRIMMED_KB.add(trimmed_bytes >> 10);
     }
 }
 
@@ -797,6 +1025,8 @@ pub struct Builder {
     /// A structure no ray hits, for instances naming one we never built; built synchronously once
     /// in `Builder::new` so it is complete on the card before any command list references it.
     empty: ID3D12Resource,
+    /// Persistent `BELOW_NORMAL` background pre-warmer for pool spares and upload slabs.
+    _prewarmer: Option<PrewarmerHandle>,
 }
 unsafe impl Send for Builder {}
 
@@ -974,6 +1204,8 @@ struct Pool {
     spare: std::sync::Arc<std::sync::Mutex<Vec<SendBuf>>>,
     spare_target: usize,
     warming: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Shared persistent pre-warmer signal when owned by `Builder` (zero OS thread spawns on roll).
+    prewarmer: Option<std::sync::Arc<PrewarmSignal>>,
 }
 
 impl Drop for Pool {
@@ -1015,6 +1247,7 @@ impl Pool {
             spare: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             spare_target,
             warming: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            prewarmer: None,
         }
     }
 
@@ -1038,14 +1271,22 @@ impl Pool {
             spare: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             spare_target: 1,
             warming: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            prewarmer: None,
         }
     }
 
-    /// Spawn a low-priority background refill up to `spare_target` when spare capacity is low.
-    /// Holds only `Weak` references to `spare` so dropping `Builder` immediately cancels work.
+    /// Request asynchronous spare refill up to `spare_target`. When owned by `Builder`, wakes the
+    /// persistent `BELOW_NORMAL` RT pre-warmer thread with zero OS thread spawns; standalone unit
+    /// tests without a `Builder` fall back to a one-shot background thread.
     fn warm_spare(&self, dev: &ID3D12Device5) {
         use std::sync::atomic::Ordering::*;
         if self.spare_target == 0 {
+            return;
+        }
+        if let Some(sig) = self.prewarmer.as_ref() {
+            if self.spare.lock().unwrap_or_else(|e| e.into_inner()).len() < self.spare_target {
+                sig.wake();
+            }
             return;
         }
         if self.spare.lock().unwrap_or_else(|e| e.into_inner()).len() >= self.spare_target {
@@ -1198,8 +1439,10 @@ impl Pool {
             if title_va != 0 {
                 mem::set_home(title_va as usize, n as usize, &b, 0);
                 self.next_title_va = title_va + n;
-                host::log!("rt: a side-image pool chunk at card {va:#x}, title {title_va:#x} ({n:#x} bytes)");
-            } else {
+                if cfg!(debug_assertions) || POOL_CHUNKS.get() < 4 {
+                    host::log!("rt: a side-image pool chunk at card {va:#x}, title {title_va:#x} ({n:#x} bytes)");
+                }
+            } else if cfg!(debug_assertions) || POOL_CHUNKS.get() < 4 {
                 host::log!("rt: a structure pool chunk at card address {va:#x} ({n:#x} bytes)");
             }
             self.chunks.push(Some(PoolChunk { buf: b, va, title_va, size: n, used: 0, free: BTreeMap::new() }));
@@ -1408,20 +1651,34 @@ unsafe fn stride32(d: &mut D3D12_RAYTRACING_GEOMETRY_DESC) -> bool {
 }
 
 static DIRECT_READS: host::Counter = host::Counter::new("rt: game memory reads served by direct copy via mem::source_regions (ReadProcessMemory skipped)");
+static POOL_DIRECT_READS: host::Counter = host::Counter::new("rt: game memory reads served via mem::read_mapped_bytes (streaming/section direct copy, ReadProcessMemory skipped)");
+static REFIT_ZERO_COPY_HASH: host::Counter = host::Counter::new("rt: packed geometry refit hashes verified in-place without copy or ReadProcessMemory");
 
-/// Copy `dst.len()` bytes of the game's memory at game address `at` into `dst` (translating a
-/// streaming-pool address through the pool's processor window). False when they cannot be read.
+/// Translate a streaming-pool GPU window address to its CPU-window twin when applicable.
+#[inline]
+fn game_cpu_addr(at: u64) -> u64 {
+    match mem::pool_windows() {
+        Some(w) if at >= w.gpu as u64 && at - (w.gpu as u64) < w.window as u64 => w.cpu as u64 + (at - w.gpu as u64),
+        _ => at,
+    }
+}
+
+/// Copy `dst.len()` bytes of the game's memory at game address `at` into `dst`, preferring
+/// zero-syscall direct reads through `mem`'s permanent per-section views (`read_mapped_bytes`)
+/// and persistent committed-region cache (`is_direct_readable`), falling back to
+/// `ReadProcessMemory` only for uncached or non-section memory.
 unsafe fn read_game_into(at: u64, dst: &mut [u8]) -> bool {
     use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows::Win32::System::Threading::GetCurrentProcess;
     if dst.is_empty() {
         return true;
     }
-    let cpu = match mem::pool_windows() {
-        Some(w) if at >= w.gpu as u64 && at - (w.gpu as u64) < w.window as u64 => w.cpu as u64 + (at - w.gpu as u64),
-        _ => at,
-    };
+    let cpu = game_cpu_addr(at);
     let _stage = stage::enter(stage::RT_READ);
+    if mem::read_mapped_bytes(at as usize, dst) || (cpu != at && mem::read_mapped_bytes(cpu as usize, dst)) {
+        POOL_DIRECT_READS.hit();
+        return true;
+    }
     if mem::is_direct_readable(cpu as usize, dst.len()) {
         // SAFETY: `mem::is_direct_readable` verified committed, readable, non-WC memory in a
         // persistent `mem`-tracked region outside the dynamic streaming-pool windows.
@@ -1432,6 +1689,44 @@ unsafe fn read_game_into(at: u64, dst: &mut [u8]) -> bool {
     let mut got = 0usize;
     // SAFETY: a copy by the kernel into our own buffer; an unreadable source fails the call.
     ReadProcessMemory(GetCurrentProcess(), cpu as *const _, dst.as_mut_ptr() as *mut _, dst.len(), Some(&mut got)).is_ok() && got == dst.len()
+}
+
+/// Compute `hash128` over `len` bytes of game memory at `at`, hashing in-place directly out of
+/// `mem`'s permanent per-section views (`visit_mapped_bytes`) or persistent committed memory with
+/// zero copies and zero syscalls; falls back to `ReadProcessMemory` into `scratch` otherwise.
+unsafe fn hash_game_in_place(at: u64, len: usize, scratch: &mut Vec<u8>) -> Option<(u64, u64)> {
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    if len == 0 {
+        return Some(hash128(&[]));
+    }
+    let cpu = game_cpu_addr(at);
+    let _stage = stage::enter(stage::RT_READ);
+    let mut h = Hash128::new(len);
+    if mem::visit_mapped_bytes(at as usize, len, |s| h.update(s)) {
+        REFIT_ZERO_COPY_HASH.hit();
+        return Some(h.finish());
+    }
+    if cpu != at {
+        let mut h2 = Hash128::new(len);
+        if mem::visit_mapped_bytes(cpu as usize, len, |s| h2.update(s)) {
+            REFIT_ZERO_COPY_HASH.hit();
+            return Some(h2.finish());
+        }
+    }
+    if mem::is_direct_readable(cpu as usize, len) {
+        // SAFETY: verified committed, readable, non-WC persistent `mem`-tracked region.
+        let slice = std::slice::from_raw_parts(cpu as *const u8, len);
+        REFIT_ZERO_COPY_HASH.hit();
+        return Some(hash128(slice));
+    }
+    scratch.resize(len, 0);
+    let mut got = 0usize;
+    if ReadProcessMemory(GetCurrentProcess(), cpu as *const _, scratch.as_mut_ptr() as *mut _, len, Some(&mut got)).is_ok() && got == len {
+        Some(hash128(scratch))
+    } else {
+        None
+    }
 }
 
 /// `len` bytes of the game's memory at game address `at`, as the processor reads them (a
@@ -1449,20 +1744,30 @@ static UNPACK_WRONG: host::Counter = host::Counter::new("rt: triangles of cluste
 static PLAIN_SENT: host::Counter = host::Counter::new("rt: ranges a build reads with no card buffer at their address, sent to the card from the processor's memory");
 static UNPACKED_BYTES: host::Counter = host::Counter::new("rt: bytes of unpacked geometry sent to the card");
 
+/// Prior full unpacked slabs retained alongside the active slab so slab rollovers do not wipe
+/// cached static geometry (`UNPACKED_KEPT_SLABS` × 16 MiB = 32 MiB warm history).
+const UNPACKED_KEPT_SLABS: usize = 2;
+
 /// Geometry the processor unpacked ([`crate::packed`]), where the card reads it: pooled
-/// upload-heap slabs carved in order and never written again once carved. A full slab is retired
-/// (returned to [`UploadPool`] once the card is past the lists recorded so far) with what was
-/// known to be in it.
+/// upload-heap slabs carved in order and never written again once carved. Keeps a small rolling
+/// ring of prior slabs so refits stay cached across 16 MiB slab boundaries; evicted slabs return
+/// to [`UploadPool`] once the card is past the lists recorded so far.
 #[derive(Default)]
 struct Unpacked {
-    /// (the slab, bytes carved).
-    chunk: Option<(std::sync::Arc<UploadSlab>, u64)>,
-    /// What the live slab holds: `(kind, game address, counts)` -> `(src_len, hash128, card_va,
-    /// max_vertex_index)`. Storing `src_len` lets refit hits verify an entire cluster index stream
-    /// in a single `ReadProcessMemory` into `scratch` with zero heap allocations.
-    seen: std::collections::HashMap<(u8, u64, u64), (usize, (u64, u64), u64, u32)>,
-    /// Reusable read buffer for `ReadProcessMemory` verification and unpacking (zero per-refit allocs).
+    /// Active slab: `(slab_gen, slab, bytes carved)`.
+    chunk: Option<(u64, std::sync::Arc<UploadSlab>, u64)>,
+    /// Recently rolled slabs still pinned in `seen` (FIFO; capped at `UNPACKED_KEPT_SLABS`).
+    kept: std::collections::VecDeque<(u64, std::sync::Arc<UploadSlab>)>,
+    next_gen: u64,
+    /// What live slabs hold: `(kind, game address, counts)` -> `(slab_gen, src_len, hash128,
+    /// card_va, max_vertex_index)`.
+    seen: std::collections::HashMap<(u8, u64, u64), (u64, usize, (u64, u64), u64, u32)>,
+    /// Reusable read buffer for misses and fallback reads (zero per-call allocs).
     scratch: Vec<u8>,
+    /// Reusable unpacked index buffer (zero per-geometry `Vec<u16>` allocs).
+    scratch_u16: Vec<u16>,
+    /// Reusable unpacked position buffer (zero per-geometry `Vec<f32>` allocs).
+    scratch_f32: Vec<f32>,
 }
 
 const UNPACKED_CHUNK: u64 = 16 << 20;
@@ -1475,67 +1780,143 @@ struct Unpack<'a> {
     retired_uploads: &'a mut Vec<std::sync::Arc<UploadSlab>>,
 }
 
-/// Fast 128-bit word-at-a-time content digest for RT geometry refit cache validation.
-#[inline]
-fn hash128(data: &[u8]) -> (u64, u64) {
+/// Streaming 128-bit word-at-a-time content digest producing bit-exact results to [`hash128`]
+/// across arbitrary chunk splits (for zero-copy refit validation over multi-page section views).
+struct Hash128 {
+    h1: u64,
+    h2: u64,
+    tail: [u8; 8],
+    tail_len: usize,
+}
+
+impl Hash128 {
     const M1: u64 = 0x9E37_79B9_7F4A_7C15;
     const M2: u64 = 0xBF58_476D_1CE4_E5B9;
     const M3: u64 = 0x94D0_49BB_1331_11EB;
-    let mut h1 = (data.len() as u64).wrapping_mul(M1) ^ 0xA076_1D64_78BD_642F;
-    let mut h2 = (data.len() as u64).wrapping_mul(M2) ^ 0xE703_7ED1_A0B4_28DB;
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
-        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-        h1 = (h1 ^ w).wrapping_mul(M1);
-        h1 ^= h1 >> 31;
-        h2 = (h2.rotate_left(17) ^ w.wrapping_mul(M3)).wrapping_mul(M2);
+
+    #[inline]
+    fn new(total_len: usize) -> Self {
+        Self {
+            h1: (total_len as u64).wrapping_mul(Self::M1) ^ 0xA076_1D64_78BD_642F,
+            h2: (total_len as u64).wrapping_mul(Self::M2) ^ 0xE703_7ED1_A0B4_28DB,
+            tail: [0u8; 8],
+            tail_len: 0,
+        }
     }
-    let rem = chunks.remainder();
-    if !rem.is_empty() {
-        let mut tail = [0u8; 8];
-        tail[..rem.len()].copy_from_slice(rem);
-        let w = u64::from_le_bytes(tail);
-        h1 = (h1 ^ w).wrapping_mul(M1);
-        h2 = (h2.rotate_left(17) ^ w.wrapping_mul(M3)).wrapping_mul(M2);
+
+    #[inline]
+    fn mix_word(&mut self, w: u64) {
+        self.h1 = (self.h1 ^ w).wrapping_mul(Self::M1);
+        self.h1 ^= self.h1 >> 31;
+        self.h2 = (self.h2.rotate_left(17) ^ w.wrapping_mul(Self::M3)).wrapping_mul(Self::M2);
     }
-    h1 ^= h1 >> 30;
-    h1 = h1.wrapping_mul(M2);
-    h1 ^= h1 >> 27;
-    h1 = h1.wrapping_mul(M3);
-    h1 ^= h1 >> 31;
-    h2 ^= h2 >> 30;
-    h2 = h2.wrapping_mul(M3);
-    h2 ^= h2 >> 27;
-    h2 = h2.wrapping_mul(M1);
-    h2 ^= h2 >> 31;
-    (h1, h2)
+
+    #[inline]
+    fn update(&mut self, mut data: &[u8]) {
+        if self.tail_len > 0 {
+            let take = (8 - self.tail_len).min(data.len());
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&data[..take]);
+            self.tail_len += take;
+            data = &data[take..];
+            if self.tail_len == 8 {
+                let w = u64::from_le_bytes(self.tail);
+                self.tail_len = 0;
+                self.mix_word(w);
+            }
+        }
+        let mut chunks = data.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            self.mix_word(w);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len();
+        }
+    }
+
+    #[inline]
+    fn finish(mut self) -> (u64, u64) {
+        if self.tail_len > 0 {
+            self.tail[self.tail_len..].fill(0);
+            let w = u64::from_le_bytes(self.tail);
+            self.h1 = (self.h1 ^ w).wrapping_mul(Self::M1);
+            self.h2 = (self.h2.rotate_left(17) ^ w.wrapping_mul(Self::M3)).wrapping_mul(Self::M2);
+        }
+        self.h1 ^= self.h1 >> 30;
+        self.h1 = self.h1.wrapping_mul(Self::M2);
+        self.h1 ^= self.h1 >> 27;
+        self.h1 = self.h1.wrapping_mul(Self::M3);
+        self.h1 ^= self.h1 >> 31;
+        self.h2 ^= self.h2 >> 30;
+        self.h2 = self.h2.wrapping_mul(Self::M3);
+        self.h2 ^= self.h2 >> 27;
+        self.h2 = self.h2.wrapping_mul(Self::M1);
+        self.h2 ^= self.h2 >> 31;
+        (self.h1, self.h2)
+    }
+}
+
+/// Fast 128-bit word-at-a-time content digest for RT geometry refit cache validation.
+#[inline]
+fn hash128(data: &[u8]) -> (u64, u64) {
+    let mut h = Hash128::new(data.len());
+    h.update(data);
+    h.finish()
 }
 
 impl Unpack<'_> {
-    /// Ensure active slab has room for `need` bytes, rolling slabs via `UploadPool` if needed.
+    /// Ensure active slab has room for `need` bytes, rolling slabs via `UploadPool` while
+    /// retaining up to `UNPACKED_KEPT_SLABS` prior slabs in `seen` so static geometry stays hot.
     unsafe fn ensure_slab(&mut self, need: u64) -> Option<()> {
-        if self.store.chunk.as_ref().map_or(true, |(s, used)| s.size - *used < need) {
+        if self.store.chunk.as_ref().map_or(true, |(_, s, used)| s.size - *used < need) {
             let size = need.max(UNPACKED_CHUNK);
             let slab = self.pool.take(self.dev, size)?;
-            if let Some((old, _)) = self.store.chunk.replace((slab, 0)) {
-                self.retired_uploads.push(old);
+            self.store.next_gen = self.store.next_gen.wrapping_add(1);
+            let gen = self.store.next_gen;
+            if let Some((old_gen, old_slab, _)) = self.store.chunk.replace((gen, slab, 0)) {
+                self.store.kept.push_back((old_gen, old_slab));
+                while self.store.kept.len() > UNPACKED_KEPT_SLABS {
+                    if let Some((evicted_gen, evicted_slab)) = self.store.kept.pop_front() {
+                        self.retired_uploads.push(evicted_slab);
+                        self.store.seen.retain(|_, v| v.0 != evicted_gen);
+                    }
+                }
             }
-            self.store.seen.clear();
         }
         Some(())
     }
 
-    /// `bytes` on the card (16-byte aligned), remembered under `key` with `(src_len, digest, meta)`.
-    unsafe fn put(&mut self, key: (u8, u64, u64), src_len: usize, digest: (u64, u64), bytes: &[u8], meta: u32) -> Option<u64> {
-        let need = (bytes.len() as u64).max(16).next_multiple_of(16);
+    /// Copy `self.store.scratch_u16` onto the card without aliasing `&mut self.store`.
+    unsafe fn put_u16(&mut self, key: (u8, u64, u64), src_len: usize, digest: (u64, u64), meta: u32) -> Option<u64> {
+        let len = std::mem::size_of_val(self.store.scratch_u16.as_slice());
+        let need = (len as u64).max(16).next_multiple_of(16);
         self.ensure_slab(need)?;
-        let (slab, used) = self.store.chunk.as_mut().unwrap();
+        let Unpacked { chunk, seen, scratch_u16, .. } = &mut *self.store;
+        let (gen, slab, used) = chunk.as_mut().unwrap();
         let at = *used;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), slab.ptr.add(at as usize), bytes.len());
+        std::ptr::copy_nonoverlapping(scratch_u16.as_ptr() as *const u8, slab.ptr.add(at as usize), len);
         *used += need;
-        UNPACKED_BYTES.add(bytes.len() as u64);
+        UNPACKED_BYTES.add(len as u64);
         let va = slab.va + at;
-        self.store.seen.insert(key, (src_len, digest, va, meta));
+        seen.insert(key, (*gen, src_len, digest, va, meta));
+        Some(va)
+    }
+
+    /// Copy `self.store.scratch_f32` onto the card without aliasing `&mut self.store`.
+    unsafe fn put_f32(&mut self, key: (u8, u64, u64), src_len: usize, digest: (u64, u64)) -> Option<u64> {
+        let len = std::mem::size_of_val(self.store.scratch_f32.as_slice());
+        let need = (len as u64).max(16).next_multiple_of(16);
+        self.ensure_slab(need)?;
+        let Unpacked { chunk, seen, scratch_f32, .. } = &mut *self.store;
+        let (gen, slab, used) = chunk.as_mut().unwrap();
+        let at = *used;
+        std::ptr::copy_nonoverlapping(scratch_f32.as_ptr() as *const u8, slab.ptr.add(at as usize), len);
+        *used += need;
+        UNPACKED_BYTES.add(len as u64);
+        let va = slab.va + at;
+        seen.insert(key, (*gen, src_len, digest, va, 0));
         Some(va)
     }
 
@@ -1544,14 +1925,14 @@ impl Unpack<'_> {
         let len = self.store.scratch.len();
         let need = (len as u64).max(16).next_multiple_of(16);
         self.ensure_slab(need)?;
-        let Unpacked { chunk, seen, scratch } = &mut *self.store;
-        let (slab, used) = chunk.as_mut().unwrap();
+        let Unpacked { chunk, seen, scratch, .. } = &mut *self.store;
+        let (gen, slab, used) = chunk.as_mut().unwrap();
         let at = *used;
         std::ptr::copy_nonoverlapping(scratch.as_ptr(), slab.ptr.add(at as usize), len);
         *used += need;
         UNPACKED_BYTES.add(len as u64);
         let va = slab.va + at;
-        seen.insert(key, (len, digest, va, 0));
+        seen.insert(key, (*gen, len, digest, va, 0));
         Some(va)
     }
 
@@ -1561,10 +1942,9 @@ impl Unpack<'_> {
     unsafe fn indices(&mut self, at: u64, triangles: u32, turned: bool) -> Option<(u64, u32)> {
         let _stage = stage::enter(stage::RT_UNPACK);
         let key = (turned as u8, at, u64::from(triangles));
-        // Refit fast path: verify the known stream length in one ReadProcessMemory into scratch.
-        if let Some(&(expected_len, cached_hash, va, top)) = self.store.seen.get(&key) {
-            self.store.scratch.resize(expected_len, 0);
-            if read_game_into(at, &mut self.store.scratch) && hash128(&self.store.scratch) == cached_hash {
+        // Refit fast path: hash directly in-place over mem's permanent section view (zero copy / zero syscall).
+        if let Some(&(_, expected_len, cached_hash, va, top)) = self.store.seen.get(&key) {
+            if hash_game_in_place(at, expected_len, &mut self.store.scratch) == Some(cached_hash) {
                 UNPACKED_AGAIN.hit();
                 return Some((va, top));
             }
@@ -1585,8 +1965,7 @@ impl Unpack<'_> {
             return None;
         }
         let digest = hash128(&self.store.scratch);
-        let (ix, wrong) = crate::packed::indices(&self.store.scratch, triangles as usize, turned)?;
-        let top = ix.iter().copied().max().map_or(0, u32::from);
+        let (top, wrong) = crate::packed::indices_into(&self.store.scratch, triangles as usize, turned, &mut self.store.scratch_u16)?;
         let n = u64::from(wrong.cluster + wrong.pool);
         if n != 0 {
             UNPACK_WRONG.add(n);
@@ -1595,7 +1974,7 @@ impl Unpack<'_> {
             }
         }
         UNPACKED_INDEX.hit();
-        Some((self.put(key, total_len, digest, bytes(&ix), top)?, top))
+        Some((self.put_u16(key, total_len, digest, top)?, top))
     }
 
     /// The card address of a copy of the `len` bytes at game address `at`, as the processor holds
@@ -1607,18 +1986,18 @@ impl Unpack<'_> {
         }
         let _stage = stage::enter(stage::RT_UNPACK);
         let n = len as usize;
+        let key = (3, at, len);
+        if let Some(&(_, clen, chash, va, _)) = self.store.seen.get(&key) {
+            if clen == n && hash_game_in_place(at, n, &mut self.store.scratch) == Some(chash) {
+                UNPACKED_AGAIN.hit();
+                return Some(va);
+            }
+        }
         self.store.scratch.resize(n, 0);
         if !read_game_into(at, &mut self.store.scratch) {
             return None;
         }
         let digest = hash128(&self.store.scratch);
-        let key = (3, at, len);
-        if let Some(&(clen, chash, va, _)) = self.store.seen.get(&key) {
-            if clen == n && chash == digest {
-                UNPACKED_AGAIN.hit();
-                return Some(va);
-            }
-        }
         PLAIN_SENT.hit();
         self.put_scratch(key, digest)
     }
@@ -1630,27 +2009,28 @@ impl Unpack<'_> {
         let hdr_at = at.checked_sub(crate::packed::HEADER as u64)?;
         let data_len = if count == 0 { 0 } else { (count as usize - 1).checked_mul(stride as usize)?.checked_add(8)? };
         let total_len = crate::packed::HEADER.checked_add(data_len)?;
-        self.store.scratch.resize(total_len, 0);
-        // Header lies immediately before the vertex data: read both in one ReadProcessMemory.
-        if !read_game_into(hdr_at, &mut self.store.scratch) {
-            return None;
-        }
-        let digest = hash128(&self.store.scratch);
         let key = (2, at, u64::from(count) << 32 | stride);
-        if let Some(&(clen, chash, va, _)) = self.store.seen.get(&key) {
-            if clen == total_len && chash == digest {
+        if let Some(&(_, clen, chash, va, _)) = self.store.seen.get(&key) {
+            if clen == total_len && hash_game_in_place(hdr_at, total_len, &mut self.store.scratch) == Some(chash) {
                 UNPACKED_AGAIN.hit();
                 return Some(va);
             }
         }
-        let p = crate::packed::positions(
+        self.store.scratch.resize(total_len, 0);
+        // Header lies immediately before the vertex data: read both in one contiguous read.
+        if !read_game_into(hdr_at, &mut self.store.scratch) {
+            return None;
+        }
+        let digest = hash128(&self.store.scratch);
+        crate::packed::positions_into(
             &self.store.scratch[..crate::packed::HEADER],
             &self.store.scratch[crate::packed::HEADER..],
             stride as usize,
             count as usize,
+            &mut self.store.scratch_f32,
         )?;
         UNPACKED_VERTEX.hit();
-        self.put(key, total_len, digest, bytes(&p), 0)
+        self.put_f32(key, total_len, digest)
     }
 }
 
@@ -1937,6 +2317,7 @@ impl Builder {
                 registry_changed: images(),
                 headers: Default::default(),
                 empty,
+                _prewarmer: None,
             };
             b.flush_registry();
             b.start_background_prewarm();
@@ -1944,26 +2325,90 @@ impl Builder {
         }
     }
 
-    /// Pre-warm AS/side-image spare chunks plus common per-call scratch, upload, and readback
-    /// buffers asynchronously at `BELOW_NORMAL` priority during menu/loading so the first world
-    /// RT frame (`300+` builds) never stalls recording threads in `CreateCommittedResource`.
-    fn start_background_prewarm(&self) {
+    /// Start the single persistent `BELOW_NORMAL` RT pre-warmer thread: pre-warms AS/side-image
+    /// spare chunks plus scratch, upload, and readback pools ahead of world entry, then sleeps on
+    /// its condvar and refills pool spares + hot `UploadPool` tiers on demand with zero OS thread
+    /// spawns on recording threads.
+    fn start_background_prewarm(&mut self) {
         if std::env::var("VICTORY_RT_PREWARM").as_deref() == Ok("0") {
             return;
         }
-        self.pool[0].warm_spare(&self.dev);
-        self.pool[1].warm_spare(&self.dev);
-        self.side_images.warm_spare(&self.dev);
+        let sig = PrewarmSignal::new();
+        self.pool[0].prewarmer = Some(std::sync::Arc::clone(&sig));
+        self.pool[1].prewarmer = Some(std::sync::Arc::clone(&sig));
+        self.side_images.prewarmer = Some(std::sync::Arc::clone(&sig));
+        self.upload_pool.set_refill_signal(&sig);
+        self._prewarmer = Some(PrewarmerHandle(std::sync::Arc::clone(&sig)));
 
         let dev_c = self.dev.clone();
         let weak_scratch = std::sync::Arc::downgrade(&self.scratch_pool);
         let weak_upload = std::sync::Arc::downgrade(&self.upload_pool);
         let weak_readback = std::sync::Arc::downgrade(&self.readback_pool);
-        let _ = std::thread::Builder::new().name("rt-scratch-warm".into()).spawn(move || unsafe {
+        let pool_specs = [
+            (
+                std::sync::Arc::downgrade(&self.pool[0].spare),
+                self.pool[0].chunk_min,
+                self.pool[0].state,
+                self.pool[0].heap_flags,
+                self.pool[0].spare_target,
+            ),
+            (
+                std::sync::Arc::downgrade(&self.pool[1].spare),
+                self.pool[1].chunk_min,
+                self.pool[1].state,
+                self.pool[1].heap_flags,
+                self.pool[1].spare_target,
+            ),
+            (
+                std::sync::Arc::downgrade(&self.side_images.spare),
+                self.side_images.chunk_min,
+                self.side_images.state,
+                self.side_images.heap_flags,
+                self.side_images.spare_target,
+            ),
+        ];
+        let _ = std::thread::Builder::new().name("rt-prewarmer".into()).spawn(move || unsafe {
             let _ = windows::Win32::System::Threading::SetThreadPriority(
                 windows::Win32::System::Threading::GetCurrentThread(),
                 windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
             );
+            let closed = || sig.state.lock().unwrap_or_else(|e| e.into_inner()).1;
+            let refill_pools = || {
+                for (weak_spare, chunk_min, state, heap_flags, target) in &pool_specs {
+                    loop {
+                        if closed() {
+                            return false;
+                        }
+                        let Some(spare_arc) = weak_spare.upgrade() else {
+                            return false;
+                        };
+                        if spare_arc.lock().unwrap_or_else(|e| e.into_inner()).len() >= *target {
+                            break;
+                        }
+                        drop(spare_arc);
+                        let Some(buf) = buffer_with(&dev_c, &heap(D3D12_HEAP_TYPE_DEFAULT), *heap_flags, *chunk_min, true, *state, false) else {
+                            break;
+                        };
+                        let Some(spare_arc) = weak_spare.upgrade() else {
+                            return false;
+                        };
+                        let mut g = spare_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.len() < *target {
+                            g.push(SendBuf { buf, size: *chunk_min });
+                            POOL_SPARES_WARMED.hit();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                true
+            };
+
+            // Phase 1: initial pool spares so the very first world-entry chunks hit spares.
+            if !refill_pools() {
+                return;
+            }
+            // Phase 2: one-time scratch, upload (4x16 MiB + 6x4 MiB + 4x256 KiB = 89 MiB), and readback boot pre-warm.
             const SCRATCH_TIERS: &[(u64, usize)] = &[
                 (64 << 10, 64),
                 (256 << 10, 24),
@@ -1973,7 +2418,7 @@ impl Builder {
             ];
             for &(sz, count) in SCRATCH_TIERS {
                 for _ in 0..count {
-                    if weak_scratch.strong_count() == 0 {
+                    if closed() || weak_scratch.strong_count() == 0 {
                         return;
                     }
                     let Some(buf) = buffer_with(&dev_c, &heap(D3D12_HEAP_TYPE_DEFAULT), D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, sz, true, D3D12_RESOURCE_STATE_COMMON, false) else {
@@ -1986,8 +2431,13 @@ impl Builder {
                 }
             }
             let (uhp, ust) = upload_heap(&dev_c);
-            for &sz in &[16 << 20, 4 << 20, 4 << 20, 4 << 20, 4 << 20, 256 << 10, 256 << 10] {
-                if weak_upload.strong_count() == 0 {
+            const UPLOAD_BOOT_TIERS: &[u64] = &[
+                16 << 20, 16 << 20, 16 << 20, 16 << 20,
+                4 << 20, 4 << 20, 4 << 20, 4 << 20, 4 << 20, 4 << 20,
+                256 << 10, 256 << 10, 256 << 10, 256 << 10,
+            ];
+            for &sz in UPLOAD_BOOT_TIERS {
+                if closed() || weak_upload.strong_count() == 0 {
                     return;
                 }
                 let Some(buf) = buffer_with(&dev_c, &uhp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, sz, false, ust, false) else {
@@ -2000,10 +2450,11 @@ impl Builder {
                         return;
                     };
                     up.give_back(SendUpload { buf, ptr: ptr as *mut u8, va, size: sz });
+                    UPLOAD_SPARES_WARMED.hit();
                 }
             }
             for _ in 0..64 {
-                if weak_readback.strong_count() == 0 {
+                if closed() || weak_readback.strong_count() == 0 {
                     return;
                 }
                 let Some(buf) = buffer_with(&dev_c, &heap(D3D12_HEAP_TYPE_READBACK), D3D12_HEAP_FLAG_NONE, 4096, false, D3D12_RESOURCE_STATE_COPY_DEST, false) else {
@@ -2016,6 +2467,40 @@ impl Builder {
                         return;
                     };
                     rp.give_back(SendReadback { buf, ptr: ptr as *mut u8, size: 4096 });
+                }
+            }
+
+            // Phase 3: persistent demand-driven refill loop for pool spares and hot upload slabs.
+            loop {
+                {
+                    let mut g = sig.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while !g.0 && !g.1 {
+                        g = sig.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if g.1 {
+                        return;
+                    }
+                    g.0 = false;
+                }
+                if !refill_pools() {
+                    return;
+                }
+                while let Some(sz) = weak_upload.upgrade().and_then(|up| up.next_refill_size()) {
+                    if closed() {
+                        return;
+                    }
+                    let Some(buf) = buffer_with(&dev_c, &uhp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, sz, false, ust, false) else {
+                        break;
+                    };
+                    let mut ptr = std::ptr::null_mut();
+                    if buf.Map(0, None, Some(&mut ptr)).is_ok() && !ptr.is_null() {
+                        let va = buf.GetGPUVirtualAddress();
+                        let Some(up) = weak_upload.upgrade() else {
+                            return;
+                        };
+                        up.give_back(SendUpload { buf, ptr: ptr as *mut u8, va, size: sz });
+                        UPLOAD_SPARES_WARMED.hit();
+                    }
                 }
             }
         });
@@ -2148,6 +2633,7 @@ impl Builder {
     /// after every list and queue referencing them has finished.
     pub fn drain_for_release(&mut self) -> (Vec<ID3D12Resource>, Option<Box<dyn FnOnce() + Send>>) {
         self.scratch_pool.maybe_trim_idle();
+        self.upload_pool.maybe_trim_idle();
         let retired = std::mem::take(&mut self.retired);
         let uavs = std::mem::take(&mut self.retired_uav);
         let uploads = std::mem::take(&mut self.retired_uploads);
@@ -3669,12 +4155,12 @@ mod index_tests {
             let (s3, _) = arena.alloc(&dev, &pool, &big, &mut retired).unwrap();
             assert!(!std::sync::Arc::ptr_eq(&s1, &s3));
             assert_eq!(retired.len(), 1);
-            assert!(pool.free.lock().unwrap().0.is_empty(), "slab stays live while Arcs exist");
+            assert!(pool.free.lock().unwrap().free.is_empty(), "slab stays live while Arcs exist");
             let old_va = s1.va;
             drop(s1);
             drop(s2);
             drop(retired);
-            assert_eq!(pool.free.lock().unwrap().0.len(), 1, "slab returns to UploadPool on last Arc drop");
+            assert_eq!(pool.free.lock().unwrap().free.len(), 1, "slab returns to UploadPool on last Arc drop");
             let reused = pool.take(&dev, 4 << 20).unwrap();
             assert_eq!(reused.va, old_va, "UploadPool must reuse recycled slab without reallocation");
 
@@ -3963,6 +4449,95 @@ mod index_tests {
             assert_eq!(super::SIDE_IMAGES_WIN.get(), before + 1);
             assert!(super::allow_in_place_image(true, &win_part), "TLAS is not rerouted by the BLAS window-part check");
             assert!(super::allow_in_place_image(false, &regular), "regular writable buffer stays in-place");
+        }
+    }
+
+    #[test]
+    fn streaming_hash128_matches_contiguous_across_splits() {
+        let data: Vec<u8> = (0..137u32).map(|i| (i.wrapping_mul(37).wrapping_add(13) & 0xff) as u8).collect();
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 137] {
+            let expected = super::hash128(&data[..len]);
+            for step in [1usize, 3, 5, 7, 8, 9, 13, 32] {
+                let mut h = super::Hash128::new(len);
+                for chunk in data[..len].chunks(step) {
+                    h.update(chunk);
+                }
+                assert_eq!(h.finish(), expected, "streaming Hash128 mismatch for len={len}, step={step}");
+            }
+        }
+    }
+
+    #[test]
+    fn upload_pool_idle_decay_and_unpacked_ring_retention() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device5};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+        let dev: ID3D12Device5 = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory1().expect("CreateDXGIFactory1");
+            let adapter: IDXGIAdapter1 = f.EnumWarpAdapter().expect("EnumWarpAdapter");
+            let mut d: Option<ID3D12Device5> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d).expect("D3D12CreateDevice WARP");
+            d.unwrap()
+        };
+        let pool = super::UploadPool::new();
+        let floor = 512 << 10;
+        let idle_win = 180;
+        unsafe {
+            // 1. Pre-warm 4 x 256 KiB slabs at present 0 -> survive menu before first active take.
+            let (hp, st) = super::upload_heap(&dev);
+            for _ in 0..4 {
+                let buf = super::buffer_unzeroed(&dev, &hp, 256 << 10, false, st).unwrap();
+                let mut ptr = std::ptr::null_mut();
+                buf.Map(0, None, Some(&mut ptr)).unwrap();
+                let va = buf.GetGPUVirtualAddress();
+                pool.give_back_at(super::SendUpload { buf, ptr: ptr as *mut u8, va, size: 256 << 10 }, 0, true);
+            }
+            pool.trim_idle_at(500, floor, idle_win);
+            assert_eq!(pool.free.lock().unwrap().bytes, 1 << 20, "prewarmed upload slabs survive idle menu");
+
+            // 2. Active take at present 600 sets first_active_present; stamp return at present 750
+            //    so MRU selection picks it over the older present-0 slabs and idle decay preserves it.
+            let hot = pool.take_at(&dev, 256 << 10, 600).unwrap();
+            let hot_va = hot.va;
+            drop(hot);
+            pool.free.lock().unwrap().free.last_mut().unwrap().returned_present = 750;
+            let hot2 = pool.take_at(&dev, 256 << 10, 760).unwrap();
+            assert_eq!(hot2.va, hot_va, "MRU upload slab reused");
+            drop(hot2);
+            pool.free.lock().unwrap().free.last_mut().unwrap().returned_present = 760;
+            pool.trim_idle_at(800, floor, idle_win);
+            {
+                let g = pool.free.lock().unwrap();
+                assert_eq!(g.bytes, floor, "idle upload slabs decay down to floor");
+                assert!(g.free.iter().any(|e| e.buf.va == hot_va), "hot MRU upload slab preserved");
+            }
+
+            // 3. Unpacked 2-slab ring retention: entries in slab 1 stay cached after rolling into slab 2 & 3,
+            //    and evict cleanly when slab 4 pushes slab 1 out of the 2-slab kept ring.
+            let mut store = super::Unpacked::default();
+            let mut retired = Vec::new();
+            let mut unpack = super::Unpack { dev: &dev, pool: &pool, store: &mut store, retired_uploads: &mut retired };
+            let buf_a = [0x21u8; 64];
+            let va_a = unpack.plain(buf_a.as_ptr() as u64, 64).unwrap();
+            assert_eq!(unpack.store.kept.len(), 0);
+            // Force 2 slab rolls (slab 1 -> kept[0], slab 2 -> kept[1], slab 3 active): buf_a still cached!
+            unpack.store.chunk.as_mut().unwrap().2 = super::UNPACKED_CHUNK;
+            let buf_b = [0x22u8; 64];
+            let _ = unpack.plain(buf_b.as_ptr() as u64, 64).unwrap();
+            unpack.store.chunk.as_mut().unwrap().2 = super::UNPACKED_CHUNK;
+            let buf_c = [0x23u8; 64];
+            let _ = unpack.plain(buf_c.as_ptr() as u64, 64).unwrap();
+            assert_eq!(unpack.store.kept.len(), super::UNPACKED_KEPT_SLABS);
+            assert_eq!(unpack.plain(buf_a.as_ptr() as u64, 64).unwrap(), va_a, "slab 1 entry stays hot across 2 slab rolls");
+            assert!(unpack.retired_uploads.is_empty(), "slabs in kept ring are not retired yet");
+
+            // One more roll (slab 4 active) evicts slab 1 into `retired` and drops its `seen` entry.
+            unpack.store.chunk.as_mut().unwrap().2 = super::UNPACKED_CHUNK;
+            let buf_d = [0x24u8; 64];
+            let _ = unpack.plain(buf_d.as_ptr() as u64, 64).unwrap();
+            assert_eq!(unpack.retired_uploads.len(), 1, "oldest slab retired once past kept ring");
+            let va_a2 = unpack.plain(buf_a.as_ptr() as u64, 64).unwrap();
+            assert_ne!(va_a2, va_a, "evicted slab 1 entry re-uploads cleanly into active slab");
         }
     }
 }

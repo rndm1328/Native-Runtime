@@ -867,7 +867,8 @@ static URGENT_WORKERS: OnceLock<&'static UrgentWorkers> = OnceLock::new();
 
 fn urgent_workers() -> &'static UrgentWorkers {
     URGENT_WORKERS.get_or_init(|| {
-        let n = 4usize;
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let n = (cpus / 2).clamp(4, 6);
         let u: &'static UrgentWorkers = Box::leak(Box::new(UrgentWorkers {
             items: Mutex::new(UrgentQueueState { bound: VecDeque::new(), normal: VecDeque::new() }),
             ready: Condvar::new(),
@@ -1328,7 +1329,10 @@ fn run_inner(r: &Request, buf: &mut Vec<u8>) -> (Hr, Option<crate::wire::Arrived
         }
         let f = &unsafe { obj::<DsFile>(r.source as *mut c_void) }.inner;
         buf.resize(src_len, 0);
-        if let Err(e) = read_at(&f.file, buf, r.offset) {
+        let t_io = std::time::Instant::now();
+        let read_res = read_at(&f.file, buf, r.offset);
+        host::frames::add_dstorage_io_us(t_io.elapsed().as_micros() as u64);
+        if let Err(e) = read_res {
             host::log!("stream: a DirectStorage read of {src_len} bytes at {:#x} failed: {e}", r.offset);
             return (E_FAIL, None);
         }
@@ -1498,6 +1502,7 @@ pub fn decode(options: u64, src: &[u8], dst: &mut [u8]) -> Hr {
     let hr = decode_inner(options, bc, src, dst);
     let us = started.elapsed().as_micros() as u64;
     DECODE_US.add(us);
+    host::frames::add_dstorage_decode_us(us);
     WORKER_US.with(|c| {
         if let Some(c) = c {
             c.add(us);
