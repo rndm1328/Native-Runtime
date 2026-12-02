@@ -166,6 +166,7 @@ pub(crate) fn start(dev: &ID3D12Device) {
         WORD.store(at, Ordering::Relaxed);
     }
     let luid: LUID = unsafe { dev.GetAdapterLuid() };
+    host::hud::card_adapter(luid.LowPart, luid.HighPart);
     STARTED.call_once(|| {
         std::thread::Builder::new().name("mem budget".into()).spawn(move || run(sites, luid)).expect("the mem budget thread");
         crate::resident::start();

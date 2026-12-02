@@ -233,10 +233,10 @@ fn max_heap_for(dev: &ID3D12Device) -> usize {
     }
 }
 
-/// Absorb the driver's one-time fenced `CreateHeap` wait once at single-threaded boot
-/// (`attach_device`, before worker threads or the boot watchdog start) so later fenced
-/// placements (`graphics heap` below 4 GiB, `write-only pool`) finish in ~40–300 ms with no
-/// multi-second window where an unreserved address range could be claimed by another thread.
+/// Absorb the driver's one-time `GPU_UPLOAD` KMD initialization once at single-threaded boot
+/// (`attach_device`) using a small **unfenced** heap (~10 ms instead of ~7,000 ms under a 39-range
+/// address-space fence), so all subsequent fenced placements (`graphics heap`, `write-only pool`)
+/// finish in ~40–250 ms with zero multi-second stall.
 fn warm_fenced_heap(dev: &ID3D12Device) {
     if cfg!(test) {
         return;
@@ -252,38 +252,21 @@ fn warm_fenced_heap(dev: &ID3D12Device) {
     }
     static WARMED: Once = Once::new();
     WARMED.call_once(|| {
-        const WARM_LEN: usize = 256 << 20;
-        let mut req = MEM_ADDRESS_REQUIREMENTS {
-            LowestStartingAddress: WINDOW.0 as _,
-            HighestEndingAddress: (WINDOW.1 - 1) as _,
-            Alignment: LINE,
-        };
-        let mut p = [crate::address_requirements(&mut req)];
-        let hole = unsafe { VirtualAlloc2(None, None, WARM_LEN, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
-        if hole == 0 {
-            return;
-        }
-        release(hole);
+        const WARM_LEN: usize = 64 << 20;
         let t0 = std::time::Instant::now();
-        let f = fence(WARM_LEN, hole, WARM_LEN);
-        let n_ranges = f.len();
         let r = make_heap(
             dev,
             D3D12_HEAP_TYPE_GPU_UPLOAD,
             WARM_LEN,
             D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
         );
-        for x in f {
-            release(x);
-        }
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         match r {
             Ok((heap, res, _, tm)) => {
                 drop((res, heap));
                 host::log!(
-                    "mem: fenced GPU upload heap warm-up ({} MiB, {} fence ranges) done in {:.0} ms (create/place/map {:.0}/{:.0}/{:.0} ms)",
+                    "mem: unfenced GPU upload heap warm-up ({} MiB) done in {:.0} ms (create/place/map {:.0}/{:.0}/{:.0} ms)",
                     WARM_LEN >> 20,
-                    n_ranges,
                     ms,
                     tm[0],
                     tm[1],
@@ -291,7 +274,7 @@ fn warm_fenced_heap(dev: &ID3D12Device) {
                 );
             }
             Err(e) => {
-                host::log!("mem: fenced GPU upload heap warm-up failed after {:.0} ms: {e}", ms);
+                host::log!("mem: unfenced GPU upload heap warm-up failed after {:.0} ms: {e}", ms);
             }
         }
     });
@@ -299,6 +282,7 @@ fn warm_fenced_heap(dev: &ID3D12Device) {
 
 pub fn attach_device(dev: &ID3D12Device) {
     crate::homes::invalidate_fast_gh();
+    crate::homes::clear_card_phase_aliases();
     *DEVICE.lock().unwrap() = Some(Dev(dev.clone()));
     HAS_DEVICE.store(true, std::sync::atomic::Ordering::Release);
     static TIER: std::sync::Once = std::sync::Once::new();
@@ -347,6 +331,31 @@ pub(crate) fn device0() -> Option<ID3D12Device> {
 /// The card heaps behind the write-only pool: (address, heap, the buffer over the whole heap).
 pub fn write_only_heaps() -> Vec<(usize, ID3D12Heap, ID3D12Resource)> {
     POOL.lock().unwrap().as_ref().map(|p| p.heaps.0.clone()).unwrap_or_default()
+}
+
+/// Card heap backing the write-only pool or a write-only uncached commit covering `va`:
+/// `(heap_base, heap_len, heap, phase0_buf_raw, gpu_upload)`.
+pub(crate) fn card_heap_at(va: usize) -> Option<(usize, usize, ID3D12Heap, usize, bool)> {
+    use windows::core::Interface;
+    if let Some(p) = POOL.lock().unwrap().as_ref() {
+        if va >= p.base && va - p.base < p.size {
+            for (base, heap, res) in &p.heaps.0 {
+                let len = unsafe { res.GetDesc() }.Width as usize;
+                if va >= *base && va - *base < len {
+                    return Some((*base, len, heap.clone(), res.as_raw() as usize, p.card));
+                }
+            }
+        }
+    }
+    for h in COMMITS.lock().unwrap().iter() {
+        for (base, heap, res) in &h.0 {
+            let len = unsafe { res.GetDesc() }.Width as usize;
+            if va >= *base && va - *base < len {
+                return Some((*base, len, heap.clone(), res.as_raw() as usize, true));
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn pool_line() -> String {
@@ -1180,6 +1189,61 @@ pub(crate) mod probe {
 
         super::POOL_BASE.store(prev_base, std::sync::atomic::Ordering::Relaxed);
         super::POOL_SIZE.store(prev_size, std::sync::atomic::Ordering::Release);
+    }
+
+    #[test]
+    #[ignore]
+    fn card_write_watch_opened_heap_probe() {
+        use windows::Win32::System::Memory::{GetWriteWatch, ResetWriteWatch, VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE};
+        const MEM_WRITE_WATCH: VIRTUAL_ALLOCATION_TYPE = VIRTUAL_ALLOCATION_TYPE(0x0020_0000);
+        const WRITE_WATCH_FLAG_RESET: u32 = 1;
+        let dev = device(false);
+        let dev3: ID3D12Device3 = windows::core::Interface::cast(&dev).unwrap();
+        let len = 2usize << 20;
+        let ptr = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        assert!(!ptr.is_null(), "VirtualAlloc MEM_WRITE_WATCH failed");
+        let base = ptr as usize;
+
+        // OpenExistingHeapFromAddress on MEM_WRITE_WATCH memory.
+        let opened = unsafe { dev3.OpenExistingHeapFromAddress::<ID3D12Heap>(ptr) };
+        println!("OpenExistingHeapFromAddress on MEM_WRITE_WATCH: {:?}", opened.as_ref().map(|_| "OK"));
+        assert!(opened.is_ok(), "OpenExistingHeapFromAddress failed on MEM_WRITE_WATCH: {opened:?}");
+        let heap = opened.unwrap();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe { dev.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res) }.unwrap();
+        let _res = res.unwrap();
+
+        // Reset write watch, write page 3 (offset 3*4096), and verify GetWriteWatch reports ONLY page 3.
+        assert_eq!(unsafe { ResetWriteWatch(ptr, len) }, 0);
+        unsafe { *((base + 3 * 4096) as *mut u64) = 0xDEAD_BEEF_CAFE_BABEu64 };
+        let mut addrs = vec![std::ptr::null_mut(); 64];
+        let mut count = addrs.len();
+        let mut gran = 0u32;
+        let rc = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, ptr, len, Some(addrs.as_mut_ptr()), Some(&mut count), Some(&mut gran)) };
+        println!("GetWriteWatch after 1 write: rc={rc} count={count} gran={gran} addrs={:?}", &addrs[..count]);
+        assert_eq!(rc, 0);
+        assert_eq!(count, 1);
+        assert_eq!(addrs[0] as usize, base + 3 * 4096);
+
+        // Second call with no writes must report 0 dirty pages.
+        count = addrs.len();
+        let rc2 = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, ptr, len, Some(addrs.as_mut_ptr()), Some(&mut count), Some(&mut gran)) };
+        assert_eq!(rc2, 0);
+        assert_eq!(count, 0);
+
+        drop((_res, heap));
+        unsafe { let _ = VirtualFree(ptr, 0, MEM_RELEASE); }
     }
 
     #[test]

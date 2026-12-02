@@ -1298,6 +1298,101 @@ fn aligned_home_provides_64kib_phase_aliases_for_12_byte_elements() {
     }
 }
 
+/// 64 KiB placed buffer phase aliases (`aligned_home`) also cover `GPU_UPLOAD` card heaps
+/// (`card::COMMITS` / `card::POOL` / `resources::PIECES`) so 12-byte typed views
+/// (`DXGI_FORMAT_R32G32B32_FLOAT`) at mod-4 / mod-8 offsets stay typed instead of falling back raw.
+#[test]
+fn aligned_home_provides_64kib_phase_aliases_on_gpu_upload_card_heap() {
+    let _serial = crate::serial();
+    use windows::core::Interface;
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::Common::*, Dxgi::*};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    attach_device(&dev);
+    let Some(base) = card::commit_on_card(1 << 20, false) else {
+        // Adapter without GPU_UPLOAD support: nothing to verify here.
+        return;
+    };
+    let p0 = home(base as u64).expect("card heap phase 0 home");
+    assert_eq!(p0.pc, 0, "GPU_UPLOAD commit is card-homed");
+
+    let (off_m4, off_m8) = (0x20020usize, 0x20030usize);
+    assert_eq!(off_m4 % 12, 4);
+    assert_eq!(off_m8 % 12, 8);
+    unsafe {
+        std::ptr::write_unaligned((base + off_m4) as *mut [f32; 3], [7.25, 8.5, 9.75]);
+        std::ptr::write_unaligned((base + off_m8) as *mut [f32; 3], [10.5, 11.25, 12.0]);
+    }
+    let h1 = aligned_home((base + off_m4) as u64, 12).expect("phase 1 alias on GPU_UPLOAD heap");
+    let h2 = aligned_home((base + off_m8) as u64, 12).expect("phase 2 alias on GPU_UPLOAD heap");
+    assert_eq!(h1.offset, (off_m4 - 0x10000) as u64);
+    assert_eq!(h1.offset % 12, 0);
+    assert_eq!(h1.pc, 0);
+    assert_eq!(h1.gpu, p0.gpu + off_m4 as u64);
+    assert_eq!(h2.offset, (off_m8 - 0x20000) as u64);
+    assert_eq!(h2.offset % 12, 0);
+    assert_eq!(h2.pc, 0);
+    assert_eq!(h2.gpu, p0.gpu + off_m8 as u64);
+    assert_ne!(h1.resource.as_raw(), p0.resource.as_raw());
+    assert_ne!(h2.resource.as_raw(), p0.resource.as_raw());
+    // Second call returns the exact cached placed alias without creating a new resource.
+    let h1_cached = aligned_home((base + off_m4) as u64, 12).expect("cached phase 1 alias");
+    assert_eq!(h1_cached.resource.as_raw(), h1.resource.as_raw());
+
+    unsafe {
+        let heap: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, ..Default::default() }).unwrap();
+        let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let start = heap.GetCPUDescriptorHandleForHeapStart();
+        for (i, h) in [&h1, &h2].into_iter().enumerate() {
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32G32B32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: h.offset / 12, NumElements: 1, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_NONE },
+                },
+            };
+            dev.CreateShaderResourceView(&h.resource, Some(&srv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * inc });
+        }
+        let cq: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let al: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &al, None).unwrap();
+        let rd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 64, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut rb: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap();
+        let rb = rb.unwrap();
+        l.CopyBufferRegion(&rb, 0, &h1.resource, h1.offset, 12);
+        l.CopyBufferRegion(&rb, 16, &h2.resource, h2.offset, 12);
+        l.Close().unwrap();
+        cq.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+        let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        cq.Signal(&f, 1).unwrap();
+        let e = CreateEventW(None, false, false, None).unwrap();
+        f.SetEventOnCompletion(1, e).unwrap();
+        WaitForSingleObject(e, INFINITE);
+        let mut out = std::ptr::null_mut();
+        rb.Map(0, None, Some(&mut out)).unwrap();
+        assert_eq!(std::ptr::read_unaligned(out as *const [f32; 3]), [7.25, 8.5, 9.75]);
+        assert_eq!(std::ptr::read_unaligned((out as *const u8).add(16) as *const [f32; 3]), [10.5, 11.25, 12.0]);
+
+        // An inner registered home (e.g. a promoted DEFAULT buffer) shadowing a sub-range must
+        // prevent `aligned_home` from aliasing the underlying card heap.
+        let mut inner: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, None, &mut inner).unwrap();
+        let inner = inner.unwrap();
+        set_home(base + 0x20000, 0x10000, &inner, 0);
+        assert!(aligned_home((base + off_m4) as u64, 12).is_none(), "shadowed inner home must not alias underlying card heap");
+        assert!(aligned_home((base + 0x30020) as u64, 12).is_some(), "unshadowed range outside inner home still aliases");
+        clear_home(base + 0x20000, 0x10000);
+        assert!(aligned_home((base + off_m4) as u64, 12).is_some(), "alias resumes after inner home is cleared");
+    }
+}
+
 /// Lock-free `pool_page_bytes` agrees with `pool_page_number` + `page_bytes` on both the cached
 /// section-view fast path and when a pool page has moved onto a card heap (`CARD_PAGES`).
 #[test]

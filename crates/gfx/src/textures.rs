@@ -52,6 +52,28 @@ pub fn castable_formats(format: DXGI_FORMAT, depth: bool) -> Vec<DXGI_FORMAT> {
         .unwrap_or_default()
 }
 
+/// Canonical concrete non-depth format representing `format`'s castable size class so reserved
+/// texture shells pool across all castable siblings (`BC1_UNORM`/`BC1_SRGB`/`BC4`,
+/// `BC2`/`BC3`/`BC5`/`BC6H`/`BC7`, 32-bit/16-bit/8-bit color) without format-key fragmentation.
+/// Formats outside non-depth castable classes (including depth/stencil) return themselves.
+pub fn canonical_cast_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    let f = format.0;
+    if DEPTH.contains(&f) {
+        return format;
+    }
+    match f {
+        1..=4 => DXGI_FORMAT(2),       // 128-bit -> R32G32B32A32_FLOAT
+        5..=8 => DXGI_FORMAT(6),       // 96-bit  -> R32G32B32_FLOAT
+        9..=18 => DXGI_FORMAT(10),     // 64-bit  -> R16G16B16A16_FLOAT
+        23..=39 | 41..=43 | 67 | 87..=93 => DXGI_FORMAT(28), // 32-bit color -> R8G8B8A8_UNORM
+        48..=54 | 56..=59 | 85 | 86 | 115 => DXGI_FORMAT(56), // 16-bit color -> R16_UNORM
+        60..=65 => DXGI_FORMAT(61),    // 8-bit color -> R8_UNORM
+        70..=72 | 79..=81 => DXGI_FORMAT(71), // 8B BC (BC1/BC4) -> BC1_UNORM
+        73..=78 | 82..=84 | 94..=99 => DXGI_FORMAT(98), // 16B BC (BC2/3/5/6H/7) -> BC7_UNORM
+        _ => format,
+    }
+}
+
 use std::ffi::c_void;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::OnceLock;

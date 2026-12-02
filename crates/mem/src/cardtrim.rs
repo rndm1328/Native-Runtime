@@ -154,9 +154,19 @@ fn publish_stats(st: &TrimStats) {
     }
 }
 
+/// Delay world-entry trim past the initial world-entry RT/streaming burst so `VirtualUnlock`
+/// and `QueryWorkingSetEx` never contend on the Windows kernel working-set lock during the first
+/// world frames.
+const WORLD_TRIM_DELAY_SECS: f64 = 3.0;
+/// Maximum 64 KiB pages trimmed or queried per paced slice (128 MiB) before yielding the kernel
+/// working-set lock briefly.
+const PACE_SLICE_RUNS: usize = 4;
+const PACE_SLICE_QUERY_PAGES: usize = 2048;
+const PACE_SLEEP: Duration = Duration::from_millis(4);
+
 /// Execute one trim/poll step at `now`. Returns `(pages_trimmed_this_tick, late_touches_this_tick, stats)`.
 /// Separated from the background loop so unit tests can drive every phase deterministically.
-fn tick_inner(now: Instant, in_world: bool, require_mem_region: bool) -> (usize, usize, TrimStats) {
+fn tick_inner(now: Instant, in_world: bool, require_mem_region: bool, pace: bool) -> (usize, usize, TrimStats) {
     let t0 = Instant::now();
 
     // 1. Collect pages needing startup settle trim or world-entry trim.
@@ -191,10 +201,19 @@ fn tick_inner(now: Instant, in_world: bool, require_mem_region: bool) -> (usize,
         (init, world, poll)
     };
 
-    // 2. Issue coalesced VirtualUnlock calls outside all locks.
+    // 2. Issue paced, coalesced VirtualUnlock calls outside all locks. Check region liveness once
+    //    per unique region base rather than taking REGIONS_CACHE 38k times.
     let mut drop_addrs: Vec<usize> = Vec::with_capacity(init_pages.len() + world_pages.len());
-    for &(base, idx) in init_pages.iter().chain(world_pages.iter()) {
-        if !require_mem_region || crate::region_at(base).is_some() {
+    if require_mem_region {
+        let mut live_bases: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+        for &(base, idx) in init_pages.iter().chain(world_pages.iter()) {
+            let alive = *live_bases.entry(base).or_insert_with(|| crate::region_at(base).is_some());
+            if alive {
+                drop_addrs.push(base + idx * PAGE);
+            }
+        }
+    } else {
+        for &(base, idx) in init_pages.iter().chain(world_pages.iter()) {
             drop_addrs.push(base + idx * PAGE);
         }
     }
@@ -202,7 +221,10 @@ fn tick_inner(now: Instant, in_world: bool, require_mem_region: bool) -> (usize,
     let mut calls_now = 0usize;
     let pinned_results: Vec<(usize, bool)> = if !drop_addrs.is_empty() {
         let runs = crate::release::runs_of(drop_addrs.clone(), MAX_RUN_PAGES);
-        for (va, n) in runs {
+        for (i, (va, n)) in runs.into_iter().enumerate() {
+            if pace && i > 0 && i % PACE_SLICE_RUNS == 0 {
+                std::thread::sleep(PACE_SLEEP);
+            }
             TRIM_CALLS.hit();
             calls_now += 1;
             if crate::drop_from_working_set(va, n * PAGE) {
@@ -210,7 +232,17 @@ fn tick_inner(now: Instant, in_world: bool, require_mem_region: bool) -> (usize,
             }
         }
         PAGES_TRIMMED.add(trimmed_now as u64);
-        let pinned = crate::in_working_set(&drop_addrs);
+        let mut pinned = Vec::with_capacity(drop_addrs.len());
+        if pace && drop_addrs.len() > PACE_SLICE_QUERY_PAGES {
+            for (ci, chunk) in drop_addrs.chunks(PACE_SLICE_QUERY_PAGES).enumerate() {
+                if ci > 0 {
+                    std::thread::sleep(PACE_SLEEP);
+                }
+                pinned.extend(crate::in_working_set(chunk));
+            }
+        } else {
+            pinned = crate::in_working_set(&drop_addrs);
+        }
         drop_addrs.into_iter().zip(pinned).collect()
     } else {
         Vec::new()
@@ -268,7 +300,18 @@ fn tick_inner(now: Instant, in_world: bool, require_mem_region: bool) -> (usize,
     let mut late_now = 0usize;
     if !poll_pages.is_empty() {
         let addrs: Vec<usize> = poll_pages.iter().map(|&(_, _, va)| va).collect();
-        let valid = crate::in_working_set(&addrs);
+        let valid = if pace && addrs.len() > PACE_SLICE_QUERY_PAGES {
+            let mut out = Vec::with_capacity(addrs.len());
+            for (ci, chunk) in addrs.chunks(PACE_SLICE_QUERY_PAGES).enumerate() {
+                if ci > 0 {
+                    std::thread::sleep(PACE_SLEEP);
+                }
+                out.extend(crate::in_working_set(chunk));
+            }
+            out
+        } else {
+            crate::in_working_set(&addrs)
+        };
         let mut g = TRIM.lock().unwrap_or_else(|e| e.into_inner());
         for (&(base, idx, _), &v) in poll_pages.iter().zip(&valid) {
             if v {
@@ -350,8 +393,9 @@ pub(crate) fn start() {
     }
     REGISTER_EXIT.call_once(|| host::on_write(write_summary));
     host::log!(
-        "mem: o3a standing card-results working-set trim active (settle {} s, world trim at first world present, standing check every {} s; VICTORY_OWNERSHIP_TRIM_CARD_RESULTS=1)",
+        "mem: o3a standing card-results working-set trim active (settle {} s, world trim at {:.0} s into world, paced 128 MiB slices, standing check every {} s; VICTORY_OWNERSHIP_TRIM_CARD_RESULTS=1)",
         CREATE_SETTLE.as_secs(),
+        WORLD_TRIM_DELAY_SECS,
         WORLD_POLL_EVERY.as_secs(),
     );
     // Seed any CardResults regions allocated before `attach_device`.
@@ -360,10 +404,18 @@ pub(crate) fn start() {
     }
     std::thread::Builder::new()
         .name("mem cardtrim".into())
-        .spawn(move || loop {
-            std::thread::sleep(TICK_EVERY);
-            let in_world = host::meter::world_secs().is_some();
-            let _ = tick_inner(Instant::now(), in_world, true);
+        .spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetThreadPriority(
+                    windows::Win32::System::Threading::GetCurrentThread(),
+                    windows::Win32::System::Threading::THREAD_PRIORITY_IDLE,
+                );
+            }
+            loop {
+                std::thread::sleep(TICK_EVERY);
+                let in_world = host::meter::world_secs().is_some_and(|s| s >= WORLD_TRIM_DELAY_SECS);
+                let _ = tick_inner(Instant::now(), in_world, true, true);
+            }
         })
         .expect("the mem cardtrim thread");
 }
@@ -402,11 +454,11 @@ mod tests {
         }
 
         // Before settle: nothing trimmed.
-        let (trimmed0, late0, _) = tick_inner(t0 + Duration::from_secs(1), false, false);
+        let (trimmed0, late0, _) = tick_inner(t0 + Duration::from_secs(1), false, false, false);
         assert_eq!((trimmed0, late0), (0, 0));
 
         // After settle (startup): all 32 pages leave the working set.
-        let (trimmed1, late1, st1) = tick_inner(t0 + CREATE_SETTLE + Duration::from_millis(100), false, false);
+        let (trimmed1, late1, st1) = tick_inner(t0 + CREATE_SETTLE + Duration::from_millis(100), false, false, false);
         assert_eq!(trimmed1, PAGES);
         assert_eq!(late1, 0);
         assert_eq!(st1.sync.untouched_bytes, BYTES as u64);
@@ -422,7 +474,7 @@ mod tests {
 
         // World entry trim drops all 32 unpinned pages (clearing the 8 loading-screen touches).
         let t_world = t0 + Duration::from_secs(5);
-        let (trimmed2, late2, st2) = tick_inner(t_world, true, false);
+        let (trimmed2, late2, st2) = tick_inner(t_world, true, false, false);
         assert_eq!(trimmed2, PAGES);
         assert_eq!(late2, 0);
         assert_eq!(st2.sync.untouched_bytes, BYTES as u64);
@@ -436,7 +488,7 @@ mod tests {
 
         // Standing world check after WORLD_POLL_EVERY: records 4 late touches, does NOT re-trim.
         let t_poll = t_world + WORLD_POLL_EVERY + Duration::from_secs(1);
-        let (trimmed3, late3, st3) = tick_inner(t_poll, true, false);
+        let (trimmed3, late3, st3) = tick_inner(t_poll, true, false, false);
         assert_eq!(trimmed3, 0, "standing world check must not re-trim actively touched pages");
         assert_eq!(late3, 4);
         assert_eq!(st3.sync.touched_bytes, (4 * PAGE) as u64);
@@ -445,7 +497,7 @@ mod tests {
         assert!(crate::in_working_set(&all_addrs[4..]).iter().all(|&v| !v), "untouched pages stay trimmed");
 
         // Next standing check: already-marked pages are not double-counted or re-trimmed.
-        let (trimmed4, late4, _) = tick_inner(t_poll + WORLD_POLL_EVERY + Duration::from_secs(1), true, false);
+        let (trimmed4, late4, _) = tick_inner(t_poll + WORLD_POLL_EVERY + Duration::from_secs(1), true, false, false);
         assert_eq!((trimmed4, late4), (0, 0));
 
         // range_freed removes the region cleanly.

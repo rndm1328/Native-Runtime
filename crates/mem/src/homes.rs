@@ -524,7 +524,15 @@ struct Opened {
 }
 
 static OPENED_HEAPS: RwLock<Option<Opened>> = RwLock::new(None);
+/// Lazily created zero-VRAM `+64 KiB`/`+128 KiB` placed buffer phase aliases over `GPU_UPLOAD`
+/// (or `UPLOAD`) card heaps (`resources::PIECES`, `card::POOL`, `card::COMMITS`), keyed by
+/// `(dev_raw, heap_raw, phase)`.
+static CARD_PHASE_ALIASES: RwLock<Option<HashMap<(usize, usize, u8), (Res, u64)>>> = RwLock::new(None);
 static FAST_GH_PUBLISHED: host::Counter = host::Counter::new("mem: contiguous PC graphics heap published on lock-free bind path");
+
+pub(crate) fn clear_card_phase_aliases() {
+    *CARD_PHASE_ALIASES.write().unwrap() = None;
+}
 static FAST_GH_CARD_PUBLISHED: host::Counter = host::Counter::new("mem: card-homed graphics heap published on lock-free bind path");
 
 /// One contiguous lock-free graphics-heap home slot: either a moved `GPU_UPLOAD` card buffer
@@ -541,6 +549,7 @@ struct FastGhSlot {
     gpu_base: u64,
     res: ID3D12Resource,
     used: Option<std::sync::Arc<crate::opened::Used>>,
+    mirror: Option<std::sync::Arc<crate::gh_mirror::MirrorBinding>>,
     parts: [(u32, u8); 8],
     parts_len: u8,
 }
@@ -735,6 +744,7 @@ fn try_publish_fast_gh(va: usize, sec: usize) {
             gpu_base: heap_gpu + local_off,
             res,
             used: Some(used),
+            mirror: None,
             parts,
             parts_len: 1,
         };
@@ -853,6 +863,7 @@ fn try_publish_fast_gh(va: usize, sec: usize) {
                 gpu_base,
                 res,
                 used: Some(used),
+                mirror: None,
                 parts,
                 parts_len,
             }),
@@ -874,6 +885,27 @@ fn try_publish_fast_gh(va: usize, sec: usize) {
 /// path right after `set_home(gh_base, gh_size, res, 0)`. Any later overlapping `set_home`,
 /// `clear_home`, `clear_home_at`, `set_outer_home`, `forget_range`, or map/unmap invalidates it.
 pub(crate) fn publish_card_fast_gh(gh_base: usize, gh_size: usize, res: &ID3D12Resource) {
+    publish_card_fast_gh_with_mirror(gh_base, gh_size, res, None);
+}
+
+/// Publish a unified CPU-cached `MEM_WRITE_WATCH` + `GPU_UPLOAD` VRAM-mirrored graphics heap on
+/// the lock-free `FAST_GH` bind/view path (`gh_mirror`), with per-buffer UAV-page coherence
+/// fallback onto `binding.pc_res`.
+pub(crate) fn publish_mirrored_fast_gh(
+    gh_base: usize,
+    gh_size: usize,
+    res: &ID3D12Resource,
+    binding: std::sync::Arc<crate::gh_mirror::MirrorBinding>,
+) {
+    publish_card_fast_gh_with_mirror(gh_base, gh_size, res, Some(binding));
+}
+
+fn publish_card_fast_gh_with_mirror(
+    gh_base: usize,
+    gh_size: usize,
+    res: &ID3D12Resource,
+    mirror: Option<std::sync::Arc<crate::gh_mirror::MirrorBinding>>,
+) {
     if gh_size == 0 || gh_size > u32::MAX as usize {
         return;
     }
@@ -919,6 +951,7 @@ pub(crate) fn publish_card_fast_gh(gh_base: usize, gh_size: usize, res: &ID3D12R
                 gpu_base,
                 res: res.clone(),
                 used: None,
+                mirror,
                 parts: [(0, 0); 8],
                 parts_len: 0,
             }),
@@ -943,6 +976,23 @@ fn fast_gh_gpu_at(va: usize, access: Access, bytes: u64) -> Option<(u64, u64)> {
     let (gh, off) = unsafe { &*ptr }.find(va)?;
     let off64 = off as u64;
     let left = (gh.size - off) as u64;
+    if let Some(m) = &gh.mirror {
+        let route_pc = if access == Access::Write {
+            m.note_write(off, bytes)
+        } else {
+            m.is_uav_range(off, bytes)
+        };
+        if route_pc && m.pc_gpu_base != 0 {
+            let class_idx = m.cached_class;
+            slow_bind_idx(va, class_idx as usize, access);
+            if access == Access::Write {
+                crate::note_gpu_write(va as u64, bytes, 4);
+            }
+            reads(class_idx + 1, bytes, Use::Bind);
+            return Some((m.pc_gpu_base + off64, left));
+        }
+        return Some((gh.gpu_base + off64, left));
+    }
     if let Some(used) = &gh.used {
         let marked = bytes.min(left);
         used.mark(gh.used_off + off64, marked, access);
@@ -971,6 +1021,36 @@ fn fast_gh_home(va: usize, access: Access, bytes: u64, write_len: u64) -> Option
         return None;
     }
     let res_off = gh.res_off + off64;
+    if let Some(m) = &gh.mirror {
+        let route_pc = if access == Access::Write {
+            m.note_write(off, write_len.max(bytes))
+        } else {
+            m.is_uav_range(off, bytes)
+        };
+        if route_pc && m.pc_gpu_base != 0 {
+            let class_idx = m.cached_class;
+            slow_bind_idx(va, class_idx as usize, access);
+            if access == Access::Write {
+                crate::note_gpu_write(va as u64, write_len, 4);
+            }
+            return Some(GpuHome {
+                resource: m.pc_res.clone(),
+                offset: res_off,
+                gpu: m.pc_gpu_base + off64,
+                contiguous: left,
+                pc: class_idx + 1,
+                used_marked_bytes: 0,
+            });
+        }
+        return Some(GpuHome {
+            resource: gh.res.clone(),
+            offset: res_off,
+            gpu: gh.gpu_base + off64,
+            contiguous: left,
+            pc: 0,
+            used_marked_bytes: 0,
+        });
+    }
     let (pc, used_marked_bytes) = if let Some(used) = &gh.used {
         let marked = bytes.min(left);
         used.mark(gh.used_off + off64, marked, access);
@@ -1011,6 +1091,38 @@ fn fast_gh_home_lent(va: usize, access: Access, bytes: u64, write_len: u64) -> O
         return None;
     }
     let res_off = gh.res_off + off64;
+    if let Some(m) = &gh.mirror {
+        let route_pc = if access == Access::Write {
+            m.note_write(off, write_len.max(bytes))
+        } else {
+            m.is_uav_range(off, bytes)
+        };
+        if route_pc && m.pc_gpu_base != 0 {
+            let class_idx = m.cached_class;
+            slow_bind_idx(va, class_idx as usize, access);
+            if access == Access::Write {
+                crate::note_gpu_write(va as u64, write_len, 4);
+            }
+            return Some(HomeLent {
+                raw: m.pc_res.as_raw(),
+                _held: None,
+                offset: res_off,
+                gpu: m.pc_gpu_base + off64,
+                contiguous: left,
+                pc: class_idx + 1,
+                used_marked_bytes: 0,
+            });
+        }
+        return Some(HomeLent {
+            raw: gh.res.as_raw(),
+            _held: None,
+            offset: res_off,
+            gpu: gh.gpu_base + off64,
+            contiguous: left,
+            pc: 0,
+            used_marked_bytes: 0,
+        });
+    }
     let (pc, used_marked_bytes) = if let Some(used) = &gh.used {
         let marked = bytes.min(left);
         used.mark(gh.used_off + off64, marked, access);
@@ -1628,6 +1740,7 @@ pub fn registered_home(game: u64) -> Option<GpuHome> {
 /// slow form: every such bind is counted by class and access (`slow_line`), so a run proves zero.
 pub fn home_for(game: u64, access: Access) -> Option<GpuHome> {
     let va = game as usize;
+    crate::coherent_mirror::note_non_bind_access(va, 1, access);
     let found = find(va, access);
     if found.is_none() {
         if crate::region_at(va).is_some_and(|r| crate::resources::card_only(r.what)) {
@@ -1681,6 +1794,7 @@ fn check_filled(filled: Option<fn(u64) -> bool>, base: usize, entry_len: usize, 
 /// zero address with a size).
 pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
     let va = game as usize;
+    crate::coherent_mirror::note_non_bind_access(va, bytes.max(1) as usize, access);
     if let Some(hit) = fast_gh_gpu_at(va, access, bytes) {
         return Some(hit);
     }
@@ -1980,6 +2094,7 @@ pub(crate) fn any_inner(va: usize, len: usize) -> bool {
 }
 
 pub fn home_covering(game: u64, len: u64, access: Access) -> Option<GpuHome> {
+    crate::coherent_mirror::note_non_bind_access(game as usize, len.max(1) as usize, access);
     covering(game, len, Some(access))
 }
 
@@ -1988,6 +2103,7 @@ pub fn home_covering(game: u64, len: u64, access: Access) -> Option<GpuHome> {
 /// the graphics heap on mem's path with no lock (`fast_gh_home_lent`); every other home comes
 /// with its counted reference inside.
 pub fn home_covering_lent(game: u64, len: u64, access: Access) -> Option<HomeLent> {
+    crate::coherent_mirror::note_non_bind_access(game as usize, len.max(1) as usize, access);
     if let Some(h) = fast_gh_home_lent(game as usize, access, len, len) {
         return Some(h);
     }
@@ -2192,19 +2308,65 @@ pub(crate) fn opened_bytes() -> u64 {
     g.as_ref().map_or(0, |h| h.regions.values().chain(h.sections.values()).map(OpenedEntry::opened_bytes).sum())
 }
 
-/// Look up an already-opened heap covering `game` using a 64 KiB-shifted placed buffer alias
-/// (`+64 KiB` or `+128 KiB`) so that `home.offset % elem == 0`. Used when a typed/structured view
-/// with a non-power-of-two element size (such as 12-byte `R32G32B32_FLOAT`) starts at a byte
-/// offset not divisible by `elem` from heap byte 0.
+/// Look up a `GPU_UPLOAD` (or `UPLOAD`) card heap covering `va` (`resources::PIECES`,
+/// `card::POOL`, or `card::COMMITS`) using a zero-VRAM 64 KiB-shifted placed buffer alias
+/// (`+64 KiB` or `+128 KiB`) so that `home.offset % elem == 0`.
+/// Returns `None` if an inner registered home (e.g. a `Card` / `o3b` / `o3c` `DEFAULT` buffer)
+/// shadows the card heap at `va`, so stale underlying heap bytes are never aliased.
+fn aligned_card_heap(va: usize, elem: u64, reg_raw: Option<usize>) -> Option<GpuHome> {
+    const STEP: u64 = 64 << 10;
+    let (base, len, heap, buf_raw, gpu_upload) = crate::resources::piece_heap_at(va)
+        .map(|(b, l, h, raw)| (b, l, h, raw, true))
+        .or_else(|| crate::card::card_heap_at(va))?;
+    if reg_raw.is_some_and(|raw| raw != buf_raw) {
+        return None;
+    }
+    let local_off = (va - base) as u64;
+    let total = len as u64;
+    let phase = OpenedEntry::aligned_phase(local_off, elem, total)?;
+    let shift = phase as u64 * STEP;
+    let off = local_off - shift;
+    let contiguous = total - local_off;
+    let dev = crate::card::device0()?;
+    let key = (dev.as_raw() as usize, heap.as_raw() as usize, phase as u8);
+    if let Some((r, gpu)) = {
+        let g = CARD_PHASE_ALIASES.read().unwrap();
+        g.as_ref().and_then(|m| m.get(&key).map(|(r, gpu)| (r.0.clone(), *gpu)))
+    } {
+        return Some(GpuHome { resource: r, offset: off, gpu: if gpu != 0 { gpu + off } else { 0 }, contiguous, pc: 0, used_marked_bytes: 0 });
+    }
+    let made = card_buffer_over_at(&dev, &heap, shift, total - shift, gpu_upload).ok()?;
+    let made_gpu = unsafe { made.GetGPUVirtualAddress() };
+    let (r, gpu) = {
+        let mut g = CARD_PHASE_ALIASES.write().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        let entry = m.entry(key).or_insert_with(|| (Res(made), made_gpu));
+        (entry.0 .0.clone(), entry.1)
+    };
+    Some(GpuHome { resource: r, offset: off, gpu: if gpu != 0 { gpu + off } else { 0 }, contiguous, pc: 0, used_marked_bytes: 0 })
+}
+
+/// Look up a card heap or already-opened PC heap covering `game` using a 64 KiB-shifted placed
+/// buffer alias (`+64 KiB` or `+128 KiB`) so that `home.offset % elem == 0`. Used when a
+/// typed/structured view with a non-power-of-two element size (such as 12-byte `R32G32B32_FLOAT`)
+/// starts at a byte offset not divisible by `elem` from heap byte 0.
 pub fn aligned_home(game: u64, elem: u64) -> Option<GpuHome> {
     const STEP: u64 = 64 << 10;
-    if elem <= 1 {
+    if elem <= 1 || !crate::card::has_device() {
         return None;
     }
     let va = game as usize;
+    let reg_raw = registered_home(game).map(|h| h.resource.as_raw() as usize);
+    if let Some(h) = aligned_card_heap(va, elem, reg_raw) {
+        return Some(h);
+    }
+    // Never fall through to opened PC memory when a registered home (card / o3b / o3c / window)
+    // shadows `va`.
+    if reg_raw.is_some() {
+        return None;
+    }
     let (base, size, home, class_idx, card_only) = crate::region_meta_at(va)?;
     if card_only
-        || !crate::card::has_device()
         || (home == Home::WriteOnlyPool && crate::card::pool_has_heaps())
     {
         return None;
@@ -2670,6 +2832,24 @@ fn opened(
             None
         }
     }
+}
+
+fn card_buffer_over_at(dev: &ID3D12Device, heap: &ID3D12Heap, heap_offset: u64, size: u64, gpu_upload: bool) -> windows::core::Result<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: if gpu_upload { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+        ..Default::default()
+    };
+    let state = if gpu_upload { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_GENERIC_READ };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreatePlacedResource(heap, heap_offset, &desc, state, None, &mut r)? };
+    Ok(r.unwrap())
 }
 
 fn buffer_over_at(dev: &ID3D12Device3, heap: &ID3D12Heap, heap_offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {

@@ -42,14 +42,18 @@ static SPLIT_OVERLAP_ND: host::Counter = host::Counter::new("stream: UpdateTileM
 static SWEEP_CALLS: host::Counter = host::Counter::new("stream: UpdateTileMappings calls from idle zero-tile sweep");
 static SWEEP_TILES: host::Counter = host::Counter::new("stream: window tiles zero-mapped by idle background sweep");
 static UNMAP_YIELDED_URGENT: host::Counter = host::Counter::new("stream: q_unmap tile batches yielded WDDM lock to urgent q_sync/q_tex work");
+static TEX_YIELDED_SYNC: host::Counter = host::Counter::new("stream: q_tex tile batches yielded WDDM lock to urgent q_sync work");
 
 /// Per-`D3dCard` coordinator allowing background `q_unmap` NULL sweeps and 0-VRAM shell
 /// pre-warming to yield WDDM's adapter page-table lock whenever `q_sync` or `q_tex` has active
-/// work, while immediately resuming full speed if `q_sync`/`q_tex` waits on `q_unmap`.
+/// work (and allowing `q_tex` to yield to `q_sync`), while immediately resuming full speed if
+/// a higher-priority queue enters a cross-queue `WaitComplete`.
 #[derive(Default)]
 pub(crate) struct UrgentGate {
     urgent_queued: AtomicUsize,
+    sync_queued: AtomicUsize,
     unmap_waiters: AtomicUsize,
+    sync_waiters: AtomicUsize,
     mu: Mutex<()>,
     cvar: Condvar,
 }
@@ -61,15 +65,28 @@ impl UrgentGate {
     }
 
     #[inline]
-    fn on_urgent_push(&self, n: usize) {
+    pub(crate) fn is_sync_active(&self) -> bool {
+        self.sync_queued.load(Ordering::Acquire) > 0 && self.sync_waiters.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
+    fn on_urgent_push(&self, n: usize, is_sync: bool) {
         if n > 0 {
             self.urgent_queued.fetch_add(n, Ordering::Release);
+            if is_sync {
+                self.sync_queued.fetch_add(n, Ordering::Release);
+            }
         }
     }
 
     #[inline]
-    fn on_urgent_done(&self, n: usize) {
-        if n > 0 && self.urgent_queued.fetch_sub(n, Ordering::AcqRel) == n {
+    fn on_urgent_done(&self, n: usize, is_sync: bool) {
+        if n == 0 {
+            return;
+        }
+        let wake_all = self.urgent_queued.fetch_sub(n, Ordering::AcqRel) == n;
+        let wake_sync = is_sync && self.sync_queued.fetch_sub(n, Ordering::AcqRel) == n;
+        if wake_all || wake_sync {
             let _g = self.mu.lock().unwrap_or_else(|p| p.into_inner());
             self.cvar.notify_all();
         }
@@ -85,21 +102,40 @@ impl UrgentGate {
             let _ = self.cvar.wait_timeout(g, std::time::Duration::from_micros(400));
         }
     }
+
+    /// Briefly yield `q_tex` between resources when `q_sync` (which render submissions wait on)
+    /// has active WDDM work queued and is not blocked waiting on another queue.
+    pub(crate) fn yield_for_sync(&self) {
+        if !self.is_sync_active() {
+            return;
+        }
+        let g = self.mu.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_sync_active() {
+            TEX_YIELDED_SYNC.hit();
+            let _ = self.cvar.wait_timeout(g, std::time::Duration::from_micros(250));
+        }
+    }
 }
 
-struct UrgentWaiterGuard<'a>(&'a UrgentGate);
+struct UrgentWaiterGuard<'a>(&'a UrgentGate, bool);
 
 impl<'a> UrgentWaiterGuard<'a> {
-    fn new(gate: &'a UrgentGate) -> Self {
+    fn new(gate: &'a UrgentGate, is_sync: bool) -> Self {
         gate.unmap_waiters.fetch_add(1, Ordering::AcqRel);
+        if is_sync {
+            gate.sync_waiters.fetch_add(1, Ordering::AcqRel);
+        }
         let _g = gate.mu.lock().unwrap_or_else(|p| p.into_inner());
         gate.cvar.notify_all();
-        Self(gate)
+        Self(gate, is_sync)
     }
 }
 
 impl Drop for UrgentWaiterGuard<'_> {
     fn drop(&mut self) {
+        if self.1 {
+            self.0.sync_waiters.fetch_sub(1, Ordering::AcqRel);
+        }
         self.0.unmap_waiters.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -139,7 +175,12 @@ pub(crate) enum Op {
     /// `window_parts` lists any streaming window buffer parts touched by copies in `list`, so
     /// the submitter emits cross-queue GPU `Queue::Wait`s and publishes the signal atomically
     /// under `gfx::lock_window_part_gate()` right at execution time (preventing ERROR 1047).
+    /// Run a pre-closed copy command list, signal `fence` with `value`, and register window-part syncs.
+    #[cfg_attr(not(test), allow(dead_code))]
     Run { list: ID3D12CommandList, fence: ID3D12Fence, value: u64, window_parts: Vec<ID3D12Resource> },
+    /// Close an open copy command list off `wire_lock`, execute it, signal `fence` with `value`,
+    /// and register window-part syncs.
+    CloseAndRun { list: ID3D12GraphicsCommandList, fence: ID3D12Fence, value: u64, window_parts: Vec<ID3D12Resource> },
     /// Signal(`fence`, `value`) after everything queued before (the converter's gate or a tile
     /// queue watermark). A refused one is signalled on the processor, so the fence is never left
     /// behind.
@@ -158,7 +199,7 @@ impl Op {
     fn kind(&self) -> u8 {
         match self {
             Op::Tiles { .. } | Op::OneTile { .. } | Op::Zeros { .. } | Op::Skip { .. } => 1,
-            Op::Run { .. } => 2,
+            Op::Run { .. } | Op::CloseAndRun { .. } => 2,
             Op::Signal { .. } => 3,
             Op::ZeroSweepInit { .. } => 4,
             Op::WaitComplete { .. } => 5,
@@ -356,6 +397,8 @@ impl Submitter {
         };
         let linger_timeout = if is_unmap {
             std::time::Duration::from_millis(2)
+        } else if is_primary_sync {
+            std::time::Duration::from_micros(150)
         } else {
             LINGER_TIMEOUT
         };
@@ -406,7 +449,7 @@ impl Submitter {
         QUEUED.fetch_add(1, Ordering::Relaxed);
         if !self.shared.is_unmap {
             if let Some(gate) = self.shared.urgent_gate.as_ref() {
-                gate.on_urgent_push(1);
+                gate.on_urgent_push(1, self.shared.is_primary_sync);
             }
         }
         if should_wake(&g, was_empty) {
@@ -432,7 +475,7 @@ impl Submitter {
             QUEUED.fetch_add(added, Ordering::Relaxed);
             if !self.shared.is_unmap {
                 if let Some(gate) = self.shared.urgent_gate.as_ref() {
-                    gate.on_urgent_push(added);
+                    gate.on_urgent_push(added, self.shared.is_primary_sync);
                 }
             }
             if should_wake(&g, was_empty) {
@@ -999,7 +1042,7 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
                 QUEUED.fetch_sub(1, Ordering::Relaxed);
                 if !s.is_unmap {
                     if let Some(gate) = s.urgent_gate.as_ref() {
-                        gate.on_urgent_done(1);
+                        gate.on_urgent_done(1, s.is_primary_sync);
                     }
                 }
             }
@@ -1017,7 +1060,7 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
                 QUEUED.fetch_sub(1, Ordering::Relaxed);
                 if !s.is_unmap {
                     if let Some(gate) = s.urgent_gate.as_ref() {
-                        gate.on_urgent_done(1);
+                        gate.on_urgent_done(1, s.is_primary_sync);
                     }
                 }
             }
@@ -1030,7 +1073,7 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
                 QUEUED.fetch_sub(n, Ordering::Relaxed);
                 if !s.is_unmap {
                     if let Some(gate) = s.urgent_gate.as_ref() {
-                        gate.on_urgent_done(n);
+                        gate.on_urgent_done(n, s.is_primary_sync);
                     }
                 }
             }
@@ -1268,7 +1311,7 @@ fn make_tile_batch(
     let mut counts: Vec<u32> = Vec::new();
     let mut entries: Vec<TileEntry> = Vec::new();
 
-    let flush_run = |res: &ID3D12Resource, heap: &Option<ID3D12Heap>, entries: &mut Vec<TileEntry>, coords: &mut Vec<D3D12_TILED_RESOURCE_COORDINATE>, sizes: &mut Vec<D3D12_TILE_REGION_SIZE>, flags: &mut Vec<D3D12_TILE_RANGE_FLAGS>, starts: &mut Vec<u32>, counts: &mut Vec<u32>, merged_ops: usize, win_utm_val: &mut u64| {
+    let flush_run = |res: &ID3D12Resource, heap: &Option<ID3D12Heap>, entries: &mut Vec<TileEntry>, coords: &mut Vec<D3D12_TILED_RESOURCE_COORDINATE>, sizes: &mut Vec<D3D12_TILE_REGION_SIZE>, flags: &mut Vec<D3D12_TILE_RANGE_FLAGS>, starts: &mut Vec<u32>, counts: &mut Vec<u32>, merged_ops: usize, win_utm_val: &mut u64, hoisted_win_gate: bool, did_win_utm: &mut bool| {
         if entries.is_empty() {
             return;
         }
@@ -1298,7 +1341,7 @@ fn make_tile_batch(
         }
         let n = coords.len() as u32;
         let t = std::time::Instant::now();
-        exec_utm_on_resource(q, res, win_utm_fence, win_utm_val, || unsafe {
+        let call_utm = || unsafe {
             q.UpdateTileMappings(
                 res,
                 n,
@@ -1311,7 +1354,13 @@ fn make_tile_batch(
                 Some(counts.as_ptr()),
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
-        });
+        };
+        if hoisted_win_gate {
+            call_utm();
+            *did_win_utm = true;
+        } else {
+            exec_utm_on_resource(q, res, win_utm_fence, win_utm_val, call_utm);
+        }
         let us = t.elapsed().as_micros() as u64;
         s.utm_us.fetch_add(us, Ordering::Relaxed);
         count_mapping(kind, us, total_tiles);
@@ -1348,7 +1397,9 @@ fn make_tile_batch(
                          flags: &mut Vec<D3D12_TILE_RANGE_FLAGS>,
                          starts: &mut Vec<u32>,
                          counts: &mut Vec<u32>,
-                         win_utm_val: &mut u64| {
+                         win_utm_val: &mut u64,
+                         hoisted_win_gate: bool,
+                         did_win_utm: &mut bool| {
         if seg.is_empty() {
             return;
         }
@@ -1396,20 +1447,36 @@ fn make_tile_batch(
                 }
                 entries.push(e);
             }
-            flush_run(&res, &heap, entries, coords, sizes, flags, starts, counts, merged_ops, win_utm_val);
+            flush_run(&res, &heap, entries, coords, sizes, flags, starts, counts, merged_ops, win_utm_val, hoisted_win_gate, did_win_utm);
         }
     };
 
     for (res_idx, rptr) in order.into_iter().enumerate() {
-        if s.is_unmap && (res_idx & 7) == 0 {
+        if (res_idx & 7) == 0 {
             if let Some(gate) = s.urgent_gate.as_ref() {
-                gate.yield_briefly();
+                if s.is_unmap {
+                    gate.yield_briefly();
+                } else if !s.is_primary_sync {
+                    gate.yield_for_sync();
+                }
             }
         }
         let mut ops = by_res.remove(&rptr).unwrap();
         if opt {
             prune_superseded(&mut ops);
         }
+        // Hoist `WINDOW_PART_GATE` + `win_utm_fence` signal once per window part per batch so
+        // multi-heap splits on a single window part take the gate and signal once instead of N times.
+        let win_res = ops
+            .first()
+            .and_then(|o| match o {
+                Op::Tiles { res, .. } | Op::OneTile { res, .. } | Op::Zeros { res, .. } | Op::Skip { res, .. } => Some(res.clone()),
+                _ => None,
+            })
+            .filter(|r| gfx::is_window_part(r));
+        let hoisted_win_gate = win_res.is_some();
+        let _win_gate = hoisted_win_gate.then(gfx::lock_window_part_gate);
+        let mut did_win_utm = false;
         seg.clear();
         seg_spans_1d.clear();
         seg_nd.clear();
@@ -1417,7 +1484,7 @@ fn make_tile_batch(
         for op in ops {
             match op {
                 Op::Tiles { res, region: None, heap, .. } => {
-                    flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val);
+                    flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut did_win_utm);
                     if track_nulls || heap.is_some() {
                         let red = tracker.apply_whole(rptr, heap.is_some());
                         if red && opt {
@@ -1428,9 +1495,15 @@ fn make_tile_batch(
                     let flag = if heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
                     let t = std::time::Instant::now();
                     if !heap.as_ref().is_some_and(foreign) {
-                        exec_utm_on_resource(q, &res, win_utm_fence, win_utm_val, || unsafe {
+                        let call_utm = || unsafe {
                             q.UpdateTileMappings(&res, 1, None, None, None::<&ID3D12Heap>, 1, Some(&flag), None, None, D3D12_TILE_MAPPING_FLAG_NONE);
-                        });
+                        };
+                        if hoisted_win_gate {
+                            call_utm();
+                            did_win_utm = true;
+                        } else {
+                            exec_utm_on_resource(q, &res, win_utm_fence, win_utm_val, call_utm);
+                        }
                     }
                     let us = t.elapsed().as_micros() as u64;
                     s.utm_us.fetch_add(us, Ordering::Relaxed);
@@ -1468,7 +1541,7 @@ fn make_tile_batch(
                         if !seg.is_empty() {
                             if linear_1d { SPLIT_OVERLAP_1D.hit(); } else { SPLIT_OVERLAP_ND.hit(); }
                         }
-                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val);
+                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut did_win_utm);
                     }
                     let entry = TileEntry { coord: at, size, flag, start, count, linear_1d, linear_span: eff_span, zeros: 0 };
                     if linear_1d {
@@ -1494,7 +1567,7 @@ fn make_tile_batch(
                         if !seg.is_empty() {
                             SPLIT_OVERLAP_1D.hit();
                         }
-                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val);
+                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut did_win_utm);
                     }
                     spans_insert(&mut seg_spans_1d, at, at.saturating_add(tiles));
                     let entry = TileEntry {
@@ -1522,7 +1595,7 @@ fn make_tile_batch(
                         if !seg.is_empty() {
                             SPLIT_OVERLAP_1D.hit();
                         }
-                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val);
+                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut did_win_utm);
                     }
                     spans_insert(&mut seg_spans_1d, at, at.saturating_add(tiles));
                     // One entry a run: each is an ordinary heap range, so pieces that follow one
@@ -1548,7 +1621,7 @@ fn make_tile_batch(
                     let overlaps = spans_overlap(&seg_spans_1d, at, at.saturating_add(tiles))
                         || (!seg_nd.is_empty() && entries_overlap(&seg_nd, &coord, &size, true, eff_span));
                     if overlaps {
-                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val);
+                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut did_win_utm);
                     }
                     spans_insert(&mut seg_spans_1d, at, at.saturating_add(tiles));
                     // Reuse the first existing heap in `seg` (or NULL if empty) so `Skip` never
@@ -1569,7 +1642,15 @@ fn make_tile_batch(
                 _ => {}
             }
         }
-        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val);
+        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut did_win_utm);
+        if did_win_utm {
+            if let (Some(res), Some(uf)) = (win_res.as_ref(), win_utm_fence) {
+                *win_utm_val += 1;
+                if unsafe { q.Signal(uf, *win_utm_val) }.is_ok() {
+                    gfx::note_window_part_sync(res, uf, *win_utm_val);
+                }
+            }
+        }
     }
 }
 
@@ -1649,7 +1730,7 @@ fn wait_fence_complete(
         if done0 >= value || done0 == u64::MAX {
             return;
         }
-        let _waiter_guard = (!s.is_unmap).then(|| s.urgent_gate.as_deref().map(UrgentWaiterGuard::new)).flatten();
+        let _waiter_guard = (!s.is_unmap).then(|| s.urgent_gate.as_deref().map(|g| UrgentWaiterGuard::new(g, s.is_primary_sync))).flatten();
         let t = std::time::Instant::now();
         if let Some(ev) = wait_ev {
             if fence.SetEventOnCompletion(value, ev).is_ok() {
@@ -1700,6 +1781,42 @@ fn exec_utm_on_resource(
         *win_utm_val += 1;
         if unsafe { q.Signal(uf, *win_utm_val) }.is_ok() {
             gfx::note_window_part_sync(res, uf, *win_utm_val);
+        }
+    }
+}
+
+fn exec_run_list(
+    q: &ID3D12CommandQueue,
+    list: ID3D12CommandList,
+    fence: ID3D12Fence,
+    value: u64,
+    window_parts: Vec<ID3D12Resource>,
+    s: &Shared,
+) {
+    unsafe {
+        // Strictly one-way sync (`q_sync -> game queue`): hold `WINDOW_PART_GATE` only across
+        // execute/signal/publish so subsequent game-queue writes GPU-wait on `fence`; never
+        // emit a reverse `q_sync.Wait(game_queue)` which can form a GPU fence cycle with
+        // out-of-order cross-queue game cell fences.
+        let _win_gate = (!window_parts.is_empty()).then(gfx::lock_window_part_gate);
+        q.ExecuteCommandLists(&[Some(list)]);
+        match q.Signal(&fence, value) {
+            Ok(()) => {
+                s.signalled.store(value, Ordering::Release);
+                if s.is_primary_sync {
+                    note_copy_signalled(value);
+                }
+                for part in &window_parts {
+                    gfx::note_window_part_sync(part, &fence, value);
+                }
+                if let Some(kind) = host::frames::copy_fence_kind(fence.as_raw() as usize) {
+                    host::frames::copy_batch_signalled(kind, value, host::frames::qpc());
+                }
+            }
+            Err(e) => {
+                REFUSED.hit();
+                host::log!("stream: the copy queue refused the signal of {value}: {e}");
+            }
         }
     }
 }
@@ -1766,30 +1883,17 @@ fn make(
             });
         }
         Op::ZeroSweepInit { .. } => {}
-        Op::Run { list, fence, value, window_parts } => unsafe {
-            // Strictly one-way sync (`q_sync -> game queue`): hold `WINDOW_PART_GATE` only across
-            // execute/signal/publish so subsequent game-queue writes GPU-wait on `fence`; never
-            // emit a reverse `q_sync.Wait(game_queue)` which can form a GPU fence cycle with
-            // out-of-order cross-queue game cell fences.
-            let _win_gate = (!window_parts.is_empty()).then(gfx::lock_window_part_gate);
-            q.ExecuteCommandLists(&[Some(list)]);
-            match q.Signal(&fence, value) {
-                Ok(()) => {
-                    s.signalled.store(value, Ordering::Release);
-                    if s.is_primary_sync {
-                        note_copy_signalled(value);
-                    }
-                    for part in &window_parts {
-                        gfx::note_window_part_sync(part, &fence, value);
-                    }
-                    if let Some(kind) = host::frames::copy_fence_kind(fence.as_raw() as usize) {
-                        host::frames::copy_batch_signalled(kind, value, host::frames::qpc());
-                    }
-                }
-                Err(e) => {
-                    REFUSED.hit();
-                    host::log!("stream: the copy queue refused the signal of {value}: {e}");
-                }
+        Op::Run { list, fence, value, window_parts } => {
+            exec_run_list(q, list, fence, value, window_parts, s);
+        }
+        Op::CloseAndRun { list, fence, value, window_parts } => unsafe {
+            if let Err(e) = list.Close() {
+                host::log!("stream: copy command list Close() failed for {value}: {e}");
+                return;
+            }
+            match list.cast::<ID3D12CommandList>() {
+                Ok(cmd) => exec_run_list(q, cmd, fence, value, window_parts, s),
+                Err(e) => host::log!("stream: copy command list cast failed for {value}: {e}"),
             }
         },
         Op::Signal { fence, value } => unsafe {
@@ -3060,17 +3164,21 @@ mod heap_tests {
         let gate = Arc::new(UrgentGate::default());
         assert!(!gate.is_active());
 
-        gate.on_urgent_push(2);
+        gate.on_urgent_push(2, true);
         assert!(gate.is_active());
+        assert!(gate.is_sync_active());
 
-        // When an urgent submitter enters `WaitComplete`, `is_active()` clears immediately so
-        // `q_unmap` never stalls a waiting `q_sync`/`q_tex`.
+        // When an urgent submitter enters `WaitComplete`, `is_active()` and `is_sync_active()`
+        // clear immediately so `q_unmap`/`q_tex` never stall a waiting `q_sync`.
         {
-            let _w = UrgentWaiterGuard::new(&gate);
+            let _w = UrgentWaiterGuard::new(&gate, true);
             assert!(!gate.is_active(), "waiter guard must suppress unmap yielding");
+            assert!(!gate.is_sync_active(), "sync waiter guard must suppress tex yielding");
             gate.yield_briefly();
+            gate.yield_for_sync();
         }
         assert!(gate.is_active(), "dropping waiter guard restores active state while urgent ops remain");
+        assert!(gate.is_sync_active(), "dropping sync waiter guard restores sync active state");
 
         let g2 = Arc::clone(&gate);
         let waiter = std::thread::spawn(move || {
@@ -3079,9 +3187,10 @@ mod heap_tests {
             t0.elapsed()
         });
         std::thread::sleep(std::time::Duration::from_micros(50));
-        gate.on_urgent_done(2);
+        gate.on_urgent_done(2, true);
         let elapsed = waiter.join().unwrap();
         assert!(!gate.is_active());
+        assert!(!gate.is_sync_active());
         assert!(elapsed < std::time::Duration::from_millis(50), "yield_briefly stayed bounded: {elapsed:?}");
     }
 

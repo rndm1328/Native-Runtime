@@ -926,6 +926,10 @@ pub(crate) struct Fade {
     made: OnceLock<Option<ID3D12PipelineState>>,
     /// Handed to the workers already (`make_ahead`).
     ahead: std::sync::atomic::AtomicBool,
+    /// Deferred `warm-bound.tsv` row captured when `make_ahead_bg` compiled this fade form
+    /// speculatively; persisted only if a real faded draw actually calls `Fade::pipeline()`.
+    has_deferred_warm: std::sync::atomic::AtomicBool,
+    deferred_warm: Mutex<Option<(crate::pipelib::DeferredWarm, Vec<(usize, DxilRef)>)>>,
 }
 unsafe impl Send for Fade {}
 unsafe impl Sync for Fade {}
@@ -1075,6 +1079,23 @@ impl Fade {
             layout,
             made: OnceLock::new(),
             ahead: std::sync::atomic::AtomicBool::new(false),
+            has_deferred_warm: std::sync::atomic::AtomicBool::new(false),
+            deferred_warm: Mutex::new(None),
+        }
+    }
+    /// Flush any deferred speculative fade warm-list entry now that a real faded draw bound it.
+    fn note_used(&self) {
+        if !self.has_deferred_warm.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if let Some((deferred, stage_refs)) = self.deferred_warm.lock().unwrap().take() {
+            self.has_deferred_warm.store(false, std::sync::atomic::Ordering::Release);
+            let resolved: Vec<(usize, Arc<[u8]>)> = stage_refs
+                .into_iter()
+                .filter_map(|(off, r)| r.resolve().map(|b| (off, b)))
+                .collect();
+            let refs: Vec<(usize, &[u8])> = resolved.iter().map(|(off, b)| (*off, b.as_ref())).collect();
+            crate::pipelib::record_deferred_warm(deferred, &refs);
         }
     }
     /// The fade pipeline, for a faded draw, which waits for it (None: refused, counted). A faded
@@ -1084,6 +1105,7 @@ impl Fade {
     /// for the worker that has begun, and that time is counted.
     pub(crate) fn pipeline(self: &Arc<Self>) -> Option<&ID3D12PipelineState> {
         if let Some(p) = self.made.get() {
+            self.note_used();
             return p.as_ref();
         }
         // Drop any unstarted queued background job before compiling inline so no worker duplicates work.
@@ -1095,6 +1117,7 @@ impl Fade {
         FADE_AT_DRAW.hit();
         let before = FADE_AT_DRAW_US.fetch_add(us, Relaxed);
         FADE_AT_DRAW_MS.add((before + us) / 1000 - before / 1000);
+        self.note_used();
         p
     }
     /// The pipeline was bound for the first time: its fade form goes to the workers, behind the
@@ -1156,13 +1179,13 @@ impl Fade {
         FADE_AHEAD.hit();
         let f = self.clone();
         crate::later::push_bg(Arc::as_ptr(self) as usize, Box::new(move || {
-            f.make();
+            f.make_speculative();
         }));
     }
     /// Compile this fade form directly on `dev` (used by `--prebuild` to warm fade PSOs into the
     /// driver's disk cache and pipeline library ahead of live runs).
     pub(crate) fn make_on(&self, dev: &ID3D12Device) -> Option<&ID3D12PipelineState> {
-        self.make_with(Some(dev))
+        self.make_with(Some(dev), false)
     }
     /// Tests: whether its pipeline is decided (made or refused).
     #[cfg(test)]
@@ -1180,9 +1203,12 @@ impl Fade {
         (FADE_AHEAD.get(), FADE_AT_DRAW.get())
     }
     fn make(&self) -> Option<&ID3D12PipelineState> {
-        self.make_with(None)
+        self.make_with(None, false)
     }
-    fn make_with(&self, explicit_dev: Option<&ID3D12Device>) -> Option<&ID3D12PipelineState> {
+    fn make_speculative(&self) -> Option<&ID3D12PipelineState> {
+        self.make_with(None, true)
+    }
+    fn make_with(&self, explicit_dev: Option<&ID3D12Device>, speculative: bool) -> Option<&ID3D12PipelineState> {
         self.made.get_or_init(|| {
             let b = self.build.lock().unwrap().take()?;
             FADE_BUILD_DROPPED.hit();
@@ -1201,9 +1227,23 @@ impl Fade {
                 }
                 keep.push(bytes);
             }
-            let res = match crate::errors_expected(|| crate::pipelib::graphics(&mut stream, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
+            let (create_res, deferred) = if speculative {
+                crate::pipelib::with_speculative_fade(|| {
+                    crate::errors_expected(|| crate::pipelib::graphics(&mut stream, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) }))
+                })
+            } else {
+                (
+                    crate::errors_expected(|| crate::pipelib::graphics(&mut stream, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })),
+                    None,
+                )
+            };
+            let res = match create_res {
                 Ok(p) => {
                     FADE_FORMS.hit();
+                    if let Some(d) = deferred {
+                        *self.deferred_warm.lock().unwrap() = Some((d, stages));
+                        self.has_deferred_warm.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     Some(p)
                 }
                 Err(e) => {

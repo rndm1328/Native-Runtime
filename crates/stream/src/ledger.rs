@@ -6,7 +6,7 @@
 //! A leaf lock: nothing is called under it, and the writer only tries it.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex, OnceLock};
 
 /// How a texture gets its bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,49 +75,107 @@ struct Row {
 
 static ROWS: Mutex<Option<HashMap<u64, Row>>> = Mutex::new(None);
 
-/// A texture at `va` described: what route it takes, its description, its console bytes and its
-/// layout's proof. Called again for the same address (made again), the row is renewed.
-pub(crate) fn made(va: u64, route: Route, desc: (i32, u64, u32, u16, u16, i32, i32), expected: u64, proof: Proof) {
-    let mut g = ROWS.lock().unwrap();
-    let m = g.get_or_insert_with(HashMap::new);
-    let r = m.entry(va).or_insert(Row { route, desc, proof, made: 0, expected, arrived: 0, on_card: 0, fills: [0; 5], note: None, released: false });
-    (r.route, r.desc, r.proof, r.expected, r.released) = (route, desc, proof, expected, false);
-    if !matches!(route, Route::CardWritten | Route::Unbound) || r.made == 0 {
-        r.made += 1;
+enum LedgerOp {
+    Made { va: u64, route: Route, desc: (i32, u64, u32, u16, u16, i32, i32), expected: u64, proof: Proof },
+    Arrived { va: u64, kind: usize, bytes: u64 },
+    Held { va: u64, len: i64 },
+    Note { va: u64, what: &'static str },
+    Released { va: u64 },
+    Drain(mpsc::Sender<()>),
+}
+
+fn ledger_tx() -> &'static mpsc::Sender<LedgerOp> {
+    static TX: OnceLock<mpsc::Sender<LedgerOp>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<LedgerOp>();
+        let _ = std::thread::Builder::new().name("stream ledger".into()).spawn(move || {
+            while let Ok(op) = rx.recv() {
+                match op {
+                    LedgerOp::Drain(ack) => {
+                        let _ = ack.send(());
+                    }
+                    first => {
+                        let mut g = ROWS.lock().unwrap_or_else(|e| e.into_inner());
+                        let m = g.get_or_insert_with(HashMap::new);
+                        apply_op(m, first);
+                        let mut acks = Vec::new();
+                        while let Ok(next) = rx.try_recv() {
+                            match next {
+                                LedgerOp::Drain(ack) => acks.push(ack),
+                                other => apply_op(m, other),
+                            }
+                        }
+                        drop(g);
+                        for ack in acks {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            }
+        });
+        tx
+    })
+}
+
+fn apply_op(m: &mut HashMap<u64, Row>, op: LedgerOp) {
+    match op {
+        LedgerOp::Made { va, route, desc, expected, proof } => {
+            let r = m.entry(va).or_insert(Row { route, desc, proof, made: 0, expected, arrived: 0, on_card: 0, fills: [0; 5], note: None, released: false });
+            (r.route, r.desc, r.proof, r.expected, r.released) = (route, desc, proof, expected, false);
+            if !matches!(route, Route::CardWritten | Route::Unbound) || r.made == 0 {
+                r.made += 1;
+            }
+        }
+        LedgerOp::Arrived { va, kind, bytes } => {
+            let r = m.entry(va).or_insert_with(|| Row { route: if kind == 3 { Route::ProcessorWritten } else { Route::Streamed }, desc: (0, 0, 0, 0, 0, 0, 0), proof: Proof::None, made: 0, expected: 0, arrived: 0, on_card: 0, fills: [0; 5], note: None, released: false });
+            r.fills[kind] += 1;
+            r.arrived += bytes;
+        }
+        LedgerOp::Held { va, len } => {
+            if let Some(r) = m.get_mut(&va) {
+                r.on_card = r.on_card.saturating_add_signed(len);
+            }
+        }
+        LedgerOp::Note { va, what } => {
+            if let Some(r) = m.get_mut(&va) {
+                r.note = Some(what);
+            }
+        }
+        LedgerOp::Released { va } => {
+            if let Some(r) = m.get_mut(&va) {
+                r.released = true;
+                r.on_card = 0;
+            }
+        }
+        LedgerOp::Drain(_) => {}
     }
+}
+
+/// A texture at `va` described: queued asynchronously off `wire_lock` onto the ledger worker.
+pub(crate) fn made(va: u64, route: Route, desc: (i32, u64, u32, u16, u16, i32, i32), expected: u64, proof: Proof) {
+    let _ = ledger_tx().send(LedgerOp::Made { va, route, desc, expected, proof });
 }
 
 /// `bytes` converted onto the card at `va` by fill kind `kind` (0 a streamed range, 1 XG rows,
 /// 2 a processor map, 4 a written texture converted at its view; 3 an XG copy that found no
 /// texture: no bytes).
 pub(crate) fn arrived(va: u64, kind: usize, bytes: u64) {
-    let mut g = ROWS.lock().unwrap();
-    let m = g.get_or_insert_with(HashMap::new);
-    let r = m.entry(va).or_insert_with(|| Row { route: if kind == 3 { Route::ProcessorWritten } else { Route::Streamed }, desc: (0, 0, 0, 0, 0, 0, 0), proof: Proof::None, made: 0, expected: 0, arrived: 0, on_card: 0, fills: [0; 5], note: None, released: false });
-    r.fills[kind] += 1;
-    r.arrived += bytes;
+    let _ = ledger_tx().send(LedgerOp::Arrived { va, kind, bytes });
 }
 
 /// A streamed range of the texture at `va` came onto the card (`len` > 0) or left it.
 pub(crate) fn held(va: u64, len: i64) {
-    if let Some(r) = ROWS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&va)) {
-        r.on_card = r.on_card.saturating_add_signed(len);
-    }
+    let _ = ledger_tx().send(LedgerOp::Held { va, len });
 }
 
 /// A problem with the texture at `va`, named (the last one is kept).
 pub(crate) fn note(va: u64, what: &'static str) {
-    if let Some(r) = ROWS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&va)) {
-        r.note = Some(what);
-    }
+    let _ = ledger_tx().send(LedgerOp::Note { va, what });
 }
 
 /// The card texture at `va` was let go (its address reused or released).
 pub(crate) fn released(va: u64) {
-    if let Some(r) = ROWS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&va)) {
-        r.released = true;
-        r.on_card = 0;
-    }
+    let _ = ledger_tx().send(LedgerOp::Released { va });
 }
 
 /// A row's state at the run's end.
@@ -158,8 +216,13 @@ fn counts(rows: &HashMap<u64, Row>) -> [usize; 7] {
     c
 }
 
-/// `<run>.textures.tsv` and the SUMMARY line. Tries the lock only (a stopped thread may hold it).
+/// `<run>.textures.tsv` and the SUMMARY line. Drains pending async ledger ops (bounded wait) and
+/// tries the lock only (a stopped thread may hold it).
 pub fn write() {
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if ledger_tx().send(LedgerOp::Drain(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(std::time::Duration::from_millis(250));
+    }
     let Ok(g) = ROWS.try_lock() else {
         host::log!("stream: texture ledger not written (its lock is held)");
         return;

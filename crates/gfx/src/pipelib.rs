@@ -573,11 +573,63 @@ fn compute_key(root: u128, cs: &[u8]) -> (u128, Row) {
 // ---- the in-run map and the warm list ----
 
 static MAP: Mutex<Option<HashMap<u128, ID3D12PipelineState>>> = Mutex::new(None);
+/// Keys observed with `asked > 1` in the previous run's `warm-bound.tsv`. Retaining these in
+/// `MAP` across asks (COM `AddRef`) eliminates hundreds of redundant `CreatePipelineState` calls
+/// when `ID3D12PipelineLibrary1` is bypassed, while single-use PSOs (`prev_asked <= 1`) are
+/// still removed on first `take()` so memory overhead stays minimal.
+static REPEAT_KEYS: Mutex<Option<HashSet<u128>>> = Mutex::new(None);
+static REPEAT_MAP_HITS: host::Counter = host::Counter::new("gfx: repeat pipeline asks served directly from warm MAP (no CreatePipelineState)");
+
+fn is_repeat_key(key: u128) -> bool {
+    REPEAT_KEYS.lock().unwrap().as_ref().is_some_and(|s| s.contains(&key))
+}
+
+#[derive(Clone)]
+pub(crate) struct DeferredWarm {
+    key: u128,
+    row: Row,
+}
+
+thread_local! {
+    static SPECULATIVE_FADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_DEFERRED_FADE: std::cell::RefCell<Option<DeferredWarm>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` in speculative-fade mode: `pipelib::graphics` still hits `MAP`/library/driver cache,
+/// but defers persisting the row into `warm-bound.tsv` until a real faded draw binds it.
+pub(crate) fn with_speculative_fade<R>(f: impl FnOnce() -> R) -> (R, Option<DeferredWarm>) {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SPECULATIVE_FADE.set(self.0);
+        }
+    }
+    LAST_DEFERRED_FADE.with(|slot| *slot.borrow_mut() = None);
+    let _g = Guard(SPECULATIVE_FADE.replace(true));
+    let out = f();
+    let deferred = LAST_DEFERRED_FADE.with(|slot| slot.borrow_mut().take());
+    (out, deferred)
+}
+
+/// Persist a previously deferred speculative fade PSO into `warm-bound.tsv` once a real faded
+/// draw actually uses it. `by_off` supplies `(stage_field_offset, dxil_bytes)` pairs.
+pub(crate) fn record_deferred_warm(d: DeferredWarm, by_off: &[(usize, &[u8])]) {
+    if !prebuilding() && warm_active() {
+        let mut progs: Vec<(u128, &[u8])> = Vec::with_capacity(d.row.stages.len());
+        for &(off, hash) in &d.row.stages {
+            if let Some(&(_, bytes)) = by_off.iter().find(|&&(o, _)| o == off) {
+                progs.push((hash, bytes));
+            }
+        }
+        asked(d.key, &d.row, &progs);
+    }
+}
 
 #[derive(Default)]
 struct Warm {
     order: Vec<u128>,
-    rows: HashMap<u128, (Row, u64, u64)>,
+    /// `(row, first_present_this_run, asked_this_run, prev_first_present, prev_asked)`.
+    rows: HashMap<u128, (Row, u64, u64, u64, u64)>,
     dirty: bool,
 }
 static WARM: Mutex<Option<Warm>> = Mutex::new(None);
@@ -590,11 +642,15 @@ fn asked(key: u128, row: &Row, programs: &[(u128, &[u8])]) {
     if !warm_active() || crate::later::is_sibling_job() {
         return;
     }
+    if SPECULATIVE_FADE.get() {
+        LAST_DEFERRED_FADE.with(|slot| *slot.borrow_mut() = Some(DeferredWarm { key, row: row.clone() }));
+        return;
+    }
     let mut g = WARM.lock().unwrap();
     let w = g.get_or_insert_with(Default::default);
     let e = w.rows.entry(key).or_insert_with(|| {
         w.order.push(key);
-        (row.clone(), 0, 0)
+        (row.clone(), 0, 0, 0, 0)
     });
     if e.2 == 0 {
         DISTINCT.hit();
@@ -616,23 +672,34 @@ fn asked(key: u128, row: &Row, programs: &[(u128, &[u8])]) {
     }
 }
 
-/// The warm-up's pipeline for `key`, taken out of the map (the game holds it from here).
+/// The warm-up's pipeline for `key`: single-use PSOs (`prev_asked <= 1`) are taken out of `MAP`,
+/// while repeat PSOs (`prev_asked > 1`) stay in `MAP` and return a COM `AddRef` clone.
 fn take(key: u128) -> Option<ID3D12PipelineState> {
+    let repeat = is_repeat_key(key);
     let mut g = MAP.lock().unwrap();
     let m = g.as_mut()?;
-    let removed = m.remove(&key);
-    if removed.is_some() {
-        WARM_MAP_LIVE.store(m.len(), Relaxed);
+    if repeat {
+        let hit = m.get(&key).cloned();
+        if hit.is_some() {
+            REPEAT_MAP_HITS.hit();
+        }
+        hit
+    } else {
+        let removed = m.remove(&key);
+        if removed.is_some() {
+            WARM_MAP_LIVE.store(m.len(), Relaxed);
+        }
+        removed
     }
-    removed
 }
 
-/// A warm-up pipeline into the map, unless the game asked for `key` already this run (it made
-/// or loaded its own; held here it would never be taken). Checked under the map's lock, and
-/// the game's ask is recorded before it takes: none slips between.
+/// A warm-up pipeline into the map, unless it is a single-use pipeline the game asked for already
+/// this run (held here it would never be taken). Repeat keys (`prev_asked > 1`) still enter `MAP`
+/// so subsequent asks this run hit `MAP` without recompiling.
 fn keep_warmed(key: u128, p: &ID3D12PipelineState) {
+    let repeat = is_repeat_key(key);
     let mut m = MAP.lock().unwrap();
-    if WARM.lock().unwrap().as_ref().is_some_and(|w| w.rows.get(&key).is_some_and(|r| r.2 > 0)) {
+    if !repeat && WARM.lock().unwrap().as_ref().is_some_and(|w| w.rows.get(&key).is_some_and(|r| r.2 > 0)) {
         return;
     }
     let map = m.get_or_insert_with(HashMap::new);
@@ -1072,8 +1139,9 @@ fn write_warm_tsv(path: &Path, w: &Warm) -> std::io::Result<()> {
     f.write_all(b"key\tkind\tfirst_present\tasked\troot\tstages\tlayout\tstream\n")?;
     let mut hex_buf = String::new();
     for k in &w.order {
-        let (r, first, n) = &w.rows[k];
-        write!(f, "{:032x}\t{}\t{first}\t{n}\t{:032x}\t", k, if r.compute { "compute" } else { "graphics" }, r.root)?;
+        let (r, first, n, prev_first, prev_n) = &w.rows[k];
+        let (out_first, out_n) = if *n > 0 { (*first, *n) } else { (*prev_first, *prev_n) };
+        write!(f, "{:032x}\t{}\t{out_first}\t{out_n}\t{:032x}\t", k, if r.compute { "compute" } else { "graphics" }, r.root)?;
         for (i, (o, h)) in r.stages.iter().enumerate() {
             if i > 0 {
                 f.write_all(b";")?;
@@ -1194,22 +1262,35 @@ pub(crate) fn start(dev: &ID3D12Device) {
         }
         return;
     }
-    let rows = read_warm(&dir().join(WARM_FILE));
-    seed(&rows);
-    let n = rows.len();
+    let warm_path = dir().join(WARM_FILE);
     let dev = dev.clone();
-    std::thread::spawn(move || {
-        let t = std::time::Instant::now();
-        let (warmed, stale) = warm_up(&dev, rows);
-        host::log!("gfx: pipeline warm-up: {warmed} of {n} rows rebuilt, {stale} stale, in {:.1} s", t.elapsed().as_secs_f64());
-    });
+    std::thread::Builder::new()
+        .name("gfx pipelib warmup".into())
+        .spawn(move || {
+            let t = std::time::Instant::now();
+            let mut entries = read_warm_entries(&warm_path);
+            seed_entries(&entries);
+            sort_warm_entries(&mut entries);
+            let n = entries.len();
+            let rows: Vec<(u128, Row)> = entries.into_iter().map(|e| (e.key, e.row)).collect();
+            let (warmed, stale) = warm_up(&dev, rows);
+            host::log!("gfx: pipeline warm-up: {warmed} of {n} rows rebuilt, {stale} stale, in {:.1} s", t.elapsed().as_secs_f64());
+        })
+        .expect("gfx pipelib warmup thread");
 }
 
 fn unhex(s: &str) -> Option<u128> {
     u128::from_str_radix(s, 16).ok()
 }
 
-fn read_warm(p: &Path) -> Vec<(u128, Row)> {
+struct WarmEntry {
+    key: u128,
+    row: Row,
+    first_present: u64,
+    prev_asked: u64,
+}
+
+fn read_warm_entries(p: &Path) -> Vec<WarmEntry> {
     let Ok(t) = std::fs::read_to_string(p) else { return Vec::new() };
     t.lines()
         .skip(1)
@@ -1218,6 +1299,8 @@ fn read_warm(p: &Path) -> Vec<(u128, Row)> {
             if c.len() < 8 {
                 return None;
             }
+            let first_present = c[2].parse::<u64>().unwrap_or(0);
+            let prev_asked = c[3].parse::<u64>().unwrap_or(0);
             let stages = c[5].split(';').filter(|x| !x.is_empty()).map(|x| {
                 let (o, h) = x.split_once(':')?;
                 Some((usize::from_str_radix(o.trim_start_matches("0x"), 16).ok()?, unhex(h)?))
@@ -1229,34 +1312,119 @@ fn read_warm(p: &Path) -> Vec<(u128, Row)> {
                 Some((name, f.try_into().ok()?))
             });
             let stream = (0..c[7].len() / 2).map(|i| u8::from_str_radix(&c[7][2 * i..2 * i + 2], 16).ok()).collect::<Option<Vec<u8>>>()?;
-            Some((unhex(c[0])?, Row { compute: c[1] == "compute", root: unhex(c[4])?, stages: stages.collect::<Option<_>>()?, layout: layout.collect::<Option<_>>()?, stream }))
+            Some(WarmEntry {
+                key: unhex(c[0])?,
+                row: Row { compute: c[1] == "compute", root: unhex(c[4])?, stages: stages.collect::<Option<_>>()?, layout: layout.collect::<Option<_>>()?, stream },
+                first_present,
+                prev_asked,
+            })
         })
         .collect()
 }
 
-/// The last list's rows start this run's list (not asked yet), so they are written again.
+/// Order warm-up rows by `first_present` ascending (putting rows with unknown/0 first_present
+/// after known early-frame rows, preserving relative order on ties) so title/menu and early
+/// world-entry PSOs land in `MAP` first.
+fn sort_warm_entries(entries: &mut [WarmEntry]) {
+    entries.sort_by_key(|e| (e.first_present == 0, e.first_present));
+}
+
+#[cfg(test)]
+fn read_warm(p: &Path) -> Vec<(u128, Row)> {
+    read_warm_entries(p).into_iter().map(|e| (e.key, e.row)).collect()
+}
+
+/// The last list's rows start this run's list (not asked yet), so they are written again; also
+/// populates `REPEAT_KEYS` for keys with `prev_asked > 1`.
+fn seed_entries(entries: &[WarmEntry]) {
+    let mut repeats = HashSet::new();
+    {
+        let mut g = WARM.lock().unwrap();
+        let w = g.get_or_insert_with(Default::default);
+        for e in entries {
+            if e.prev_asked > 1 {
+                repeats.insert(e.key);
+            }
+            if !w.rows.contains_key(&e.key) {
+                w.order.push(e.key);
+                w.rows.insert(e.key, (e.row.clone(), 0, 0, e.first_present, e.prev_asked));
+            }
+        }
+        WARM_ROWS_LIVE.store(w.rows.len(), Relaxed);
+    }
+    let mut rg = REPEAT_KEYS.lock().unwrap();
+    let set = rg.get_or_insert_with(HashSet::new);
+    set.extend(repeats);
+}
+
+#[cfg(test)]
 fn seed(rows: &[(u128, Row)]) {
-    let mut g = WARM.lock().unwrap();
-    let w = g.get_or_insert_with(Default::default);
-    for (k, r) in rows {
-        if !w.rows.contains_key(k) {
-            w.order.push(*k);
-            w.rows.insert(*k, (r.clone(), 0, 0));
+    let entries: Vec<WarmEntry> = rows
+        .iter()
+        .map(|(k, r)| WarmEntry { key: *k, row: r.clone(), first_present: 0, prev_asked: 0 })
+        .collect();
+    seed_entries(&entries);
+}
+
+/// Scoped `ID3D12InfoQueue` storage filter denying known-benign PSO warm-up warning IDs while
+/// keeping all `ERROR` and `CORRUPTION` severities enabled. Eliminates debug-layer stack-walk
+/// overhead across thousands of warm-up PSO builds.
+struct WarmupInfoFilter(Option<ID3D12InfoQueue>);
+impl WarmupInfoFilter {
+    fn push(dev: &ID3D12Device) -> Self {
+        let Ok(iq) = dev.cast::<ID3D12InfoQueue>() else { return Self(None) };
+        let mut deny_ids = [
+            D3D12_MESSAGE_ID(1477),
+            D3D12_MESSAGE_ID(679),
+            D3D12_MESSAGE_ID(680),
+            D3D12_MESSAGE_ID(974),
+        ];
+        let mut filter = D3D12_INFO_QUEUE_FILTER::default();
+        filter.DenyList.NumIDs = deny_ids.len() as u32;
+        filter.DenyList.pIDList = deny_ids.as_mut_ptr();
+        if unsafe { iq.PushStorageFilter(&filter) }.is_ok() {
+            Self(Some(iq))
+        } else {
+            Self(None)
         }
     }
-    WARM_ROWS_LIVE.store(w.rows.len(), Relaxed);
+}
+impl Drop for WarmupInfoFilter {
+    fn drop(&mut self) {
+        if let Some(iq) = self.0.take() {
+            unsafe { iq.PopStorageFilter() };
+        }
+    }
 }
 
 /// Rebuild each row on worker threads at idle priority, into the map: (rebuilt, stale; stale
-/// rows not asked this run leave the list).
+/// rows not asked this run leave the list). Pre-builds unique root signatures once (lock-free
+/// worker lookups) and memoizes `programs/*.bin` bytes for the duration of `warm_up`.
 fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
     WARMUP_DONE.store(false, Relaxed);
     WARM_MAP_DRAINED_ONCE.store(false, Relaxed);
+    let _info_filter = WarmupInfoFilter::push(dev);
     let (warmed, stale) = (AtomicU64::new(0), AtomicU64::new(0));
     let gone = Mutex::new(Vec::new());
     let next = AtomicUsize::new(0);
-    let roots: Mutex<HashMap<u128, Option<ID3D12RootSignature>>> = Mutex::new(HashMap::new());
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).saturating_sub(2).max(1);
+    let d = dir();
+    // Pre-create all unique root signatures once before the worker loop so workers do lock-free
+    // HashMap lookups with zero mutex contention.
+    let mut roots: HashMap<u128, ID3D12RootSignature> = HashMap::new();
+    let mut unique_roots: HashSet<u128> = HashSet::new();
+    for (_, row) in &rows {
+        if unique_roots.insert(row.root) {
+            if let Ok(blob) = std::fs::read(d.join("roots").join(format!("{}.bin", hex(row.root)))) {
+                if let Ok(r) = crate::errors_expected(|| unsafe { dev.CreateRootSignature::<ID3D12RootSignature>(0, &blob) }) {
+                    root_made(r.as_raw() as usize, &blob);
+                    roots.insert(row.root, r);
+                }
+            }
+        }
+    }
+    let progs_cache: std::sync::RwLock<HashMap<u128, Option<std::sync::Arc<[u8]>>>> = std::sync::RwLock::new(HashMap::new());
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let workers = (cpus / 2).clamp(2, 8);
     std::thread::scope(|sc| {
         for _ in 0..workers {
             sc.spawn(|| {
@@ -1268,7 +1436,7 @@ fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
                     let i = next.fetch_add(1, Relaxed);
                     let Some((key, row)) = rows.get(i) else { break };
                     // A refused rebuild is a stale row, not a debug-layer stop.
-                    match crate::errors_expected(|| rebuild(dev, &roots, *key, row)) {
+                    match crate::errors_expected(|| rebuild(dev, &d, &roots, &progs_cache, *key, row)) {
                         Some(p) => {
                             WARMED.hit();
                             warmed.fetch_add(1, Relaxed);
@@ -1284,6 +1452,8 @@ fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
             });
         }
     });
+    drop(progs_cache);
+    drop(roots);
     let gone: HashSet<u128> = gone.into_inner().unwrap().into_iter().collect();
     if !gone.is_empty() {
         if let Some(w) = WARM.lock().unwrap().as_mut() {
@@ -1298,21 +1468,30 @@ fn warm_up(dev: &ID3D12Device, rows: Vec<(u128, Row)>) -> (u64, u64) {
     (warmed.into_inner(), stale.into_inner())
 }
 
+fn load_program_cached(
+    d: &Path,
+    cache: &std::sync::RwLock<HashMap<u128, Option<std::sync::Arc<[u8]>>>>,
+    h: u128,
+) -> Option<std::sync::Arc<[u8]>> {
+    if let Some(hit) = cache.read().unwrap().get(&h) {
+        return hit.clone();
+    }
+    let bytes: Option<std::sync::Arc<[u8]>> = std::fs::read(d.join("programs").join(format!("{}.bin", hex(h)))).ok().map(Into::into);
+    let mut w = cache.write().unwrap();
+    w.entry(h).or_insert_with(|| bytes).clone()
+}
+
 /// One row's pipeline, made again from its files: from the library, or made and stored.
-fn rebuild(dev: &ID3D12Device, roots: &Mutex<HashMap<u128, Option<ID3D12RootSignature>>>, key: u128, row: &Row) -> Option<ID3D12PipelineState> {
-    let d = dir();
-    let root = {
-        let mut g = roots.lock().unwrap();
-        g.entry(row.root)
-            .or_insert_with(|| {
-                let blob = std::fs::read(d.join("roots").join(format!("{}.bin", hex(row.root)))).ok()?;
-                let r: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, &blob) }.ok()?;
-                root_made(r.as_raw() as usize, &blob);
-                Some(r)
-            })
-            .clone()?
-    };
-    let progs: Vec<Vec<u8>> = row.stages.iter().map(|(_, h)| std::fs::read(d.join("programs").join(format!("{}.bin", hex(*h)))).ok()).collect::<Option<_>>()?;
+fn rebuild(
+    dev: &ID3D12Device,
+    d: &Path,
+    roots: &HashMap<u128, ID3D12RootSignature>,
+    progs_cache: &std::sync::RwLock<HashMap<u128, Option<std::sync::Arc<[u8]>>>>,
+    key: u128,
+    row: &Row,
+) -> Option<ID3D12PipelineState> {
+    let root = roots.get(&row.root)?.clone();
+    let progs: Vec<std::sync::Arc<[u8]>> = row.stages.iter().map(|(_, h)| load_program_cached(d, progs_cache, *h)).collect::<Option<_>>()?;
     if row.compute {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root)),

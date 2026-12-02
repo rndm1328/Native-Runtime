@@ -74,6 +74,11 @@ pub const WHY_PROCESSOR_ONLY: u8 = 5;
 static WINDOW_SKIPPED: host::Counter = host::Counter::new("stream: arrived spans not copied into the window buffer (all described textures' bytes: they have card copies of their own)");
 static WINDOW_RECLAIMED_BY_TEXTURES: host::Counter = host::Counter::new("stream: window tiles reclaimed once described textures covered the whole tile (arrival-before-description deduplication)");
 
+fn window_dedup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WINDOW_DEDUP").as_deref() != Ok("0"))
+}
+
 /// The views a map or unmap command names. exe: X-140 (the mapper's six command types),
 /// X-142 (the first A chunks processor-only, the next B in both windows).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -208,59 +213,6 @@ impl Pool {
             covered = covered.max(b);
         }
         covered >= hi
-    }
-
-    /// Whether every **arrived** 4 KiB block in tile `t` is completely covered by described
-    /// texture ranges. Unlike [`Self::span_covered_by_textures`] over `0..TILE`, this reclaims
-    /// duplicate `window` tiles when only a partial-tile texture (e.g. a 32 KiB mip or mip tail)
-    /// arrived in `t` and the remaining unarrived blocks are empty padding.
-    fn arrived_covered_by_textures(&self, t: u32, sent_only: bool, card: &impl Card) -> bool {
-        let Some(&tile) = self.tiles.get(t as usize) else { return false };
-        let mask = if tile.arrived != 0 {
-            tile.arrived
-        } else if tile.page != NONE {
-            self.page_bits.get(tile.page as usize).copied().unwrap_or(u16::MAX)
-        } else {
-            u16::MAX
-        };
-        if mask == 0 {
-            return false;
-        }
-        let at = self.gpu_base + t as u64 * TILE;
-        let mut tex: Vec<(u64, u64)> = self
-            .by_tile
-            .get(&t)
-            .into_iter()
-            .flatten()
-            .filter(|&&id| card.is_texture(id))
-            .filter_map(|id| self.ranges.get(id))
-            .filter(|r| !sent_only || r.sent)
-            .map(|r| (r.gpu.max(at) - at, (r.gpu + r.len).min(at + TILE) - at))
-            .filter(|(a, b)| a < b)
-            .collect();
-        if tex.is_empty() {
-            return false;
-        }
-        tex.sort_unstable();
-        let mut tex_mask = 0u16;
-        let (mut cur_a, mut cur_b) = tex[0];
-        let mut mark_blocks = |a: u64, b: u64| {
-            let b0 = a.div_ceil(BLOCK);
-            let b1 = b / BLOCK;
-            for blk in b0..b1.min(16) {
-                tex_mask |= 1u16 << blk;
-            }
-        };
-        for &(a, b) in &tex[1..] {
-            if a <= cur_b {
-                cur_b = cur_b.max(b);
-            } else {
-                mark_blocks(cur_a, cur_b);
-                (cur_a, cur_b) = (a, b);
-            }
-        }
-        mark_blocks(cur_a, cur_b);
-        (mask & !tex_mask) == 0
     }
 
     /// Page `page` is no longer counted as sent.
@@ -548,12 +500,9 @@ impl Pool {
             if !t.cpu && !t.gpu {
                 if t.page != NONE {
                     self.page_tile[t.page as usize] = NONE;
-                    // Physical page fully left both views: clear historical arrival bits so
-                    // recycling this page at a new tile does not eagerly copy stale bytes into
-                    // `window` before real bytes arrive or a buffer binds it.
-                    if let Some(b) = self.page_bits.get_mut(t.page as usize) {
-                        *b = 0;
-                    }
+                    // Keep `self.page_bits[t.page]` across mappings: the physical page retains its
+                    // resident bytes in RAM and may be remapped at another GPU tile without a new
+                    // DirectStorage arrival, where `map()` must repopulate `window`.
                 }
                 t = Tile { page: NONE, cpu: false, gpu: false, arrived: 0 };
             }
@@ -695,25 +644,29 @@ impl Pool {
             self.try_send(id, cpu_view, card);
         }
         if card.is_texture(id) {
-            // Arrival-before-description copies bytes into `window` before the tile's textures are
-            // described; once described textures cover every arrived 4 KiB block of tile `t` (and
-            // no buffer bind has claimed `t`), release the duplicate `window` tile. Any subsequent
-            // arrival outside those textures or buffer bind over `t` lazily refills `window`.
-            for t in self.tiles_of(gpu, len) {
-                if !self.is_buffer_bound(t)
-                    && !card.window_was_bound(t)
-                    && card.window_holds(t)
-                    && self.arrived_covered_by_textures(t, false, card)
-                {
-                    card.window_out(t);
-                    card.window_why(t, WHY_TEXTURES);
-                    WINDOW_RECLAIMED_BY_TEXTURES.hit();
-                    let tile = self.tiles[t as usize];
-                    if tile.page != NONE && self.sent_mark.get(tile.page as usize).is_some_and(|&m| m != 0) {
-                        if self.span_covered_by_textures(t, 0, TILE, true, card) {
-                            mem::pool_page_in_window(tile.page, false);
-                        } else {
-                            self.unmark(tile.page);
+            if window_dedup_enabled() {
+                // Arrival-before-description copies bytes into `window` before the tile's textures
+                // are described; once every 4 KiB block of tile `t` arrived and described textures
+                // cover 100% of `[0, TILE)` (and no buffer bind has claimed `t`), release the
+                // duplicate `window` tile. Partial-tile coverage must NOT evict `window`, as the
+                // remaining blocks may hold CPU-written, remapped, or bindless mesh/buffer bytes.
+                for t in self.tiles_of(gpu, len) {
+                    if !self.is_buffer_bound(t)
+                        && !card.window_was_bound(t)
+                        && card.window_holds(t)
+                        && self.tiles[t as usize].arrived == u16::MAX
+                        && self.span_covered_by_textures(t, 0, TILE, false, card)
+                    {
+                        card.window_out(t);
+                        card.window_why(t, WHY_TEXTURES);
+                        WINDOW_RECLAIMED_BY_TEXTURES.hit();
+                        let tile = self.tiles[t as usize];
+                        if tile.page != NONE && self.sent_mark.get(tile.page as usize).is_some_and(|&m| m != 0) {
+                            if self.span_covered_by_textures(t, 0, TILE, true, card) {
+                                mem::pool_page_in_window(tile.page, false);
+                            } else {
+                                self.unmark(tile.page);
+                            }
                         }
                     }
                 }
@@ -1237,14 +1190,15 @@ mod tests {
     }
 
     /// Step 3D:
-    /// 1) Arrival-before-description places a tile in `window`; once described textures cover
-    ///    100% of that tile (and no buffer bind claimed it), `describe` calls `window_out(t)` to
-    ///    reclaim duplicate VRAM, and a later `fill_range` / `window_fill` lazily refills it and
-    ///    pins `buffer_bound[t]` so a further texture description does not evict it again.
-    /// 2) Full unmap (`!cpu && !gpu`) clears `page_bits[page]` so recycling that physical page at
-    ///    another tile does not spuriously copy stale bytes into `window` at `map()` time.
+    /// 1) Arrival-before-description places a tile in `window`; once every 4 KiB block arrived and
+    ///    described textures cover 100% of that tile (and no buffer bind claimed it), `describe`
+    ///    calls `window_out(t)` to reclaim duplicate VRAM, and a later `fill_range` / `window_fill`
+    ///    lazily refills it and pins `buffer_bound[t]` so further texture descriptions never evict it.
+    /// 2) Full unmap (`!cpu && !gpu`) preserves `page_bits[page]` so remapping a resident physical
+    ///    page at another GPU tile immediately repopulates `window` without waiting for a new
+    ///    DirectStorage arrival (protecting bindless/mesh reads from seeing the zero tile).
     #[test]
-    fn texture_describe_reclaims_unclaimed_window_tile_and_full_unmap_clears_page_bits() {
+    fn texture_describe_reclaims_full_window_tile_and_unmap_preserves_page_bits() {
         #[derive(Default)]
         struct Held {
             log: Vec<String>,
@@ -1306,16 +1260,16 @@ mod tests {
         pool.describe(103, base + TILE, TILE, &view, &mut card);
         assert!(card.window_holds(1), "lock-free bound tile 1 stays in window");
 
-        // Full unmap of tile 0 (page 1) clears `page_bits[1]`, so recycling page 1 at tile 3
-        // does NOT eagerly copy stale bytes into `window` at `map()` time.
+        // Full unmap of tile 0 (page 1) preserves `page_bits[1]`, so remapping resident page 1 at
+        // tile 3 immediately copies its retained bytes into `window`.
         card.log.clear();
         pool.unmap(0, 1, View::Both, &mut card);
         pool.map(3, &[1], View::Gpu, &view, &mut card);
-        assert!(!card.window_holds(3), "recycled page after full unmap does not eagerly fill window");
+        assert!(card.window_holds(3), "remapped resident page must repopulate window");
     }
 
     #[test]
-    fn arrived_only_window_dedup_reclaims_partial_tile_texture() {
+    fn partial_tile_texture_describe_never_evicts_window_tile() {
         #[derive(Default)]
         struct Held {
             held: std::collections::HashSet<u32>,
@@ -1350,15 +1304,17 @@ mod tests {
         pool.arrived(&[1], 0, TILE / 2, &view, &mut card);
         assert!(card.window_holds(0), "partial arrival enters window before description");
 
-        // Describing a 32 KiB texture covering 0..32 KiB covers 100% of arrived blocks -> reclaimed!
+        // Describing a 32 KiB texture covering 0..32 KiB must NOT evict the tile: the remaining
+        // 32 KiB may hold CPU-written, remapped, or bindless mesh/buffer bytes.
         pool.describe(100, base, TILE / 2, &view, &mut card);
-        assert!(!card.window_holds(0), "arrived-only dedup reclaims window tile when all arrived blocks belong to textures");
-        assert!(card.log.last().is_some_and(|s| s == "out 0"));
+        assert!(card.window_holds(0), "partial-tile texture description must keep window tile");
+        assert!(!card.log.iter().any(|s| s == "out 0"));
 
-        // Later buffer bytes arriving in the uncovered second half (32..48 KiB) cleanly refill window.
-        card.log.clear();
-        pool.arrived(&[1], TILE / 2, TILE / 4, &view, &mut card);
-        assert!(card.window_holds(0), "later arrival outside described textures fills window");
-        assert!(card.log.iter().any(|s| s == "bytes 0 0x8000..0xc000"));
+        // Once the remaining 32 KiB also arrives and is covered by textures (100% full tile),
+        // `describe` reclaims the duplicate window tile cleanly.
+        pool.arrived(&[1], TILE / 2, TILE / 2, &view, &mut card);
+        pool.describe(101, base + TILE / 2, TILE / 2, &view, &mut card);
+        assert!(!card.window_holds(0), "full 64 KiB arrived + texture-covered tile is reclaimed");
+        assert!(card.log.last().is_some_and(|s| s == "out 0"));
     }
 }

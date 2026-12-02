@@ -6,6 +6,7 @@
 //! - over the budget, each second, the givers (stream: lane E) are asked for the excess, and give
 //!   back what they can free safely (their own fences and order).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -46,8 +47,20 @@ pub fn on_over_budget(name: &'static str, give: fn(u64) -> u64) {
     GIVERS.lock().unwrap().push((name, give));
 }
 
+static LAST_CARD_USED: AtomicU64 = AtomicU64::new(0);
+static LAST_CARD_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Latest local card `(used, budget)` bytes observed by the 1 Hz DXGI budget monitor, or `None`
+/// before the monitor has reported (e.g., in unit/WARP tests).
+pub fn card_memory_info() -> Option<(u64, u64)> {
+    let budget = LAST_CARD_BUDGET.load(Ordering::Acquire);
+    (budget > 0).then(|| (LAST_CARD_USED.load(Ordering::Relaxed), budget))
+}
+
 /// The budget loop's ask: card `used` against `budget`; the bytes given back.
 pub(crate) fn pressure(used: u64, budget: u64) -> u64 {
+    LAST_CARD_USED.store(used, Ordering::Relaxed);
+    LAST_CARD_BUDGET.store(budget, Ordering::Release);
     let givers = GIVERS.lock().unwrap().clone();
     ask(&givers, used, budget)
 }

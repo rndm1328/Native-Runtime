@@ -59,7 +59,7 @@ mod textures;
 mod twin;
 mod depth_alias;
 mod uses;
-pub use textures::{castable_formats, on_processor_textures, on_texture_read_back, on_texture_write_back};
+pub use textures::{canonical_cast_format, castable_formats, on_processor_textures, on_texture_read_back, on_texture_write_back};
 pub fn set_texture_diag(f: fn(u64) -> Option<String>) {
     texdump::set_stream_diag(f);
 }
@@ -7527,7 +7527,9 @@ fn submit(this: usize, game: &[usize]) -> (u64, u64, u64, u64, u64) {
         let (v, r) = pc::<ID3D12CommandQueue>(this);
         // The graphics heap's chunks handed out since the last submit, copied to their ring places
         // first; they belong to the value signalled after these lists (lane B).
-        mem::ring_flush(fence, q.signalled.load(Relaxed) + 1);
+        let next_signal = q.signalled.load(Relaxed) + 1;
+        mem::ring_flush(fence, next_signal);
+        mem::flush_mirrors(fence, next_signal);
         // The first submissions in full (the card's stop after frame one): lists, waits, signal.
         static SUBMITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if first(&SUBMITS, 48) {
@@ -8690,6 +8692,9 @@ pub(crate) fn card_range(addr: u64, bytes: u64) -> (u64, u64) {
         }
         return (sink_va(), bytes.min(SINK));
     }
+    if let Some(gpu) = mem::coherent_vb_ib_gpu(addr, bytes) {
+        return (gpu, bytes);
+    }
     // mem's address-only lookup (lane B a61ffca): no resource clone or driver call per bind; the
     // view's size counts the bytes the card reads over the bus when the home is PC memory.
     match mem::gpu_at(addr, mem::Access::Read, bytes) {
@@ -8724,6 +8729,9 @@ fn card_range_with_resource(addr: u64, bytes: u64) -> (u64, u64, *mut c_void) {
     if addr == 0 {
         let (a, n) = card_range(0, bytes);
         return (a, n, std::ptr::null_mut());
+    }
+    if let Some(gpu) = mem::coherent_vb_ib_gpu(addr, bytes) {
+        return (gpu, bytes, std::ptr::null_mut());
     }
     let home = mem::home_covering_lent(addr, bytes.max(1), mem::Access::Read)
         .or_else(|| mem::home_covering_lent(addr, 1, mem::Access::Read));

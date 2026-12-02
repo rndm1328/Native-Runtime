@@ -703,13 +703,24 @@ enum TexItem {
     Test(Box<dyn FnOnce() + Send>),
 }
 
+static TEX_QUEUE_DEDUP: host::Counter = host::Counter::new("stream: superseded texture sends pruned in tex-conv queue before taking wire_lock");
+
+struct TexQueueState {
+    /// High-priority sends triggered directly by `describe_texture()` (actively bound textures).
+    priority: VecDeque<(u64, u64, u64, u64)>,
+    /// Speculative background sends triggered by `arrived_batch` / `on_pool_batch`.
+    normal: VecDeque<TexItem>,
+    /// Latest queued ticket per `range` id so superseded sends are skipped before `wire_lock`.
+    latest: std::collections::HashMap<u64, u64>,
+}
+
 /// Dedicated 4-thread below-normal-priority worker pool for background streamed texture
 /// conversions (`convert_batch`), isolated from both the DirectStorage I/O/decompression workers
 /// (`stream worker 0..N`) and latency-critical window-copy workers (`stream urgent 0..3`).
-/// Stores raw send tuples and coalesces up to `TEX_DEQUEUE_MAX` sends on dequeue when a backlog
-/// exists so bursts do not hammer `wire_lock!(task)` with 1-send batches.
+/// Separates description-triggered priority sends from speculative background arrivals, prunes
+/// superseded range tickets off-lock, and coalesces up to `TEX_DEQUEUE_MAX` sends on dequeue.
 struct TexWorkers {
-    sends: Mutex<VecDeque<TexItem>>,
+    sends: Mutex<TexQueueState>,
     ready: Condvar,
     n: usize,
 }
@@ -724,7 +735,15 @@ pub(crate) fn task_workers() -> usize {
 fn tex_workers() -> &'static TexWorkers {
     TEX_WORKERS.get_or_init(|| {
         let n = 4usize;
-        let t: &'static TexWorkers = Box::leak(Box::new(TexWorkers { sends: Mutex::new(VecDeque::new()), ready: Condvar::new(), n }));
+        let t: &'static TexWorkers = Box::leak(Box::new(TexWorkers {
+            sends: Mutex::new(TexQueueState {
+                priority: VecDeque::new(),
+                normal: VecDeque::new(),
+                latest: std::collections::HashMap::new(),
+            }),
+            ready: Condvar::new(),
+            n,
+        }));
         for k in 0..n {
             std::thread::Builder::new()
                 .name(format!("stream tex-conv {k}"))
@@ -745,21 +764,54 @@ fn tex_workers() -> &'static TexWorkers {
                         let work = {
                             let mut q = t.sends.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
-                                match q.pop_front() {
+                                if let Some(first) = q.priority.pop_front() {
+                                    if q.latest.get(&first.0).is_some_and(|&lt| first.3 < lt) {
+                                        TEX_QUEUE_DEDUP.hit();
+                                        continue;
+                                    }
+                                    let take = coalesce_batch_size(q.priority.len() + 1, COALESCE_MIN_CHUNK, t.n, TEX_DEQUEUE_MAX);
+                                    let mut out = Vec::with_capacity(take);
+                                    out.push(first);
+                                    while out.len() < take {
+                                        let Some(item) = q.priority.pop_front() else { break };
+                                        if q.latest.get(&item.0).is_some_and(|&lt| item.3 < lt) {
+                                            TEX_QUEUE_DEDUP.hit();
+                                            continue;
+                                        }
+                                        out.push(item);
+                                    }
+                                    if q.priority.is_empty() && q.normal.is_empty() {
+                                        q.latest.clear();
+                                    }
+                                    break Deq::Sends(out);
+                                }
+                                match q.normal.pop_front() {
                                     Some(TexItem::Send(first)) => {
-                                        let take = coalesce_batch_size(q.len() + 1, COALESCE_MIN_CHUNK, t.n, TEX_DEQUEUE_MAX);
+                                        if q.latest.get(&first.0).is_some_and(|&lt| first.3 < lt) {
+                                            TEX_QUEUE_DEDUP.hit();
+                                            continue;
+                                        }
+                                        let take = coalesce_batch_size(q.normal.len() + 1, COALESCE_MIN_CHUNK, t.n, TEX_DEQUEUE_MAX);
                                         let mut out = Vec::with_capacity(take);
                                         out.push(first);
-                                        while out.len() < take && matches!(q.front(), Some(TexItem::Send(_))) {
-                                            if let Some(TexItem::Send(item)) = q.pop_front() {
+                                        while out.len() < take && matches!(q.normal.front(), Some(TexItem::Send(_))) {
+                                            if let Some(TexItem::Send(item)) = q.normal.pop_front() {
+                                                if q.latest.get(&item.0).is_some_and(|&lt| item.3 < lt) {
+                                                    TEX_QUEUE_DEDUP.hit();
+                                                    continue;
+                                                }
                                                 out.push(item);
                                             }
+                                        }
+                                        if q.priority.is_empty() && q.normal.is_empty() {
+                                            q.latest.clear();
                                         }
                                         break Deq::Sends(out);
                                     }
                                     #[cfg(test)]
                                     Some(TexItem::Test(f)) => break Deq::Test(f),
                                     None => {
+                                        q.latest.clear();
                                         q = t.ready.wait(q).unwrap_or_else(|e| e.into_inner());
                                     }
                                 }
@@ -794,12 +846,19 @@ enum UrgentItem {
     Test(Box<dyn FnOnce() + Send>, std::time::Instant),
 }
 
+struct UrgentQueueState {
+    /// Bound-buffer / `WANTED` page copies that preempt speculative background arrivals.
+    bound: VecDeque<(crate::card::PagePlanCtx, (u32, u64, u32, u64, u64), std::time::Instant)>,
+    /// Speculative arrival page copies and test jobs.
+    normal: VecDeque<UrgentItem>,
+}
+
 /// Dedicated 4-thread worker pool for latency-critical window copies (`convert_pages`) that
 /// render submissions may wait on in `settle_window_copies`, kept completely isolated from slow
-/// DirectStorage disk/zlib/BCPack reads and texture detiling tasks. Coalesces backlogged items
-/// from the same card on dequeue to amortize `wire_lock!(bg)`.
+/// DirectStorage disk/zlib/BCPack reads and texture detiling tasks. Always drains bound-priority
+/// copies ahead of speculative arrivals and coalesces backlogged items from the same card.
 struct UrgentWorkers {
-    items: Mutex<VecDeque<UrgentItem>>,
+    items: Mutex<UrgentQueueState>,
     ready: Condvar,
     n: usize,
 }
@@ -809,7 +868,11 @@ static URGENT_WORKERS: OnceLock<&'static UrgentWorkers> = OnceLock::new();
 fn urgent_workers() -> &'static UrgentWorkers {
     URGENT_WORKERS.get_or_init(|| {
         let n = 4usize;
-        let u: &'static UrgentWorkers = Box::leak(Box::new(UrgentWorkers { items: Mutex::new(VecDeque::new()), ready: Condvar::new(), n }));
+        let u: &'static UrgentWorkers = Box::leak(Box::new(UrgentWorkers {
+            items: Mutex::new(UrgentQueueState { bound: VecDeque::new(), normal: VecDeque::new() }),
+            ready: Condvar::new(),
+            n,
+        }));
         for k in 0..n {
             std::thread::Builder::new()
                 .name(format!("stream urgent {k}"))
@@ -817,26 +880,39 @@ fn urgent_workers() -> &'static UrgentWorkers {
                     crate::wire::set_thread_known_prio(windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0);
                     loop {
                         enum Deq {
-                            Pages(crate::card::PagePlanCtx, Vec<(u32, u64, u32, u64, u64)>, std::time::Instant),
+                            Pages(crate::card::PagePlanCtx, Vec<(u32, u64, u32, u64, u64)>, std::time::Instant, bool),
                             #[cfg(test)]
                             Test(Box<dyn FnOnce() + Send>, std::time::Instant),
                         }
                         let work = {
                             let mut q = u.items.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
-                                match q.pop_front() {
+                                if let Some((ctx, first, enqueued)) = q.bound.pop_front() {
+                                    let take = coalesce_batch_size(q.bound.len() + 1, COALESCE_MIN_CHUNK, u.n, URGENT_DEQUEUE_MAX);
+                                    let mut batch = Vec::with_capacity(take);
+                                    batch.push(first);
+                                    while batch.len() < take
+                                        && q.bound.front().is_some_and(|(next_ctx, ..)| next_ctx.same_card(&ctx))
+                                    {
+                                        if let Some((_, item, _)) = q.bound.pop_front() {
+                                            batch.push(item);
+                                        }
+                                    }
+                                    break Deq::Pages(ctx, batch, enqueued, true);
+                                }
+                                match q.normal.pop_front() {
                                     Some(UrgentItem::Page(ctx, first, enqueued)) => {
-                                        let take = coalesce_batch_size(q.len() + 1, COALESCE_MIN_CHUNK, u.n, URGENT_DEQUEUE_MAX);
+                                        let take = coalesce_batch_size(q.normal.len() + 1, COALESCE_MIN_CHUNK, u.n, URGENT_DEQUEUE_MAX);
                                         let mut batch = Vec::with_capacity(take);
                                         batch.push(first);
                                         while batch.len() < take
-                                            && matches!(q.front(), Some(UrgentItem::Page(next_ctx, ..)) if next_ctx.same_card(&ctx))
+                                            && matches!(q.normal.front(), Some(UrgentItem::Page(next_ctx, ..)) if next_ctx.same_card(&ctx))
                                         {
-                                            if let Some(UrgentItem::Page(_, item, _)) = q.pop_front() {
+                                            if let Some(UrgentItem::Page(_, item, _)) = q.normal.pop_front() {
                                                 batch.push(item);
                                             }
                                         }
-                                        break Deq::Pages(ctx, batch, enqueued);
+                                        break Deq::Pages(ctx, batch, enqueued, false);
                                     }
                                     #[cfg(test)]
                                     Some(UrgentItem::Test(f, enqueued)) => break Deq::Test(f, enqueued),
@@ -847,11 +923,11 @@ fn urgent_workers() -> &'static UrgentWorkers {
                             }
                         };
                         match work {
-                            Deq::Pages(ctx, batch, enqueued) => {
+                            Deq::Pages(ctx, batch, enqueued, priority) => {
                                 host::meter::count("stream: microseconds urgent window copies waited for a worker", enqueued.elapsed().as_micros() as u64, false);
                                 URGENT_BATCHES_RUN.hit();
                                 URGENT_PAGES_PROCESSED.add(batch.len() as u64);
-                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || crate::wire::convert_pages(ctx, batch))).is_err() {
+                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || crate::wire::convert_pages(ctx, batch, priority))).is_err() {
                                     PANICKED.hit();
                                 }
                             }
@@ -872,17 +948,29 @@ fn urgent_workers() -> &'static UrgentWorkers {
 }
 
 /// Queue raw texture sends onto the dedicated `tex-conv` pool (outside `wire_lock`).
-pub(crate) fn enqueue_tex_sends(sends: Vec<(u64, u64, u64, u64)>) {
+/// When `priority` is true (sends from `describe_texture()` for actively bound textures), items
+/// preempt speculative background arrivals and wake multiple workers when needed.
+pub(crate) fn enqueue_tex_sends(sends: Vec<(u64, u64, u64, u64)>, priority: bool) {
     if sends.is_empty() {
         return;
     }
     let t = tex_workers();
     let queued = {
         let mut q = t.sends.lock().unwrap_or_else(|e| e.into_inner());
-        q.extend(sends.into_iter().map(TexItem::Send));
-        q.len()
+        for s in sends {
+            let entry = q.latest.entry(s.0).or_insert(0);
+            if s.3 > *entry {
+                *entry = s.3;
+            }
+            if priority {
+                q.priority.push_back(s);
+            } else {
+                q.normal.push_back(TexItem::Send(s));
+            }
+        }
+        q.priority.len() + q.normal.len()
     };
-    if queued <= COALESCE_MIN_CHUNK {
+    if !priority && queued <= COALESCE_MIN_CHUNK {
         t.ready.notify_one();
     } else {
         t.ready.notify_all();
@@ -890,7 +978,9 @@ pub(crate) fn enqueue_tex_sends(sends: Vec<(u64, u64, u64, u64)>) {
 }
 
 /// Queue raw window-page copies onto the dedicated `urgent` pool (outside `wire_lock`).
-pub(crate) fn enqueue_urgent_pages(ctx: crate::card::PagePlanCtx, pages: Vec<(u32, u64, u32, u64, u64)>) {
+/// When `priority` is true (buffer bind / `WANTED` fills), items preempt speculative arrivals
+/// and wake all idle workers.
+pub(crate) fn enqueue_urgent_pages(ctx: crate::card::PagePlanCtx, pages: Vec<(u32, u64, u32, u64, u64)>, priority: bool) {
     if pages.is_empty() {
         return;
     }
@@ -898,12 +988,18 @@ pub(crate) fn enqueue_urgent_pages(ctx: crate::card::PagePlanCtx, pages: Vec<(u3
     let now = std::time::Instant::now();
     let queued = {
         let mut q = u.items.lock().unwrap_or_else(|e| e.into_inner());
-        for p in pages {
-            q.push_back(UrgentItem::Page(ctx.clone(), p, now));
+        if priority {
+            for p in pages {
+                q.bound.push_back((ctx.clone(), p, now));
+            }
+        } else {
+            for p in pages {
+                q.normal.push_back(UrgentItem::Page(ctx.clone(), p, now));
+            }
         }
-        q.len()
+        q.bound.len() + q.normal.len()
     };
-    if queued <= COALESCE_MIN_CHUNK {
+    if !priority && queued <= COALESCE_MIN_CHUNK {
         u.ready.notify_one();
     } else {
         u.ready.notify_all();
@@ -917,7 +1013,7 @@ pub(crate) fn on_worker_batches(tasks: Vec<Box<dyn FnOnce() + Send>>, urgent: Ve
         let t = tex_workers();
         {
             let mut q = t.sends.lock().unwrap_or_else(|e| e.into_inner());
-            q.extend(tasks.into_iter().map(TexItem::Test));
+            q.normal.extend(tasks.into_iter().map(TexItem::Test));
         }
         if n == 1 {
             t.ready.notify_one();
@@ -932,7 +1028,7 @@ pub(crate) fn on_worker_batches(tasks: Vec<Box<dyn FnOnce() + Send>>, urgent: Ve
         {
             let mut q = u.items.lock().unwrap_or_else(|e| e.into_inner());
             for f in urgent {
-                q.push_back(UrgentItem::Test(f, now));
+                q.normal.push_back(UrgentItem::Test(f, now));
             }
         }
         if n == 1 {
@@ -984,8 +1080,8 @@ static STATUSES_SET: host::Counter = host::Counter::new("stream: DirectStorage s
 pub fn write_pending() {
     let now = std::time::Instant::now();
     let jobs = WORKERS.get().and_then(|w| w.jobs.try_lock().ok().map(|j| (j.len(), j.iter().filter(|x| matches!(x, Job::Request { .. })).count())));
-    let tex_jobs = TEX_WORKERS.get().and_then(|t| t.sends.try_lock().ok().map(|j| j.len()));
-    let urgent_jobs = URGENT_WORKERS.get().and_then(|u| u.items.try_lock().ok().map(|j| j.len()));
+    let tex_jobs = TEX_WORKERS.get().and_then(|t| t.sends.try_lock().ok().map(|j| j.priority.len() + j.normal.len()));
+    let urgent_jobs = URGENT_WORKERS.get().and_then(|u| u.items.try_lock().ok().map(|j| j.bound.len() + j.normal.len()));
     host::log!(
         "PENDING stream: requests enqueued {}, finished {}; statuses enqueued {}, set {}; worker queue {}, tex queue {}, urgent queue {}",
         ENQUEUED.get(),

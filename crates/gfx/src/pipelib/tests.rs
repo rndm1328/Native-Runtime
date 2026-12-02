@@ -91,6 +91,7 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     let d = std::env::temp_dir().join(format!("pipelib-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     *TEST_DIR.lock().unwrap() = Some(d.clone());
+    *PROGRAMS_KEPT.lock().unwrap() = None;
     let dev = warp();
     let desc = D3D12_ROOT_SIGNATURE_DESC { Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, ..Default::default() };
     let mut blob: Option<ID3DBlob> = None;
@@ -180,6 +181,7 @@ fn the_library_keys_stores_reloads_and_warms_pipelines() {
     // The warm list rebuilds both without the game: a fresh map and a fresh root registry, the
     // rows read back from the file, one stale row (its root file gone) dropped.
     *MAP.lock().unwrap() = None;
+    *REPEAT_KEYS.lock().unwrap() = None;
     *ROOTS.lock().unwrap() = None;
     // A key the game asked for already this run is not warmed into the map: a fresh run's list.
     *WARM.lock().unwrap() = None;
@@ -492,6 +494,7 @@ fn driver_cache_bypass_runs_parallel_without_library_lock() {
     LIB_BYPASSED.store(false, Relaxed);
     *WARM.lock().unwrap() = None;
     *MAP.lock().unwrap() = None;
+    *REPEAT_KEYS.lock().unwrap() = None;
     *ROOTS.lock().unwrap() = None;
     *BOUND.lock().unwrap() = None;
     *PROGRAMS_KEPT.lock().unwrap() = None;
@@ -620,4 +623,135 @@ fn scoped_pipeline_dir_isolates_per_shader_cache_marker() {
     assert_eq!(d1, cache.join("pipelines").join(&s1));
     assert_ne!(d1, cache.join("pipelines"));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn repeat_keys_stay_in_warm_map_and_sort_orders_by_first_present() {
+    let _guard = PIPELIB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    LIB_BYPASSED.store(false, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("pipelib-repeat-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    *TEST_DIR.lock().unwrap() = Some(d.clone());
+    *MAP.lock().unwrap() = None;
+    *REPEAT_KEYS.lock().unwrap() = None;
+    *WARM.lock().unwrap() = None;
+    *ROOTS.lock().unwrap() = None;
+    *PROGRAMS_KEPT.lock().unwrap() = None;
+    *LIB.lock().unwrap() = None;
+
+    let dev = warp();
+    let rs_desc = D3D12_ROOT_SIGNATURE_DESC { Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, ..Default::default() };
+    let mut blob: Option<ID3DBlob> = None;
+    unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None) }.unwrap();
+    let blob = blob.unwrap();
+    let blob = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }.to_vec();
+    let root: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, &blob) }.unwrap();
+    root_made(root.as_raw() as usize, &blob);
+    let vs = compile("float4 main(float3 p : POSITION) : SV_Position { return float4(p, 1); }", windows::core::s!("vs_5_1"));
+    let ps_rep = compile("float4 main() : SV_Target { return float4(1, 0, 0, 1); }", windows::core::s!("ps_5_1"));
+    let ps_once = compile("float4 main() : SV_Target { return float4(0, 1, 0, 1); }", windows::core::s!("ps_5_1"));
+    let pos = CString::new("POSITION").unwrap();
+    let el = element(&pos);
+    let dev2: ID3D12Device2 = dev.cast().unwrap();
+    let mut s_rep = stream(&root, &vs, &ps_rep, &el, 1);
+    let mut s_once = stream(&root, &vs, &ps_once, &el, 1);
+    let k_rep = graphics_key(&s_rep).unwrap().0;
+    let k_once = graphics_key(&s_once).unwrap().0;
+
+    // Ask k_rep twice (prev_asked = 2) and k_once once (prev_asked = 1), then flush.
+    let _ = graphics(&mut s_rep.clone(), |d| unsafe { dev2.CreatePipelineState(d) }).unwrap();
+    let _ = graphics(&mut s_rep.clone(), |d| unsafe { dev2.CreatePipelineState(d) }).unwrap();
+    let _ = graphics(&mut s_once.clone(), |d| unsafe { dev2.CreatePipelineState(d) }).unwrap();
+    // Stamp distinct first_present values in WARM before flushing to test sort order.
+    if let Some(w) = WARM.lock().unwrap().as_mut() {
+        w.rows.get_mut(&k_rep).unwrap().1 = 250;
+        w.rows.get_mut(&k_once).unwrap().1 = 10;
+        w.dirty = true;
+    }
+    flush();
+
+    // Simulate next run with LIB bypassed (AMD driver-managed cache mode): read_warm_entries,
+    // sort by first_present, seed_entries, warm_up.
+    LIB_BYPASSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    *MAP.lock().unwrap() = None;
+    *REPEAT_KEYS.lock().unwrap() = None;
+    *WARM.lock().unwrap() = None;
+    *ROOTS.lock().unwrap() = None;
+    let mut entries = read_warm_entries(&d.join(WARM_FILE));
+    assert_eq!(entries.len(), 2);
+    sort_warm_entries(&mut entries);
+    assert_eq!(entries[0].key, k_once, "earlier first_present (10) warms before later (250)");
+    assert_eq!(entries[1].key, k_rep);
+    assert_eq!(entries[1].prev_asked, 2);
+    seed_entries(&entries);
+    assert!(is_repeat_key(k_rep), "prev_asked > 1 registered in REPEAT_KEYS");
+    assert!(!is_repeat_key(k_once), "prev_asked == 1 is single-use");
+    let rows: Vec<(u128, Row)> = entries.into_iter().map(|e| (e.key, e.row)).collect();
+    assert_eq!(warm_up(&dev, rows), (2, 0));
+    root_made(root.as_raw() as usize, &blob);
+
+    // Repeat key hits MAP twice with 0 CreatePipelineState calls and stays retained in MAP.
+    let rep_hits0 = REPEAT_MAP_HITS.get();
+    let _ = graphics(&mut s_rep.clone(), |_| panic!("first repeat ask must hit MAP")).unwrap();
+    let _ = graphics(&mut s_rep, |_| panic!("second repeat ask must hit MAP without compiling")).unwrap();
+    assert_eq!(REPEAT_MAP_HITS.get(), rep_hits0 + 2);
+    assert!(MAP.lock().unwrap().as_ref().unwrap().contains_key(&k_rep));
+
+    // Single-use key hits MAP once and is removed to bound memory.
+    let _ = graphics(&mut s_once, |_| panic!("single-use ask must hit MAP")).unwrap();
+    assert!(!MAP.lock().unwrap().as_ref().unwrap().contains_key(&k_once));
+
+    LIB_BYPASSED.store(false, std::sync::atomic::Ordering::Relaxed);
+    *MAP.lock().unwrap() = None;
+    *REPEAT_KEYS.lock().unwrap() = None;
+    *WARM.lock().unwrap() = None;
+    *PROGRAMS_KEPT.lock().unwrap() = None;
+    *TEST_DIR.lock().unwrap() = None;
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn speculative_fade_defers_warm_persistence_until_recorded() {
+    let _guard = PIPELIB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    LIB_BYPASSED.store(false, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("pipelib-fade-defer-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    *TEST_DIR.lock().unwrap() = Some(d.clone());
+    *MAP.lock().unwrap() = None;
+    *REPEAT_KEYS.lock().unwrap() = None;
+    *WARM.lock().unwrap() = None;
+    *ROOTS.lock().unwrap() = None;
+    *PROGRAMS_KEPT.lock().unwrap() = None;
+    *LIB.lock().unwrap() = None;
+
+    let dev = warp();
+    let rs_desc = D3D12_ROOT_SIGNATURE_DESC { Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, ..Default::default() };
+    let mut blob: Option<ID3DBlob> = None;
+    unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None) }.unwrap();
+    let blob = blob.unwrap();
+    let blob = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }.to_vec();
+    let root: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, &blob) }.unwrap();
+    root_made(root.as_raw() as usize, &blob);
+    let vs = compile("float4 main(float3 p : POSITION) : SV_Position { return float4(p, 1); }", windows::core::s!("vs_5_1"));
+    let ps = compile("float4 main() : SV_Target { return float4(0.2, 0.3, 0.4, 1); }", windows::core::s!("ps_5_1"));
+    let pos = CString::new("POSITION").unwrap();
+    let el = element(&pos);
+    let dev2: ID3D12Device2 = dev.cast().unwrap();
+    let mut s = stream(&root, &vs, &ps, &el, 1);
+    let k = graphics_key(&s).unwrap().0;
+
+    // Speculative background fade compile must NOT insert row into WARM.
+    let (res, deferred) = with_speculative_fade(|| graphics(&mut s, |d| unsafe { dev2.CreatePipelineState(d) }));
+    assert!(res.is_ok());
+    let deferred = deferred.expect("captured deferred warm entry");
+    assert!(WARM.lock().unwrap().as_ref().is_none_or(|w| !w.rows.contains_key(&k)), "unused speculative fade excluded from WARM");
+
+    // Once a real faded draw binds it, record_deferred_warm persists it into WARM.
+    record_deferred_warm(deferred, &[(0x18, &vs), (0x30, &ps)]);
+    assert!(WARM.lock().unwrap().as_ref().is_some_and(|w| w.rows.contains_key(&k)), "used fade persisted into WARM");
+
+    *WARM.lock().unwrap() = None;
+    *PROGRAMS_KEPT.lock().unwrap() = None;
+    *TEST_DIR.lock().unwrap() = None;
+    let _ = std::fs::remove_dir_all(&d);
 }

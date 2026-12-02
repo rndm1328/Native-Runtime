@@ -71,6 +71,27 @@ extern "system" {
     fn PdhCollectQueryData(query: isize) -> u32;
     fn PdhGetFormattedCounterArrayW(counter: isize, format: u32, size: *mut u32, count: *mut u32, items: *mut u8) -> u32;
 }
+#[link(name = "dxgi", kind = "raw-dylib")]
+extern "system" {
+    fn CreateDXGIFactory1(riid: *const [u8; 16], factory: *mut *mut std::ffi::c_void) -> i32;
+}
+
+/// Public Windows SDK `DXGI_ADAPTER_DESC1` layout (x86-64: 312 bytes).
+#[repr(C)]
+struct DxgiAdapterDesc1 {
+    description: [u16; 128],
+    vendor_id: u32,
+    device_id: u32,
+    sub_sys_id: u32,
+    revision: u32,
+    dedicated_video_memory: usize,
+    dedicated_system_memory: usize,
+    shared_system_memory: usize,
+    luid_low: u32,
+    luid_high: i32,
+    flags: u32,
+}
+const _: () = assert!(std::mem::size_of::<DxgiAdapterDesc1>() == 312);
 
 #[repr(C)]
 struct WndClass {
@@ -140,6 +161,8 @@ static CARD_USAGE: AtomicU64 = AtomicU64::new(0);
 static CARD_BUDGET: AtomicU64 = AtomicU64::new(0);
 static CARD_SHARED: AtomicU64 = AtomicU64::new(0);
 static CARD_TOTAL: AtomicU64 = AtomicU64::new(0);
+static CARD_LUID: AtomicU64 = AtomicU64::new(0);
+static CARD_LUID_SET: AtomicBool = AtomicBool::new(false);
 /// Frame times (when, ms) of the last 10 s, recorded while the HUD is shown.
 static FRAMES: Mutex<VecDeque<(Instant, f64)>> = Mutex::new(VecDeque::new());
 
@@ -167,6 +190,100 @@ pub fn card_memory(usage: u64, budget: u64, shared: u64) {
 /// The card's own memory (bytes), once from the adapter's description.
 pub fn card_total(bytes: u64) {
     CARD_TOTAL.store(bytes, Ordering::Relaxed);
+}
+
+/// The active D3D12 adapter's LUID (`LowPart`, `HighPart`), so the HUD filters Windows'
+/// `\GPU Engine(*engtype_3D)` counters strictly to the discrete/active adapter instead of summing
+/// across integrated and secondary GPUs.
+pub fn card_adapter(luid_low: u32, luid_high: i32) {
+    let packed = ((luid_high as u32 as u64) << 32) | (luid_low as u64);
+    CARD_LUID.store(packed, Ordering::Relaxed);
+    CARD_LUID_SET.store(true, Ordering::Release);
+}
+
+fn active_adapter_luid() -> Option<(u32, i32)> {
+    if !CARD_LUID_SET.load(Ordering::Acquire) {
+        return None;
+    }
+    let packed = CARD_LUID.load(Ordering::Relaxed);
+    Some((packed as u32, (packed >> 32) as u32 as i32))
+}
+
+/// Pick the non-software DXGI hardware adapter with the largest dedicated VRAM (discrete GPU by
+/// default; honoring `VICTORY_D3D12_ADAPTER` if explicitly set) as fallback when `card_adapter`
+/// has not yet been reported by the D3D12 device. Returns `(luid_low, luid_high, name, vram)`.
+fn default_hardware_adapter() -> Option<(u32, i32, String, usize)> {
+    // IID_IDXGIFactory1 = {770aae78-f26f-4dba-a829-253c83d1b387}
+    const IID_IDXGIFACTORY1: [u8; 16] = [
+        0x78, 0xae, 0x0a, 0x77, 0x6f, 0xf2, 0xba, 0x4d,
+        0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87,
+    ];
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+    let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
+    let requested = requested.trim().to_ascii_lowercase();
+    let req_idx = requested.parse::<u32>().ok();
+    let mut factory: *mut std::ffi::c_void = std::ptr::null_mut();
+    if unsafe { CreateDXGIFactory1(&IID_IDXGIFACTORY1, &mut factory) } < 0 || factory.is_null() {
+        return None;
+    }
+    let mut best: Option<(usize, u32, i32, String)> = None;
+    let mut matched_override: Option<(usize, u32, i32, String)> = None;
+    unsafe {
+        let f_vtbl = *(factory as *const *const usize);
+        let f_release: extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(*f_vtbl.add(2));
+        let f_enum1: extern "system" fn(*mut std::ffi::c_void, u32, *mut *mut std::ffi::c_void) -> i32 = std::mem::transmute(*f_vtbl.add(12));
+        for i in 0u32.. {
+            let mut adapter: *mut std::ffi::c_void = std::ptr::null_mut();
+            if f_enum1(factory, i, &mut adapter) < 0 || adapter.is_null() {
+                break;
+            }
+            let a_vtbl = *(adapter as *const *const usize);
+            let a_release: extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(*a_vtbl.add(2));
+            let a_desc1: extern "system" fn(*mut std::ffi::c_void, *mut DxgiAdapterDesc1) -> i32 = std::mem::transmute(*a_vtbl.add(10));
+            let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
+            if a_desc1(adapter, &mut desc) >= 0 {
+                let software = (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0
+                    || (desc.vendor_id == 0x1414 && desc.device_id == 0x8c);
+                if !software {
+                    let end = desc.description.iter().position(|&c| c == 0).unwrap_or(desc.description.len());
+                    let name = String::from_utf16_lossy(&desc.description[..end]);
+                    if !requested.is_empty()
+                        && matched_override.is_none()
+                        && (req_idx == Some(i) || name.to_ascii_lowercase().contains(&requested))
+                    {
+                        matched_override = Some((desc.dedicated_video_memory, desc.luid_low, desc.luid_high, name.clone()));
+                    }
+                    if best.as_ref().is_none_or(|(vram, _, _, _)| desc.dedicated_video_memory > *vram) {
+                        best = Some((desc.dedicated_video_memory, desc.luid_low, desc.luid_high, name));
+                    }
+                }
+            }
+            a_release(adapter);
+        }
+        f_release(factory);
+    }
+    matched_override.or(best).map(|(vram, low, high, name)| (low, high, name, vram))
+}
+
+#[cfg(test)]
+fn default_hardware_adapter_luid() -> Option<(u32, i32)> {
+    default_hardware_adapter().map(|(low, high, _, _)| (low, high))
+}
+
+fn luid_tag(low: u32, high: i32) -> String {
+    format!("luid_0x{:08x}_0x{:08x}_", high as u32, low)
+}
+
+/// Match a PDH `\GPU Engine(...)` instance name against the selected adapter LUID and process tag
+/// (ASCII case-insensitive). Returns `(matches_adapter, matches_adapter_and_pid)`.
+fn pdh_instance_matches(instance: &str, adapter_luid_tag: Option<&str>, pid_tag: &str) -> (bool, bool) {
+    let lower = instance.to_ascii_lowercase();
+    if let Some(tag) = adapter_luid_tag {
+        if !lower.contains(tag) {
+            return (false, false);
+        }
+    }
+    (true, lower.contains(pid_tag))
 }
 
 /// One present's frame time (ms), from the meter. Kept only while the HUD is shown.
@@ -333,6 +450,8 @@ struct Gpu {
     query: isize,
     counter: isize,
     pid_tag: String,
+    luid: Option<(u32, i32)>,
+    luid_tag: Option<String>,
     buf: Vec<u64>,
 }
 
@@ -346,12 +465,46 @@ impl Gpu {
             }
             PdhCollectQueryData(q);
         }
-        Some(Gpu { query: q, counter: c, pid_tag: format!("pid_{}_", unsafe { GetCurrentProcessId() }), buf: Vec::new() })
+        let (luid, tag) = match active_adapter_luid() {
+            Some((lo, hi)) => {
+                crate::log!("hud: GPU load pinned to adapter LUID 0x{:08x}_0x{:08x} (active D3D12 device)", hi as u32, lo);
+                (Some((lo, hi)), Some(luid_tag(lo, hi)))
+            }
+            None => match default_hardware_adapter() {
+                Some((lo, hi, name, vram)) => {
+                    if CARD_TOTAL.load(Ordering::Relaxed) == 0 && vram > 0 {
+                        CARD_TOTAL.store(vram as u64, Ordering::Relaxed);
+                    }
+                    crate::log!(
+                        "hud: GPU load pinned to adapter '{}' ({} MiB VRAM, LUID 0x{:08x}_0x{:08x}, highest-VRAM hardware adapter)",
+                        name,
+                        vram >> 20,
+                        hi as u32,
+                        lo
+                    );
+                    (Some((lo, hi)), Some(luid_tag(lo, hi)))
+                }
+                None => (None, None),
+            },
+        };
+        Some(Gpu { query: q, counter: c, pid_tag: format!("pid_{}_", unsafe { GetCurrentProcessId() }), luid, luid_tag: tag, buf: Vec::new() })
     }
 
-    /// (all processes, this process) 3D-engine load in percent, summed over engines, at most 100.
+    /// Refresh the LUID filter if the active D3D12 device reported its adapter after `Gpu::open()`.
+    fn sync_adapter(&mut self) {
+        if let Some(active) = active_adapter_luid() {
+            if self.luid != Some(active) {
+                self.luid = Some(active);
+                self.luid_tag = Some(luid_tag(active.0, active.1));
+                crate::log!("hud: GPU load pinned to adapter LUID 0x{:08x}_0x{:08x} (active D3D12 device)", active.1 as u32, active.0);
+            }
+        }
+    }
+
+    /// (all processes, this process) 3D-engine load in percent on the selected adapter, at most 100.
     fn read(&mut self) -> Option<(f64, f64)> {
         const MORE_DATA: u32 = 0x8000_07d2;
+        self.sync_adapter();
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
                 return None;
@@ -368,6 +521,7 @@ impl Gpu {
             }
             let (mut all, mut ours) = (0.0, 0.0);
             let items = self.buf.as_ptr().cast::<u8>();
+            let luid_filter = self.luid_tag.as_deref();
             for i in 0..count as usize {
                 let item = items.add(i * 24);
                 let name = *(item as *const *const u16);
@@ -376,13 +530,21 @@ impl Gpu {
                 if status > 1 || !v.is_finite() {
                     continue; // neither PDH_CSTATUS_VALID_DATA nor NEW_DATA
                 }
-                all += v;
-                if !name.is_null() {
-                    let mut n = 0;
-                    while *name.add(n) != 0 && n < 512 {
-                        n += 1;
+                if name.is_null() {
+                    if luid_filter.is_none() {
+                        all += v;
                     }
-                    if String::from_utf16_lossy(std::slice::from_raw_parts(name, n)).contains(&self.pid_tag) {
+                    continue;
+                }
+                let mut n = 0;
+                while *name.add(n) != 0 && n < 512 {
+                    n += 1;
+                }
+                let inst = String::from_utf16_lossy(std::slice::from_raw_parts(name, n));
+                let (on_adapter, is_ours) = pdh_instance_matches(&inst, luid_filter, &self.pid_tag);
+                if on_adapter {
+                    all += v;
+                    if is_ours {
                         ours += v;
                     }
                 }
@@ -708,6 +870,36 @@ mod tests {
         assert_eq!(mix(0, 0xff_ffff, 0.0), 0);
         assert_eq!(mix(0, 0xff_ffff, 1.0), 0xff_ffff);
         assert_eq!(mix(rgb(0, 0, 0), rgb(200, 100, 50), 0.5), rgb(100, 50, 25));
+    }
+
+    #[test]
+    fn gpu_instance_filter_isolates_selected_adapter_luid() {
+        let dgpu = luid_tag(0x0001_0926, 0);
+        assert_eq!(dgpu, "luid_0x00000000_0x00010926_");
+        let pid = "pid_4242_";
+        // Matching discrete GPU (mixed hex case), our PID vs other PID:
+        assert_eq!(pdh_instance_matches("pid_4242_luid_0x00000000_0x00010926_phys_0_eng_0_engtype_3D", Some(&dgpu), pid), (true, true));
+        assert_eq!(pdh_instance_matches("pid_9999_luid_0x00000000_0x00010926_phys_0_eng_0_engtype_3D", Some(&dgpu), pid), (true, false));
+        // Integrated GPU (different LUID) must be excluded even for our own PID:
+        assert_eq!(pdh_instance_matches("pid_4242_luid_0x00000000_0x00013930_phys_0_eng_0_engtype_3D", Some(&dgpu), pid), (false, false));
+        assert_eq!(pdh_instance_matches("pid_14228_luid_0x00000000_0x00013930_phys_0_eng_0_engtype_3D", Some(&dgpu), pid), (false, false));
+        // Unfiltered fallback includes all adapters:
+        assert_eq!(pdh_instance_matches("pid_4242_luid_0x00000000_0x00013930_phys_0_eng_0_engtype_3D", None, pid), (true, true));
+        // Recording an active D3D12 adapter LUID round-trips cleanly:
+        card_adapter(0x0001_0926, -1);
+        assert_eq!(active_adapter_luid(), Some((0x0001_0926, -1)));
+        assert_eq!(luid_tag(0x0001_0926, -1), "luid_0xffffffff_0x00010926_");
+        CARD_LUID_SET.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn default_hardware_adapter_luid_selects_non_software_adapter() {
+        // On a PC with at least one hardware GPU, DXGI picks the non-software adapter with the
+        // largest dedicated VRAM (on multi-GPU systems, discrete GPU over integrated GPU).
+        let luid = default_hardware_adapter_luid();
+        if let Some((low, high)) = luid {
+            assert!(low != 0 || high != 0, "hardware adapter LUID must be non-zero");
+        }
     }
 
     /// Reads this PC's figures twice, half a second apart (rates need two readings).

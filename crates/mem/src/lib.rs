@@ -35,7 +35,9 @@ mod bufdetect;
 mod bufguard;
 mod card;
 mod cardtrim;
+mod coherent_mirror;
 mod contract;
+mod gh_mirror;
 mod homes;
 mod opened;
 pub mod ledger;
@@ -57,10 +59,19 @@ mod viewed;
 
 pub use budget::{prepare_ram_log, ram_error_line, set_streamed};
 pub use card::{attach_device, gpu_upload_heap, in_write_only_pool, internal_gpu_upload_on, supports_gpu_upload, write_combined, write_combined_range, write_only_heaps, WINDOW};
+pub use coherent_mirror::bind_vb_ib as coherent_vb_ib_gpu;
+
+/// Flush CPU-cached -> VRAM mirrors (`gh_mirror` dirty 4 KiB pages and `coherent_mirror`
+/// dirty static + pending dynamic VB/IB slices) immediately before `ExecuteCommandLists`.
+pub fn flush_mirrors(fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, value: u64) {
+    gh_mirror::flush();
+    coherent_mirror::flush(fence, value);
+}
 
 /// Record a GPU write targeting `[va, va + len)` (`kind`: 0 UAV view, 1 root UAV, 2 copy dest,
 /// 3 query resolve, 4 `homes.rs` `Access::Write` slow-form lookup) for any enabled detector/guard.
 pub fn note_gpu_write(va: u64, len: u64, kind: u8) {
+    coherent_mirror::note_non_bind_access(va as usize, len as usize, Access::Write);
     bufdetect::note_gpu_write(va, len, kind);
     bufguard::note_gpu_write(va, len, kind);
     ownership::note_gpu_write(va, len, kind);
@@ -321,6 +332,8 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
     let (len, regions_gone) = freed_range(addr, size, kind & RELEASE != 0);
     // Free listeners: every decommit or release, with no lock of mem's held (a copy of the list).
     if len != 0 {
+        coherent_mirror::unregister_region(addr, len);
+        gh_mirror::range_freed(addr, len);
         card::range_freed(addr, len);
         cardtrim::range_freed(addr, len);
         bufdetect::range_freed(addr, len);
@@ -806,6 +819,9 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
     if c.kind == Kind::CardResults {
         bufdetect::card_results_region(base, size, c.what);
         cardtrim::region_made(base, size);
+    }
+    if c.what == "coherent pool" {
+        coherent_mirror::register_region(base, size, bufguard::section_for(base).is_some());
     }
     ownership::region_made(base, size, c.kind, c.what);
     o3::note_region_bounds(c.what, base, size);
