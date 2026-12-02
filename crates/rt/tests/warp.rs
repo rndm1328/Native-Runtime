@@ -1329,3 +1329,74 @@ fn updates_reserve_driver_prebuild_size_on_compacted_and_growing_structures() {
     drop(game);
     g.submit();
 }
+
+/// The calls of one list recording share one scratch buffer and one pair of size-report buffers
+/// (`rt::builder::in_recording`): what they build, refit and report is what calls with buffers of
+/// their own do, and a new recording takes its own.
+#[test]
+fn the_calls_of_a_recording_share_buffers_and_build_the_same() {
+    let _l = LOCK.lock().unwrap();
+    let mut g = Gpu::new();
+    let game = Game::new(&g);
+    let q = Query::new(&mut g, &rays(), QUERY);
+    let mut qa = quad(0.);
+    let (ga, va) = geometry(&mut g, &qa);
+    let tb = tri();
+    let (gb, _) = geometry(&mut g, &tb);
+    let (ga, gb) = ([ga], [gb]);
+    let (post_game, post_ptr) = g.game_buffer(&[], 256);
+    let post = [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC { DestBuffer: post_game, InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE }];
+    let place = [(0usize, [0., 0., 5.]), (1usize, [3., 0., 7.])];
+    let mut inst = vec![instance_desc(A, place[0].1, 0), instance_desc(B, place[1].1, 1), instance_desc(NOWHERE, [0., 0., 1.], 2)];
+    let (ig, ip) = g.game_buffer(&bytes(&inst), 0);
+    let tl = tlas_inputs(ig, 3);
+    let scratch = "rt: build calls whose scratch was their list recording's own (none taken from the pool)";
+    let reports = "rt: build calls whose size reports went into their list recording's own buffers (none taken from the pools)";
+
+    // One recording: each bottom level by a call of its own (a compacted size asked of the
+    // second), then the top level by a third.
+    let before = (count(scratch), count(reports));
+    {
+        let _recording = rt::builder::in_recording(0x7001);
+        game.build(&g, &[batched(A, 0, blas_inputs(&ga, 1), &[])]);
+        game.build(&g, &[batched(B, 0, blas_inputs(&gb, 0), &post)]);
+        game.build(&g, &[batched(T, 0, tl, &[])]);
+    }
+    assert_eq!((count(scratch) - before.0, count(reports) - before.1), (2, 1), "the second and third calls built in the first's scratch; the third reported into the second's buffers");
+    g.submit();
+    let vbs = [unsafe { ga[0].Anonymous.Triangles.VertexBuffer.StartAddress }, unsafe { gb[0].Anonymous.Triangles.VertexBuffer.StartAddress }];
+    let want = reference(&[&qa, &tb], &place, &rays());
+    agree(&q.run(&mut g, T), &want, &vbs);
+
+    // A second recording: A moved and refitted, then the top level again, a call each.
+    for v in qa.v.iter_mut() {
+        v[2] += 1.;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(bytes(&qa.v).as_ptr(), va, 48) };
+    let misses = count("rt: instances naming a structure we never built");
+    let before = (count(scratch), count(reports));
+    {
+        let _recording = rt::builder::in_recording(0x7002);
+        game.build(&g, &[batched(A, A, blas_inputs(&ga, 1 | 0x20), &[])]);
+        game.build(&g, &[batched(T, 0, tl, &[])]);
+    }
+    assert_eq!((count(scratch) - before.0, count(reports) - before.1), (1, 0), "a new recording takes buffers of its own, and its second call builds in its first's scratch");
+    g.submit();
+    assert!(count("rt: instances naming a structure we never built") > misses, "the first recording's top level counted its missing instance in its own slot");
+    let want = reference(&[&qa, &tb], &place, &rays());
+    agree(&q.run(&mut g, T), &want, &vbs);
+
+    // The compacted size reached the game, and our own copy of it, in the first recording's
+    // read-back slot, sizes the compacting copy.
+    assert!(unsafe { (post_ptr as *const u64).read_volatile() } > 0, "the compacted size was written at the game's address");
+    let not_ready = count("rt: compacted size not ready (copy sized as source)");
+    game.copy(&g, B2, B);
+    g.submit();
+    assert_eq!(count("rt: compacted size not ready (copy sized as source)"), not_ready, "the copy was sized from the read-back slot");
+    inst[1].AccelerationStructure = B2;
+    unsafe { std::ptr::copy_nonoverlapping(bytes(&inst).as_ptr(), ip, inst.len() * 64) };
+    game.build(&g, &[batched(T, 0, tl, &[])]);
+    g.submit();
+    agree(&q.run(&mut g, T), &want, &vbs);
+    drop(game);
+}

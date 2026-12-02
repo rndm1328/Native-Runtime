@@ -89,6 +89,20 @@ fn named(h: usize) -> String {
     }
 }
 
+/// A wait as the frame meter's start gap names it: the call (an index into `CALLS`) and what its
+/// first object is (how it was made, or what a crate named it).
+pub(crate) fn what(call: usize, on: usize) -> String {
+    let call = CALLS[call.min(3)];
+    if on == 0 {
+        return call.to_string();
+    }
+    let g = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    match g.as_ref().and_then(|m| m.get(&on)) {
+        Some(s) => format!("{call} on {s}"),
+        None => format!("{call} on an object not made through us"),
+    }
+}
+
 /// The first return address into an image host mapped (the game's code), above our frames.
 fn caller() -> usize {
     let mut a = [0usize; 8];
@@ -131,7 +145,11 @@ fn hold<R>(call: usize, objects: &[usize], timeout: u32, f: impl FnOnce() -> R, 
         s.timeout.store(timeout, Relaxed);
         s.reported.store(false, Relaxed);
         s.start.store(now_ms(), Relaxed);
+        let gap = crate::frames::game_wait_begins();
         let r = f();
+        if gap != 0 {
+            crate::frames::game_wait_ends(gap, call, objects.first().copied().unwrap_or(0));
+        }
         let t0 = s.start.swap(0, Relaxed);
         if s.reported.load(Relaxed) {
             crate::log!("wait over: {:.1} s, present {}: thread {} after {:.1} s: {}", crate::meter::since_launch(), crate::meter::presents(), s.tid, (now_ms() - t0) as f64 / 1000.0, done(&r));
@@ -168,7 +186,11 @@ pub(crate) fn sleep(ms: u32, f: impl FnOnce()) {
     if ms as u64 >= LONG_MS {
         hold(3, &[], ms, f, |_| "slept".into());
     } else {
+        let gap = crate::frames::game_wait_begins();
         f();
+        if gap != 0 {
+            crate::frames::game_wait_ends(gap, 3, 0);
+        }
     }
     let took = t.elapsed().as_micros() as u64;
     let mut g = SLEPT.lock().unwrap_or_else(|e| e.into_inner());

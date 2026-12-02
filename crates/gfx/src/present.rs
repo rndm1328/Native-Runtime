@@ -329,7 +329,9 @@ pub(crate) unsafe extern "system" fn present(queue: *mut c_void, n: u32, planes:
         });
         return S_OK;
     }
-    present_now(queue, surface, rect, k)
+    let hr = present_now(queue, surface, rect, k);
+    host::frames::present_returned();
+    hr
 }
 
 static DEFERRED_PRESENTS: host::Counter = host::Counter::new("gfx: presents kept in order behind a held submit (on the queue worker)");

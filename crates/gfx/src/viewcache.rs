@@ -141,8 +141,10 @@ pub(crate) fn bypass_mode() -> BypassMode {
 ///   `graphics heap part (write-combined)` (85.2% single-use), or `streaming GPU window` (99.8% single-use);
 /// - `cbv` buffer views in `graphics heap part (tables and constants)` (91.7% single-use) or
 ///   `streaming GPU window` (100% single-use).
-/// High-reuse classes (`raw_twin`, `cbv | write-combined` 98.8% hit, `srv_at | cached` 77.9% hit,
-/// textures, null views) remain cached.
+/// High-reuse classes (`cbv | write-combined` 98.8% hit, `srv_at | cached` 77.9% hit, textures,
+/// null views) remain cached. Raw twins do not, whatever their class and however often one is
+/// used again (`raw_twin_bypass`): the card makes a raw buffer view in 33 ns, and a view found
+/// in the cache cost about 115 ns of the call (its shard's lock, the lookup, the copy).
 #[inline]
 pub(crate) fn should_bypass_class(from_cbv: bool, bypass_cls: u8) -> bool {
     if from_cbv {
@@ -163,10 +165,17 @@ fn should_bypass(from_cbv: bool, va: u64) -> bool {
     should_bypass_class(from_cbv, mem::view_cache_bypass_class(va as usize))
 }
 
-/// Whether a raw buffer twin at title address `va` takes the direct bypass path under `BypassMode::On`.
+/// Whether a raw twin of a buffer is made past the cache (in shadow mode: also made in the
+/// scratch slot): in every mode but off, in every memory class.
 #[inline]
-pub(crate) fn will_bypass_raw_buf(va: u64) -> bool {
-    bypass_mode() == BypassMode::On && va != 0 && should_bypass_class(false, mem::view_cache_bypass_class(va as usize))
+fn raw_twin_bypass(res: *mut c_void) -> bool {
+    !res.is_null() && bypass_mode() != BypassMode::Off
+}
+
+/// Whether a raw buffer twin takes the direct bypass path: under `BypassMode::On`, always.
+#[inline]
+pub(crate) fn will_bypass_raw_buf(_va: u64) -> bool {
+    bypass_mode() == BypassMode::On
 }
 
 /// Per-thread CPU-only scratch descriptor slot for `VICTORY_VIEW_CACHE_BYPASS=shadow` so the
@@ -745,14 +754,14 @@ pub(crate) fn srv_buf(
 
 /// Fast path for a raw-buffer twin SRV (`R32_TYPELESS`, `RAW`) whose `res` is already validated
 /// and bounds-clamped as a buffer in `raw_twin`. Skips `GetDesc()` and texture-format checks,
-/// and applies I2 (`VICTORY_VIEW_CACHE_BYPASS`) for single-use dynamic buffer classes (`va`).
+/// and is made straight at `dest` under I2 (`VICTORY_VIEW_CACHE_BYPASS`), past the cache.
 pub(crate) fn raw_buf_srv(
     dev: &ID3D12Device,
     res: *mut c_void,
     first: u64,
     n: u32,
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
-    va: u64,
+    _va: u64,
 ) {
     let first = if first % 4 != 0 {
         OFF_LINE.hit();
@@ -765,7 +774,7 @@ pub(crate) fn raw_buf_srv(
         let null = res.is_null() || n == 0;
         crate::views::truth::host_view(dest.ptr, if null { 0 } else { res as usize }, first * 4, n as u64 * 4);
     }
-    let bypass = !res.is_null() && should_bypass(false, va);
+    let bypass = raw_twin_bypass(res);
     let make = |at: D3D12_CPU_DESCRIPTOR_HANDLE, count_empty: bool| unsafe {
         MAKING.set(Some((res as usize, "a raw-twin shader-resource view", srv_words(Some(&d)))));
         let null = n == 0 && (!count_empty || EMPTY.hit() > 0);
@@ -788,21 +797,21 @@ pub(crate) fn raw_buf_srv(
 
 /// Fast path for a raw-buffer twin UAV (`R32_TYPELESS`, `RAW`) whose `res` is already validated
 /// and bounds-clamped as a buffer in `raw_twin`. Skips `GetDesc()` and texture-format checks,
-/// and applies I2 (`VICTORY_VIEW_CACHE_BYPASS`) for single-use dynamic buffer classes (`va`).
+/// and is made straight at `dest` under I2 (`VICTORY_VIEW_CACHE_BYPASS`), past the cache.
 pub(crate) fn raw_buf_uav(
     dev: &ID3D12Device,
     res: *mut c_void,
     first: u64,
     n: u32,
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
-    va: u64,
+    _va: u64,
 ) {
     let d = crate::raw_uav(first, n);
     if crate::views::truth::on() {
         let null = res.is_null() || n == 0;
         crate::views::truth::host_view(dest.ptr, if null { 0 } else { res as usize }, first * 4, n as u64 * 4);
     }
-    let bypass = !res.is_null() && should_bypass(false, va);
+    let bypass = raw_twin_bypass(res);
     let make = |at: D3D12_CPU_DESCRIPTOR_HANDLE, count_empty: bool| unsafe {
         MAKING.set(Some((res as usize, "a raw-twin unordered-access view", uav_words(Some(&d)))));
         let null = n == 0 && (!count_empty || EMPTY.hit() > 0);

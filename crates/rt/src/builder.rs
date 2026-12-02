@@ -116,6 +116,7 @@ pub struct BatchedDesc2 {
 /// arrived in the streaming pool reach the card before the build reads them.
 pub type Home<'a> = &'a dyn Fn(u64, u64) -> Option<u64>;
 
+use crate::stage;
 use crate::valid::{self, index_bytes};
 
 /// One entry of the per-geometry table (48 bytes), the game's own values from its description.
@@ -349,6 +350,7 @@ impl UploadPool {
             }
         }
         let alloc = if need <= 4 << 20 { need.next_power_of_two().max(256 << 10) } else { need.next_multiple_of(4 << 20) };
+        let _stage = stage::enter(stage::RT_ALLOC);
         let buf = buffer_unzeroed(dev, &heap(D3D12_HEAP_TYPE_UPLOAD), alloc, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         UPLOAD_GROWTH.hit();
         let mut ptr = std::ptr::null_mut();
@@ -514,19 +516,74 @@ impl ReadbackBlock {
     unsafe fn read_u64(&self, slot: u32) -> u64 {
         std::ptr::read_volatile((self.ptr as *const u64).add(slot as usize))
     }
-    unsafe fn read_misses(&self) -> u32 {
-        std::ptr::read_volatile(self.ptr as *const u32)
+    /// The instance misses counted in the low half of `slot`.
+    unsafe fn read_misses(&self, slot: u32) -> u32 {
+        std::ptr::read_volatile((self.ptr as *const u32).add(2 * slot as usize))
     }
 }
 
-/// One per-call read-back block awaiting GPU fence completion. Owned exclusively by `Builder`
-/// (standalone tests) or the fence-completion callback (`drain_for_release`) so `Structure` never
-/// pins the underlying `ID3D12Resource`.
+/// One call's slots of a read-back block awaiting GPU fence completion. Owned exclusively by
+/// `Builder` (standalone tests) or the fence-completion callback (`drain_for_release`) so
+/// `Structure` never pins the underlying `ID3D12Resource`. The calls of one list recording share
+/// a block ([`Shared`]): each has its own entry here, with its own slots.
 struct PendingReadback {
     rb: std::sync::Arc<ReadbackBlock>,
     any_patch: bool,
+    /// The slot of the call's miss counter (its first slot).
+    miss_slot: u32,
     misses_harvested: bool,
+    /// The block's slots holding compacted sizes, and the cells they go to.
     compacted: Vec<(u32, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
+}
+
+thread_local! {
+    /// The list recording the calling thread's builder call records in (gfx's number; 0: not known).
+    static RECORDING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The calling thread's builder calls record in list recording `id` (gfx's `list_recording`) while
+/// this lives: no other recording of any list has the number, and a buffer handed over for release
+/// in it outlives all of it. Such calls share buffers ([`Shared`]); with no number (0) every call
+/// takes its own.
+pub struct InRecording(u64);
+
+pub fn in_recording(id: u64) -> InRecording {
+    InRecording(RECORDING.replace(id))
+}
+
+impl Drop for InRecording {
+    fn drop(&mut self) {
+        RECORDING.set(self.0);
+    }
+}
+
+static SCRATCH_SHARED: host::Counter = host::Counter::new("rt: build calls whose scratch was their list recording's own (none taken from the pool)");
+static POST_SHARED: host::Counter = host::Counter::new("rt: build calls whose size reports went into their list recording's own buffers (none taken from the pools)");
+
+/// What the calls of one list recording share. Every build call begins with a barrier on all
+/// unordered access, so on one list the builds of one call are done before the next call's begin:
+/// the next call may use the same scratch. Its size reports go into further slots of one card
+/// buffer and one read-back block. Each buffer was handed over for release when it was taken, in
+/// its recording, so it stays until that recording has run; after that only another recording's
+/// entry can name it.
+struct Shared {
+    recording: u64,
+    /// The builds' scratch: its card address and bytes.
+    scratch: Option<(u64, u64)>,
+    /// The size reports' card buffer and read-back block, their slots (8 bytes each), and how
+    /// many are taken.
+    post: Option<(ID3D12Resource, std::sync::Arc<ReadbackBlock>, u32, u32)>,
+}
+
+/// One call's size reports: `slots` slots from `base` of a card buffer the builds write and of the
+/// read-back block they are copied to.
+struct Post {
+    gpu: ID3D12Resource,
+    rb: std::sync::Arc<ReadbackBlock>,
+    base: u32,
+    slots: u32,
+    /// The call's own buffers (no recording known): the card buffer's capacity, to give it back.
+    own: Option<u64>,
 }
 
 pub struct Builder {
@@ -544,6 +601,8 @@ pub struct Builder {
     /// `gfx::release_after_recorded_then` to harvest misses & compacted sizes and immediately
     /// recycle the `ReadbackBlock`; standalone tests keep them alive and harvest lazily).
     pending_readbacks: Vec<PendingReadback>,
+    /// The buffers of the latest list recordings that made builder calls ([`in_recording`]).
+    shared: Vec<Shared>,
     /// The per-geometry table: the processor's rows (free ranges reused), and the card's version,
     /// sub-allocated from a persistently-mapped upload slab (`GENERIC_READ`, immediately visible
     /// to every queue) and replaced on change.
@@ -643,6 +702,7 @@ unsafe fn buffer_with(
     if on_frame_thread {
         host::frames::add_rt_alloc();
     }
+    let _stage = stage::enter(stage::RT_ALLOC);
     let res = dev.CreateCommittedResource(hp, heap_flags, &desc, state, None, &mut r);
     let res = if res.is_err() && heap_flags != D3D12_HEAP_FLAG_NONE {
         dev.CreateCommittedResource(hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r)
@@ -668,6 +728,7 @@ unsafe fn buffer_with(
 }
 
 unsafe fn mapped(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> Option<Mapped> {
+    let _stage = stage::enter(stage::RT_ALLOC);
     let buf = buffer(dev, hp, size, uav, state)?;
     let mut ptr = std::ptr::null_mut();
     if buf.Map(0, None, Some(&mut ptr)).is_err() || ptr.is_null() {
@@ -1131,6 +1192,7 @@ unsafe fn index_top(at: u64, format: DXGI_FORMAT, count: u32, vertices: u32) -> 
     if at == 0 || count == 0 {
         return None;
     }
+    let _stage = stage::enter(stage::RT_UNPACK);
     static SEEN: std::sync::Mutex<Option<std::collections::HashMap<(u64, u32, usize), u32>>> = std::sync::Mutex::new(None);
     let key = (at, count, bytes);
     if let Some(&top) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
@@ -1194,12 +1256,10 @@ unsafe fn read_game_into(at: u64, dst: &mut [u8]) -> bool {
         Some(w) if at >= w.gpu as u64 && at - (w.gpu as u64) < w.window as u64 => w.cpu as u64 + (at - w.gpu as u64),
         _ => at,
     };
-    let t = std::time::Instant::now();
+    let _stage = stage::enter(stage::RT_READ);
     let mut got = 0usize;
     // SAFETY: a copy by the kernel into our own buffer; an unreadable source fails the call.
-    let ok = ReadProcessMemory(GetCurrentProcess(), cpu as *const _, dst.as_mut_ptr() as *mut _, dst.len(), Some(&mut got)).is_ok() && got == dst.len();
-    host::frames::add_rt_read_us(t.elapsed().as_micros() as u64);
-    ok
+    ReadProcessMemory(GetCurrentProcess(), cpu as *const _, dst.as_mut_ptr() as *mut _, dst.len(), Some(&mut got)).is_ok() && got == dst.len()
 }
 
 /// `len` bytes of the game's memory at game address `at`, as the processor reads them (a
@@ -1327,6 +1387,7 @@ impl Unpack<'_> {
     /// (`triangles` of them), and the largest vertex they name. None: not readable, or not a
     /// stream holding that many triangles.
     unsafe fn indices(&mut self, at: u64, triangles: u32, turned: bool) -> Option<(u64, u32)> {
+        let _stage = stage::enter(stage::RT_UNPACK);
         let key = (turned as u8, at, u64::from(triangles));
         // Refit fast path: verify the known stream length in one ReadProcessMemory into scratch.
         if let Some(&(expected_len, cached_hash, va, top)) = self.store.seen.get(&key) {
@@ -1372,6 +1433,7 @@ impl Unpack<'_> {
         if len > 64 << 20 {
             return None;
         }
+        let _stage = stage::enter(stage::RT_UNPACK);
         let n = len as usize;
         self.store.scratch.resize(n, 0);
         if !read_game_into(at, &mut self.store.scratch) {
@@ -1392,6 +1454,7 @@ impl Unpack<'_> {
     /// The card address of three floats a vertex for the `count` quantized vertices `stride`
     /// bytes apart at game address `at` (their header lies just before them). None: not readable.
     unsafe fn positions(&mut self, at: u64, stride: u64, count: u32) -> Option<u64> {
+        let _stage = stage::enter(stage::RT_UNPACK);
         let hdr_at = at.checked_sub(crate::packed::HEADER as u64)?;
         let data_len = if count == 0 { 0 } else { (count as usize - 1).checked_mul(stride as usize)?.checked_add(8)? };
         let total_len = crate::packed::HEADER.checked_add(data_len)?;
@@ -1635,7 +1698,7 @@ impl Builder {
             let image = include_str!("image.hlsl");
             let [a, b, c] = [s!("copy"), s!("vertices"), s!("compacted")].map(|e| pso_of(compile(image, e)));
             let image_pso = [a?, b?, c?];
-            let empty = build_empty_sync(&dev)?;
+            let empty = build_empty_sync(&dev, &root, [&pso, &image_pso[0], &image_pso[1], &image_pso[2]])?;
             let zeros = mapped(&dev, &heap(D3D12_HEAP_TYPE_UPLOAD), 256, false, D3D12_RESOURCE_STATE_GENERIC_READ)?.buf;
             let upload_pool = UploadPool::new();
             let mut upload_arena = UploadArena::new(4 << 20);
@@ -1662,6 +1725,7 @@ impl Builder {
                 retired_uploads,
                 retired: Vec::new(),
                 pending_readbacks: Vec::new(),
+                shared: Vec::new(),
                 rows: Vec::new(),
                 rows_free: Vec::new(),
                 rows_changed: false,
@@ -1768,6 +1832,7 @@ impl Builder {
         if !std::mem::take(&mut self.registry_changed) {
             return;
         }
+        let _stage = stage::enter(stage::RT_TABLES);
         let mut w: Vec<u32> = vec![self.registered.len() as u32, 0, 0, 0];
         for (&k, &(slot, n)) in &self.registered {
             w.extend([k as u32, (k >> 32) as u32, slot, n, k as u32, (k >> 32) as u32]);
@@ -1838,12 +1903,18 @@ impl Builder {
             i.Anonymous.pGeometryDescs = g.as_ptr();
         }
         let mut info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO = Default::default();
-        unsafe { self.dev.GetRaytracingAccelerationStructurePrebuildInfo(&i, &mut info) };
+        unsafe { self.sizes(&i, &mut info) };
         // The game sizes the destination from this: the image must fit there too.
         if images() {
             info.ResultDataMaxSizeInBytes = info.ResultDataMaxSizeInBytes.max(unsafe { image_shape(inputs) }.0);
         }
         info
+    }
+
+    /// The driver's sizes for inputs as the card will get them.
+    unsafe fn sizes(&self, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, info: &mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) {
+        let _stage = stage::enter(stage::RT_SIZES);
+        self.dev.GetRaytracingAccelerationStructurePrebuildInfo(inputs, info);
     }
 
     /// Our structure's GPU address for a game destination address.
@@ -1893,7 +1964,7 @@ impl Builder {
         let cb: Box<dyn FnOnce() + Send> = Box::new(move || {
             for pr in readbacks {
                 if pr.any_patch && !pr.misses_harvested {
-                    INST_NOT_FOUND.add(unsafe { pr.rb.read_misses() } as u64);
+                    INST_NOT_FOUND.add(unsafe { pr.rb.read_misses(pr.miss_slot) } as u64);
                 }
                 for (slot, cell) in pr.compacted {
                     let sz = unsafe { pr.rb.read_u64(slot) };
@@ -1901,7 +1972,9 @@ impl Builder {
                         cell.store(sz, std::sync::atomic::Ordering::Release);
                     }
                 }
-                // `pr.rb` drops here (last strong `Arc`) and returns to `ReadbackPool` immediately.
+                // `pr.rb` drops here. A call's own block returns to `ReadbackPool` at once; a
+                // list recording's block returns when its other calls' entries and the
+                // recording's `Shared` entry are gone too.
             }
             drop(uploads);
             pool.give_back(uavs);
@@ -1961,6 +2034,7 @@ impl Builder {
     /// The structure keyed at `key`, with room for `size` bytes: the one already there if it fits,
     /// else a new one, after evicting every structure whose game range meets [key, key + span).
     unsafe fn place(&mut self, key: u64, size: u64, span: u64, tlas: bool, short: bool) -> Option<&mut Structure> {
+        let _stage = stage::enter(stage::RT_PLACE);
         let end = key.saturating_add(span.max(1));
         let backing = mem::mapped_page_backing(key as usize);
         let fits = matches!(self.map.get(&key), Some(s) if s.size >= size && s.tlas == tlas);
@@ -2045,13 +2119,94 @@ impl Builder {
         // recorded list on another queue may not have been submitted yet).
         for pr in &mut self.pending_readbacks {
             if pr.any_patch && !pr.misses_harvested {
-                let m = pr.rb.read_misses();
+                let m = pr.rb.read_misses(pr.miss_slot);
                 if m != 0 {
                     INST_NOT_FOUND.add(m as u64);
                     pr.misses_harvested = true;
                 }
             }
         }
+    }
+
+    /// The calling thread's list recording's entry (the oldest of `KEPT` forgotten for a new
+    /// one); None when the recording is not known.
+    fn shared(&mut self) -> Option<&mut Shared> {
+        const KEPT: usize = 16;
+        let id = RECORDING.get();
+        if id == 0 {
+            return None;
+        }
+        match self.shared.iter().position(|s| s.recording == id) {
+            Some(k) => self.shared.get_mut(k),
+            None => {
+                if self.shared.len() >= KEPT {
+                    self.shared.remove(0);
+                }
+                self.shared.push(Shared { recording: id, scratch: None, post: None });
+                self.shared.last_mut()
+            }
+        }
+    }
+
+    /// `bytes` of scratch for one call's builds: its card address. In a known list recording the
+    /// recording's own scratch when it holds them (a larger one is taken when it does not, the
+    /// old one staying until the recording has run); else a buffer of the call's own.
+    unsafe fn scratch(&mut self, bytes: u64) -> Option<u64> {
+        /// A recording's first scratch holds at least this, so its later calls fit.
+        const FIRST: u64 = 1 << 20;
+        /// A larger one is at least twice the last, up to this.
+        const DOUBLED_TO: u64 = 64 << 20;
+        let held = self.shared().map(|s| s.scratch);
+        let want = match held {
+            Some(Some((va, size))) if size >= bytes => {
+                SCRATCH_SHARED.hit();
+                return Some(va);
+            }
+            Some(Some((_, size))) => bytes.max((size * 2).min(DOUBLED_TO)),
+            Some(None) => bytes.max(FIRST),
+            None => bytes,
+        };
+        let (buf, cap) = self.scratch_pool.take(&self.dev, want)?;
+        let va = buf.GetGPUVirtualAddress();
+        self.retired_uav.push(SendBuf { buf, size: cap });
+        if let Some(s) = self.shared() {
+            s.scratch = Some((va, cap));
+        }
+        Some(va)
+    }
+
+    /// `slots` slots for one call's size reports. In a known list recording the next of the
+    /// recording's own card buffer and read-back block (new ones when they are full, the old
+    /// staying until the recording has run); else buffers of the call's own.
+    unsafe fn post_slots(&mut self, slots: u32) -> Option<Post> {
+        /// A recording's buffers hold at least this many slots.
+        const SLOTS: u32 = 512;
+        if let Some(Some((gpu, rb, room, taken))) = self.shared().map(|s| s.post.as_mut()) {
+            if *taken + slots <= *room {
+                let base = *taken;
+                *taken += slots;
+                POST_SHARED.hit();
+                return Some(Post { gpu: gpu.clone(), rb: rb.clone(), base, slots, own: None });
+            }
+        }
+        let known = RECORDING.get() != 0;
+        let room = if known { slots.max(SLOTS) } else { slots };
+        let bytes = (room as u64 * 8).max(256);
+        let (gpu, cap) = self.scratch_pool.take(&self.dev, bytes)?;
+        let Some(rb) = self.readback_pool.take(&self.dev, bytes) else {
+            self.retired_uav.push(SendBuf { buf: gpu, size: cap });
+            return None;
+        };
+        if !known {
+            return Some(Post { gpu, rb, base: 0, slots, own: Some(cap) });
+        }
+        // The read-back block is held by the recording's entry and by each call's
+        // `PendingReadback` until that call's slots are harvested.
+        self.retired_uav.push(SendBuf { buf: gpu.clone(), size: cap });
+        if let Some(s) = self.shared() {
+            s.post = Some((gpu.clone(), rb.clone(), room, slots));
+        }
+        Some(Post { gpu, rb, base: 0, slots, own: None })
     }
 
     /// `span`: the game's reservation at the destination when known otherwise (rehydrate);
@@ -2154,7 +2309,7 @@ impl Builder {
         }
         inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags);
         let mut info = Default::default();
-        self.dev.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+        self.sizes(&inputs, &mut info);
         // Always reserve at least what the driver reports for this build (`ResultDataMaxSizeInBytes`).
         // A compacted copy, rehydrated source, or growing top-level structure can have a recorded
         // slot smaller than `ResultDataMaxSizeInBytes`; sizing an out-of-place update from `src.size`
@@ -2167,7 +2322,7 @@ impl Builder {
             src_va = 0;
             inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags);
             info = Default::default();
-            self.dev.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+            self.sizes(&inputs, &mut info);
             if src_key == key {
                 span = span.or(self.map.get(&key).map(|s| s.span));
             }
@@ -2184,7 +2339,7 @@ impl Builder {
                 let mut g = inputs;
                 g.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(game_flags & !PERFORM_UPDATE);
                 let mut gi = Default::default();
-                self.dev.GetRaytracingAccelerationStructurePrebuildInfo(&g, &mut gi);
+                self.sizes(&g, &mut gi);
                 gi.ResultDataMaxSizeInBytes
             };
             told.max(shape.as_ref().map_or(0, |s| s.0))
@@ -2256,6 +2411,7 @@ impl Builder {
     /// that exceed a rehydrate blob's room or lack a writable buffer home at `key` are hosted in
     /// our `memdir`-mapped side-image pool and pointed to by `patch.hlsl` in each instance record.
     unsafe fn image_plan(&mut self, key: u64, tlas: bool, n: u32, shape: (u64, Vec<(u32, u32)>), geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC], room: Option<u64>) -> Option<ImagePlan> {
+        let _stage = stage::enter(stage::RT_IMAGE);
         let (bytes, shape) = shape;
         let bytes = if tlas { img::tlas_image_size(n) } else { bytes };
         let old_image = self.map[&key].image;
@@ -2420,6 +2576,7 @@ impl Builder {
     /// The geometry table's rows to the card, if any changed.
     unsafe fn flush_rows(&mut self) {
         if std::mem::take(&mut self.rows_changed) {
+            let _stage = stage::enter(stage::RT_TABLES);
             let Some(g) = self.upload_arena.alloc(&self.dev, &self.upload_pool, bytes(&self.rows), &mut self.retired_uploads) else {
                 self.rows_changed = true;
                 return;
@@ -2436,6 +2593,7 @@ impl Builder {
         if let Some((_, va, n)) = self.keys_last {
             return Some((va, n));
         }
+        let _stage = stage::enter(stage::RT_TABLES);
         // With images, a bottom level without one is not listed: its instances get the empty
         // structure and mask 0 (counted), not candidates in a structure the game's walk would
         // test whatever bytes lie at the destination for.
@@ -2475,35 +2633,32 @@ impl Builder {
                 self.register(p.key, p.desc.Inputs.NumDescs);
             }
         }
+        let _stage = stage::enter(stage::RT_RECORD);
         let total: u64 = plans.iter().map(|p| align(p.scratch)).sum();
-        let Some((scratch_buf, scratch_cap)) = self.scratch_pool.take(&self.dev, total) else {
+        let Some(scratch) = self.scratch(total) else {
             self.flush_registry();
             return false;
         };
-        let scratch = scratch_buf.GetGPUVirtualAddress();
-        self.retired_uav.push(SendBuf { buf: scratch_buf, size: scratch_cap });
         let any_patch = plans.iter().any(|p| self.map.contains_key(&p.key) && p.patch.is_some());
         let compact_count = plans.iter().filter(|p| self.map.contains_key(&p.key) && p.ours).count() as u32;
         let call_post = if any_patch || compact_count != 0 {
-            let post_bytes = ((1 + compact_count) as u64 * 8).max(256);
-            let Some((gpu, cap)) = self.scratch_pool.take(&self.dev, post_bytes) else {
+            let Some(post) = self.post_slots(1 + compact_count) else {
                 self.flush_registry();
                 return false;
             };
-            let Some(rb) = self.readback_pool.take(&self.dev, post_bytes) else {
-                self.retired_uav.push(SendBuf { buf: gpu, size: cap });
-                self.flush_registry();
-                return false;
-            };
-            // Zero slot 0 (miss counter) and leave `gpu` explicitly in UNORDERED_ACCESS so the
-            // trailing UAV -> COPY_SOURCE transition is always valid regardless of which builds run.
-            list.CopyBufferRegion(&gpu, 0, &self.zeros, 0, 8);
-            transition(list, &gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            Some((gpu, cap, rb, post_bytes))
+            // Zero the call's first slot (its miss counter) and leave the buffer explicitly in
+            // UNORDERED_ACCESS so the trailing UAV -> COPY_SOURCE transition is always valid
+            // regardless of which builds run. Every transition is explicit: a recording's buffer
+            // serves several calls of one list, each from COMMON and back to it.
+            transition(list, &post.gpu, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            list.CopyBufferRegion(&post.gpu, post.base as u64 * 8, &self.zeros, 0, 8);
+            transition(list, &post.gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Some(post)
         } else {
             None
         };
-        let post_va = call_post.as_ref().map_or(0, |c| c.0.GetGPUVirtualAddress());
+        // The call's slots: slot 0 its miss counter, the compacted sizes from slot 1.
+        let post_va = call_post.as_ref().map_or(0, |c| c.gpu.GetGPUVirtualAddress() + c.base as u64 * 8);
         // Earlier work on structures or geometry buffers this call reads on this list.
         uav_barrier(list);
         let mut off = 0;
@@ -2562,10 +2717,12 @@ impl Builder {
                     DestBuffer: post_va + slot as u64 * 8,
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                 });
-                if let Some((_, _, ref rb, _)) = call_post {
+                if let Some(post) = &call_post {
+                    // The slot in the block: the call's slots start at `post.base`.
+                    let at = post.base + slot;
                     let cell = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                    call_compacted.push((slot, std::sync::Arc::clone(&cell)));
-                    self.map.get_mut(&p.key).unwrap().compacted = Some((cell, std::sync::Arc::downgrade(rb), slot));
+                    call_compacted.push((at, std::sync::Arc::clone(&cell)));
+                    self.map.get_mut(&p.key).unwrap().compacted = Some((cell, std::sync::Arc::downgrade(&post.rb), at));
                 }
                 Some(slot)
             } else {
@@ -2602,16 +2759,21 @@ impl Builder {
             self.write_images(list, &images, &compacted, post_va);
             patched = true;
         }
-        if let Some((post_gpu, post_cap, post_rb, post_bytes)) = call_post {
-            // Copy this call's own postbuild/miss values to its read-back buffer; return to COMMON
-            // before recycling via `retired_uav` once the card finishes.
-            transition(list, &post_gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            list.CopyBufferRegion(post_rb.buf(), 0, &post_gpu, 0, post_bytes);
-            transition(list, &post_gpu, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-            self.retired_uav.push(SendBuf { buf: post_gpu, size: post_cap });
+        if let Some(post) = call_post {
+            // Copy this call's own postbuild/miss values to their slots of the read-back block;
+            // return to COMMON for the recording's next call, or before recycling via
+            // `retired_uav` once the card finishes.
+            let (at, bytes) = (post.base as u64 * 8, post.slots as u64 * 8);
+            transition(list, &post.gpu, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list.CopyBufferRegion(post.rb.buf(), at, &post.gpu, at, bytes);
+            transition(list, &post.gpu, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            if let Some(cap) = post.own {
+                self.retired_uav.push(SendBuf { buf: post.gpu, size: cap });
+            }
             self.pending_readbacks.push(PendingReadback {
-                rb: post_rb,
+                rb: post.rb,
                 any_patch,
+                miss_slot: post.base,
                 misses_harvested: false,
                 compacted: call_compacted,
             });
@@ -2625,6 +2787,7 @@ impl Builder {
     /// bottom level's vertex passes, then each compacted size the game is told: (its home, our
     /// slot, the image's bytes). The builds' results and our slots are complete first.
     unsafe fn write_images(&mut self, list: &ID3D12GraphicsCommandList4, images: &[ImagePlan], compacted: &[(u64, u32, u64)], post_va: u64) {
+        let _stage = stage::enter(stage::RT_IMAGE);
         uav_barrier(list);
         list.SetComputeRootSignature(&self.root);
         for im in images {
@@ -2740,9 +2903,13 @@ impl Builder {
             self.drop_key(dest);
             return false;
         }
-        list.CopyRaytracingAccelerationStructure(dva, va, mode);
+        {
+            let _stage = stage::enter(stage::RT_RECORD);
+            list.CopyRaytracingAccelerationStructure(dva, va, mode);
+        }
         self.flush_rows();
         COPIES.hit();
+        let _stage = stage::enter(stage::RT_IMAGE);
         let Some((sig, bytes, src_side)) = image else { return false };
         let from = src_side.map(|a| a.card_va).or_else(|| crate::dest_home(src, bytes));
         let old_dest_side = self.map[&dest].image.and_then(|(_, _, side)| side);
@@ -2862,10 +3029,129 @@ impl Builder {
     }
 }
 
+static FIRST_USES: host::Counter = host::Counter::new("rt: kinds of builder work done once at the builder's making (the driver's first use of each is then not in a frame's call)");
+
+/// Whether the builder's making does each kind of its work once (`VICTORY_RT_PREWARM=0`: not).
+fn first_uses_on() -> bool {
+    std::env::var("VICTORY_RT_PREWARM").as_deref() != Ok("0")
+}
+
+/// Each kind of work a world's frames record, done once on the builder's own list over the empty
+/// structure's triangle: bottom-level builds with the flags the game's builds carry and a
+/// compacted size written, their refits, a size report after the build, a compacting copy and a
+/// clone, top levels of one instance and their refits, and one thread group of each pass of ours
+/// (their counts 0: nothing is read or written). A driver that makes its own programs for a kind
+/// of work at the first call of that kind does it here. Measured on the card with its program
+/// cache empty (`a_build_calls_stages_on_the_card`): the first build that reports a compacted
+/// size took 650 ms inside the recording call, the first top level 370 ms, the first compacting
+/// copy 54 ms. `kept`: what the list names, to outlive its run. None: a buffer was refused (the
+/// work so far stays recorded and valid).
+unsafe fn first_uses(
+    dev: &ID3D12Device5,
+    list: &ID3D12GraphicsCommandList4,
+    geometry: &[D3D12_RAYTRACING_GEOMETRY_DESC; 1],
+    read: u64,
+    empty: u64,
+    root: &ID3D12RootSignature,
+    passes: [&ID3D12PipelineState; 4],
+    kept: &mut Vec<ID3D12Resource>,
+) -> Option<()> {
+    let dh = heap(D3D12_HEAP_TYPE_DEFAULT);
+    let structure = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+    // One build or refit of `inputs`: its structure's address. A barrier first: the work before
+    // it (the empty structure, the build a refit or a copy reads) is done.
+    let build = |inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, source: u64, report: Option<u64>, kept: &mut Vec<ID3D12Resource>| -> Option<u64> {
+        let mut info = Default::default();
+        dev.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+        let dest = match source {
+            0 => {
+                let b = buffer(dev, &dh, info.ResultDataMaxSizeInBytes, true, structure)?;
+                let va = b.GetGPUVirtualAddress();
+                kept.push(b);
+                va
+            }
+            va => va,
+        };
+        let scratch = buffer(dev, &dh, info.ScratchDataSizeInBytes.max(info.UpdateScratchDataSizeInBytes), true, D3D12_RESOURCE_STATE_COMMON)?;
+        let d = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { DestAccelerationStructureData: dest, Inputs: inputs, SourceAccelerationStructureData: source, ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress() };
+        kept.push(scratch);
+        let post = report.map(|at| [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC { DestBuffer: at, InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE }]);
+        uav_barrier(list);
+        list.BuildRaytracingAccelerationStructure(&d, post.as_ref().map(|p| &p[..]));
+        FIRST_USES.hit();
+        Some(dest)
+    };
+    // The size reports' buffer, also what the passes of ours are given to write.
+    let reports = buffer(dev, &dh, 256, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+    let report = reports.GetGPUVirtualAddress();
+    kept.push(reports);
+    let bottom = |flags: i32| D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags),
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geometry.as_ptr() },
+    };
+    let mut compactable = 0;
+    for speed in [FAST_TRACE, FAST_BUILD] {
+        compactable = build(bottom(ALLOW_COMPACTION | speed), 0, Some(report), kept)?;
+        let updatable = build(bottom(ALLOW_COMPACTION | ALLOW_UPDATE | speed), 0, Some(report + 8), kept)?;
+        build(bottom(ALLOW_COMPACTION | ALLOW_UPDATE | PERFORM_UPDATE | speed), updatable, None, kept)?;
+    }
+    uav_barrier(list);
+    list.EmitRaytracingAccelerationStructurePostbuildInfo(&D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC { DestBuffer: report + 16, InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE }, &[compactable]);
+    let mut info = Default::default();
+    dev.GetRaytracingAccelerationStructurePrebuildInfo(&bottom(ALLOW_COMPACTION | FAST_BUILD), &mut info);
+    for mode in [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE] {
+        let copy = buffer(dev, &dh, info.ResultDataMaxSizeInBytes, true, structure)?;
+        list.CopyRaytracingAccelerationStructure(copy.GetGPUVirtualAddress(), compactable, mode);
+        kept.push(copy);
+        FIRST_USES.hit();
+    }
+    // One instance of the empty structure: an identity transform, mask 0xff.
+    let instance = mapped(dev, &heap(D3D12_HEAP_TYPE_UPLOAD), 256, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    let mut words = [0u32; 16];
+    (words[0], words[5], words[10]) = (1f32.to_bits(), 1f32.to_bits(), 1f32.to_bits());
+    words[12] = 0xff << 24;
+    (words[14], words[15]) = (empty as u32, (empty >> 32) as u32);
+    std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, instance.ptr, 64);
+    let instances = instance.buf.GetGPUVirtualAddress();
+    kept.push(instance.buf);
+    let top = |flags: i32| D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags),
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: instances },
+    };
+    for speed in [0, FAST_TRACE, FAST_BUILD] {
+        build(top(speed), 0, None, kept)?;
+        let updatable = build(top(ALLOW_UPDATE | speed), 0, None, kept)?;
+        build(top(ALLOW_UPDATE | PERFORM_UPDATE | speed), updatable, None, kept)?;
+    }
+    // The passes of ours: every count 0, so each thread returns at its first test (the compacted
+    // size pass has none: it writes 8 bytes of the reports' buffer).
+    uav_barrier(list);
+    list.SetComputeRootSignature(root);
+    for pass in passes {
+        list.SetPipelineState(pass);
+        list.SetComputeRoot32BitConstants(0, 12, [0u32; 12].as_ptr() as *const c_void, 0);
+        for k in 1..=3 {
+            list.SetComputeRootShaderResourceView(k, read);
+        }
+        for k in 4..=7 {
+            list.SetComputeRootUnorderedAccessView(k, report);
+        }
+        list.Dispatch(1, 1, 1);
+        FIRST_USES.hit();
+    }
+    Some(())
+}
+
 /// One degenerate triangle at the origin: a valid structure that no ray hits, built synchronously
 /// once in `Builder::new` so it is complete on the card before any command list on any queue
-/// references it.
-unsafe fn build_empty_sync(dev: &ID3D12Device5) -> Option<ID3D12Resource> {
+/// references it. The same list then does each kind of the builder's work once ([`first_uses`]).
+unsafe fn build_empty_sync(dev: &ID3D12Device5, root: &ID3D12RootSignature, passes: [&ID3D12PipelineState; 4]) -> Option<ID3D12Resource> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
     let vb = buffer(dev, &heap(D3D12_HEAP_TYPE_DEFAULT), 256, false, D3D12_RESOURCE_STATE_COMMON)?;
@@ -2910,6 +3196,10 @@ unsafe fn build_empty_sync(dev: &ID3D12Device5) -> Option<ID3D12Resource> {
         ScratchAccelerationStructureData: sc.GetGPUVirtualAddress(),
     };
     list.BuildRaytracingAccelerationStructure(&d, None);
+    let mut kept = Vec::new();
+    if first_uses_on() {
+        let _ = first_uses(dev, &list, &g, vb.GetGPUVirtualAddress(), s.GetGPUVirtualAddress(), root, passes, &mut kept);
+    }
     if list.Close().is_err() {
         return host::stop!("rt: could not close init list for empty structure", None);
     }
@@ -3178,7 +3468,7 @@ mod index_tests {
             assert_eq!(rb_pool.free.lock().unwrap().0.len(), 1, "ReadbackBlock returns to pool on last drop");
             let b2 = rb_pool.take(&dev, 256).unwrap();
             assert_eq!(b2.ptr, ptr1, "ReadbackPool must reuse recycled block");
-            assert_eq!(b2.read_misses(), 0, "reused ReadbackBlock must be zeroed");
+            assert_eq!(b2.read_misses(0), 0, "reused ReadbackBlock must be zeroed");
 
             // Unpack cache: single-read positions & plain hit on unchanged bytes and detect in-place mutation.
             let mut store = super::Unpacked::default();
@@ -3294,6 +3584,7 @@ mod index_tests {
             b.pending_readbacks.push(super::PendingReadback {
                 rb,
                 any_patch: false,
+                miss_slot: 0,
                 misses_harvested: false,
                 compacted: vec![(1, Arc::clone(&cell))],
             });

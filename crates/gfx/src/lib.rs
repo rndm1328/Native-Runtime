@@ -1148,6 +1148,9 @@ pub(crate) struct ListPre {
     pub(crate) sched_state: AtomicU8,
     /// Lists: upload buffers of slot 148 (processor address, bytes, buffer) and the last's bytes used.
     uploads: Mutex<(Vec<(usize, usize, ID3D12Resource)>, usize)>,
+    /// Lists: the number of the recording that made the list a holder last (`holding`; 0: none
+    /// yet). No two recordings of any list share a number.
+    recording: AtomicU64,
 }
 
 impl ListPre {
@@ -1500,6 +1503,16 @@ pub fn real_list4(game_list: *mut c_void) -> Option<ID3D12GraphicsCommandList4> 
         holding(game_list);
     }
     l
+}
+/// For `rt`, after `real_list4`: the number of the list's recording now, which no other recording
+/// of this or any list has (0: not a list of ours). What is released after the lists recorded so
+/// far (`release_after_recorded`) outlives the whole of this recording, so a buffer handed over
+/// in it may serve the recording's later calls too; under another number it may not.
+pub fn list_recording(game_list: *mut c_void) -> u64 {
+    if kind_of(game_list) != Some(Kind::List) {
+        return 0;
+    }
+    pre_list(game_list).recording.load(Relaxed)
 }
 /// For `rt`, after it set its own compute state on a game list: put back the game's last compute
 /// root signature and pipeline. (Its compute root arguments join this when gfx writes those slots.)
@@ -7486,10 +7499,12 @@ fn map_regions(regions: Vec<(u64, Vec<[u32; 3]>)>) {
 /// with a pipeline: the PC list references it) until its submission (or, one that runs again,
 /// its reset) or its release.
 pub(crate) fn holding(list: *mut c_void) {
+    static RECORDINGS: AtomicU64 = AtomicU64::new(0);
     let mut open = OPEN_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     let p = pre(list);
     if !p.holder.load(Relaxed) {
         open.push(list as usize);
+        pre_list(list).recording.store(RECORDINGS.fetch_add(1, Relaxed) + 1, Relaxed);
         p.holder.store(true, Relaxed);
     }
 }

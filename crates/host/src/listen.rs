@@ -19,13 +19,81 @@ use std::sync::{Mutex, OnceLock};
 
 /// The most callers kept per (table, slot); the rest are counted.
 const CALLERS: usize = 32;
+// A caller's index shares a word with a time stamp in the thunk's frame (`before`).
+const _: () = assert!(CALLERS < 64);
 
-/// Lock-free per-caller slot: hot `before()`/`after()` paths scan `0..callers_len` and update
-/// counts/args/return values atomically without acquiring any mutex. `register` is only locked
-/// once per distinct caller return address (at most `CALLERS` times per site for the whole run).
+/// The threads that count a caller's calls in a cell of their own; the rest share the last cell.
+const COUNT_CELLS: usize = 64;
+
+/// One thread's count of one caller's calls, on a cache line of its own.
+#[repr(align(64))]
+struct CountCell(AtomicU64);
+
+/// A caller's calls by thread. A listened call writes nothing another thread reads or writes: its
+/// count is a plain load and store of the calling thread's own cell. Shared counts cost every
+/// call a locked add, and the game's recording threads call one entry from one place side by
+/// side, so each call also waited for the line the count is on: 335 ns a call with eight threads,
+/// against 14 ns alone (`a_listened_calls_cost`).
+struct Counts(Box<[CountCell; COUNT_CELLS]>);
+
+impl Counts {
+    fn new() -> Counts {
+        Counts(Box::new([const { CountCell(AtomicU64::new(0)) }; COUNT_CELLS]))
+    }
+    #[inline]
+    fn one_more(&self) {
+        let k = my_count_cell();
+        let cell = &self.0[k].0;
+        if k < COUNT_CELLS - 1 {
+            // This thread's own cell: no other thread writes it.
+            cell.store(cell.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
+        } else {
+            cell.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn sum(&self) -> u64 {
+        self.0.iter().map(|c| c.0.load(Ordering::Relaxed)).sum()
+    }
+}
+
+/// Count cells given back by threads that ended (their counts stay in them; the next new thread
+/// goes on in the cell).
+static FREE_COUNT_CELLS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The calling thread's count cell, given back when the thread ends.
+struct MyCountCell(usize);
+impl Drop for MyCountCell {
+    fn drop(&mut self) {
+        if self.0 < COUNT_CELLS - 1 {
+            if let Ok(mut free) = FREE_COUNT_CELLS.lock() {
+                free.push(self.0);
+            }
+        }
+    }
+}
+thread_local! {
+    static MY_COUNT_CELL: MyCountCell = {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let given_back = FREE_COUNT_CELLS.lock().ok().and_then(|mut f| f.pop());
+        MyCountCell(given_back.unwrap_or_else(|| NEXT.fetch_add(1, Ordering::Relaxed).min(COUNT_CELLS - 1)))
+    };
+}
+
+/// The calling thread's cell: its own, or the shared last one (past `COUNT_CELLS - 1` threads at
+/// once, or a thread that is ending).
+#[inline]
+fn my_count_cell() -> usize {
+    MY_COUNT_CELL.try_with(|c| c.0).unwrap_or(COUNT_CELLS - 1)
+}
+
+/// Lock-free per-caller slot: hot `before()`/`after()` paths scan `0..callers_len` and count the
+/// call without acquiring any mutex. `register` is only locked once per distinct caller return
+/// address (at most `CALLERS` times per site for the whole run). The latest call's arguments and
+/// result are kept only while a watch is armed (`ARMED`: the acceptance report reads them).
 struct CallerSlot {
     ret: AtomicUsize,
-    calls: AtomicU64,
+    /// Made when the caller is registered, before `callers_len` shows the slot.
+    calls: OnceLock<Counts>,
     /// The frame of its first call (presents so far), -1 before the first present.
     first_frame: AtomicI64,
     first_args: [AtomicU64; 4],
@@ -42,7 +110,7 @@ impl CallerSlot {
     const fn new() -> Self {
         Self {
             ret: AtomicUsize::new(0),
-            calls: AtomicU64::new(0),
+            calls: OnceLock::new(),
             first_frame: AtomicI64::new(-1),
             first_args: [const { AtomicU64::new(0) }; 4],
             first_ret_set: AtomicBool::new(false),
@@ -52,6 +120,22 @@ impl CallerSlot {
             last_ret: AtomicU64::new(0),
             accepted: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
+        }
+    }
+    /// The caller's calls so far, over every thread.
+    fn calls(&self) -> u64 {
+        self.calls.get().map_or(0, Counts::sum)
+    }
+    /// One more call, with its arguments when the latest call's are kept.
+    #[inline]
+    fn called(&self, args: &[u64; 4]) {
+        if let Some(c) = self.calls.get() {
+            c.one_more();
+        }
+        if ARMED.load(Ordering::Relaxed) {
+            for (dst, &val) in self.last_args.iter().zip(args.iter()) {
+                dst.store(val, Ordering::Relaxed);
+            }
         }
     }
     #[inline]
@@ -75,13 +159,22 @@ impl CallerSlot {
 pub(crate) struct Site {
     table: String,
     slot: u32,
+    /// The entry as the frame meter's start gap names it: `table[slot]`, or the export's name.
+    name: String,
     target: usize,
     order: AtomicU64,
-    calls: AtomicU64,
     callers_len: AtomicUsize,
     callers: Box<[CallerSlot; CALLERS]>,
     register: Mutex<()>,
     overflow: AtomicU64,
+}
+
+impl Site {
+    /// Every call of the entry so far: its kept callers' and the others'.
+    fn calls(&self) -> u64 {
+        let len = self.callers_len.load(Ordering::Acquire);
+        self.callers[..len].iter().map(CallerSlot::calls).sum::<u64>() + self.overflow.load(Ordering::Relaxed)
+    }
 }
 
 static SITES: Mutex<Vec<&'static Site>> = Mutex::new(Vec::new());
@@ -109,9 +202,9 @@ pub fn listen(table: &str, slot: u32, f: usize) -> usize {
     let s: &'static Site = Box::leak(Box::new(Site {
         table: table.to_string(),
         slot,
+        name: if table.contains('!') { table.to_string() } else { format!("{table}[{slot}]") },
         target: f,
         order: AtomicU64::new(0),
-        calls: AtomicU64::new(0),
         callers_len: AtomicUsize::new(0),
         callers: Box::new([const { CallerSlot::new() }; CALLERS]),
         register: Mutex::new(()),
@@ -193,10 +286,7 @@ fn register_caller(s: &Site, ret: usize, args: &[u64; 4]) -> u64 {
     for i in 0..len {
         let slot = &s.callers[i];
         if slot.ret.load(Ordering::Relaxed) == ret {
-            slot.calls.fetch_add(1, Ordering::Relaxed);
-            for (dst, &val) in slot.last_args.iter().zip(args.iter()) {
-                dst.store(val, Ordering::Relaxed);
-            }
+            slot.called(args);
             return i as u64 + 1;
         }
     }
@@ -204,7 +294,7 @@ fn register_caller(s: &Site, ret: usize, args: &[u64; 4]) -> u64 {
         let p = crate::meter::presents();
         let slot = &s.callers[len];
         slot.ret.store(ret, Ordering::Relaxed);
-        slot.calls.store(1, Ordering::Relaxed);
+        slot.calls.get_or_init(Counts::new).one_more();
         slot.first_frame.store(if p == 0 { -1 } else { p as i64 }, Ordering::Relaxed);
         for (i, &val) in args.iter().enumerate() {
             slot.first_args[i].store(val, Ordering::Relaxed);
@@ -228,37 +318,41 @@ extern "C" fn before(s: &Site, ret: usize, args: &[u64; 4], idx: &mut u64) -> us
             crate::meter::boot(&if s.table.contains('!') { format!("first call {}", s.table) } else { format!("first call {}[{}]", s.table, s.slot) });
         }
     }
-    s.calls.fetch_add(1, Ordering::Relaxed);
     let len = s.callers_len.load(Ordering::Acquire);
     let mut found = 0u64;
     for i in 0..len {
         let slot = &s.callers[i];
         if slot.ret.load(Ordering::Relaxed) == ret {
-            slot.calls.fetch_add(1, Ordering::Relaxed);
-            for (dst, &val) in slot.last_args.iter().zip(args.iter()) {
-                dst.store(val, Ordering::Relaxed);
-            }
+            slot.called(args);
             found = i as u64 + 1;
             break;
         }
     }
-    *idx = if found != 0 {
-        found
-    } else {
-        register_caller(s, ret, args)
-    };
+    let found = if found != 0 { found } else { register_caller(s, ret, args) };
+    // The caller's index (at most `CALLERS`) in the low 6 bits; above them the time now while the
+    // frame meter's start gap is open (0: closed), which `after` takes the call's length from.
+    *idx = found | crate::frames::gap_call_begins() << 6;
     unsafe { SetLastError(err) };
     s.target
 }
 
-extern "C" fn after(s: &Site, idx: u64, rax: u64) {
+extern "C" fn after(s: &'static Site, idx: u64, rax: u64) {
+    let began = idx >> 6;
+    if began != 0 {
+        let err = unsafe { GetLastError() };
+        crate::frames::gap_call_ends(began, &s.name);
+        unsafe { SetLastError(err) };
+    }
+    let idx = idx & 63;
     if idx == 0 {
         return;
     }
     let slot = &s.callers[idx as usize - 1];
-    slot.last_ret.store(rax, Ordering::Relaxed);
-    if !slot.last_ret_set.load(Ordering::Relaxed) {
-        slot.last_ret_set.store(true, Ordering::Release);
+    if ARMED.load(Ordering::Relaxed) {
+        slot.last_ret.store(rax, Ordering::Relaxed);
+        if !slot.last_ret_set.load(Ordering::Relaxed) {
+            slot.last_ret_set.store(true, Ordering::Release);
+        }
     }
     if !slot.first_ret_set.load(Ordering::Relaxed) {
         slot.first_ret.store(rax, Ordering::Relaxed);
@@ -308,7 +402,7 @@ fn totals_now() -> (u64, u64, u64) {
     let Ok(sites) = SITES.try_lock() else { return (0, 0, 0) };
     let (mut j, mut r, mut all) = (0, 0, 0);
     for s in sites.iter() {
-        all += s.calls.load(Ordering::Relaxed);
+        all += s.calls();
         let len = s.callers_len.load(Ordering::Acquire);
         for i in 0..len {
             let x = &s.callers[i];
@@ -374,7 +468,7 @@ fn write_calls() {
                 let first_args = x.first_args_val();
                 let args = first_args.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(",");
                 let ret = x.first_ret_val().map_or("-".into(), |r| format!("{r:#x}"));
-                let calls = x.calls.load(Ordering::Relaxed);
+                let calls = x.calls();
                 let accepted = x.accepted.load(Ordering::Relaxed);
                 let rejected = x.rejected.load(Ordering::Relaxed);
                 let unjudged = calls.saturating_sub(accepted + rejected);
@@ -532,7 +626,7 @@ fn write_holes() {
 
 /// The run's one summary line: methods called, unwritten, rejected, unjudged.
 fn summary() {
-    let called = SITES.try_lock().map(|s| s.iter().filter(|x| x.calls.load(Ordering::Relaxed) > 0).count()).unwrap_or(0);
+    let called = SITES.try_lock().map(|s| s.iter().filter(|x| x.calls() > 0).count()).unwrap_or(0);
     let unwritten = HOLES.try_lock().map(|h| h.len()).unwrap_or(0);
     let (_, rejected, unjudged) = totals_now();
     crate::log!("SUMMARY methods called {called}, unwritten {unwritten}, rejected {rejected}, unjudged {unjudged}");
@@ -944,6 +1038,43 @@ mod tests {
         let _ = std::fs::remove_file(file());
     }
 
+    /// What a listened entry adds to a call, alone and with eight threads calling the one entry
+    /// from the one place (as the game's recording threads call a list slot): nanoseconds a call
+    /// through the thunk, beside the entry called directly. A wall-clock measurement, run by name:
+    /// `cargo test --release -p host --lib a_listened_calls_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn a_listened_calls_cost() {
+        let _l = serial();
+        std::env::set_var("VICTORY_LISTEN", "1");
+        assert!(on());
+        type F = unsafe extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64;
+        let direct: F = add;
+        let listened: F = unsafe { std::mem::transmute(listen("cost table", 1, add as *const () as usize)) };
+        #[inline(never)]
+        fn calls(f: F, n: u64) -> u64 {
+            let mut sum = 0;
+            for k in 0..n {
+                sum += unsafe { std::hint::black_box(f)(k, 2, 3, 4, 5, 6) };
+            }
+            sum
+        }
+        const N: u64 = 4_000_000;
+        for threads in [1usize, 8] {
+            let mut ns = [0.0f64; 2];
+            for (which, f) in [direct, listened].into_iter().enumerate() {
+                let t = std::time::Instant::now();
+                let hs: Vec<_> = (0..threads).map(|_| std::thread::spawn(move || calls(f, N))).collect();
+                for h in hs {
+                    std::hint::black_box(h.join().unwrap());
+                }
+                // Every thread's own nanoseconds a call (they run side by side).
+                ns[which] = t.elapsed().as_nanos() as f64 / N as f64;
+            }
+            println!("{threads} thread(s): {:.1} ns a call direct, {:.1} ns listened: the listener adds {:.1} ns a call", ns[0], ns[1], ns[1] - ns[0]);
+        }
+    }
+
     /// A gathering run: an unwritten method answers E_NOTIMPL and an unwritten import 0, the
     /// caller goes on, and the file lists both with their callers and counts.
     #[test]
@@ -1022,7 +1153,7 @@ mod tests {
             let c0 = &s.callers[0];
             assert_eq!(
                 (
-                    c0.calls.load(Ordering::Relaxed),
+                    c0.calls(),
                     c0.accepted.load(Ordering::Relaxed),
                     c0.rejected.load(Ordering::Relaxed),
                 ),
@@ -1041,24 +1172,26 @@ mod tests {
     /// records first/last return values, and tallies overflow callers without contention or races.
     #[test]
     fn lock_free_callers_concurrent_registration_and_overflow() {
-        let site = std::sync::Arc::new(Site {
+        // The latest call's values are kept while a watch is armed.
+        ARMED.store(true, Ordering::Release);
+        // Leaked, as every site a thunk names is.
+        let site: &'static Site = Box::leak(Box::new(Site {
             table: "concurrent table".into(),
             slot: 99,
+            name: "concurrent table[99]".into(),
             target: 0x1234_5678,
             order: AtomicU64::new(0),
-            calls: AtomicU64::new(0),
             callers_len: AtomicUsize::new(0),
             callers: Box::new([const { CallerSlot::new() }; CALLERS]),
             register: Mutex::new(()),
             overflow: AtomicU64::new(0),
-        });
+        }));
         const THREADS: usize = 8;
         const DISTINCT_RETS: usize = CALLERS + 8;
         const ITERS_PER_RET: usize = 40;
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
         let handles: Vec<_> = (0..THREADS)
             .map(|t| {
-                let site = site.clone();
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
@@ -1067,9 +1200,9 @@ mod tests {
                             let ret_addr = 0x7000_0000 + r * 16;
                             let args = [t as u64, round as u64, r as u64, 0xaa];
                             let mut idx = 0u64;
-                            let target = before(&site, ret_addr, &args, &mut idx);
+                            let target = before(site, ret_addr, &args, &mut idx);
                             assert_eq!(target, 0x1234_5678);
-                            after(&site, idx, (r as u64) + 1000);
+                            after(site, idx, (r as u64) + 1000);
                         }
                     }
                 })
@@ -1079,7 +1212,7 @@ mod tests {
             h.join().unwrap();
         }
         let expected_total = (THREADS * DISTINCT_RETS * ITERS_PER_RET) as u64;
-        assert_eq!(site.calls.load(Ordering::Relaxed), expected_total);
+        assert_eq!(site.calls(), expected_total);
         assert_eq!(site.callers_len.load(Ordering::Acquire), CALLERS);
         let mut seen_rets = std::collections::HashSet::new();
         let mut slot_calls = 0u64;
@@ -1087,7 +1220,7 @@ mod tests {
             let slot = &site.callers[i];
             let r = slot.ret.load(Ordering::Relaxed);
             assert!(seen_rets.insert(r), "duplicate caller slot for ret {r:#x}");
-            let c = slot.calls.load(Ordering::Relaxed);
+            let c = slot.calls();
             assert_eq!(c, (THREADS * ITERS_PER_RET) as u64, "caller {r:#x} missed calls");
             slot_calls += c;
             let expected_ret = ((r - 0x7000_0000) / 16) as u64 + 1000;

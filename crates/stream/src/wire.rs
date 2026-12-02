@@ -345,6 +345,21 @@ static PRIORITY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static LONG_WAITS: host::Counter = host::Counter::new("stream: holds of the wire lock past 2 s while others waited");
 static GAME_LONG_WIRE_WAITS: host::Counter = host::Counter::new("stream: game-thread wire lock waits >= 5 ms");
 static GAME_SPIN_WON: host::Counter = host::Counter::new("stream: game-thread wire lock contentions won in brief spin without kernel sleep");
+static LET_GAME_IN: host::Counter = host::Counter::new("stream: conversion batches that gave up the wire lock between two of their jobs to a waiting game thread");
+
+/// Between two jobs a conversion task does under one hold of the lock: a game thread blocked on
+/// the lock takes it first. The task lets go and takes the lock again as any task does, behind the
+/// game's threads (`GAME_GATE`), so a game thread waits for one job of a batch, not for the batch.
+/// Only where a batch's jobs do not depend on one hold: each is planned or finished from the
+/// state it finds.
+fn let_game_in(g: WireGuard) -> WireGuard {
+    if GAME_WAITING.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return g;
+    }
+    drop(g);
+    LET_GAME_IN.hit();
+    wire_lock!(task)
+}
 const GAME_SPIN_US: u64 = 30;
 
 thread_local! {
@@ -596,7 +611,7 @@ impl Drop for WireGuard {
             Caller::Game => {
                 host::meter::count("stream: wire lock waited by other takers (the game's threads, arrivals, the converter), microseconds", waited_us, false);
                 host::meter::count("stream: wire lock waited by game threads, microseconds", waited_us, false);
-                host::frames::add_wire_game_wait_us(waited_us);
+                host::frames::note_wire_game_wait_us(waited_us, self.stat.site);
                 if let Some(info) = self.game_wait {
                     GAME_WAIT_SUMMARY.record(waited_us, info);
                     if waited >= 5_000_000 {
@@ -1731,9 +1746,10 @@ pub(crate) fn convert_batch(batch: Vec<(u64, u64, u64, u64)>) {
     }
     let planned: Vec<(crate::card::Plan, Vec<u32>, u64, u64)> = {
         let mut g = wire_lock!(task);
-        let Some(l) = live(&mut g) else { return };
         let mut out = Vec::with_capacity(batch.len());
         for (range, gpu, len, ticket) in batch {
+            g = let_game_in(g);
+            let Some(l) = live(&mut g) else { return };
             if !l.pool.complete(gpu, len) {
                 continue;
             }
@@ -1761,6 +1777,7 @@ pub(crate) fn convert_batch(batch: Vec<(u64, u64, u64, u64)>) {
     if !ready.is_empty() {
         let mut g = wire_lock!(task);
         for job in ready {
+            g = let_game_in(g);
             // Never call CreateHeap(64 MiB) inline under `wire_lock`, and serialize off-lock
             // tile-heap creation through `HEAP_MAKING[Tile]` so concurrent `tex-conv` workers
             // re-check and never spawn duplicate 64 MiB VRAM heaps.
@@ -2441,6 +2458,49 @@ mod tests {
         let per = t.elapsed().as_nanos() as f64 / n as f64 / 1000.0;
         eprintln!("a gated hand: {per:.2} us on the calling thread");
         assert!(per < 50.0, "{per} us a hand");
+    }
+
+    /// A conversion task's batch of jobs under the lock lets a game thread in between two jobs
+    /// (`let_game_in`): a game thread that came to the lock during the first job has it before
+    /// the batch's later jobs, and the task goes on with the lock after it.
+    #[test]
+    fn a_batch_lets_a_waiting_game_thread_in_between_its_jobs() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const JOBS: u32 = 64;
+        static DONE: AtomicU32 = AtomicU32::new(0);
+        // 1: the task holds the lock; 2: the test's game take has had it.
+        static STEP: AtomicU32 = AtomicU32::new(0);
+        DONE.store(0, SeqCst);
+        STEP.store(0, SeqCst);
+        let let_in = LET_GAME_IN.get();
+        let task = std::thread::spawn(|| {
+            let mut g = wire_lock!(task);
+            STEP.store(1, SeqCst);
+            for _ in 0..JOBS {
+                g = let_game_in(g);
+                // Until the test's take has had the lock, a job lasts until a game thread is
+                // blocked on the lock (the test's, or another test's beside it: either is let in
+                // before the next job), at most 5 s.
+                let t = std::time::Instant::now();
+                while STEP.load(SeqCst) != 2 && GAME_WAITING.load(SeqCst) == 0 && t.elapsed().as_secs() < 5 {
+                    std::hint::spin_loop();
+                }
+                DONE.fetch_add(1, SeqCst);
+            }
+            drop(g);
+        });
+        while STEP.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        let g = wire_lock!();
+        let done_when_in = DONE.load(SeqCst);
+        STEP.store(2, SeqCst);
+        drop(g);
+        task.join().unwrap();
+        assert_eq!(DONE.load(SeqCst), JOBS, "the task finished its batch");
+        assert!(LET_GAME_IN.get() > let_in, "the batch gave up the lock between jobs");
+        assert!(done_when_in < JOBS, "the game thread had the lock after {done_when_in} of {JOBS} jobs, not after the batch");
     }
 
     /// Eight below-normal threads taking the lock for 200 us each, back to back (the stream

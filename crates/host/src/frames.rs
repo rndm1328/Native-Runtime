@@ -227,6 +227,9 @@ static SYNC_WIRE_GAME_MAX_US: AtomicU64 = AtomicU64::new(0);
 static SYNC_WIRE_BG_US: AtomicU64 = AtomicU64::new(0);
 static SYNC_WIRE_HOLD_MAX_US: AtomicU64 = AtomicU64::new(0);
 static SYNC_WIRE_HOLD_MAX_SITE: Mutex<&'static str> = Mutex::new("");
+/// Game threads' waits for the wire lock this frame, and where the longest of them waited.
+static SYNC_WIRE_GAME_WAITS: AtomicU64 = AtomicU64::new(0);
+static SYNC_WIRE_GAME_MAX_SITE: Mutex<&'static str> = Mutex::new("");
 static SYNC_TEX_MAKE_US: AtomicU64 = AtomicU64::new(0);
 static SYNC_READBACK_US: AtomicU64 = AtomicU64::new(0);
 static SYNC_WRITEBACK_US: AtomicU64 = AtomicU64::new(0);
@@ -265,6 +268,200 @@ static SYNC_UTM_TILES: AtomicU64 = AtomicU64::new(0);
 static SYNC_MEM_LOCK_HELD_US: AtomicU64 = AtomicU64::new(0);
 static SYNC_MEM_LOCK_WAIT_US: AtomicU64 = AtomicU64::new(0);
 
+// The stages of a ray-tracing builder call (`rt`'s `stage`): every moment of a call is in
+// exactly one of them, so a frame's stage times add up to its `rt_ms`.
+/// Waiting for the builder's lock (the `rt_lock_wait_ms` column).
+pub const RT_LOCK: usize = 0;
+/// Reading the game's memory (the `rt_read_ms` column).
+pub const RT_READ: usize = 1;
+/// gfx finds and holds the game's list, and puts its compute state back after the call.
+pub const RT_LIST: usize = 2;
+/// Structures evicted for ranges the game unmapped or freed since the last call.
+pub const RT_EVICT: usize = 3;
+/// Homes looked up for the addresses a build names (stream is told of each range first).
+pub const RT_HOME: usize = 4;
+/// Packed geometry checked, unpacked and copied to upload memory on the processor.
+pub const RT_UNPACK: usize = 5;
+/// The driver's size answers (prebuild information).
+pub const RT_SIZES: usize = 6;
+/// Buffers made by the device (committed resources) and mapped.
+pub const RT_ALLOC: usize = 7;
+/// A structure's slot found in the pools, with the evictions that makes.
+pub const RT_PLACE: usize = 8;
+/// Native ray tracing's images: planned, and their passes recorded on the list.
+pub const RT_IMAGE: usize = 9;
+/// Builds, copies and the instance pass recorded on the list (the hand-off to the card).
+pub const RT_RECORD: usize = 10;
+/// Geometry table, key snapshot and registry versions written to upload memory.
+pub const RT_TABLES: usize = 11;
+/// Retired buffers handed to gfx for release after the lists recorded so far.
+pub const RT_RELEASE: usize = 12;
+/// Everything else in the call.
+pub const RT_OTHER: usize = 13;
+pub const RT_STAGES: usize = 14;
+/// The stages' names, by their numbers.
+pub const RT_STAGE_NAMES: [&str; RT_STAGES] = ["lock", "read", "list", "evict", "home", "unpack", "sizes", "alloc", "place", "image", "record", "tables", "release", "other"];
+
+/// The slow-frames columns of the stages after the two that had columns before.
+const RT_STAGE_COLUMNS: [(usize, &str); 12] = [
+    (RT_LIST, "rt_list_ms"),
+    (RT_EVICT, "rt_evict_ms"),
+    (RT_HOME, "rt_home_ms"),
+    (RT_UNPACK, "rt_unpack_ms"),
+    (RT_SIZES, "rt_sizes_ms"),
+    (RT_ALLOC, "rt_alloc_ms"),
+    (RT_PLACE, "rt_place_ms"),
+    (RT_IMAGE, "rt_image_ms"),
+    (RT_RECORD, "rt_record_ms"),
+    (RT_TABLES, "rt_tables_ms"),
+    (RT_RELEASE, "rt_release_ms"),
+    (RT_OTHER, "rt_other_ms"),
+];
+
+/// Calls recorded with their stages (`add_rt_call`), in nanoseconds: a frame of several hundred
+/// short calls would lose milliseconds to rounding each call to a microsecond.
+static SYNC_RT_NS: AtomicU64 = AtomicU64::new(0);
+static SYNC_RT_STAGE_NS: [AtomicU64; RT_STAGES] = [const { AtomicU64::new(0) }; RT_STAGES];
+static SYNC_RT_MAX_CALL_US: AtomicU64 = AtomicU64::new(0);
+
+// --- The start gap: from our Present's return to the frame's first command-list call ------------
+//
+// A frame that starts late shows as `ap_ms`. What filled the gap is measured four ways:
+// 1. `gap_tail_ms`: the rest of our own present after Present returned, until the game's present
+//    call returned to it;
+// 2. the waits the thread that called present made in the gap through the game's wait calls
+//    (WaitForSingleObject and the like, Sleep): their sum, the longest, and what that one was on;
+// 3. with the listener on, every call of ours a game thread made in the gap: their sum over all
+//    threads, the longest, and its entry;
+// 4. how much the frame's wait sums (wire lock, memory lock, textures made, ray-tracing calls,
+//    tile mappings, pipeline waits) rose within the gap.
+
+/// The wait sums whose rise within the gap is kept.
+const GAP_SUMS: usize = 7;
+const GAP_SUM_COLUMNS: [&str; GAP_SUMS] = ["gap_wire_game_ms", "gap_mem_lock_held_ms", "gap_mem_lock_wait_ms", "gap_tex_make_ms", "gap_rt_ms", "gap_utm_ms", "gap_pso_wait_ms"];
+
+fn gap_sums() -> [u64; GAP_SUMS] {
+    let mut v = [&SYNC_WIRE_GAME_US, &SYNC_MEM_LOCK_HELD_US, &SYNC_MEM_LOCK_WAIT_US, &SYNC_TEX_MAKE_US, &SYNC_RT_US, &SYNC_UTM_US, &SYNC_PSO_WAIT_US].map(|a| a.load(Relaxed));
+    v[4] += SYNC_RT_NS.load(Relaxed) / 1000;
+    v
+}
+
+static GAP_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The gap's start and end (counter ticks; end 0 while it is open).
+static GAP_T0: AtomicU64 = AtomicU64::new(0);
+static GAP_T1: AtomicU64 = AtomicU64::new(0);
+/// The thread that made the latest present call.
+static PRESENT_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// When the latest present call returned to the game (0: not yet, or it was deferred).
+static PRESENT_RET: AtomicU64 = AtomicU64::new(0);
+static GAP_BASE: [AtomicU64; GAP_SUMS] = [const { AtomicU64::new(0) }; GAP_SUMS];
+static GAP_RISE: [AtomicU64; GAP_SUMS] = [const { AtomicU64::new(0) }; GAP_SUMS];
+static GAP_THR_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static GAP_THR_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
+/// The longest wait's first object and its call (an index into `waits`' call names).
+static GAP_THR_WAIT_MAX_ON: AtomicUsize = AtomicUsize::new(0);
+static GAP_THR_WAIT_MAX_CALL: AtomicUsize = AtomicUsize::new(0);
+static GAP_CALL_US: AtomicU64 = AtomicU64::new(0);
+static GAP_CALL_MAX_US: AtomicU64 = AtomicU64::new(0);
+static GAP_CALL_MAX_SITE: Mutex<&'static str> = Mutex::new("");
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn GetCurrentThreadId() -> u32;
+}
+
+/// Our Present returned at `t`: the gap opens, unless the next frame's first call came already.
+fn gap_open(t: u64) {
+    for (b, v) in GAP_BASE.iter().zip(gap_sums()) {
+        b.store(v, Relaxed);
+    }
+    GAP_T1.store(0, Relaxed);
+    GAP_T0.store(t, Relaxed);
+    GAP_OPEN.store(true, Release);
+    let first = FIRST.load(Relaxed);
+    if first != 0 {
+        gap_close(first);
+    }
+}
+
+/// The frame's first command-list call came at `t`: the gap closes, and the wait sums' rise in it
+/// is kept.
+fn gap_close(t: u64) {
+    if !GAP_OPEN.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    GAP_T1.store(t, Release);
+    for ((rise, base), v) in GAP_RISE.iter().zip(&GAP_BASE).zip(gap_sums()) {
+        rise.store(v.saturating_sub(base.load(Relaxed)), Relaxed);
+    }
+}
+
+/// The part of `t0..t1` inside the gap, in microseconds.
+fn in_gap_us(t0: u64, t1: u64) -> u64 {
+    let (g0, g1) = (GAP_T0.load(Relaxed), GAP_T1.load(Acquire));
+    if g0 == 0 {
+        return 0;
+    }
+    qpc_to_us(t0.max(g0), if g1 == 0 { t1 } else { t1.min(g1) })
+}
+
+/// The game's present call returns to it (gfx, when our present ran inside the call).
+pub fn present_returned() {
+    PRESENT_RET.store(qpc(), Relaxed);
+}
+
+/// A wait of the game's begins (`waits`): the time now when it is the present thread's and the
+/// gap is open, else 0 (not measured: one load).
+#[inline]
+pub(crate) fn game_wait_begins() -> u64 {
+    if GAP_OPEN.load(Relaxed) && unsafe { GetCurrentThreadId() } == PRESENT_TID.load(Relaxed) {
+        qpc()
+    } else {
+        0
+    }
+}
+
+/// The wait begun at `t0` (from `game_wait_begins`, not 0) is over: `call` and its first object.
+pub(crate) fn game_wait_ends(t0: u64, call: usize, on: usize) {
+    let us = in_gap_us(t0, qpc());
+    if us == 0 {
+        return;
+    }
+    // Only the present thread writes these between two present calls.
+    GAP_THR_WAIT_US.store(GAP_THR_WAIT_US.load(Relaxed) + us, Relaxed);
+    if us > GAP_THR_WAIT_MAX_US.load(Relaxed) {
+        GAP_THR_WAIT_MAX_US.store(us, Relaxed);
+        GAP_THR_WAIT_MAX_ON.store(on, Relaxed);
+        GAP_THR_WAIT_MAX_CALL.store(call, Relaxed);
+    }
+}
+
+/// A listened call of ours begins (`listen`): the time now while the gap is open, else 0.
+#[inline]
+pub(crate) fn gap_call_begins() -> u64 {
+    if GAP_OPEN.load(Relaxed) {
+        qpc()
+    } else {
+        0
+    }
+}
+
+/// The call begun at `t0` (from `gap_call_begins`, not 0) returned: `site` names its entry.
+pub(crate) fn gap_call_ends(t0: u64, site: &'static str) {
+    let us = in_gap_us(t0, qpc());
+    if us == 0 {
+        return;
+    }
+    GAP_CALL_US.fetch_add(us, Relaxed);
+    if us > GAP_CALL_MAX_US.load(Relaxed) {
+        let mut s = GAP_CALL_MAX_SITE.lock().unwrap_or_else(|e| e.into_inner());
+        if us > GAP_CALL_MAX_US.load(Relaxed) {
+            GAP_CALL_MAX_US.store(us, Relaxed);
+            *s = site;
+        }
+    }
+}
+
 #[inline]
 pub fn add_settle_wait_us(us: u64) {
     if us > 0 { SYNC_SETTLE_US.fetch_add(us, Relaxed); }
@@ -274,6 +471,22 @@ pub fn add_wire_game_wait_us(us: u64) {
     if us > 0 {
         SYNC_WIRE_GAME_US.fetch_add(us, Relaxed);
         SYNC_WIRE_GAME_MAX_US.fetch_max(us, Relaxed);
+    }
+}
+/// A game thread waited `us` for the wire lock at `site` (the place of its own take).
+#[inline]
+pub fn note_wire_game_wait_us(us: u64, site: &'static str) {
+    if us == 0 {
+        return;
+    }
+    SYNC_WIRE_GAME_US.fetch_add(us, Relaxed);
+    SYNC_WIRE_GAME_WAITS.fetch_add(1, Relaxed);
+    if us > SYNC_WIRE_GAME_MAX_US.load(Relaxed) {
+        let mut s = SYNC_WIRE_GAME_MAX_SITE.lock().unwrap_or_else(|e| e.into_inner());
+        if us > SYNC_WIRE_GAME_MAX_US.load(Relaxed) {
+            SYNC_WIRE_GAME_MAX_US.store(us, Relaxed);
+            *s = site;
+        }
     }
 }
 #[inline]
@@ -350,6 +563,20 @@ pub fn add_pso_wait_us(us: u64) {
 pub fn add_rt_call_us(us: u64) {
     SYNC_RT_CALLS.fetch_add(1, Relaxed);
     if us > 0 { SYNC_RT_US.fetch_add(us, Relaxed); }
+}
+
+/// Record one ray-tracing builder call: its wall time and its time by stage, in counter ticks
+/// (`RT_*`; the stages add up to the call).
+pub fn add_rt_call(total_ticks: u64, stage_ticks: &[u64; RT_STAGES]) {
+    let total = ticks_to_ns(total_ticks);
+    SYNC_RT_CALLS.fetch_add(1, Relaxed);
+    SYNC_RT_NS.fetch_add(total, Relaxed);
+    SYNC_RT_MAX_CALL_US.fetch_max(total / 1000, Relaxed);
+    for (sum, &ticks) in SYNC_RT_STAGE_NS.iter().zip(stage_ticks) {
+        if ticks != 0 {
+            sum.fetch_add(ticks_to_ns(ticks), Relaxed);
+        }
+    }
 }
 
 /// Record time spent waiting on the ray-tracing builder lock (us).
@@ -494,6 +721,28 @@ pub struct SyncRow {
     pub present_fence_us: u64,
     pub dxgi_present_us: u64,
     pub o3_present_us: u64,
+    /// The ray-tracing builder calls' time by stage (`RT_*`; the lock and read stages are in
+    /// `rt_lock_wait_us` and `rt_read_us`), and the longest single call.
+    pub rt_stage_us: [u64; RT_STAGES],
+    pub rt_max_call_us: u64,
+    // The start gap before this frame (our previous Present's return to this frame's first call).
+    /// The rest of our previous present after Present returned.
+    pub gap_tail_us: u64,
+    /// The present thread's waits through the game's wait calls: sum, longest, and the longest's
+    /// call (an index into `waits`' names) and first object.
+    pub gap_thr_wait_us: u64,
+    pub gap_thr_wait_max_us: u64,
+    pub gap_thr_wait_max_call: u8,
+    pub gap_thr_wait_max_on: usize,
+    /// Listened calls of ours by any game thread: sum, longest, and the longest's entry.
+    pub gap_call_us: u64,
+    pub gap_call_max_us: u64,
+    pub gap_call_max_site: &'static str,
+    /// The rise of the frame's wait sums within the gap (`GAP_SUM_COLUMNS`).
+    pub gap_rise_us: [u64; GAP_SUMS],
+    /// Game threads' waits for the wire lock, and the place of the take that waited longest.
+    pub wire_game_waits: u32,
+    pub wire_game_max_site: &'static str,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -612,7 +861,10 @@ fn with(k: u64, f: impl FnOnce(&mut Row)) {
 /// call starts the frame.
 pub fn issuing() {
     if FIRST.load(Relaxed) == 0 {
-        let _ = FIRST.compare_exchange(0, qpc(), Relaxed, Relaxed);
+        let t = qpc();
+        if FIRST.compare_exchange(0, t, Relaxed, Relaxed).is_ok() {
+            gap_close(t);
+        }
     }
 }
 
@@ -627,6 +879,8 @@ pub fn submitted() {
 /// The game calls present: the frame's number (1, 2, ...), which the later moments take.
 pub fn present_called() -> u64 {
     let call = qpc();
+    // The gap before this frame ends here at the latest (a frame with no command-list call).
+    gap_close(call);
     let row = Row {
         first: FIRST.swap(0, Relaxed),
         first_submit: FIRST_SUBMIT.swap(0, Relaxed),
@@ -637,7 +891,11 @@ pub fn present_called() -> u64 {
     };
     let settle_us = SYNC_SETTLE_US.swap(0, Relaxed);
     let wire_game_us = SYNC_WIRE_GAME_US.swap(0, Relaxed);
-    let wire_game_max_us = SYNC_WIRE_GAME_MAX_US.swap(0, Relaxed);
+    let wire_game_waits = SYNC_WIRE_GAME_WAITS.swap(0, Relaxed) as u32;
+    let (wire_game_max_us, wire_game_max_site) = {
+        let mut s = SYNC_WIRE_GAME_MAX_SITE.lock().unwrap_or_else(|e| e.into_inner());
+        (SYNC_WIRE_GAME_MAX_US.swap(0, Relaxed), std::mem::replace(&mut *s, ""))
+    };
     let wire_bg_us = SYNC_WIRE_BG_US.swap(0, Relaxed);
     let (wire_hold_max_us, wire_hold_max_site) = {
         let mut s = SYNC_WIRE_HOLD_MAX_SITE.lock().unwrap_or_else(|e| e.into_inner());
@@ -669,11 +927,25 @@ pub fn present_called() -> u64 {
     let desc_max_thr_tid = SYNC_DESC_MAX_THR_TID.swap(0, Relaxed) as u32;
     let pso_wait_us = SYNC_PSO_WAIT_US.swap(0, Relaxed);
     let pso_waits = SYNC_PSO_WAITS.swap(0, Relaxed) as u32;
-    let rt_us = SYNC_RT_US.swap(0, Relaxed);
-    let rt_lock_wait_us = SYNC_RT_LOCK_WAIT_US.swap(0, Relaxed);
+    PRESENT_TID.store(unsafe { GetCurrentThreadId() }, Relaxed);
+    let present_ret = PRESENT_RET.swap(0, Relaxed);
+    let gap_thr_wait_us = GAP_THR_WAIT_US.swap(0, Relaxed);
+    let gap_thr_wait_max_us = GAP_THR_WAIT_MAX_US.swap(0, Relaxed);
+    let gap_thr_wait_max_call = GAP_THR_WAIT_MAX_CALL.swap(0, Relaxed) as u8;
+    let gap_thr_wait_max_on = GAP_THR_WAIT_MAX_ON.swap(0, Relaxed);
+    let gap_call_us = GAP_CALL_US.swap(0, Relaxed);
+    let (gap_call_max_us, gap_call_max_site) = {
+        let mut s = GAP_CALL_MAX_SITE.lock().unwrap_or_else(|e| e.into_inner());
+        (GAP_CALL_MAX_US.swap(0, Relaxed), std::mem::replace(&mut *s, ""))
+    };
+    let gap_rise_us: [u64; GAP_SUMS] = std::array::from_fn(|i| GAP_RISE[i].swap(0, Relaxed));
+    let rt_stage_us: [u64; RT_STAGES] = std::array::from_fn(|i| SYNC_RT_STAGE_NS[i].swap(0, Relaxed) / 1000);
+    let rt_max_call_us = SYNC_RT_MAX_CALL_US.swap(0, Relaxed);
+    let rt_us = SYNC_RT_US.swap(0, Relaxed) + SYNC_RT_NS.swap(0, Relaxed) / 1000;
+    let rt_lock_wait_us = SYNC_RT_LOCK_WAIT_US.swap(0, Relaxed) + rt_stage_us[RT_LOCK];
     let rt_calls = SYNC_RT_CALLS.swap(0, Relaxed) as u32;
     let rt_allocs = SYNC_RT_ALLOCS.swap(0, Relaxed) as u32;
-    let rt_read_us = SYNC_RT_READ_US.swap(0, Relaxed);
+    let rt_read_us = SYNC_RT_READ_US.swap(0, Relaxed) + rt_stage_us[RT_READ];
     let utm_us = SYNC_UTM_US.swap(0, Relaxed);
     let utm_calls = SYNC_UTM_CALLS.swap(0, Relaxed) as u32;
     let utm_tiles = SYNC_UTM_TILES.swap(0, Relaxed) as u32;
@@ -686,6 +958,7 @@ pub fn present_called() -> u64 {
         r.resize(i + 1, Row::default());
     }
     r[i] = row;
+    let prev_out = if i > 0 { r[i - 1].out } else { 0 };
     drop(r);
     let mut sr = SYNC_ROWS.lock().unwrap_or_else(|e| e.into_inner());
     if sr.len() <= i {
@@ -732,6 +1005,19 @@ pub fn present_called() -> u64 {
     s.utm_tiles = utm_tiles;
     s.mem_lock_held_us = mem_lock_held_us;
     s.mem_lock_wait_us = mem_lock_wait_us;
+    s.rt_stage_us = rt_stage_us;
+    s.rt_max_call_us = rt_max_call_us;
+    s.gap_tail_us = qpc_to_us(prev_out, present_ret);
+    s.gap_thr_wait_us = gap_thr_wait_us;
+    s.gap_thr_wait_max_us = gap_thr_wait_max_us;
+    s.gap_thr_wait_max_call = gap_thr_wait_max_call;
+    s.gap_thr_wait_max_on = gap_thr_wait_max_on;
+    s.gap_call_us = gap_call_us;
+    s.gap_call_max_us = gap_call_max_us;
+    s.gap_call_max_site = gap_call_max_site;
+    s.gap_rise_us = gap_rise_us;
+    s.wire_game_waits = wire_game_waits;
+    s.wire_game_max_site = wire_game_max_site;
     k
 }
 
@@ -747,6 +1033,7 @@ pub fn presented(k: u64, dxgi: u32) {
         r.out = t;
         r.dxgi = dxgi;
     });
+    gap_open(t);
 }
 
 /// Where the screen moments come from, and the swap chain's presentation (logged on change, and
@@ -1139,15 +1426,76 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
         };
         summarize_s0("slow >=40ms", &slow);
         summarize_s0("normal <40ms", &normal);
+
+        // The ray-tracing calls by stage and the start gap, each as its mean a frame.
+        let summarize_stages = |label: &str, slice: &[&SlowRow]| {
+            if slice.is_empty() {
+                return;
+            }
+            let n = slice.len() as f64;
+            let mean = |f: &dyn Fn(&SyncRow) -> u64| slice.iter().map(|x| f(&x.sync) as f64 / 1000.0).sum::<f64>() / n;
+            let stages: Vec<String> = RT_STAGE_COLUMNS.iter().map(|&(stage, name)| format!("{}={:.3}", name.trim_start_matches("rt_").trim_end_matches("_ms"), mean(&|s| s.rt_stage_us[stage]))).collect();
+            let rises: Vec<String> = GAP_SUM_COLUMNS.iter().enumerate().map(|(i, name)| format!("{}={:.3}", name.trim_start_matches("gap_").trim_end_matches("_ms"), mean(&|s| s.gap_rise_us[i]))).collect();
+            crate::log!(
+                "sync: rt stages and start gap ({label}, {} frames), mean ms a frame: rt lock={:.3} read={:.3} {} (longest call mean={:.3} max={:.3}); gap ap={:.3} tail={:.3} present thread waits={:.3} listened calls={:.3} rises {}",
+                slice.len(),
+                mean(&|s| s.rt_lock_wait_us),
+                mean(&|s| s.rt_read_us),
+                stages.join(" "),
+                mean(&|s| s.rt_max_call_us),
+                slice.iter().map(|x| x.sync.rt_max_call_us as f64 / 1000.0).fold(0.0f64, f64::max),
+                slice.iter().map(|x| x.ap_ms).sum::<f64>() / n,
+                mean(&|s| s.gap_tail_us),
+                mean(&|s| s.gap_thr_wait_us),
+                mean(&|s| s.gap_call_us),
+                rises.join(" "),
+            );
+        };
+        summarize_stages("slow >=40ms", &slow);
+        summarize_stages("normal <40ms", &normal);
     }
 
-    let mut tsv = String::from(
-        "frame\tt_call_ms\td_call_ms\tap_ms\trec_ms\tiss_ms\tcard_lag_ms\tcopy_waits\tcopy_unflushed\tcopy_queued\tcopy_gpu\tcopy_max_ms\tcopy_max_q\tcopy_a_ms\tcopy_b_ms\tcopy_c_ms\tcopy_class\tsettle_ms\twire_game_ms\twire_game_max_ms\twire_bg_ms\twire_hold_max_ms\twire_hold_site\ttex_make_ms\treadback_ms\twriteback_ms\tran_before_ms\tbg_pace_ms\tsubmits\tsubmit_ms\tsubmit_max_ms\tsubmit_before_ms\tsubmit_ring_ms\tsubmit_layout_ms\tsubmit_exec_ms\tsubmit_drain_ms\tdesc_copy_ms\tdesc_make_ms\tdesc_o3_ms\tdesc_sweep_ms\tdesc_max_thr_ms\tdesc_max_thr_tid\tpso_wait_ms\tpso_waits\trt_ms\trt_lock_wait_ms\trt_calls\trt_allocs\trt_read_ms\tutm_ms\tutm_calls\tutm_tiles\tmem_lock_held_ms\tmem_lock_wait_ms\tpresent_fence_ms\tdxgi_present_ms\to3_present_ms\n",
+    // The columns added after the first 57 follow them in this order (scripts read by name).
+    let mut header = String::from(
+        "frame\tt_call_ms\td_call_ms\tap_ms\trec_ms\tiss_ms\tcard_lag_ms\tcopy_waits\tcopy_unflushed\tcopy_queued\tcopy_gpu\tcopy_max_ms\tcopy_max_q\tcopy_a_ms\tcopy_b_ms\tcopy_c_ms\tcopy_class\tsettle_ms\twire_game_ms\twire_game_max_ms\twire_bg_ms\twire_hold_max_ms\twire_hold_site\ttex_make_ms\treadback_ms\twriteback_ms\tran_before_ms\tbg_pace_ms\tsubmits\tsubmit_ms\tsubmit_max_ms\tsubmit_before_ms\tsubmit_ring_ms\tsubmit_layout_ms\tsubmit_exec_ms\tsubmit_drain_ms\tdesc_copy_ms\tdesc_make_ms\tdesc_o3_ms\tdesc_sweep_ms\tdesc_max_thr_ms\tdesc_max_thr_tid\tpso_wait_ms\tpso_waits\trt_ms\trt_lock_wait_ms\trt_calls\trt_allocs\trt_read_ms\tutm_ms\tutm_calls\tutm_tiles\tmem_lock_held_ms\tmem_lock_wait_ms\tpresent_fence_ms\tdxgi_present_ms\to3_present_ms",
     );
-    for x in &slow {
+    header.push_str("\trt_max_call_ms");
+    for (_, name) in RT_STAGE_COLUMNS {
+        header.push('\t');
+        header.push_str(name);
+    }
+    header.push_str("\tgap_tail_ms\tgap_thr_wait_ms\tgap_thr_wait_max_ms\tgap_thr_wait_on\tgap_call_ms\tgap_call_max_ms\tgap_call_site");
+    for name in GAP_SUM_COLUMNS {
+        header.push('\t');
+        header.push_str(name);
+    }
+    header.push_str("\twire_game_waits\twire_game_max_site");
+    header.push('\n');
+    let added = |s: &SyncRow| -> String {
+        let ms = |us: u64| format!("\t{:.3}", us as f64 / 1000.0);
+        let mut t = ms(s.rt_max_call_us);
+        for (stage, _) in RT_STAGE_COLUMNS {
+            t.push_str(&ms(s.rt_stage_us[stage]));
+        }
+        t.push_str(&ms(s.gap_tail_us));
+        t.push_str(&ms(s.gap_thr_wait_us));
+        t.push_str(&ms(s.gap_thr_wait_max_us));
+        t.push('\t');
+        t.push_str(&if s.gap_thr_wait_max_us == 0 { "-".to_string() } else { crate::waits::what(s.gap_thr_wait_max_call as usize, s.gap_thr_wait_max_on).replace(['\t', '\n', '\r'], " ") });
+        t.push_str(&ms(s.gap_call_us));
+        t.push_str(&ms(s.gap_call_max_us));
+        t.push('\t');
+        t.push_str(if s.gap_call_max_site.is_empty() { "-" } else { s.gap_call_max_site });
+        for us in s.gap_rise_us {
+            t.push_str(&ms(us));
+        }
+        t.push_str(&format!("\t{}\t{}", s.wire_game_waits, short_site(s.wire_game_max_site)));
+        t
+    };
+    let line = |x: &SlowRow| -> String {
         let s = &x.sync;
-        tsv.push_str(&format!(
-            "{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\n",
+        let mut l = format!(
+            "{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
             x.frame,
             x.t_call_ms,
             x.d_call_ms,
@@ -1205,10 +1553,50 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
             s.present_fence_us as f64 / 1000.0,
             s.dxgi_present_us as f64 / 1000.0,
             s.o3_present_us as f64 / 1000.0,
-        ));
+        );
+        l.push_str(&added(s));
+        l.push('\n');
+        l
+    };
+    let mut tsv = header.clone();
+    for x in &slow {
+        tsv.push_str(&line(x));
     }
     if let Err(e) = std::fs::write(path, tsv) {
         crate::log!("frames: {}: {e}", path.display());
+    }
+    // The frames on time, to set the late ones against: every `ONTIME_STEP`th of them with the
+    // same columns in `<run>.ontime-frames.tsv` (a file of its own: the slow file's rows are all
+    // late), and each column's spread over all of them in the log.
+    const ONTIME_STEP: usize = 4;
+    if !normal.is_empty() {
+        let mut tsv = header.clone();
+        for x in normal.iter().step_by(ONTIME_STEP) {
+            tsv.push_str(&line(x));
+        }
+        let ontime = path.with_file_name(path.file_name().map_or(String::new(), |n| n.to_string_lossy().replace(".slow-frames.tsv", ".ontime-frames.tsv")));
+        if ontime != path {
+            if let Err(e) = std::fs::write(&ontime, tsv) {
+                crate::log!("frames: {}: {e}", ontime.display());
+            }
+        }
+        crate::log!("sync: on-time frames (<40 ms; {} frames >= frame {min_frame}; every {ONTIME_STEP}th is a row of the on-time file), each column's mean p50 p90 p99 max:", normal.len());
+        let names: Vec<&str> = header.trim_end().split('\t').collect();
+        let cells: Vec<Vec<String>> = normal.iter().map(|x| line(x).trim_end().split('\t').map(str::to_string).collect()).collect();
+        let mut text = String::new();
+        for (c, name) in names.iter().enumerate().skip(2) {
+            let mut v: Vec<f64> = cells.iter().filter_map(|r| r.get(c)?.parse::<f64>().ok()).collect();
+            if v.len() != cells.len() || name.ends_with("_tid") {
+                continue;
+            }
+            let max = v.iter().cloned().fold(0.0f64, f64::max);
+            if max == 0.0 {
+                continue;
+            }
+            let mean = v.iter().sum::<f64>() / v.len() as f64;
+            text.push_str(&format!("  {name} {mean:.3} {:.3} {:.3} {:.3} {max:.3}\n", pct(&mut v, 0.50), pct(&mut v, 0.90), pct(&mut v, 0.99)));
+        }
+        crate::log!("{}", text.trim_end_matches('\n'));
     }
 
     slow.sort_by(|a, b| b.d_call_ms.total_cmp(&a.d_call_ms));
@@ -1347,6 +1735,8 @@ mod tests {
         add_wire_game_wait_us(340);
         add_wire_game_wait_us(910);
         add_wire_bg_wait_us(4200);
+        note_wire_game_wait_us(2000, "crates\\stream\\src\\wire.rs:1581");
+        note_wire_game_wait_us(600, "wire.rs:1636");
         note_wire_hold_us(150, "wire.rs:100");
         note_wire_hold_us(2800, "crates\\stream\\src\\wire.rs:980");
         note_wire_hold_us(900, "wire.rs:200");
@@ -1355,8 +1745,9 @@ mod tests {
         assert_eq!(k, f_a);
         let sr = sync_snapshot()[k as usize - 1];
         assert_eq!(sr.settle_us, 1200);
-        assert_eq!(sr.wire_game_us, 1250);
-        assert_eq!(sr.wire_game_max_us, 910);
+        assert_eq!(sr.wire_game_us, 3850);
+        assert_eq!(sr.wire_game_max_us, 2000);
+        assert_eq!((sr.wire_game_waits, sr.wire_game_max_site), (2, "crates\\stream\\src\\wire.rs:1581"), "the waits noted with their place");
         assert_eq!(sr.wire_bg_us, 4200);
         assert_eq!(sr.wire_hold_max_us, 2800);
         assert_eq!(sr.wire_hold_max_site, "crates\\stream\\src\\wire.rs:980");
@@ -1448,5 +1839,98 @@ mod tests {
         assert_eq!(sr2.utm_us, 0);
         assert_eq!(sr2.mem_lock_held_us, 0);
         assert_eq!(sr2.present_fence_us, 0);
+    }
+
+    /// A builder call's stages reach the frame's row (the lock and read stages in the columns
+    /// they had), and the start gap keeps what happened between our Present's return and the
+    /// frame's first call, and nothing from after it.
+    #[test]
+    fn rt_stages_and_the_start_gap_land_in_the_frame_row() {
+        let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let ms = (1.0 / ms_per_tick()).round() as u64;
+        let mut stages = [0u64; RT_STAGES];
+        stages[RT_LOCK] = ms / 2;
+        stages[RT_READ] = ms;
+        stages[RT_UNPACK] = 3 * ms;
+        stages[RT_ALLOC] = 2 * ms;
+        add_rt_call(7 * ms, &stages);
+        add_rt_call(ms, &[0; RT_STAGES]);
+        add_rt_read_us(250);
+        let k0 = present_called();
+        let s0 = sync_snapshot()[k0 as usize - 1];
+        // Within 2 us: a millisecond is a whole number of ticks only on some counters.
+        let near = |got: u64, want: u64| got.abs_diff(want) <= 2;
+        assert_eq!(s0.rt_calls, 2);
+        assert!(near(s0.rt_us, 8000) && near(s0.rt_max_call_us, 7000), "{s0:?}");
+        assert!(near(s0.rt_lock_wait_us, 500) && near(s0.rt_read_us, 1250), "{s0:?}");
+        assert!(near(s0.rt_stage_us[RT_UNPACK], 3000) && near(s0.rt_stage_us[RT_ALLOC], 2000) && s0.rt_stage_us[RT_HOME] == 0, "{s0:?}");
+
+        assert_eq!(game_wait_begins(), 0, "no gap before our Present returned");
+        presented(k0, 0);
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(4));
+        let w = game_wait_begins();
+        assert_ne!(w, 0);
+        wait();
+        game_wait_ends(w, 1, 0x1234);
+        let c = gap_call_begins();
+        assert_ne!(c, 0);
+        wait();
+        gap_call_ends(c, "a table[3]");
+        add_wire_game_wait_us(700);
+        present_returned();
+        issuing();
+        add_wire_game_wait_us(900);
+        assert_eq!((game_wait_begins(), gap_call_begins()), (0, 0), "the gap closed at the first call");
+        let k1 = present_called();
+        let s1 = sync_snapshot()[k1 as usize - 1];
+        assert!(s1.gap_thr_wait_us >= 3900 && s1.gap_thr_wait_us == s1.gap_thr_wait_max_us, "{s1:?}");
+        assert_eq!((s1.gap_thr_wait_max_call, s1.gap_thr_wait_max_on), (1, 0x1234));
+        // The listener's own tests may make calls meanwhile: theirs add to the sum, ours is the longest.
+        assert!(s1.gap_call_max_us >= 3900 && s1.gap_call_us >= s1.gap_call_max_us && s1.gap_call_max_site == "a table[3]", "{s1:?}");
+        assert!(s1.gap_tail_us >= 7800, "the present call returned after both waits: {s1:?}");
+        assert_eq!(s1.gap_rise_us[0], 700, "the wire wait after the first call is not the gap's");
+        assert_eq!(s1.wire_game_us, 1600);
+        assert_eq!(s1.rt_stage_us, [0; RT_STAGES]);
+        let k2 = present_called();
+        let s2 = sync_snapshot()[k2 as usize - 1];
+        assert_eq!((s2.gap_thr_wait_us, s2.gap_tail_us, s2.gap_rise_us), (0, 0, [0; GAP_SUMS]));
+    }
+
+    /// The slow-frames file keeps its first 57 columns in their order with the new ones after
+    /// them, every row has a cell a column, and the on-time file has the same columns.
+    #[test]
+    fn the_report_keeps_its_columns_and_adds_the_on_time_file() {
+        let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        issuing();
+        let a = present_called();
+        presented(a, 0);
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        issuing();
+        add_rt_call(5, &[0; RT_STAGES]);
+        present_called();
+        for _ in 0..3 {
+            issuing();
+            present_called();
+        }
+        let slow = std::env::temp_dir().join(format!("victory-host-test-{}.slow-frames.tsv", std::process::id()));
+        let ontime = std::env::temp_dir().join(format!("victory-host-test-{}.ontime-frames.tsv", std::process::id()));
+        write_sync_report(&slow, None);
+        let (s, o) = (std::fs::read_to_string(&slow).unwrap(), std::fs::read_to_string(&ontime).unwrap());
+        let _ = (std::fs::remove_file(&slow), std::fs::remove_file(&ontime));
+        let header = s.lines().next().unwrap();
+        assert_eq!(o.lines().next().unwrap(), header);
+        let names: Vec<&str> = header.split('\t').collect();
+        assert_eq!((names[0], names[44], names[56], names[57]), ("frame", "rt_ms", "o3_present_ms", "rt_max_call_ms"));
+        assert_eq!(names.len(), 57 + 1 + RT_STAGE_COLUMNS.len() + 7 + GAP_SUMS + 2);
+        assert!(names.contains(&"rt_unpack_ms") && names.contains(&"gap_thr_wait_on") && names.contains(&"gap_pso_wait_ms") && names.last() == Some(&"wire_game_max_site"));
+        let d_call = names.iter().position(|n| *n == "d_call_ms").unwrap();
+        assert!(s.lines().count() >= 2 && o.lines().count() >= 2);
+        for (file, late) in [(&s, true), (&o, false)] {
+            for l in file.lines().skip(1) {
+                let cells: Vec<&str> = l.split('\t').collect();
+                assert_eq!(cells.len(), names.len(), "{l}");
+                assert_eq!(cells[d_call].parse::<f64>().unwrap() >= 40.0, late, "{l}");
+            }
+        }
     }
 }

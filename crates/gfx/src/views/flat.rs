@@ -474,6 +474,8 @@ fn ensure_twin_slot(idx: usize) -> Option<&'static TwinSlot> {
 /// `twin_id` (non-zero). Dedup hits take only 1 of 64 shards and perform zero COM AddRef/Release;
 /// `res` is cloned only on a miss.
 pub(crate) fn intern_twin_borrowed(res: &ID3D12Resource, first: u64, n: u32, rem: u32, uav: bool) -> u32 {
+    #[cfg(test)]
+    let _table = test_table::shared();
     let res_raw = Interface::as_raw(res) as usize;
     let key: TwinKey = (res_raw, first, n, rem, uav);
     let now = super::presents_now();
@@ -604,6 +606,8 @@ pub(crate) fn maybe_gc_twins(now: u64) {
 ///   otherwise stamps `unmarked_since = scan_start` on first miss, and retires the slot once a
 ///   second scan at least 32 presents later still finds it unmarked and untouched (`used < since`).
 fn run_twin_gc_pass(now: u64, do_mark: bool) {
+    #[cfg(test)]
+    let _table = test_table::shared();
     let mut marked: Vec<u64> = Vec::new();
     let mut cap = 0usize;
     let scan_start = super::presents_now().max(now);
@@ -721,6 +725,40 @@ fn run_twin_gc_pass(now: u64, do_mark: bool) {
     crate::viewcache::drop_evicted_resources(to_drop);
 }
 
+/// The intern table is one for the process, and the tests run side by side: any test's intern
+/// takes a slot another test's sweep freed, and any test's sweep retires what another left
+/// unreferenced. A test that proves which slot a release frees and who gets it next takes the
+/// table alone for that; every intern and sweep of the others waits meanwhile.
+#[cfg(test)]
+mod test_table {
+    use std::cell::Cell;
+    use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    static TABLE: RwLock<()> = RwLock::new(());
+    thread_local! {
+        /// The calling thread holds the table alone (its own interns and sweeps go straight on).
+        static ALONE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn shared() -> Option<RwLockReadGuard<'static, ()>> {
+        (!ALONE.get()).then(|| TABLE.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(super) struct Alone(#[allow(dead_code)] RwLockWriteGuard<'static, ()>);
+
+    pub(super) fn alone() -> Alone {
+        let g = TABLE.write().unwrap_or_else(|e| e.into_inner());
+        ALONE.set(true);
+        Alone(g)
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            ALONE.set(false);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn sweep_twins_for_test(now: u64, do_mark: bool) {
     let prev = test_set_mode(FlatMode::On);
@@ -790,8 +828,10 @@ mod tests {
 
     /// I1 intern-table test: identical `TwinSrc` values deduplicate to the same 32-bit ID,
     /// `get_twin` returns exact fields lock-free, releasing the external resource and sweeping
-    /// invalidates the stale ID (ABA-safe via generation bump), and a subsequent insert reuses the
-    /// freed slot index with `gen + 1`.
+    /// invalidates the stale ID (ABA-safe via generation bump), and the freed slot index is handed
+    /// out again with `gen + 1`. It has the table alone (`test_table`): the sweeps retire what the
+    /// other tests left unreferenced too, so the freed slot is one of those the next interns get,
+    /// in the table's order, not always the first.
     #[test]
     fn twin_intern_dedup_and_id_reuse_after_release() {
         let dev = std::thread::Builder::new()
@@ -804,6 +844,7 @@ mod tests {
         let res_b = crate::passes::tests::uav_buffer(&dev, 512);
         let raw_a = Interface::as_raw(&res_a) as usize;
         let raw_b = Interface::as_raw(&res_b) as usize;
+        let _alone = test_table::alone();
 
         let id1 = intern_twin(TwinSrc { res: res_a.clone(), first: 12, n: 32, rem: 4, uav: false });
         let id1_dup = intern_twin(TwinSrc { res: res_a.clone(), first: 12, n: 32, rem: 4, uav: false });
@@ -829,15 +870,20 @@ mod tests {
         // Advance past the 4-present deferred-drop grace period: drain recycles `(idx1, gen1+1)`.
         sweep_twins_for_test(t2 + 37, false);
 
-        // Interning a fresh TwinSrc must reuse the freed slot index with an incremented generation.
-        let id2 = intern_twin(TwinSrc { res: res_b.clone(), first: 24, n: 64, rem: 8, uav: true });
-        let (idx2, gen2) = unpack_twin_id(id2).unwrap();
-        assert_eq!(idx2, idx1, "intern table must reuse released slot index");
+        // Fresh TwinSrc values take the freed slot indices: one of them the released one, with an
+        // incremented generation (at most one intern per slot the table has, before it grows).
+        let slots = TWIN_OWNED_LEN.load(Acquire) as u64;
+        let again = (0..=slots).find_map(|k| {
+            let id = intern_twin(TwinSrc { res: res_b.clone(), first: 24 + 4 * k, n: 64, rem: 8, uav: true });
+            let (idx, gen) = unpack_twin_id(id).unwrap();
+            (idx == idx1).then_some((id, gen, k))
+        });
+        let (id2, gen2, k) = again.expect("intern table must reuse released slot index");
         assert_eq!(gen2, gen1 + 1, "reused slot must bump generation to reject stale ids");
         assert_eq!(get_twin(id1), None, "stale id1 must stay invalid after slot reuse");
         assert_eq!(
             get_twin(id2),
-            Some(TwinData { res_raw: raw_b, first: 24, n: 64, rem: 8, uav: true })
+            Some(TwinData { res_raw: raw_b, first: 24 + 4 * k, n: 64, rem: 8, uav: true })
         );
         drop(res_a);
     }

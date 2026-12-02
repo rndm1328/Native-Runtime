@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 pub mod builder;
 pub mod contract;
 pub mod packed;
+pub mod stage;
 pub mod valid;
 pub use builder::{images, BatchedDesc2, Builder, GeometryEntry, Home, INSTANCE_ENTRY};
 
@@ -54,6 +55,7 @@ fn on_mem_free(va: usize, len: usize) {
 
 fn drain_pending_unmaps(b: &mut Builder) {
     if HAS_PENDING_UNMAPS.swap(false, Ordering::Acquire) {
+        let _stage = stage::enter(stage::RT_EVICT);
         let ranges = std::mem::take(&mut *PENDING_UNMAPS.lock().unwrap_or_else(|e| e.into_inner()));
         if !ranges.is_empty() {
             b.evict_unmapped(&ranges);
@@ -70,6 +72,7 @@ static TEXTURE_HOME: host::Counter = host::Counter::new("rt: ranges a build read
 /// is still shorter than the range leaves that geometry empty, and is named in the log, never
 /// silently.
 pub fn mem_home(game: u64, bytes: u64) -> Option<u64> {
+    let _stage = stage::enter(stage::RT_HOME);
     gfx::tell_buffer_use(game, bytes);
     let h = mem::home(game)?;
     // gate6a: a texture's home has card address 0, and a build reading it faults the card.
@@ -95,6 +98,7 @@ static DEST_NOT_WRITABLE: host::Counter = host::Counter::new("rt: image destinat
 /// The card address of `bytes` bytes at game destination `game` that a pass of ours writes (an
 /// image, `builder::images`): `mem`'s home holding them all as one buffer with unordered access.
 pub fn dest_home(game: u64, bytes: u64) -> Option<u64> {
+    let _stage = stage::enter(stage::RT_HOME);
     let h = mem::home_covering(game, bytes, mem::Access::Write)?;
     let f = unsafe { h.resource.GetDesc() }.Flags.0;
     let ok = h.is_buffer() && h.contiguous >= bytes && f & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 && f & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE.0 == 0;
@@ -134,6 +138,7 @@ pub fn geometry_table() -> u64 {
 
 /// The real list behind the game's, or None (the call is skipped: the run goes on).
 unsafe fn list(p: *mut c_void) -> Option<ID3D12GraphicsCommandList4> {
+    let _stage = stage::enter(stage::RT_LIST);
     match gfx::real_list4(p) {
         Some(l) => Some(l),
         None => host::stop!("rt: a list that is not one of gfx's", None),
@@ -175,32 +180,35 @@ unsafe fn this_builder<'a>(this: *mut c_void) -> Option<std::sync::MutexGuard<'a
     if b.is_null() {
         return host::stop!("rt: builder used before it was made", None);
     }
-    let t = std::time::Instant::now();
-    let g = (*b).lock().unwrap_or_else(|e| e.into_inner());
-    let wait_us = t.elapsed().as_micros() as u64;
-    if wait_us > 0 {
-        host::frames::add_rt_lock_wait_us(wait_us);
-    }
-    Some(g)
+    let _stage = stage::enter(stage::RT_LOCK);
+    Some((*b).lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 unsafe extern "system" fn build_batched(this: *mut c_void, game_list: *mut c_void, count: u32, descs: *const BatchedDesc2) {
     if count == 0 || descs.is_null() {
         return;
     }
-    let t = std::time::Instant::now();
+    let call = stage::Call::begin();
     let Some(l) = list(game_list) else { return };
+    let _recording = builder::in_recording(gfx::list_recording(game_list));
     if at::build(this, &l, std::slice::from_raw_parts(descs, count as usize), &mem_home) {
-        gfx::restore_compute(game_list);
+        restore_compute(game_list);
     }
     release(this);
-    host::frames::add_rt_call_us(t.elapsed().as_micros() as u64);
+    call.report();
+}
+
+/// The game's compute state put back on its list after a pass of ours.
+unsafe fn restore_compute(game_list: *mut c_void) {
+    let _stage = stage::enter(stage::RT_LIST);
+    gfx::restore_compute(game_list);
 }
 
 /// Buffers no longer ours go to gfx, which releases (or recycles) them once the card is past
 /// the lists recorded so far.
 unsafe fn release(this: *mut c_void) {
     if let Some(mut b) = this_builder(this) {
+        let _stage = stage::enter(stage::RT_RELEASE);
         let (retired, then) = b.drain_for_release();
         match then {
             Some(cb) => gfx::release_after_recorded_then(retired, cb),
@@ -213,7 +221,7 @@ unsafe extern "system" fn prebuild(this: *mut c_void, inputs: *const D3D12_BUILD
     if out.is_null() {
         return host::stop!("rt: prebuild sizes asked for with nowhere to put them", ());
     }
-    let t = std::time::Instant::now();
+    let call = stage::Call::begin();
     let zero = Default::default();
     let i = if inputs.is_null() { &zero } else { &*inputs };
     *out = match this_builder(this) {
@@ -221,32 +229,33 @@ unsafe extern "system" fn prebuild(this: *mut c_void, inputs: *const D3D12_BUILD
         // No builder: sizes that make valid allocations (nothing is built in them).
         None => D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO { ResultDataMaxSizeInBytes: 256, ScratchDataSizeInBytes: 256, UpdateScratchDataSizeInBytes: 256 },
     };
-    host::frames::add_rt_call_us(t.elapsed().as_micros() as u64);
+    call.report();
 }
 
 unsafe extern "system" fn copy(this: *mut c_void, game_list: *mut c_void, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
-    let t = std::time::Instant::now();
+    let call = stage::Call::begin();
     let Some(l) = list(game_list) else { return };
     if at::copy(this, &l, dest, src, mode) {
-        gfx::restore_compute(game_list);
+        restore_compute(game_list);
     }
     release(this);
-    host::frames::add_rt_call_us(t.elapsed().as_micros() as u64);
+    call.report();
 }
 
 unsafe extern "system" fn rehydrate(this: *mut c_void, game_list: *mut c_void, count: u32, descs: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, blobs: *const u64) -> HRESULT {
     if count == 0 || descs.is_null() {
         return HRESULT(0);
     }
-    let t = std::time::Instant::now();
+    let call = stage::Call::begin();
     // The game goes on only on S_OK: a skipped call answers it (its structures read empty).
     let Some(l) = list(game_list) else { return HRESULT(0) };
+    let _recording = builder::in_recording(gfx::list_recording(game_list));
     let (hr, changed) = at::rehydrate(this, &l, std::slice::from_raw_parts(descs, count as usize), blobs, &mem_home);
     if changed {
-        gfx::restore_compute(game_list);
+        restore_compute(game_list);
     }
     release(this);
-    host::frames::add_rt_call_us(t.elapsed().as_micros() as u64);
+    call.report();
     hr
 }
 
