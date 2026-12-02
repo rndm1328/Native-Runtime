@@ -2613,6 +2613,10 @@ impl Bc6DictAcc {
 struct Bc7DictAcc {
     ep: DictGraphAcc<8>,
     ix: IxDictAcc,
+    /// Fallback per-slot anchor histograms from all-zero (`[0; 6]` / `[0; 8]`) `er == 0` blocks,
+    /// kept separate from primary anchors so UV-gutter black padding never poisons non-black slots
+    /// and only consulted in `solve()` if a slot lacks both non-zero anchors and wrap constraints.
+    zero_anc: Vec<[[u32; 256]; 8]>,
 }
 
 impl Bc7DictAcc {
@@ -2620,6 +2624,7 @@ impl Bc7DictAcc {
         Self {
             ep: DictGraphAcc::new([8; 8], [0; 8], &[(0, 1), (2, 3), (4, 5), (6, 7)]),
             ix: IxDictAcc::new(0),
+            zero_anc: vec![[[0u32; 256]; 8]; DICT],
         }
     }
 
@@ -2819,24 +2824,40 @@ impl Bc7DictAcc {
             }
         }
 
-        // Spatial neighbor comparisons (`u^1`, `u^2`, `u^4`), prioritizing swap-immune low-spread
-        // `er == 0`-rooted neighbors (`|v0 - v1| <= 24`, 2x weight when both blocks have >= 6-bit
-        // precision) with automatic fallback to unconstrained votes when a chunk has no low-spread
-        // contacts for `(slot, col)`.
+        // Spatial neighbor comparisons (`u^1`, `u^2`, `u^4`):
+        // - Only accept swap-immune low-spread (`|v0 - v1| <= 24`) `er == 0`-rooted neighbors,
+        //   because BC7 endpoints `(ep0, ep1)` are unordered (controlled by pixel-0 anchor MSB=0)
+        //   and high-spread contacts create tight false peaks shifted by +/-|v0 - v1|.
+        // - Separate all-zero UV-gutter `er == 0` blocks into `zero_anc` so black UV padding
+        //   adjacent to skin/albedo UV islands never poisons non-black dictionary slots.
+        // - Apply unbiased quantization centering (`((1 << (8 - p_anc)) - 1) / 2`) and weight
+        //   high-precision contacts (`p_min >= 7`: 4x, `p_min == 6`: 2x, `p_min <= 5`: 1x) so
+        //   lower-precision modes never bias 7/8-bit slots downward.
         let mut chunk_anc_low: HashMap<(u8, usize), Vec<u8>> = HashMap::new();
-        let mut chunk_anc_any: HashMap<(u8, usize), Vec<u8>> = HashMap::new();
+        let mut chunk_anc_zero: HashMap<(u8, usize), Vec<u8>> = HashMap::new();
         let mut chunk_rel: HashMap<(u8, u8), [CircVote; 8]> = HashMap::new();
-        let mut push_anc = |sl: u8, ch: usize, dict_r: &[u16; 8], anc_r: &[u16; 8], p_hi: bool| {
+        let mut push_anc = |sl: u8, ch: usize, dict_r: &[u16; 8], anc_r: &[u16; 8], p_dict: u8, p_anc: u8| {
             let k0 = 2 * ch;
             let k1 = 2 * ch + 1;
             let v0 = (anc_r[k0] >> 8) as u8;
             let v1 = (anc_r[k1] >> 8) as u8;
-            let est0 = v0.wrapping_sub((dict_r[k0] >> 8) as u8);
-            let est1 = v1.wrapping_sub((dict_r[k1] >> 8) as u8);
-            chunk_anc_any.entry((sl, k0)).or_default().push(est0);
-            chunk_anc_any.entry((sl, k1)).or_default().push(est1);
-            if v0.abs_diff(v1) <= 24 {
-                let copies = if p_hi { 2 } else { 1 };
+            if v0.abs_diff(v1) > 24 {
+                return;
+            }
+            let bias: u8 = if p_anc < 8 { (((1u16 << (8 - p_anc)) - 1) / 2) as u8 } else { 0 };
+            let est0 = v0.wrapping_sub((dict_r[k0] >> 8) as u8).wrapping_add(bias);
+            let est1 = v1.wrapping_sub((dict_r[k1] >> 8) as u8).wrapping_add(bias);
+            let ra_zero = if ch < 3 {
+                anc_r[0..6].iter().all(|&x| (x >> 8) == 0)
+            } else {
+                anc_r.iter().all(|&x| (x >> 8) == 0)
+            };
+            if ra_zero {
+                chunk_anc_zero.entry((sl, k0)).or_default().push(est0);
+                chunk_anc_zero.entry((sl, k1)).or_default().push(est1);
+            } else {
+                let p_min = p_dict.min(p_anc);
+                let copies = if p_min >= 7 { 4 } else if p_min == 6 { 2 } else { 1 };
                 let e0 = chunk_anc_low.entry((sl, k0)).or_default();
                 for _ in 0..copies {
                     e0.push(est0);
@@ -2856,12 +2877,12 @@ impl Bc7DictAcc {
                     match (root_rgb[u], root_rgb[v]) {
                         (Some(su), None) => {
                             for ch in 0..3 {
-                                push_anc(su, ch, &row0[u], &row0[v], ep_prec[u][ch] >= 6 && ep_prec[v][ch] >= 6);
+                                push_anc(su, ch, &row0[u], &row0[v], ep_prec[u][ch], ep_prec[v][ch]);
                             }
                         }
                         (None, Some(sv)) => {
                             for ch in 0..3 {
-                                push_anc(sv, ch, &row0[v], &row0[u], ep_prec[u][ch] >= 6 && ep_prec[v][ch] >= 6);
+                                push_anc(sv, ch, &row0[v], &row0[u], ep_prec[v][ch], ep_prec[u][ch]);
                             }
                         }
                         (Some(su), Some(sv)) if su != sv => {
@@ -2877,10 +2898,10 @@ impl Bc7DictAcc {
                     if has_alpha[u] && has_alpha[v] {
                         match (root_a[u], root_a[v]) {
                             (Some(su), None) => {
-                                push_anc(su, 3, &row0[u], &row0[v], ep_prec[u][3] >= 6 && ep_prec[v][3] >= 6);
+                                push_anc(su, 3, &row0[u], &row0[v], ep_prec[u][3], ep_prec[v][3]);
                             }
                             (None, Some(sv)) => {
-                                push_anc(sv, 3, &row0[v], &row0[u], ep_prec[u][3] >= 6 && ep_prec[v][3] >= 6);
+                                push_anc(sv, 3, &row0[v], &row0[u], ep_prec[v][3], ep_prec[u][3]);
                             }
                             (Some(su), Some(sv)) if su != sv => {
                                 let (s1, s2, ru, rv) = if su < sv { (su, sv, row0[u], row0[v]) } else { (sv, su, row0[v], row0[u]) };
@@ -2903,20 +2924,45 @@ impl Bc7DictAcc {
                 }
             }
         }
-        let mut chunk_anc: HashMap<(u8, usize), Vec<u8>> = HashMap::with_capacity(chunk_anc_any.len());
-        for (key, any_vals) in chunk_anc_any {
-            if let Some(low_vals) = chunk_anc_low.remove(&key) {
-                chunk_anc.insert(key, low_vals);
+        self.ep.commit_chunk_anchors(&chunk_anc_low);
+        for (&(sl, k), vals) in &chunk_anc_zero {
+            let len = vals.len();
+            if len == 0 {
+                continue;
+            }
+            let hist = &mut self.zero_anc[usize::from(sl)][k];
+            const ZERO_CAP: usize = 16;
+            if len <= ZERO_CAP {
+                for &v in vals {
+                    hist[usize::from(v)] = hist[usize::from(v)].saturating_add(1);
+                }
             } else {
-                chunk_anc.insert(key, any_vals);
+                for j in 0..ZERO_CAP {
+                    let v = vals[(j * len) / ZERO_CAP];
+                    hist[usize::from(v)] = hist[usize::from(v)].saturating_add(1);
+                }
             }
         }
-        self.ep.commit_chunk_anchors(&chunk_anc);
         self.ep.commit_chunk_rel(chunk_rel);
         self.ep.commit_chunk_pairs(&chunk_pairs);
     }
 
-    fn solve(&self) -> (Vec<(u16, [[u16; 8]; 3], [i16; 16])>, usize) {
+    fn solve(&mut self) -> (Vec<(u16, [[u16; 8]; 3], [i16; 16])>, usize) {
+        // Consult all-zero UV-gutter anchors only for slots/channels that have neither non-zero
+        // low-spread anchors nor intra-chain wrap constraints (e.g. solid black 1-block slots).
+        for s in 0..DICT {
+            for k in 0..8 {
+                let primary_tot: u64 = self.ep.anchor[s][k].iter().map(|&c| u64::from(c)).sum();
+                if primary_tot < 8 && self.ep.wrap_steps[s][k] < 64 {
+                    for v in 0..256 {
+                        let z = self.zero_anc[s][k][v];
+                        if z != 0 {
+                            self.ep.anchor[s][k][v] = self.ep.anchor[s][k][v].saturating_add(z);
+                        }
+                    }
+                }
+            }
+        }
         let (ep_bytes, fitted) = self.ep.solve();
         let inc = IxDictAcc::build_inc();
         let mut out = Vec::with_capacity(DICT);
@@ -4345,6 +4391,126 @@ mod tests {
         let solved = solve_pair_rank(&h, &v, &f0, &feq, &h6, &v6, &f6);
         assert_eq!(solved[inv[0]], 0x00, "6-step POS6 must lock (0,0) orientation over misleading f_eq");
         assert_eq!(solved[inv[63]], 0x77, "6-step POS6 must lock (7,7) orientation over misleading f_eq");
+    }
+
+    /// Verifies that `Bc7DictAcc` ignores high-spread (`|v0 - v1| > 24`) `er == 0` blocks (which
+    /// suffer arbitrary BC7 `ep0 <-> ep1` endpoint swaps) and separates all-zero UV-gutter blocks
+    /// so warm mid-tone skin/albedo slots stay pinned on their true endpoints.
+    #[test]
+    fn bc7_dict_rejects_high_spread_and_zero_uv_gutter_anchors() {
+        let mut ctrl7 = [0u16; 512];
+        // Code 1: Mode 6 (1 subset, prec = [8, 7, 7, 7]).
+        ctrl7[1] = (1 << 6) | 6;
+        let true_r0: [u8; 8] = [128, 126, 126, 124, 88, 86, 254, 254];
+        let prec = [8u32, 7, 7, 7];
+        let enc_zz = |d: u16, bits: u32| -> u8 {
+            let m = 1u32 << bits;
+            let v = (u32::from(d) >> (16 - bits)) & (m - 1);
+            let s = if v >= m / 2 { v as i32 - m as i32 } else { v as i32 };
+            if s >= 0 { (s as u8) << 1 } else { (((-s - 1) as u8) << 1) | 1 }
+        };
+        let enc_ref_pair = |er: u8, ir: u8| -> [u8; 4] {
+            let d_mod = er.wrapping_sub(ir);
+            let s = if d_mod >= 128 { d_mod as i32 - 256 } else { d_mod as i32 };
+            let dz = if s >= 0 { (s as u8) << 1 } else { (((-s - 1) as u8) << 1) | 1 };
+            let un_even = |x: u8| (x & 1) | ((x >> 1) & 2) | ((x >> 2) & 4) | ((x >> 3) & 8);
+            [un_even(dz), un_even(dz >> 1), un_even(ir), un_even(ir >> 1)]
+        };
+
+        let mut acc = Bc7DictAcc::new();
+        // 6 poisoning chunks: dict slot 0 next to high-spread swapped er==0 blocks AND all-zero UV gutters.
+        for chunk in 0..6u8 {
+            let n = 32usize;
+            let mut recs = vec![0u8; n * 32];
+            let mut ep_h = vec![[0u16; 8]; n];
+            for i in 0..n {
+                let is_dict = i % 2 == 0;
+                let er = if is_dict { if i == 0 { 1 } else { 2 } } else { 0 };
+                let target: [u8; 8] = if is_dict {
+                    let step = ((i / 2) as u8) * 4;
+                    [
+                        true_r0[0].wrapping_add(step), true_r0[1].wrapping_add(step),
+                        true_r0[2].wrapping_add(step), true_r0[3].wrapping_add(step),
+                        true_r0[4].wrapping_add(step), true_r0[5].wrapping_add(step),
+                        254, 254,
+                    ]
+                } else if chunk < 3 {
+                    // High-spread swapped er==0 blocks (|v0 - v1| = 180 >> 24).
+                    [38, 218, 16, 240, 10, 200, 254, 254]
+                } else {
+                    // All-zero UV-gutter padding blocks.
+                    [0, 0, 0, 0, 0, 0, 0, 0]
+                };
+                let target_u16: [u16; 8] = std::array::from_fn(|c| {
+                    let mask = 0xffffu16 << (16 - prec[c / 2]);
+                    (u16::from(target[c]) << 8) & mask
+                });
+                let base = if er == 0 {
+                    [0u16; 8]
+                } else if er <= i {
+                    ep_h[i - er]
+                } else {
+                    std::array::from_fn(|c| u16::from(true_r0[c]) << 8)
+                };
+                ep_h[i] = target_u16;
+                let s = &mut recs[i * 32..(i + 1) * 32];
+                s[0..4].copy_from_slice(&enc_ref_pair(er as u8, 0));
+                s[30] = 1;
+                for col in 0..8 {
+                    let p = prec[col / 2];
+                    let mask = 0xffffu16 << (16 - p);
+                    s[4 + col] = enc_zz(target_u16[col].wrapping_sub(base[col] & mask), p);
+                }
+            }
+            acc.feed(&recs, &ctrl7);
+        }
+        // 1 clean chunk with non-zero low-spread anchors matching true_r0.
+        {
+            let n = 16usize;
+            let mut recs = vec![0u8; n * 32];
+            let mut ep_h = vec![[0u16; 8]; n];
+            for i in 0..n {
+                let er = if i % 2 == 0 { if i == 0 { 1 } else { 2 } } else { 0 };
+                let step = ((i / 2) as u8) * 2;
+                let target: [u8; 8] = [
+                    true_r0[0].wrapping_add(step), true_r0[1].wrapping_add(step),
+                    true_r0[2].wrapping_add(step), true_r0[3].wrapping_add(step),
+                    true_r0[4].wrapping_add(step), true_r0[5].wrapping_add(step),
+                    254, 254,
+                ];
+                let target_u16: [u16; 8] = std::array::from_fn(|c| {
+                    let mask = 0xffffu16 << (16 - prec[c / 2]);
+                    (u16::from(target[c]) << 8) & mask
+                });
+                let base = if er == 0 {
+                    [0u16; 8]
+                } else if er <= i {
+                    ep_h[i - er]
+                } else {
+                    std::array::from_fn(|c| u16::from(true_r0[c]) << 8)
+                };
+                ep_h[i] = target_u16;
+                let s = &mut recs[i * 32..(i + 1) * 32];
+                s[0..4].copy_from_slice(&enc_ref_pair(er as u8, 0));
+                s[30] = 1;
+                for col in 0..8 {
+                    let p = prec[col / 2];
+                    let mask = 0xffffu16 << (16 - p);
+                    s[4 + col] = enc_zz(target_u16[col].wrapping_sub(base[col] & mask), p);
+                }
+            }
+            acc.feed(&recs, &ctrl7);
+        }
+        let (solved, _) = acc.solve();
+        let rows = solved[0].1;
+        for col in 0..8 {
+            let got = (rows[0][col] >> 8) as u8;
+            assert!(
+                got.abs_diff(true_r0[col]) <= 4,
+                "col {col}: got {got}, expected ~{} (poisoned by high-spread/zero UV-gutter anchors)",
+                true_r0[col]
+            );
+        }
     }
 
     /// Optional local benchmark/check when VICTORY_GAME is set: learns `stream.bcpack.bin` purely
