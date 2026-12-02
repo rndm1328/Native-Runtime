@@ -1088,13 +1088,16 @@ struct Window {
     gens: HashMap<u32, u64>,
     /// This window's bits of tiles with card memory (`window_filled`).
     filled: &'static Filled,
-    /// One tile of zeros every tile with no memory of its own is mapped to (None: the old form,
-    /// such tiles unmapped). A reserved buffer's unmapped tile is promised to read zeros, but a
+    /// The zeros every tile with no memory of its own is mapped to: a heap of `zero_run` tiles
+    /// that such tiles are mapped to in runs, or of one tile every one is mapped to (None: the
+    /// old form, such tiles unmapped). A reserved buffer's unmapped tile is promised to read zeros, but a
     /// program's read of one did not come back on an RX 9070 XT: the driver's own report of runs
     /// x1 and x2 (Radeon GPU Detective) has every wave of the decoration bake's mesh program
     /// standing at one scalar buffer load through a descriptor of the view table, no page fault,
     /// until Windows reset the card.
     zeros: Option<ID3D12Heap>,
+    /// The tiles of `zeros`: `ZERO_RUN`, or 1 when a heap of that size was refused.
+    zero_run: u32,
     /// Per-tile bitmap of tiles known to have been zero-mapped on demand or on `window_out`
     /// (all 1s when `VICTORY_WINDOW_ZERO_TILE=eager`).
     zeroed: Box<[u64]>,
@@ -1113,6 +1116,17 @@ impl Window {
     fn holding(&self, tile: u32) -> Vec<(&ID3D12Resource, u32)> {
         let t = tile as u64;
         self.spans.iter().zip(&self.parts).filter(|((at, n), _)| (*at..at + n).contains(&t)).map(|((at, _), p)| (p, (t - at) as u32)).collect()
+    }
+
+    /// Window tile `tile`, held by `part` at its tile `at`, mapped to `zeros`: in runs, or to
+    /// the one tile.
+    fn to_zeros(&self, part: &ID3D12Resource, at: u32, tile: u32, zeros: &ID3D12Heap) -> crate::submit::Op {
+        if self.zero_run > 1 {
+            // (the part's first window tile: `tile - at`)
+            crate::submit::Op::Zeros { res: part.clone(), at, tiles: 1, heap: zeros.clone(), run: self.zero_run, first: (tile - at) % self.zero_run }
+        } else {
+            crate::submit::Op::OneTile { res: part.clone(), at, tiles: 1, heap: zeros.clone(), start: 0 }
+        }
     }
 
     #[inline]
@@ -1148,6 +1162,10 @@ pub(crate) static WINDOW_ZEROED: host::Counter = host::Counter::new("stream: win
 static WINDOW_ZEROED_ON_DEMAND: host::Counter = host::Counter::new("stream: window tiles zero-mapped on demand at bind (before idle sweep reached them)");
 static OPEN_FLUSH_AVOIDED: host::Counter = host::Counter::new("stream: open copy batch flushes avoided on unmap (resource/tile not in open batch)");
 static DROP_EMPTY_SKIPPED: host::Counter = host::Counter::new("stream: reserved texture drops with 0 mapped tiles (skipped flush and whole-NULL)");
+/// The tiles of a window's heap of zeros: 32 MiB of card memory, so that the tiles with no
+/// memory of their own are mapped in runs of 512 and not one by one (`submit::zero_runs` has
+/// the reason and the measurement).
+const ZERO_RUN: u32 = 512;
 /// On unless `VICTORY_WINDOW_ZERO_TILE=0` (a window tile with no memory of its own left unmapped, as before).
 fn zero_tile_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3262,21 +3280,33 @@ impl D3dCard {
         mem::set_outer_homes_filled(&homes, window_filled);
         let words = (size / tile).div_ceil(64) as usize;
         let filled = new_filled(base, size, words);
-        // The tile of zeros: a heap of one tile (a new heap's memory is zero), every tile of every
-        // part mapped to it before anything can bind the window.
+        // The zeros: a heap of `ZERO_RUN` tiles (a new heap's memory is zero), every tile of every
+        // part mapped to it, in runs, before anything can bind the window. Refused (the card is
+        // short of 32 MiB): a heap of one tile, every tile mapped to it, as it was.
+        let mut zero_run = ZERO_RUN;
         let zeros: Option<ID3D12Heap> = if zero_tile_on() {
-            let hd = D3D12_HEAP_DESC {
-                SizeInBytes: tile,
-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                Alignment: 0,
-                Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
+            let made = |tiles: u32| {
+                let hd = D3D12_HEAP_DESC {
+                    SizeInBytes: tiles as u64 * tile,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
+                };
+                let mut h: Option<ID3D12Heap> = None;
+                unsafe { self.device.CreateHeap(&hd, &mut h) }.map(|()| h)
             };
-            let mut h: Option<ID3D12Heap> = None;
-            match unsafe { self.device.CreateHeap(&hd, &mut h) } {
-                Ok(()) => h,
+            match made(ZERO_RUN) {
+                Ok(h) => h,
                 Err(e) => {
-                    host::log!("stream: the window's tile of zeros refused: {e}");
-                    host::stop!("stream: no heap for the window's tile of zeros (tiles with no memory left unmapped)", None)
+                    host::log!("stream: the window's zeros as a heap of {ZERO_RUN} tiles refused ({e}): one tile, every tile mapped to it");
+                    zero_run = 1;
+                    match made(1) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            host::log!("stream: the window's tile of zeros refused: {e}");
+                            host::stop!("stream: no heap for the window's tile of zeros (tiles with no memory left unmapped)", None)
+                        }
+                    }
                 }
             }
         } else {
@@ -3286,23 +3316,28 @@ impl D3dCard {
         if let Some(z) = &zeros {
             if zero_tile_eager() {
                 zeroed.fill(!0u64);
-                for (&(_, len), part) in spans.iter().zip(&parts) {
+                for (&(at, len), part) in spans.iter().zip(&parts) {
                     let tiles = (len / tile) as u32;
-                    self.push_tile(crate::submit::Op::OneTile { res: part.clone(), at: 0, tiles, heap: z.clone(), start: 0 });
+                    let first = ((at / tile) % zero_run as u64) as u32;
+                    self.push_tile(if zero_run > 1 {
+                        crate::submit::Op::Zeros { res: part.clone(), at: 0, tiles, heap: z.clone(), run: zero_run, first }
+                    } else {
+                        crate::submit::Op::OneTile { res: part.clone(), at: 0, tiles, heap: z.clone(), start: 0 }
+                    });
                     WINDOW_ZEROED.add(tiles as u64);
                 }
             } else {
                 // Default: register parts for paced idle background zero-tile sweep so startup
                 // never stalls the copy queue behind 442k tile updates; any unfilled tile bound
                 // before the sweep reaches it is zero-mapped on demand in `before_submits`.
-                for (&(_, len), part) in spans.iter().zip(&parts) {
+                for (&(at, len), part) in spans.iter().zip(&parts) {
                     let tiles = (len / tile) as u32;
-                    self.push_tile(crate::submit::Op::ZeroSweepInit { res: part.clone(), tiles, heap: z.clone() });
+                    self.push_tile(crate::submit::Op::ZeroSweepInit { res: part.clone(), tiles, heap: z.clone(), run: zero_run, first: ((at / tile) % zero_run as u64) as u32 });
                 }
             }
             self.flush_tiles();
         }
-        self.window = Some(Window { spans: spans.iter().map(|&(at, len)| (at / tile, len / tile)).collect(), parts, runs: HashMap::new(), chunk_tiles: Vec::new(), gens: HashMap::new(), filled, zeros, zeroed });
+        self.window = Some(Window { spans: spans.iter().map(|&(at, len)| (at / tile, len / tile)).collect(), parts, runs: HashMap::new(), chunk_tiles: Vec::new(), gens: HashMap::new(), filled, zeros, zero_run, zeroed });
         Ok(())
     }
 
@@ -3325,8 +3360,8 @@ impl D3dCard {
     /// Ensure an unfilled window tile at `va` is mapped to the shared zero tile on demand (before
     /// the idle background sweep reaches it). Returns `true` if a new mapping op was queued.
     pub fn ensure_window_zeroed(&mut self, va: u64) -> bool {
-        let (tile, parts_at, z) = {
-            let Some(w) = self.window.as_ref() else { return false };
+        let ops: Vec<crate::submit::Op> = {
+            let Some(w) = self.window.as_mut() else { return false };
             let Some(z) = w.zeros.as_ref() else { return false };
             if va < w.filled.base || va >= w.filled.base + w.filled.size {
                 return false;
@@ -3335,15 +3370,11 @@ impl D3dCard {
             if w.runs.contains_key(&tile) || w.is_zeroed(tile) {
                 return false;
             }
-            let parts_at: Vec<(ID3D12Resource, u32)> = w.holding(tile).into_iter().map(|(p, at)| (p.clone(), at)).collect();
-            (tile, parts_at, z.clone())
-        };
-        for (part, at) in parts_at {
-            self.tile_buf.push(crate::submit::Op::OneTile { res: part, at, tiles: 1, heap: z.clone(), start: 0 });
-        }
-        if let Some(w) = self.window.as_mut() {
+            let ops: Vec<crate::submit::Op> = w.holding(tile).into_iter().map(|(p, at)| w.to_zeros(p, at, tile, z)).collect();
             w.set_zeroed(tile, true);
-        }
+            ops
+        };
+        self.tile_buf.extend(ops);
         WINDOW_ZEROED_ON_DEMAND.hit();
         WINDOW_ZEROED.hit();
         true
@@ -6643,27 +6674,29 @@ impl Card for D3dCard {
         // After any copy into `tile` recorded in the open batch (a copy of the old page must not
         // land on the tile's next memory or on the shared zero tile).
         self.flush_if_open_win_tile(tile);
-        let (zeros_opt, parts_at, filled) = {
+        let (ops, zeroed_count, filled) = {
             let Some(w) = self.window.as_mut() else { return };
-            let z = w.zeros.clone();
-            let parts_at: Vec<(ID3D12Resource, u32)> = w.holding(tile).into_iter().map(|(p, at)| (p.clone(), at)).collect();
-            if z.is_some() {
-                w.set_zeroed(tile, true);
-            }
-            (z, parts_at, w.filled)
-        };
-        for (part, at) in parts_at {
-            match &zeros_opt {
+            let (ops, zeroed_count) = match &w.zeros {
                 // Back to the tile of zeros: never unmapped (a read of it must come back).
                 Some(z) => {
-                    self.tile_buf.push(crate::submit::Op::OneTile { res: part, at, tiles: 1, heap: z.clone(), start: 0 });
-                    WINDOW_ZEROED.hit();
+                    let ops: Vec<crate::submit::Op> = w.holding(tile).into_iter().map(|(p, at)| w.to_zeros(p, at, tile, z)).collect();
+                    let n = ops.len() as u64;
+                    w.set_zeroed(tile, true);
+                    (ops, n)
                 }
                 None => {
-                    let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() });
-                    self.tile_buf.push(crate::submit::Op::Tiles { res: part, region: Some((coord, size)), heap: None, start: 0, linear_span: None });
+                    let ops: Vec<crate::submit::Op> = w.holding(tile).into_iter().map(|(p, at)| {
+                        let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() });
+                        crate::submit::Op::Tiles { res: p.clone(), region: Some((coord, size)), heap: None, start: 0, linear_span: None }
+                    }).collect();
+                    (ops, 0)
                 }
-            }
+            };
+            (ops, zeroed_count, w.filled)
+        };
+        self.tile_buf.extend(ops);
+        if zeroed_count > 0 {
+            WINDOW_ZEROED.add(zeroed_count);
         }
         set_filled(filled, tile, false);
         WINDOW_TILES_BACK.hit();
@@ -7896,6 +7929,8 @@ mod tests {
         assert!(read_window(&mut card, 3 * TILE, 4096).iter().all(|&b| b == 0), "a tile with no bytes reads zeros");
         // (it is mapped to the window's tile of zeros, as every tile was at the window's creation)
         assert!(card.window.as_ref().unwrap().zeros.is_some() && WINDOW_ZEROED.get() >= 4, "tiles with no memory of their own are mapped to the tile of zeros");
+        let w = card.window.as_ref().unwrap();
+        assert_eq!((unsafe { w.zeros.as_ref().unwrap().GetDesc() }.SizeInBytes, w.zero_run), (ZERO_RUN as u64 * TILE, ZERO_RUN), "the zeros are a heap of a run, mapped in runs");
         // Bytes while tile 5 is the processor's only; the GPU view later gets them.
         pool.map(5, &[5], View::Cpu, &view, &mut card);
         pool.arrived_span(5 * TILE, TILE, &view, &mut card);
