@@ -1319,6 +1319,13 @@ fn arm_pool_observers(require_opened: bool) {
         else {
             continue;
         };
+        // A chain being promoted stays in `observing`, unarmed, from the read-only arming until
+        // its commit or abort, and its pages are in the promoting state: the copying thread reads
+        // them, and a read fault on such a page is retried as it stands. Arming it here would
+        // make those pages no-access under that state, and the copy would fault for ever.
+        if s.promoting_chain.is_some_and(|(c_lo, c_hi)| va < c_hi && va.saturating_add(width) > c_lo) {
+            continue;
+        }
         let Some((lo, hi)) = exclusive_pool_interior(s, va, width) else {
             continue;
         };
@@ -2609,6 +2616,59 @@ mod tests {
         unsafe { let _ = VirtualFree(promo_ptr, 0, MEM_RELEASE); }
         reset_for_test();
         restore_flags_for_test(prev);
+    }
+
+    static REARM_SEEN_PROT: AtomicUsize = AtomicUsize::new(0);
+
+    fn stage_while_the_observer_tick_runs(va: usize, _width: usize, _uav: bool) -> Result<usize, String> {
+        // The 500 ms tick's work, landing while the chain is read-only for the copy.
+        arm_pool_observers(false);
+        let (committed, prot) = page_protection(va);
+        REARM_SEEN_PROT.store(if committed { prot.0 as usize } else { usize::MAX }, Ordering::SeqCst);
+        Ok(va)
+    }
+
+    #[test]
+    fn o3c_observer_tick_leaves_a_chain_being_promoted_readable() {
+        let _s = crate::serial();
+        crate::card::set_in_pc();
+        reset_for_test();
+        let prev = set_flags_for_test(BIT_POOL_CARD);
+        // The tick's observers are the ones under test: they stand down when the other pool
+        // guard is on, whatever the environment or an earlier test left.
+        let prev_guard = crate::bufguard::swap_filter_for_test(0x80);
+        MOCK_COMMIT_CALLS.store(0, Ordering::SeqCst);
+        REARM_SEEN_PROT.store(0, Ordering::SeqCst);
+
+        let pool_ptr = unsafe { VirtualAlloc(None, 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!pool_ptr.is_null());
+        let base = pool_ptr as usize;
+        note_region_bounds("write-only pool", base, 2 * PAGE);
+        register_callbacks(O3Callbacks {
+            stage_pool_card: stage_while_the_observer_tick_runs,
+            commit_pool_card: mock_commit_card,
+            abort_pool_card: mock_abort_card,
+            wait_submitted_queues: mock_wait_queues,
+            demote_to_pc: mock_demote,
+            prune_views: || {},
+        });
+
+        pool_buffer_made(base, PAGE, true);
+        arm_pool_observers(false);
+        assert_eq!(run_due_promotions_inner(Instant::now() + Duration::from_secs(6), Some(3.0)), 1);
+        // A chain being copied is read by the copying thread, and a read of a page in the
+        // promoting state is retried as it stands: the page must still be readable.
+        assert_eq!(
+            REARM_SEEN_PROT.load(Ordering::SeqCst),
+            PAGE_READONLY.0 as usize,
+            "the observer tick changed the protection of a chain that is being promoted"
+        );
+        assert_eq!(MOCK_COMMIT_CALLS.load(Ordering::SeqCst), 1);
+
+        unsafe { let _ = VirtualFree(pool_ptr, 0, MEM_RELEASE); }
+        reset_for_test();
+        restore_flags_for_test(prev);
+        crate::bufguard::swap_filter_for_test(prev_guard);
     }
 
     #[test]
