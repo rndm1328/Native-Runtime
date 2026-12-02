@@ -254,7 +254,8 @@ pub fn inspect_paths(
     }
 
     // Step 2: Runtime sites (VICTORY_SITES)
-    let mut missing_sites = Vec::new();
+    let mut missing_generated = Vec::new();
+    let mut missing_bcpack = false;
     let mut bad_bcpack = None;
     for &name in REQUIRED_SITES {
         let p = sites_dir.join(name);
@@ -268,7 +269,13 @@ pub fn inspect_paths(
                     ));
                 }
             }
-            _ => missing_sites.push(name),
+            _ => {
+                if name == "stream.bcpack.bin" {
+                    missing_bcpack = true;
+                } else {
+                    missing_generated.push(name);
+                }
+            }
         }
     }
     if !sites_dir.is_dir() {
@@ -276,21 +283,54 @@ pub fn inspect_paths(
             step: "Step 2: Runtime sites (VICTORY_SITES)",
             status: Status::Missing,
             detail: format!("folder not found: {}", sites_dir.display()),
-            fix: Some(r".\scripts\setup-sites.ps1 (or .\scripts\setup.ps1)".into()),
+            fix: Some(format!(
+                r".\scripts\setup-sites.ps1, then place your own copy of stream.bcpack.bin in {}",
+                sites_dir.display()
+            )),
         });
-    } else if !missing_sites.is_empty() {
+    } else if !missing_generated.is_empty() {
+        let mut missing_all = missing_generated.clone();
+        if missing_bcpack {
+            missing_all.push("stream.bcpack.bin");
+        }
+        let fix = if missing_bcpack {
+            format!(
+                r".\scripts\setup-sites.ps1, then place your own copy of stream.bcpack.bin in {}",
+                sites_dir.display()
+            )
+        } else {
+            r".\scripts\setup-sites.ps1 (or .\scripts\setup.ps1)".into()
+        };
         checks.push(Check {
             step: "Step 2: Runtime sites (VICTORY_SITES)",
             status: Status::Missing,
-            detail: format!("missing {} in {}", missing_sites.join(", "), sites_dir.display()),
-            fix: Some(r".\scripts\setup-sites.ps1 (or .\scripts\setup.ps1)".into()),
+            detail: format!("missing {} in {}", missing_all.join(", "), sites_dir.display()),
+            fix: Some(fix),
+        });
+    } else if missing_bcpack {
+        checks.push(Check {
+            step: "Step 2: Runtime sites (VICTORY_SITES)",
+            status: Status::Missing,
+            detail: format!(
+                "missing stream.bcpack.bin in {} (not generated; users must supply their own copy)",
+                sites_dir.display()
+            ),
+            fix: Some(format!(
+                "Place your own copy of stream.bcpack.bin ({} bytes) in {}",
+                stream::bcpack::TABLES_SIZE,
+                sites_dir.display()
+            )),
         });
     } else if let Some(msg) = bad_bcpack {
         checks.push(Check {
             step: "Step 2: Runtime sites (VICTORY_SITES)",
             status: Status::Missing,
             detail: msg,
-            fix: Some(r".\scripts\setup-sites.ps1 -Force".into()),
+            fix: Some(format!(
+                "Place your own valid copy of stream.bcpack.bin ({} bytes) in {}",
+                stream::bcpack::TABLES_SIZE,
+                sites_dir.display()
+            )),
         });
     } else {
         checks.push(Check {
@@ -677,12 +717,18 @@ mod tests {
         assert!(!bad_pack.ready());
         assert!(bad_pack.format_text().contains("VXAMDPK"));
 
-        // 5. Corrupt stream.bcpack.bin size -> HARD REJECTED ([MISSING]).
+        // 5. Corrupt or missing stream.bcpack.bin -> HARD REJECTED ([MISSING]) with user-supplied copy fix.
         write_dummy_pack(&engine.join("shader\\shader.pack"), PACK_FOOTER_AMD);
         std::fs::write(sites.join("stream.bcpack.bin"), b"short").unwrap();
         let bad = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), Some(&nvidia), "test".into());
         assert!(!bad.ready());
         assert!(bad.format_alert().contains("stream.bcpack.bin"));
+        assert!(bad.format_text().contains("your own"));
+
+        std::fs::remove_file(sites.join("stream.bcpack.bin")).unwrap();
+        let missing_bc = inspect_paths(&game, &exe, &sites, &cache, &engine, &logs, Some(&root), None, ("native-runtime-amd", 2, "deadbeef"), Some(&nvidia), "test".into());
+        assert!(!missing_bc.ready());
+        assert!(missing_bc.format_text().contains("Place your own copy of stream.bcpack.bin"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

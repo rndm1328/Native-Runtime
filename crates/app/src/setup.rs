@@ -1,14 +1,14 @@
-//! `victory-setup`: clean-room site and table generator for `VICTORY_SITES`.
+//! `victory-setup`: clean-room site generator for `VICTORY_SITES`.
 //!
-//! Generates all required external files under `VICTORY_SITES` solely from the owner's own
+//! Generates the 5 external site/patch files under `VICTORY_SITES` from the owner's own
 //! title dump (`VICTORY_GAME` / `VICTORY_EXE`):
 //!   - `shader.pack.txt`   (archive cipher tables, key table, column hashes, store/container magics)
 //!   - `gfx.patches.txt`   (hash-checked runtime patch sites for graphics)
 //!   - `mem.patches.txt`   (hash-checked runtime patch sites for memory)
 //!   - `gfx.sites.txt`     (graphics runtime global addresses)
 //!   - `mem.sites.txt`     (memory runtime global addresses)
-//!   - `stream.bcpack.bin` (BCPack decoding tables built from MIT `silicon-rans` rANS models
-//!                          and statistical analysis of the title's `.ttpf` texture stores)
+//!
+//! Note: `stream.bcpack.bin` is not generated; users must supply their own copy under `VICTORY_SITES`.
 
 #[path = "setup/pack.rs"]
 mod pack;
@@ -25,7 +25,8 @@ fn usage() {
     println!(
         "Usage: victory-setup-amd [OPTIONS]\n\
          \n\
-         Generates all required VICTORY_SITES files locally from your own title dump.\n\
+         Generates the 5 VICTORY_SITES patch/site files locally from your own title dump.\n\
+         (Users must supply their own copy of stream.bcpack.bin in VICTORY_SITES.)\n\
          \n\
          Options:\n\
            --check, --doctor Check all setup steps and exit 0 if ready (makes no changes)\n\
@@ -33,8 +34,6 @@ fn usage() {
            --game <dir>      Title dump folder (defaults to .victory-paths.json / VICTORY_AMD_GAME / VICTORY_GAME)\n\
            --exe <path>      Title executable path (defaults to VICTORY_EXE or <game>\\game_scarlett_master.exe)\n\
            --sites <dir>     Output sites folder (defaults to .victory-paths.json / VICTORY_AMD_SITES / VICTORY_SITES)\n\
-           --force           Regenerate stream.bcpack.bin even if it already exists\n\
-           --no-bcpack       Skip generating stream.bcpack.bin\n\
            --no-popup        Disable GUI progress popups (also VICTORY_NO_POPUPS=1)\n\
            -h, --help        Show this help"
     );
@@ -44,8 +43,6 @@ fn run() -> Result<(), String> {
     let mut game_dir: Option<PathBuf> = None;
     let mut exe_path: Option<PathBuf> = None;
     let mut sites_dir: Option<PathBuf> = None;
-    let mut force = false;
-    let mut no_bcpack = false;
     let mut check_only = false;
     let mut gpu_info = false;
 
@@ -59,8 +56,7 @@ fn run() -> Result<(), String> {
             }
             "--check" | "--doctor" => check_only = true,
             "--gpu-info" => gpu_info = true,
-            "--force" => force = true,
-            "--no-bcpack" => no_bcpack = true,
+            "--force" | "--no-bcpack" => {} // kept as no-op flags for script compatibility
             "--no-popup" => host::progress::set_disabled(true),
             "--game" => {
                 let v = args.next().ok_or("--game requires a directory argument")?;
@@ -144,8 +140,8 @@ fn run() -> Result<(), String> {
     // 1. Discover and write shader.pack.txt.
     popup.update(
         "Please wait — preparing runtime sites",
-        "Step 1/3: Discovering shader archive metadata (shader.pack.txt)...",
-        1,
+        "Step 1/2: Discovering shader archive metadata (shader.pack.txt)...",
+        2,
         10,
     );
     let t0 = Instant::now();
@@ -157,8 +153,8 @@ fn run() -> Result<(), String> {
     // 2. Discover and write gfx/mem patches and sites.
     popup.update(
         "Please wait — preparing runtime sites",
-        "Step 2/3: Discovering graphics & memory patch sites...",
-        3,
+        "Step 2/2: Discovering graphics & memory patch sites...",
+        6,
         10,
     );
     let t1 = Instant::now();
@@ -176,37 +172,20 @@ fn run() -> Result<(), String> {
         t1.elapsed().as_secs_f64(),
     );
 
-    // 3. Learn and write stream.bcpack.bin (unless skipped or already present without --force).
+    // 3. Validate user-supplied stream.bcpack.bin if present; otherwise remind the user.
     let bcpack_out = sites_dir.join("stream.bcpack.bin");
-    if no_bcpack {
-        println!("  skipped stream.bcpack.bin (--no-bcpack)");
-    } else if bcpack_out.is_file() && !force {
-        // Validate existing file before skipping.
+    if bcpack_out.is_file() {
         let existing = std::fs::read(&bcpack_out).map_err(|e| format!("{}: {e}", bcpack_out.display()))?;
         stream::bcpack::Tables::parse(&existing)
-            .map_err(|e| format!("existing {} is invalid ({e}); re-run with --force", bcpack_out.display()))?;
-        println!("  kept existing {} (use --force to regenerate)", bcpack_out.display());
+            .map_err(|e| format!("{} is invalid ({e}); replace it with your own valid copy of stream.bcpack.bin", bcpack_out.display()))?;
+        println!("  found valid user-supplied {}", bcpack_out.display());
     } else {
-        popup.update(
-            "Please wait — preparing runtime sites",
-            "Step 3/3: Learning texture decoding tables from .ttpf stores (~20s)...",
-            0,
-            0,
-        );
-        let t2 = Instant::now();
-        println!("  learning stream.bcpack.bin from .ttpf stores under {} ...", game_dir.display());
-        let (bytes, rep) = stream::bcpack_learn::learn_from_game_dir(&game_dir)?;
-        write_atomic(&bcpack_out, &bytes)?;
         println!(
-            "  wrote {} ({} bytes, {} .ttpf files, {} BC7 codes mapped, {:.2}s)",
-            bcpack_out.display(),
-            bytes.len(),
-            rep.ttpf_files,
-            rep.bc7_codes_mapped,
-            t2.elapsed().as_secs_f64(),
+            "  note: stream.bcpack.bin is not generated — place your own copy at {} before launching",
+            bcpack_out.display()
         );
     }
-    popup.update("Runtime sites ready", "All VICTORY_SITES files written.", 10, 10);
+    popup.update("Runtime sites ready", "Generated VICTORY_SITES files written.", 10, 10);
 
     println!("victory-setup: complete in {:.2}s -> {}", t_total.elapsed().as_secs_f64(), sites_dir.display());
     Ok(())

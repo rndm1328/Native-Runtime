@@ -11,7 +11,8 @@ is zero cross-pollination with any existing Victory installation:
      You only need to provide `-GameDir` once.
   2. Checks prerequisites (Rust/Cargo, Windows SDK DXC/DXIL, OS version, free commit memory).
   3. On Windows 10 (or when `VICTORY_AGILITY_SDK` is set), stages the DirectX 12 Agility SDK.
-  4. Generates all 6 required `VICTORY_SITES` files via `scripts\setup-sites.ps1` (if missing).
+  4. Generates the 5 `VICTORY_SITES` patch/site files via `scripts\setup-sites.ps1` (if missing).
+     (Users must also place their own copy of `stream.bcpack.bin` in `VICTORY_SITES`.)
   5. Builds `victory-native-amd.exe` and `victory-setup-amd.exe` (unique basename isolates AMD's
      `DxcCache` and Adrenalin profiles from upstream `victory-native.exe`).
   6. Extracts and translates a fresh, fork-stamped offline shader cache via `scripts\build-cache.ps1`
@@ -165,9 +166,9 @@ try {
         & (Join-Path $PSScriptRoot "setup-agility.ps1") -Download -Profile $Profile
     }
 
-    # Step B: Generate VICTORY_SITES (all 6 files).
-    if ($ForceSites -or -not $st.SitesOk) {
-        Write-Host "[Step 1/3] Generating VICTORY_SITES (please wait, ~20s)..." -ForegroundColor White
+    # Step B: Generate the 5 VICTORY_SITES patch/site files (stream.bcpack.bin is user-supplied).
+    if ($ForceSites -or -not $st.GeneratedSitesOk) {
+        Write-Host "[Step 1/3] Generating VICTORY_SITES patch/site files..." -ForegroundColor White
         $siteArgs = @{
             Profile  = $Profile
             GameDir  = $paths["VICTORY_GAME"]
@@ -179,7 +180,7 @@ try {
         if ($NoPopups) { $siteArgs["NoPopups"] = $true }
         & (Join-Path $PSScriptRoot "setup-sites.ps1") @siteArgs
     } else {
-        Write-Host "[Step 1/3] VICTORY_SITES already complete (use -ForceSites to regenerate)." -ForegroundColor Green
+        Write-Host "[Step 1/3] Generated VICTORY_SITES files already present (use -ForceSites to regenerate)." -ForegroundColor Green
     }
 
     # Step C: Build victory-native-amd and victory-setup-amd so we can verify cache compatibility.
@@ -273,6 +274,14 @@ try {
         $ErrorActionPreference = $prevEap
     }
     if ($finalRc -ne 0 -and -not $SkipCache) {
+        $bcpackPath = Join-Path $paths["VICTORY_SITES"] "stream.bcpack.bin"
+        if (-not (Test-Path $bcpackPath)) {
+            Write-Host ""
+            Write-Host "Automated setup finished, except stream.bcpack.bin is not present yet." -ForegroundColor Yellow
+            Write-Host "Place your own copy of stream.bcpack.bin at: $bcpackPath" -ForegroundColor White
+            Write-Host "Then verify with .\scripts\setup.ps1 -CheckOnly and launch with .\scripts\run.ps1 -Profile $Profile" -ForegroundColor Cyan
+            return
+        }
         throw "Final setup verification reported missing steps (exit code $finalRc)."
     }
 

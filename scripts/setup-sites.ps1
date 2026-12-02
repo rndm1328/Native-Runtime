@@ -1,25 +1,21 @@
-<#
+﻿<#
 .SYNOPSIS
-Generates all required VICTORY_SITES files locally from your own title dump (VICTORY_GAME).
+Generates the 5 VICTORY_SITES patch/site files locally from your own title dump (VICTORY_GAME).
 
 .DESCRIPTION
-Builds `victory-setup` (release profile by default) and runs it against your own dump under
+Builds `victory-setup-amd` (release profile by default) and runs it against your own dump under
 VICTORY_GAME to populate VICTORY_SITES with:
   - shader.pack.txt   (archive cipher tables, key table, column hashes, store/container magics)
   - gfx.patches.txt   (hash-checked runtime patch sites for graphics)
   - mem.patches.txt   (hash-checked runtime patch sites for memory)
   - gfx.sites.txt     (graphics runtime global addresses)
   - mem.sites.txt     (memory runtime global addresses)
-  - stream.bcpack.bin (BCPack decoding tables built from MIT-licensed silicon-rans rANS models
-                       and statistical analysis of your own .ttpf texture stores)
 
-No external branches or proprietary tools are required.
+Note: `stream.bcpack.bin` is not generated and is not included in this repository — you must place
+your own copy of `stream.bcpack.bin` in VICTORY_SITES before launching.
 
 .EXAMPLE
 .\scripts\setup-sites.ps1
-
-.EXAMPLE
-.\scripts\setup-sites.ps1 -Force
 #>
 [CmdletBinding()]
 param(

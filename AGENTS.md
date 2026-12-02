@@ -34,7 +34,8 @@ instructions; treat them as historical leads to verify against the actual execut
   **must** be performed before the first run — and rebuilt whenever `crates/xlate` translation logic changes or the
   target GPU vendor/wave width changes:
   - First-time / fresh setup: run `.\scripts\setup.ps1 -GameDir <path>` (creates an isolated `.victory-work\`
-    workspace, writes `.victory-paths.json`, generates all 6 `VICTORY_SITES` files via `victory-setup-amd`, probes the
+    workspace, writes `.victory-paths.json`, generates the 5 `VICTORY_SITES` patch/site files via `victory-setup-amd`
+    — users must supply their own copy of `stream.bcpack.bin` under `VICTORY_SITES` — probes the
     active Direct3D 12 GPU via `victory-setup-amd --gpu-info` to auto-select `-MaxWave 64 -Rdna:$true` on AMD RDNA or
     `-MaxWave 32 -Rdna:$false` on NVIDIA/Intel, extracts shader containers via `shader-tool`, runs mandatory offline
     DXIL shader translation via `xlate build` + `xlate pack`, and builds `victory-native-amd`).

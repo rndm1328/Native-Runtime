@@ -1,7 +1,7 @@
 # Setup Guide (Quickstart & Troubleshooting)
 
 This guide is designed to be followed mechanically by both humans and automated agents.
-**No game files live in this repository.** You only need a folder on disk holding your own extracted copy of the title (containing `shaders.rpf`, the title executable, and `.ttpf` packs).
+**No game files or BCPack tables live in this repository.** You need a folder on disk holding your own extracted copy of the title (containing `shaders.rpf`, the title executable, and `.ttpf` packs), plus your own copy of `stream.bcpack.bin` placed under `VICTORY_SITES` (default `.victory-work\sites\stream.bcpack.bin`).
 
 > **IMPORTANT — Fresh installation mandatory (incompatible with previous Victory projects):**
 > Shaders, `shader.pack` files, `mods\shaders` overrides, and pipeline caches (`library-*.bin`, `warm-bound.tsv`,
@@ -20,11 +20,12 @@ Run these from the repository root in PowerShell on Windows 11 (or Windows 10) x
 
 ```powershell
 # 1. Mandatory fresh setup: creates an isolated workspace in .victory-work\, writes
-#    .victory-paths.json, generates VICTORY_SITES, builds an exclusive shader cache,
-#    and builds victory-native-amd.exe.
+#    .victory-paths.json, generates the 5 VICTORY_SITES patch/site files, builds an
+#    exclusive shader cache, and builds victory-native-amd.exe.
 .\scripts\setup.ps1 -GameDir "D:\path\to\your\game-dump"
 
-# 2. Launch the title:
+# 2. Place your own copy of stream.bcpack.bin under .victory-work\sites\
+#    (not generated or included in git), then launch the title:
 .\scripts\run.ps1 -Profile release
 ```
 
@@ -82,7 +83,7 @@ All long-running steps display a non-blocking `"Please wait..."` progress popup 
 |---|---|---|---|---|
 | **0. Paths** | `.victory-paths.json` (git-ignored) + isolated `.victory-work\` folders | `.\scripts\setup.ps1 -GameDir "<dump>"` | Instant | None |
 | **0b. Agility SDK** *(Win 10 only)* | `target\<profile>\D3D12\D3D12Core.dll` | `.\scripts\setup-agility.ps1 -Download -Profile release` | ~5s | None |
-| **1. Runtime sites** | 6 files in `VICTORY_SITES`: `shader.pack.txt`, `gfx.patches.txt`, `mem.patches.txt`, `gfx.sites.txt`, `mem.sites.txt`, `stream.bcpack.bin` | `.\scripts\setup-sites.ps1 -Profile release` | ~20s | `Please wait — preparing runtime sites` |
+| **1. Runtime sites** | 5 generated files in `VICTORY_SITES`: `shader.pack.txt`, `gfx.patches.txt`, `mem.patches.txt`, `gfx.sites.txt`, `mem.sites.txt` *(plus user-supplied `stream.bcpack.bin`)* | `.\scripts\setup-sites.ps1 -Profile release` | ~5s | `Please wait — preparing runtime sites` |
 | **2. Offline shader cache** | `VICTORY_CACHE\shader\{index.tsv, containers\*.dxbc}` and fork-stamped `VICTORY_ENGINE_CACHE\shader\{index.tsv, shader.pack}` | `.\scripts\build-cache.ps1 -RtFastMiss -Profile release` | 1–4 min | `Please wait — preparing shaders` |
 | **3. Runner build** | `target\release\victory-native-amd.exe` | `cargo build --profile release -p app` | 10–60s | None |
 | **4. Launch** | Live run + `VICTORY_LOGS\<run>.log` + `<run>.pipelines.tsv` | `.\scripts\run.ps1 -Profile release` | ~2s to first frame | `Please wait — starting game` (closes on frame 1) |
@@ -114,7 +115,8 @@ To place generated caches on another drive (recommended if your repo drive has l
 |---|---|---|
 | `[MISSING] Step 0: GPU hardware` | GPU missing required Direct3D 12 Ultimate features (e.g. Mesh Shaders Tier 1 on Pascal GTX 10) | Update GPU drivers or use AMD RDNA 2+ / NVIDIA Turing (RTX 20+/GTX 16+ with RT off) / Intel Arc |
 | `[MISSING] Step 1: Game dump` | `VICTORY_GAME` unset or wrong folder | `.\scripts\setup.ps1 -GameDir "<folder with shaders.rpf>"` |
-| `[MISSING] Step 2: Runtime sites` (or invalid `stream.bcpack.bin`) | `victory-setup-amd` not run yet | `.\scripts\setup-sites.ps1 -Force` |
+| `[MISSING] Step 2: Runtime sites` (missing `.txt` site/patch files) | `victory-setup-amd` not run yet | `.\scripts\setup-sites.ps1` |
+| `[MISSING] Step 2: Runtime sites` (missing or invalid `stream.bcpack.bin`) | User-supplied BCPack table missing or wrong size | Place your own copy of `stream.bcpack.bin` (77,982 bytes) in `VICTORY_SITES` (default `.victory-work\sites\`) |
 | `[MISSING] Step 4: Shader cache` (or `incompatible shader cache` / `VXAMDPK` / `GPU mismatch`) | Cache missing, copied from a previous Victory project, or built for another GPU's wave width / RDNA mode | `.\scripts\build-cache.ps1 -RtFastMiss` (auto-detects GPU; or `.\scripts\setup.ps1 -ForceCache`) |
 | `[STALE] Step 4: Shader cache` | `crates/xlate` changed since cache was built | `.\scripts\build-cache.ps1 -RtFastMiss` |
 | `[MISSING] Step 5: DirectX 12 Agility SDK` | Built with `VICTORY_AGILITY_SDK` (or Windows 10) without staging DLLs | `.\scripts\setup-agility.ps1 -Download -Profile release` |

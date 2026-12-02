@@ -26,8 +26,6 @@ pub(crate) fn decoded_len(kind: &str, produced: usize, dest: usize) -> Option<St
 
 mod bink;
 pub mod bcpack;
-pub mod bcpack_learn;
-mod bcpack_models;
 pub mod card;
 pub mod dstorage;
 pub mod layout;

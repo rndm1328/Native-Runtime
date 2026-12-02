@@ -26,7 +26,7 @@ param(
     [int]$Seconds = 0,
     [int]$Output = 1080,
 
-    [bool]$MemPoolInPc = $true,
+    [bool]$MemPoolInPc = $false,
     [bool]$AreaShared = $true,
     [bool]$RtOff = $false,
     [bool]$Sound = $true,
@@ -92,6 +92,9 @@ if (-not (Test-Path $env:VICTORY_SITES)) {
 foreach ($reqSite in @("shader.pack.txt", "gfx.patches.txt", "mem.patches.txt", "gfx.sites.txt", "mem.sites.txt", "stream.bcpack.bin")) {
     $sitePath = Join-Path $env:VICTORY_SITES $reqSite
     if (-not (Test-Path $sitePath)) {
+        if ($reqSite -eq "stream.bcpack.bin") {
+            throw "Required BCPack table missing at $sitePath. Place your own copy of stream.bcpack.bin in $($env:VICTORY_SITES) before launching."
+        }
         throw "Required site file missing at $sitePath. Run .\scripts\setup-sites.ps1 (or .\scripts\setup.ps1) first."
     }
 }
@@ -155,13 +158,17 @@ if (-not [string]::IsNullOrWhiteSpace($resolvedFsrDll)) {
     }
     $gfxPatchesPath = Join-Path $env:VICTORY_SITES "gfx.patches.txt"
     if ((Test-Path $gfxPatchesPath) -and -not (Select-String -Path $gfxPatchesPath -Pattern '^gfx_fsr_select\b' -Quiet)) {
-        Write-Warning "gfx.patches.txt is missing the opt-in gfx_fsr_select site; run .\scripts\setup-sites.ps1 (or victory-setup-amd --no-bcpack) so the title selects FSR on the default profile."
+        Write-Warning "gfx.patches.txt is missing the opt-in gfx_fsr_select site; run .\scripts\setup-sites.ps1 so the title selects FSR on the default profile."
     }
 }
 
 $gpuMismatch = Test-VictoryCacheGpuMatch -Marker $engineMarker -Gpu $gpu
 if (-not [string]::IsNullOrWhiteSpace($gpuMismatch)) {
     throw "Incompatible shader cache at $engineIndex ($gpuMismatch). Rebuild with: $cacheFix"
+}
+if (-not $PSBoundParameters.ContainsKey('MemPoolInPc') -and $gpu.LowVram) {
+    $MemPoolInPc = $true
+    Write-Host "GPU '$($gpu.Name)' has $($gpu.VramMb) MB dedicated VRAM (< 14 GB); defaulting VICTORY_MEM_POOL_IN_PC=1 for headroom (pass -MemPoolInPc:`$false to override)." -ForegroundColor Yellow
 }
 if (-not $PSBoundParameters.ContainsKey('OwnershipO3') -and $gpu.LowVram) {
     $OwnershipO3 = "0"

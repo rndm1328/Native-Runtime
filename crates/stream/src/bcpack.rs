@@ -127,26 +127,12 @@ impl Tables {
             .get_or_init(|| {
                 let path = host::paths::sites_dir().join("stream.bcpack.bin");
                 let bytes = std::fs::read(&path).map_err(|e| {
-                    format!("{}: {e} (run `victory-setup` or `.\\scripts\\setup-sites.ps1` to generate VICTORY_SITES from your own dump)", path.display())
+                    format!("{}: {e} (place your own copy of stream.bcpack.bin in VICTORY_SITES)", path.display())
                 })?;
                 Tables::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
             })
             .as_ref()
             .map_err(Clone::clone)
-    }
-
-    /// Builds a `Tables` instance using the embedded MIT-licensed rANS probability models
-    /// (`bcpack_models::RANS_MODELS`) with zeroed rank, control, and dictionary tables.
-    /// Sufficient to decode the exact rANS entropy layer (`decode_lanes`) with no external file.
-    pub fn models_only() -> Tables {
-        let mut raw = vec![0u8; TABLES_SIZE];
-        for (m, row) in crate::bcpack_models::RANS_MODELS.iter().enumerate() {
-            for (b, &f) in row.iter().enumerate() {
-                let off = (m * BUCKETS + b) * 2;
-                raw[off..off + 2].copy_from_slice(&f.to_le_bytes());
-            }
-        }
-        Tables::parse(&raw).expect("embedded silicon-rans models are valid")
     }
 
     /// The file: 128 x 9 u16 bucket frequencies; rank tables (BC1 256, BC3 alpha 64 and
@@ -257,28 +243,6 @@ fn layout(bc: u8) -> Option<(&'static [u8], usize, usize)> {
         7 => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2, 16),
         _ => return None,
     })
-}
-
-/// Decodes only the rANS entropy layer of `src` (format `bc` in 1, 3..=7) for `blocks` blocks
-/// using the embedded MIT-licensed `silicon-rans` probability models. Returns `(records, stride)`
-/// where each block occupies `stride` bytes.
-pub fn decode_lanes(bc: u8, src: &[u8], blocks: usize) -> Result<(Vec<u8>, usize), Error> {
-    static MODELS_ONLY: OnceLock<Tables> = OnceLock::new();
-    let t = MODELS_ONLY.get_or_init(Tables::models_only);
-    let Some((widths, per, _)) = layout(bc) else {
-        return Err(Error("unsupported BC format"));
-    };
-    if blocks == 0 {
-        return Err(Error("zero blocks"));
-    }
-    let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
-    if wide::available() {
-        lanes::<true>(t, widths, per, blocks, &mut Slice(src, 0), &mut records)?;
-    } else {
-        lanes::<false>(t, widths, per, blocks, &mut Slice(src, 0), &mut records)?;
-    }
-    Ok((records, stride))
 }
 
 /// Unpacks `src`, a stream of BC format `bc` (1, 3-7), into `dst`, whose length is the block

@@ -16,6 +16,14 @@ $script:VictoryPathVars = @(
     "VICTORY_MODS"
 )
 
+$script:VictoryGeneratedSites = @(
+    "shader.pack.txt",
+    "gfx.patches.txt",
+    "mem.patches.txt",
+    "gfx.sites.txt",
+    "mem.sites.txt"
+)
+
 $script:VictoryRequiredSites = @(
     "shader.pack.txt",
     "gfx.patches.txt",
@@ -405,22 +413,32 @@ function Get-VictoryStatus {
     $gameOk = (-not [string]::IsNullOrWhiteSpace($gameDir)) -and (Test-Path $gameDir) -and (-not [string]::IsNullOrWhiteSpace($exePath)) -and (Test-Path $exePath) -and (Test-Path $rpfPath)
 
     $sitesDir = $env:VICTORY_SITES
+    $missingGenerated = @()
     $missingSites = @()
+    $bcpackMissing = $false
     $bcpackBad = $false
     if ([string]::IsNullOrWhiteSpace($sitesDir) -or -not (Test-Path $sitesDir)) {
+        $missingGenerated = $script:VictoryGeneratedSites
         $missingSites = $script:VictoryRequiredSites
+        $bcpackMissing = $true
     } else {
         foreach ($f in $script:VictoryRequiredSites) {
             $p = Join-Path $sitesDir $f
             if (-not (Test-Path $p)) {
                 $missingSites += $f
+                if ($f -eq "stream.bcpack.bin") { $bcpackMissing = $true } else { $missingGenerated += $f }
             } else {
                 $len = (Get-Item $p).Length
-                if ($len -eq 0) { $missingSites += $f }
-                elseif ($f -eq "stream.bcpack.bin" -and $len -ne $script:VictoryBcpackSize) { $bcpackBad = $true }
+                if ($len -eq 0) {
+                    $missingSites += $f
+                    if ($f -eq "stream.bcpack.bin") { $bcpackMissing = $true } else { $missingGenerated += $f }
+                } elseif ($f -eq "stream.bcpack.bin" -and $len -ne $script:VictoryBcpackSize) {
+                    $bcpackBad = $true
+                }
             }
         }
     }
+    $generatedSitesOk = ($missingGenerated.Count -eq 0)
     $sitesOk = ($missingSites.Count -eq 0) -and (-not $bcpackBad)
 
     $cacheDir = $env:VICTORY_CACHE
@@ -495,6 +513,9 @@ function Get-VictoryStatus {
         GameOk           = $gameOk
         SitesDir         = $sitesDir
         MissingSites     = $missingSites
+        MissingGenerated = $missingGenerated
+        GeneratedSitesOk = $generatedSitesOk
+        BcpackMissing    = $bcpackMissing
         BcpackBad        = $bcpackBad
         SitesOk          = $sitesOk
         CacheDir         = $cacheDir
@@ -585,10 +606,17 @@ function Show-VictoryStatus {
     }
     if ($Status.SitesOk) {
         Line "[OK]" "Step 2: Runtime sites" "all 6 files present in $($Status.SitesDir)"
+    } elseif (-not $Status.GeneratedSitesOk) {
+        $fix = if ($Status.BcpackMissing) {
+            ".\scripts\setup-sites.ps1, then place your own copy of stream.bcpack.bin in $($Status.SitesDir)"
+        } else {
+            ".\scripts\setup-sites.ps1"
+        }
+        Line "[MISSING]" "Step 2: Runtime sites" "missing $($Status.MissingSites -join ', ')" $fix
+    } elseif ($Status.BcpackMissing) {
+        Line "[MISSING]" "Step 2: Runtime sites" "missing stream.bcpack.bin in $($Status.SitesDir) (not generated; users must supply their own copy)" "Place your own copy of stream.bcpack.bin ($($script:VictoryBcpackSize) bytes) in $($Status.SitesDir)"
     } elseif ($Status.BcpackBad) {
-        Line "[MISSING]" "Step 2: Runtime sites" "stream.bcpack.bin has unexpected size in $($Status.SitesDir)" ".\scripts\setup-sites.ps1 -Force"
-    } else {
-        Line "[MISSING]" "Step 2: Runtime sites" "missing $($Status.MissingSites -join ', ')" ".\scripts\setup-sites.ps1"
+        Line "[MISSING]" "Step 2: Runtime sites" "stream.bcpack.bin has unexpected size in $($Status.SitesDir) (expected $($script:VictoryBcpackSize) bytes)" "Place your own valid copy of stream.bcpack.bin in $($Status.SitesDir)"
     }
     if ($Status.ExtractOk) {
         Line "[OK]" "Step 3: Shader extract" "index.tsv + raw containers in $($Status.CacheDir)\shader"
