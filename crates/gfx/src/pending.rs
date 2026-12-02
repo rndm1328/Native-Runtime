@@ -77,6 +77,24 @@ pub(crate) fn bump_change_epoch() {
     CHANGE_EPOCH.fetch_add(1, Release);
 }
 
+/// Moved after `needs_check` turned true for an id that views may hold already (a texture's
+/// home changed: `homes_changed`, and `made_over`'s late mark). An id marked before it is
+/// handed out (a null view's) moves nothing: the slot that takes it reads the mark at its store.
+/// What `views` keeps per block of slots ("no slot here is due") holds for one value of this.
+static DUE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn due_epoch() -> u64 {
+    DUE_EPOCH.load(Acquire)
+}
+
+/// After the marks of one change (never before them: a check that reads the new epoch must
+/// find the marks).
+#[inline]
+fn bump_due_epoch() {
+    DUE_EPOCH.fetch_add(1, AcqRel);
+}
+
 #[inline]
 fn mark_needs_check(pid: u32) {
     if let Some(idx) = pid.checked_sub(1).map(|i| i as usize).filter(|&i| i < MAX_SLOTS as usize) {
@@ -395,6 +413,7 @@ pub(crate) fn made_over(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], u
         // Close the race window if `homes_changed` bumped `watch.epoch` before we pushed `pid`.
         if watch.epoch.load(Acquire) != snap_epoch {
             mark_needs_check(pid);
+            bump_due_epoch();
         }
     }
     store_pid(game, pid);
@@ -434,6 +453,7 @@ fn homes_changed(va: usize, len: usize) {
     }
     if moved > 0 {
         REPLACED.add(moved as u64);
+        bump_due_epoch();
         bump_change_epoch();
     }
 }

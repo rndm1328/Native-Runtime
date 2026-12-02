@@ -281,6 +281,10 @@ pub(crate) struct Bind {
     /// Precomputed contiguous uncovered ranges from `tables` (clamped to 4,096):
     /// `(param, start, end)` half-open, each filled as a raw SRV (`uav = false, dim = 1`).
     pub fill_ranges: Vec<(u8, u32, u32)>,
+    /// Per table parameter with named entries: `(param, first, last + 1)` of `fill_explicit`'s
+    /// entries there. `fill_holes` checks the span whole first (`Views::ring_range_clean`):
+    /// with every slot of it holding its own view and none due, no named entry needs a look.
+    pub fill_spans: Vec<(u8, u32, u32)>,
     pub stage: String,
     pub user_dwords: u32,
     pub user: Vec<User>,
@@ -305,9 +309,14 @@ impl Bind {
     pub(crate) fn compute_fills(&mut self) {
         self.fill_explicit.clear();
         self.fill_ranges.clear();
+        self.fill_spans.clear();
         for e in &self.expects {
             if let Entry::Table(i) = e.entry {
                 self.fill_explicit.push((e.param, i, e.access == Access::Uav, e.dim));
+                match self.fill_spans.iter_mut().find(|s| s.0 == e.param) {
+                    Some(s) => (s.1, s.2) = (s.1.min(i), s.2.max(i.saturating_add(1))),
+                    None => self.fill_spans.push((e.param, i, i.saturating_add(1))),
+                }
             }
         }
         let mut covered = Vec::new();
@@ -343,6 +352,7 @@ impl Bind {
         }
         self.fill_explicit.shrink_to_fit();
         self.fill_ranges.shrink_to_fit();
+        self.fill_spans.shrink_to_fit();
     }
 }
 
@@ -1878,6 +1888,12 @@ mod tests {
         assert_eq!(actual, expected, "compact fill_explicit + fill_ranges must expand identically to naive fill_entries");
         // Table 1 uncovered: 2..5 and 6..9; table 2 uncovered: 0..4096 (single range!); table 3 uncovered: 0..4095 (single range!).
         assert_eq!(b.fill_ranges, vec![(1, 2, 5), (1, 6, 9), (2, 0, 4096), (3, 0, 4095)]);
+        // The named entries' span per table: table 1's entries 0..=9, table 3's 4095..=5000
+        // (every named entry lies inside its table's span; tables with none have no span).
+        assert_eq!(b.fill_spans, vec![(1, 0, 10), (3, 4095, 5001)]);
+        for &(param, i, _, _) in &b.fill_explicit {
+            assert!(b.fill_spans.iter().any(|&(p, first, end)| p == param && (first..end).contains(&i)), "named entry {param}/{i} inside a span");
+        }
     }
 
     #[test]
@@ -2846,6 +2862,9 @@ fn fill_tables_hash(tables: &Params, mut mask: u64) -> u64 {
     h
 }
 
+/// The longest span of a table's named entries `fill_holes` checks whole before its entries.
+const NAMED_SPAN_MOST: u32 = 256;
+
 /// Every table entry the stages' bind files say their programs read (`view` lines and `table`
 /// counts) holds a view of its own; one that does not (never written, or its host slot since
 /// another slot's) is given a null view of the program's kind before the draw.
@@ -2855,6 +2874,10 @@ fn fill_holes(st: &mut ListState, layout: &Layout) {
     }
     let Some(views) = crate::views::get() else { return };
     let unfolded = views.unfolded_ring_geom();
+    #[cfg(test)]
+    let by_block = !TEST_FILL_BY_SLOT.get();
+    #[cfg(not(test))]
+    let by_block = true;
     let epoch = crate::pending::change_epoch();
     let cacheable = unfolded.is_some() && !layout.fill_params_overflow && layout.id != 0;
     let thash = if cacheable { fill_tables_hash(&st.tables, layout.fill_params_mask) } else { 0 };
@@ -2874,9 +2897,26 @@ fn fill_holes(st: &mut ListState, layout: &Layout) {
     let mut any_active_pending = false;
     let now = host::meter::presents();
     for b in &layout.binds {
+        // The named entries of each table as one span first: where every slot of the span holds
+        // a view of its own and none is due, the loop below would do nothing at any entry (a
+        // table not bound is skipped there too). A span with a slot between the named entries
+        // that is not so only sends the draw through the loop, as before.
+        let named_clean = by_block
+            && !b.fill_spans.is_empty()
+            && unfolded.is_some_and(|(a, b_hi, host_base)| {
+                b.fill_spans.iter().all(|&(param, first, end)| match get(&st.tables, param as u32) {
+                    None => true,
+                    // (A span far longer than its named entries is not worth reading whole.)
+                    Some(_) if end - first > NAMED_SPAN_MOST => false,
+                    Some(h) => (h as usize)
+                        .wrapping_add(first as usize * crate::views::RECORD)
+                        .checked_sub(base)
+                        .is_some_and(|off| views.ring_range_clean(off / crate::views::RECORD, (end - first) as usize, a, b_hi, host_base)),
+                })
+            });
         let mut last_param = u8::MAX;
         let mut last_h: Option<u64> = None;
-        for &(param, i, uav, dim) in &b.fill_explicit {
+        for &(param, i, uav, dim) in if named_clean { &[][..] } else { &b.fill_explicit[..] } {
             if param != last_param {
                 last_param = param;
                 last_h = get(&st.tables, param as u32);
@@ -2886,7 +2926,7 @@ fn fill_holes(st: &mut ListState, layout: &Layout) {
         }
         for &(param, start, end) in &b.fill_ranges {
             let Some(h) = get(&st.tables, param as u32) else { continue };
-            if let Some((a, b_hi, host_base)) = unfolded {
+            if let Some((a, b_hi, host_base)) = unfolded.filter(|_| by_block) {
                 let first_game = (h as usize).wrapping_add(start as usize * crate::views::RECORD);
                 if let Some(off) = first_game.checked_sub(base) {
                     let s0 = off / crate::views::RECORD;
@@ -2909,6 +2949,19 @@ fn fill_holes(st: &mut ListState, layout: &Layout) {
         st.fill_clean[idx] = (layout.id, thash, epoch);
         st.fill_clean_next = st.fill_clean_next.wrapping_add(1);
     }
+}
+
+/// Tests: `fill_holes` as a draw calls it (the card cost and profile tests, and the protocol test).
+#[cfg(test)]
+pub(crate) fn test_fill_holes(st: &mut ListState, layout: &Layout) {
+    fill_holes(st, layout)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `fill_holes` looks at every named and declared entry one by one (no span, no
+    /// block): what the protocol test holds the block-level check against.
+    pub(crate) static TEST_FILL_BY_SLOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // --- The slot table (the old translator's SLOT_STRIDES at t255 in space 1) ------------------------

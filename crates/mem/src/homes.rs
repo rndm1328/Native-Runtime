@@ -49,6 +49,47 @@ impl GpuHome {
     }
 }
 
+/// The home of a game GPU address for the length of one call (a view made over it, then let
+/// go): `GpuHome` with its resource as a raw pointer, and a counted reference only where the
+/// home's own table does not keep the resource alive by itself. Nothing may keep `resource()`
+/// past this value's life without a reference of its own (`ID3D12Resource::clone` of a
+/// borrowed interface, as the view cache and the twin table take).
+pub struct HomeLent {
+    raw: *mut std::ffi::c_void,
+    /// Keeps `raw` alive where it is a registered or opened home's (those are released when
+    /// their registration goes). None for the graphics heap on mem's path with no lock: that
+    /// buffer is held for the life of the process (`FAST_GH_RETIRED`).
+    _held: Option<ID3D12Resource>,
+    /// The byte offset of the address in the resource.
+    pub offset: u64,
+    /// The real GPU address the card reads it at; 0 for a texture.
+    pub gpu: u64,
+    /// Bytes from the address that stay contiguous in this home.
+    pub contiguous: u64,
+    /// As `GpuHome::pc`.
+    pub pc: u8,
+    used_marked_bytes: u64,
+}
+
+impl HomeLent {
+    /// The buffer over the home (a raw `ID3D12Resource`), alive while this value is.
+    #[inline]
+    pub fn resource(&self) -> *mut std::ffi::c_void {
+        self.raw
+    }
+    /// A buffer's home (a texture's has no GPU address).
+    #[inline]
+    pub fn is_buffer(&self) -> bool {
+        self.gpu != 0
+    }
+}
+
+impl From<GpuHome> for HomeLent {
+    fn from(h: GpuHome) -> HomeLent {
+        HomeLent { raw: h.resource.as_raw(), offset: h.offset, gpu: h.gpu, contiguous: h.contiguous, pc: h.pc, used_marked_bytes: h.used_marked_bytes, _held: Some(h.resource) }
+    }
+}
+
 #[derive(Clone)]
 struct Res(ID3D12Resource);
 
@@ -492,6 +533,11 @@ static FAST_GH_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 static FAST_GH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HOME_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static FAST_GH_PUB: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Every `FastGraphicsHeap` ever published, kept for the life of the process: a reader may
+/// hold `&FastGraphicsHeap` after an invalidation, and `HomeLent` hands out the raw pointer
+/// of its `res` with no reference counted (`fast_gh_home_lent`). Each entry owns a counted
+/// reference to its buffer, so that pointer stays a live object as long as this list is never
+/// drained. Draining it needs both of those uses changed first.
 static FAST_GH_RETIRED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 /// Monotonic generation bumped on every home/mapping mutation so callers (such as `gfx` engine
@@ -703,6 +749,45 @@ fn fast_gh_home(va: usize, access: Access, bytes: u64, write_len: u64) -> Option
         used_marked_bytes: if access == Access::Unknown { 0 } else { marked },
     })
 }
+
+/// `fast_gh_home` with the buffer lent, not cloned: no AddRef here and no Release at the
+/// caller's end. Every recording thread makes its views over this one buffer, so its
+/// reference count's line moved between their processors twice a view. The pointer is the
+/// published heap's own counted reference, which is never given up (`FAST_GH_RETIRED`).
+#[inline]
+fn fast_gh_home_lent(va: usize, access: Access, bytes: u64, write_len: u64) -> Option<HomeLent> {
+    let ptr = FAST_GH.load(std::sync::atomic::Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: published `FastGraphicsHeap` instances stay alive in `FAST_GH_RETIRED` if invalidated.
+    let gh = unsafe { &*ptr };
+    let off = va.wrapping_sub(gh.base);
+    if off >= gh.size {
+        return None;
+    }
+    let off64 = off as u64;
+    let left = (gh.size - off) as u64;
+    if bytes > left {
+        return None;
+    }
+    let marked = bytes.min(left);
+    gh.used.mark(off64, marked, access);
+    let class_idx = gh.class_at(off as u32);
+    slow_bind_idx(va, class_idx as usize, access);
+    if access == Access::Write {
+        crate::note_gpu_write(va as u64, write_len, 4);
+    }
+    Some(HomeLent {
+        raw: gh.res.as_raw(),
+        _held: None,
+        offset: off64,
+        gpu: gh.gpu_base + off64,
+        contiguous: left,
+        pc: class_idx + 1,
+        used_marked_bytes: if access == Access::Unknown { 0 } else { marked },
+    })
+}
 static UNFILLED: host::Counter = host::Counter::new("mem: binds into the streaming window over tiles with no bytes yet (they read zeros)");
 static UNFILLED_BYTES: host::Counter = host::Counter::new("mem: of those, binds where the game's own memory at the address holds bytes that are not zero (bytes the card never got: the first 48 logged)");
 static UNFILLED_ZERO: host::Counter = host::Counter::new("mem: of those, binds where the game's own memory at the address is zeros too, or not readable (nothing lost)");
@@ -774,13 +859,41 @@ pub enum Access {
 #[repr(align(64))]
 struct SlowRow([std::sync::atomic::AtomicU64; 3]);
 
-/// Binds the card made into PC memory, by region class and access (read, write, unknown).
-static SLOW: [SlowRow; 32] = [const { SlowRow([const { std::sync::atomic::AtomicU64::new(0) }; 3]) }; 32];
+/// Sets of the per-class counters `SLOW` and `READ_BYTES`, one for each of the first threads
+/// that count (later threads share them in turn; every add is atomic, so the sums are exact
+/// either way). Every view and bind of every recording thread adds to these: with one set for
+/// all, its lines moved between the processors at each add.
+const COUNT_SETS: usize = 16;
+thread_local! {
+    static COUNT_SET: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// The calling thread's set.
+#[inline]
+fn count_set() -> usize {
+    let s = COUNT_SET.get();
+    if s != usize::MAX {
+        return s;
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let s = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % COUNT_SETS;
+    COUNT_SET.set(s);
+    s
+}
+
+/// Binds the card made into PC memory, by region class and access (read, write, unknown), in
+/// each thread set.
+static SLOW: [[SlowRow; 32]; COUNT_SETS] = [const { [const { SlowRow([const { std::sync::atomic::AtomicU64::new(0) }; 3]) }; 32] }; COUNT_SETS];
+
+/// The binds of class `k` so far, by access: the sum of the sets.
+fn slow_sums(k: usize) -> [u64; 3] {
+    std::array::from_fn(|a| SLOW.iter().map(|set| set[k].0[a].load(std::sync::atomic::Ordering::Relaxed)).sum())
+}
 
 #[inline]
 fn slow_bind_idx(va: usize, k: usize, a: Access) {
     SLOW_BINDS.hit();
-    SLOW[k.min(31)].0[a as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SLOW[count_set()][k.min(31)].0[a as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::ownership::note_slow_bind(va, a);
 }
 
@@ -789,9 +902,9 @@ fn slow_bind_idx(va: usize, k: usize, a: Access) {
 /// (empty: none).
 pub fn slow_line() -> String {
     let mut out = Vec::new();
-    for (k, c) in SLOW.iter().enumerate() {
-        let n: Vec<u64> = c.0.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
-        let b: Vec<u64> = READ_BYTES[k].0.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    for k in 0..32 {
+        let n = slow_sums(k);
+        let b = read_sums(k);
         if n.iter().chain(&b).any(|&x| x > 0) {
             out.push(format!("{} reads {}, writes {}, unknown {}, bound {} MB, views {} MB", crate::class_name(k), n[0], n[1], n[2], b[0] >> 20, b[1] >> 20));
         }
@@ -813,14 +926,20 @@ pub enum Use {
 #[repr(align(64))]
 struct ReadRow([std::sync::atomic::AtomicU64; 2]);
 
-/// Bytes bound in PC memory by class and use (bind, view).
-static READ_BYTES: [ReadRow; 32] = [const { ReadRow([const { std::sync::atomic::AtomicU64::new(0) }; 2]) }; 32];
+/// Bytes bound in PC memory by class and use (bind, view), in each thread set (`COUNT_SETS`).
+static READ_BYTES: [[ReadRow; 32]; COUNT_SETS] = [const { [const { ReadRow([const { std::sync::atomic::AtomicU64::new(0) }; 2]) }; 32] }; COUNT_SETS];
+
+/// The bytes of class `k` so far, by use: the sum of the sets.
+fn read_sums(k: usize) -> [u64; 2] {
+    std::array::from_fn(|u| READ_BYTES.iter().map(|set| set[k].0[u].load(std::sync::atomic::Ordering::Relaxed)).sum())
+}
 static UNSIZED: host::Counter = host::Counter::new("mem: card binds of PC memory with no size given (root views: bytes not counted)");
 
 /// Bytes counted so far for class `k`: (bound, in views written).
 #[cfg(test)]
 pub(crate) fn read_bytes(k: usize) -> (u64, u64) {
-    (READ_BYTES[k].0[0].load(std::sync::atomic::Ordering::Relaxed), READ_BYTES[k].0[1].load(std::sync::atomic::Ordering::Relaxed))
+    let b = read_sums(k);
+    (b[0], b[1])
 }
 
 /// The class of PC memory at `va`, as `GpuHome::pc` holds it (1 + the region's class).
@@ -839,14 +958,22 @@ pub fn card_reads(h: &GpuHome, bytes: u64, use_: Use) {
     // `OPENED_HEAPS.read()`, skip taking the lock a second time.
     let need = bytes.min(h.contiguous);
     if h.pc != 0 && need != 0 && need > h.used_marked_bytes {
-        given_in(&h.resource, h.offset, need);
+        given_in(h.resource.as_raw() as usize, h.offset, need);
     }
 }
 
-/// A sized use of `resource` from `offset`: kept in its opened heap's pages when it is one's
-/// buffer (a phase's buffer starts 64 KiB further into the heap for each phase).
-fn given_in(resource: &ID3D12Resource, offset: u64, bytes: u64) {
-    let raw = resource.as_raw() as usize;
+/// `card_reads` for a lent home.
+pub fn card_reads_lent(h: &HomeLent, bytes: u64, use_: Use) {
+    reads(h.pc, bytes, use_);
+    let need = bytes.min(h.contiguous);
+    if h.pc != 0 && need != 0 && need > h.used_marked_bytes {
+        given_in(h.raw as usize, h.offset, need);
+    }
+}
+
+/// A sized use of the resource `raw` from `offset`: kept in its opened heap's pages when it is
+/// one's buffer (a phase's buffer starts 64 KiB further into the heap for each phase).
+fn given_in(raw: usize, offset: u64, bytes: u64) {
     let g = OPENED_HEAPS.read().unwrap();
     let Some(h) = g.as_ref() else { return };
     let Some(&(is_section, key, heap_idx, phase)) = h.by_res.get(&raw) else { return };
@@ -900,7 +1027,7 @@ fn reads(pc: u8, bytes: u64, use_: Use) {
         return;
     }
     let k = (pc - 1) as usize;
-    READ_BYTES[k].0[use_ as usize].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    READ_BYTES[count_set()][k].0[use_ as usize].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
     static NAMES: [[std::sync::OnceLock<&'static str>; 2]; 32] = [const { [const { std::sync::OnceLock::new() }; 2] }; 32];
     let name = NAMES[k][use_ as usize].get_or_init(|| {
         let what = if use_ == Use::Bind { "bound" } else { "in views written" };
@@ -1477,6 +1604,17 @@ pub(crate) fn any_inner(va: usize, len: usize) -> bool {
 
 pub fn home_covering(game: u64, len: u64, access: Access) -> Option<GpuHome> {
     covering(game, len, Some(access))
+}
+
+/// `home_covering` for a caller that uses the home within its own call (a view made over it):
+/// the same home, counted and marked the same way, lent with no reference counted where it is
+/// the graphics heap on mem's path with no lock (`fast_gh_home_lent`); every other home comes
+/// with its counted reference inside.
+pub fn home_covering_lent(game: u64, len: u64, access: Access) -> Option<HomeLent> {
+    if let Some(h) = fast_gh_home_lent(game as usize, access, len, len) {
+        return Some(h);
+    }
+    covering(game, len, Some(access)).map(HomeLent::from)
 }
 
 /// `home_covering` among the registered and enclosing homes only: no PC memory is opened for the

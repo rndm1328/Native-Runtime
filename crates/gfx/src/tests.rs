@@ -6495,3 +6495,622 @@ fn multiple_pc_home_buffer_barriers_coalesce_into_single_global_barrier_on_warp(
         let _ = windows::Win32::System::Memory::VirtualFree(mem_at, 0, windows::Win32::System::Memory::MEM_RELEASE);
     }
 }
+
+/// The rig of the processor-path card tests (`cpu_paths_*`): the game's view table, a
+/// processor-only heap of the game's, a graphics heap in PC memory opened for the card (its
+/// tables-and-constants part, whose buffer views are made past the view cache, and its cached
+/// part, whose views come from the cache) and textures with homes at title addresses. Views are
+/// made through the game's own entries (device slots 70 and 17), copied by the inlined-copy patch.
+struct CpuRig {
+    dev: P,
+    dev12: ID3D12Device,
+    table: usize,
+    ring: usize,
+    /// The game's handles of its processor-only heap: 32 bytes each.
+    heap: usize,
+    tables_va: usize,
+    cached_va: usize,
+    tex_va: usize,
+    tex: D3D12_RESOURCE_DESC,
+    /// mem answers the graphics heap on its path with no lock (as in a game run).
+    fast_heap: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CpuSrvAt(D3D12_SHADER_RESOURCE_VIEW_DESC, u64, u32, u64, u32);
+
+const CPU_SPAN: usize = 4096;
+const CPU_TEXTURES: usize = 16;
+
+impl CpuRig {
+    fn new() -> CpuRig {
+        // The graphics heap stays in PC memory (the form the measured runs use).
+        std::env::set_var("VICTORY_MEM_POOL_IN_PC", "1");
+        engine::TEST_ENGINE.set(true);
+        let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+        assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+        let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+        let params = [0u8; 0x40];
+        let mut dev: P = std::ptr::null_mut();
+        assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+        let dev12 = device().unwrap();
+        let (table, ring, _) = view_table(dev);
+        let mut h: P = std::ptr::null_mut();
+        assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, (64 * CPU_SPAN) as u32, 0, 0], &NO_IID, &mut h).is_ok());
+        let heap = call!(h, 9, fn() -> usize,);
+
+        // The graphics heap: a placeholder cut into two parts, one set of pages mapped into both.
+        let xmem = |name: &str| mem::exports().iter().find(|e| e.name == name).unwrap().addr;
+        let valloc: extern "system" fn(usize, usize, u32, u64, u32) -> usize = unsafe { transmute(xmem("XMemVirtualAlloc")) };
+        let alloc_pages: unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32 = unsafe { transmute(xmem("XMemAllocatePhysicalPages")) };
+        let map_pages: unsafe extern "system" fn(usize, u64, *const u64) -> usize = unsafe { transmute(xmem("XMemMapPhysicalPages")) };
+        const PAGE: usize = 0x10000;
+        let part = 8 * PAGE;
+        let gh = valloc(0, 2 * part, 0x42000, 0x7, 0x1);
+        assert_ne!(gh, 0);
+        unsafe { windows::Win32::System::Memory::VirtualFree(gh as _, part, windows::Win32::System::Memory::VIRTUAL_FREE_TYPE(0x8000 | 0x2)) }.unwrap();
+        assert_eq!(valloc(gh, part, 0x20406000, 0x27, 0x8404), gh);
+        assert_eq!(valloc(gh + part, part, 0x20406000, 0x27, 0x2004), gh + part);
+        let mut pages = [0u64; 16];
+        let mut n = 16u64;
+        assert_eq!(unsafe { alloc_pages(0, &mut n, pages.as_mut_ptr()) }, 1);
+        assert_eq!(unsafe { map_pages(gh + part, 8, pages[..8].as_ptr()) }, gh + part);
+        assert_eq!(unsafe { map_pages(gh, 8, pages[8..].as_ptr()) }, gh);
+        let published = || host::counters().iter().find(|c| c.0 == "mem: contiguous PC graphics heap published on lock-free bind path").map_or(0, |c| c.1);
+        let before = published();
+        assert!(mem::home_for(gh as u64 + 0x100, mem::Access::Read).is_some(), "the graphics heap opens for the card");
+        let fast_heap = published() > before;
+
+        let tex = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+        let tex_va = 0x5b00_0000_0000usize;
+        for k in 0..CPU_TEXTURES {
+            let t = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &tex, D3D12_RESOURCE_STATE_COMMON);
+            mem::set_home(tex_va + k * PAGE, PAGE, &real_resource(t).unwrap(), 0);
+        }
+        CpuRig { dev, dev12, table, ring, heap, tables_va: gh, cached_va: gh + part, tex_va, tex, fast_heap }
+    }
+    /// Ring slot `i` of a case's own span of the ring; the same of the persistent part and of the
+    /// processor-only heap.
+    fn at(&self, case: usize, i: usize) -> usize {
+        self.ring + 32 * (100_000 + case * CPU_SPAN + i % CPU_SPAN)
+    }
+    fn persist(&self, case: usize, i: usize) -> usize {
+        self.table + 32 * (100_000 + case * CPU_SPAN + i % CPU_SPAN)
+    }
+    fn cpu(&self, case: usize, i: usize) -> usize {
+        self.heap + 32 * (case * CPU_SPAN + i % CPU_SPAN)
+    }
+    /// Slot 70: a view of a 256-byte buffer at one of 1,024 title addresses from `base`.
+    fn buffer_view(&self, base: usize, i: usize, format: DXGI_FORMAT, n: u32, stride: u32, flags: D3D12_BUFFER_SRV_FLAGS, h: usize) {
+        let d = CpuSrvAt(
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: n, StructureByteStride: stride, Flags: flags } },
+            },
+            (base + (i % 1024) * 256) as u64, 0x40, 0, 0,
+        );
+        let r = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        call!(self.dev, 70, fn(*const D3D12_RESOURCE_DESC, *const CpuSrvAt, usize), &r, &d, h);
+    }
+    fn raw_view(&self, base: usize, i: usize, h: usize) {
+        self.buffer_view(base, i, DXGI_FORMAT_R32_TYPELESS, 16, 0, D3D12_BUFFER_SRV_FLAG_RAW, h)
+    }
+    /// A typed view: gfx keeps a raw twin beside it.
+    fn typed_view(&self, base: usize, i: usize, h: usize) {
+        self.buffer_view(base, i, DXGI_FORMAT_R32_UINT, 16, 0, D3D12_BUFFER_SRV_FLAG_NONE, h)
+    }
+    fn structured_view(&self, base: usize, i: usize, h: usize) {
+        self.buffer_view(base, i, DXGI_FORMAT_UNKNOWN, 4, 16, D3D12_BUFFER_SRV_FLAG_NONE, h)
+    }
+    /// Slot 17: a constant buffer of 256 bytes at one of 1,024 title addresses from `base`.
+    fn constants(&self, base: usize, i: usize, h: usize) {
+        call!(self.dev, 17, fn(*const (u64, u32), usize), &((base + (i % 1024) * 256) as u64, 256u32), h);
+    }
+    /// Slot 70: a view of the texture at title address `k` (its home is there: the view is kept
+    /// with its address, to be made again if the home changes).
+    fn texture_view(&self, k: usize, h: usize) {
+        let d = CpuSrvAt(
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: self.tex.Format, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            },
+            (self.tex_va + (k % CPU_TEXTURES) * 0x10000) as u64, 0, 0, 0,
+        );
+        call!(self.dev, 70, fn(*const D3D12_RESOURCE_DESC, *const CpuSrvAt, usize), &self.tex, &d, h);
+    }
+    /// A program's layout: `explicit` named entries of its table at parameter 1 (every fourth a
+    /// texture when `textures`), the table declared `declared` entries long (0: not declared).
+    fn layout(&self, explicit: u32, declared: u32, textures: bool) -> std::sync::Arc<engine::Layout> {
+        let views: String = (0..explicit).map(|e| format!("view\t1\t{e}\tsrv\t{}\t0\t0\n", if textures && e % 4 == 3 { "tex2d" } else { "raw" })).collect();
+        let table = if declared > 0 { format!("table\t1\t{declared}\n") } else { String::new() };
+        let bind = engine::parse(&format!("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\n{views}{table}")).unwrap();
+        engine::root_signature(&self.dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap().1
+    }
+    /// The sources every case copies from, in the processor-only heap and in the persistent part
+    /// (cases 0 raw, 1 typed, 2 constants, 3 textures; in the heap, case 4: every fourth a texture
+    /// and the rest raw, case 5: raw, typed, constants and texture in turn), and two spans of the
+    /// ring filled as the game fills its tables: case 0 with buffer views only, case 1 with every
+    /// fourth a texture view.
+    fn sources(&self) {
+        for i in 0..CPU_SPAN {
+            for h in [self.cpu(0, i), self.persist(0, i)] {
+                self.raw_view(self.tables_va, i, h);
+            }
+            for h in [self.cpu(1, i), self.persist(1, i)] {
+                self.typed_view(self.tables_va, i, h);
+            }
+            for h in [self.cpu(2, i), self.persist(2, i)] {
+                self.constants(self.tables_va, i, h);
+            }
+            for h in [self.cpu(3, i), self.persist(3, i)] {
+                self.texture_view(i, h);
+            }
+            if i % 4 == 3 {
+                self.texture_view(i / 4, self.cpu(4, i));
+            } else {
+                self.raw_view(self.tables_va, i, self.cpu(4, i));
+            }
+            match i % 4 {
+                0 => self.raw_view(self.tables_va, i, self.cpu(5, i)),
+                1 => self.typed_view(self.tables_va, i, self.cpu(5, i)),
+                2 => self.constants(self.tables_va, i, self.cpu(5, i)),
+                _ => self.texture_view(i / 4, self.cpu(5, i)),
+            }
+        }
+        for i in 0..CPU_SPAN {
+            unsafe {
+                views::copy_record(self.cpu(0, i), 0, self.at(0, i), 0);
+                views::copy_record(self.cpu(4, i), 0, self.at(1, i), 0);
+            }
+        }
+    }
+}
+// The rig's raw pointers are the device and addresses every thread of the game uses too.
+unsafe impl Send for CpuRig {}
+unsafe impl Sync for CpuRig {}
+
+
+fn cpu_card() -> bool {
+    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+        return false;
+    }
+    true
+}
+
+/// The work of one call of a row, for thread `t` of the row (its own slots) and call `i`.
+type CpuRow<'a> = &'a (dyn Fn(usize, usize) + Sync);
+
+/// CARD (`VICTORY_CARD=1`, run alone): what the three per-draw processor paths cost a call, on one
+/// thread and on eight at once (the game records its lists on as many: what they share shows
+/// only there), driven as the game drives them: views made at the game's addresses (slot 70) and
+/// constant buffers (slot 17) at handles of a processor-only heap and at persistent slots, the
+/// inlined copy from the processor-only heap into the ring with and without a raw twin, and a
+/// draw's check of its table entries (`fill_holes`) over tables whose texture entries are kept
+/// with their address but need no remake.
+/// `VICTORY_CARD=1 cargo test --release -p gfx --lib cpu_paths_costs_on_the_card -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn cpu_paths_costs_on_the_card() {
+    if !cpu_card() {
+        return;
+    }
+    let r = CpuRig::new();
+    const N: usize = 400_000;
+    const THREADS: usize = 8;
+    let time = |name: &str, f: &mut dyn FnMut(usize)| -> f64 {
+        for i in 0..2 * CPU_SPAN {
+            f(i);
+        }
+        let t = std::time::Instant::now();
+        for i in 0..N {
+            f(i);
+        }
+        let ns = t.elapsed().as_nanos() as f64 / N as f64;
+        println!("{ns:9.1} ns a call: {name}");
+        ns
+    };
+    // The same on `THREADS` threads at once, each on its own slots: the mean of their calls.
+    let time_mt = |name: &str, f: CpuRow| -> f64 {
+        let gate = std::sync::Barrier::new(THREADS);
+        let total = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let (gate, total) = (&gate, &total);
+                s.spawn(move || {
+                    engine::TEST_ENGINE.set(true);
+                    for i in 0..2 * CPU_SPAN {
+                        f(t, i);
+                    }
+                    gate.wait();
+                    let t0 = std::time::Instant::now();
+                    for i in 0..N {
+                        f(t, i);
+                    }
+                    total.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                });
+            }
+        });
+        let ns = total.load(Relaxed) as f64 / (THREADS * N) as f64;
+        println!("{ns:9.1} ns a call on each of {THREADS} threads: {name}");
+        ns
+    };
+    println!("host view slots {}; {N} calls a row; graphics heap on mem's path with no lock: {}", views::host_slots(), r.fast_heap);
+    r.sources();
+
+    println!("-- item 2: views made (slot 70) and constant buffers (slot 17)");
+    time("view at an address, processor-only heap: raw, tables part (made past the cache)", &mut |i| r.raw_view(r.tables_va, i, r.cpu(6, i)));
+    time("view at an address, processor-only heap: typed, tables part (its twin kept by number)", &mut |i| r.typed_view(r.tables_va, i, r.cpu(7, i)));
+    time("view at an address, processor-only heap: structured, tables part", &mut |i| r.structured_view(r.tables_va, i, r.cpu(8, i)));
+    time("view at an address, processor-only heap: raw, cached part (from the view cache)", &mut |i| r.raw_view(r.cached_va, i, r.cpu(9, i)));
+    time("view at an address, processor-only heap: a texture", &mut |i| r.texture_view(i, r.cpu(10, i)));
+    time("constant buffer, processor-only heap: tables part (made past the cache)", &mut |i| r.constants(r.tables_va, i, r.cpu(11, i)));
+    time("constant buffer, processor-only heap: cached part (from the view cache)", &mut |i| r.constants(r.cached_va, i, r.cpu(12, i)));
+    time("view at an address, persistent slot: raw, tables part", &mut |i| r.raw_view(r.tables_va, i, r.persist(6, i)));
+    time("view at an address, persistent slot: typed, tables part (its twin made with it)", &mut |i| r.typed_view(r.tables_va, i, r.persist(7, i)));
+    time("constant buffer, persistent slot: tables part", &mut |i| r.constants(r.tables_va, i, r.persist(8, i)));
+    time("mem alone: the home covering 256 bytes of the graphics heap, taken and let go", &mut |i| {
+        std::hint::black_box(mem::home_covering((r.tables_va + (i % 1024) * 256) as u64, 256, mem::Access::Read));
+    });
+    time("mem alone: the same home lent (no reference counted)", &mut |i| {
+        std::hint::black_box(mem::home_covering_lent((r.tables_va + (i % 1024) * 256) as u64, 256, mem::Access::Read).map(|h| h.resource()));
+    });
+    time_mt("view at an address, processor-only heap: raw, tables part", &|t, i| r.raw_view(r.tables_va, i, r.cpu(16 + t, i)));
+    time_mt("view at an address, processor-only heap: typed, tables part", &|t, i| r.typed_view(r.tables_va, i, r.cpu(24 + t, i)));
+    time_mt("constant buffer, processor-only heap: tables part", &|t, i| r.constants(r.tables_va, i, r.cpu(32 + t, i)));
+    time_mt("constant buffer, processor-only heap: cached part", &|t, i| r.constants(r.cached_va, i, r.cpu(40 + t, i)));
+    time_mt("mem alone: the home covering 256 bytes of the graphics heap, taken and let go", &|_, i| {
+        std::hint::black_box(mem::home_covering((r.tables_va + (i % 1024) * 256) as u64, 256, mem::Access::Read));
+    });
+    time_mt("mem alone: the same home lent (no reference counted)", &|_, i| {
+        std::hint::black_box(mem::home_covering_lent((r.tables_va + (i % 1024) * 256) as u64, 256, mem::Access::Read).map(|h| h.resource()));
+    });
+
+    println!("-- item 1: the inlined copy into the ring");
+    let raw = time("copy, processor-only heap -> ring: raw (no twin)", &mut |i| unsafe { views::copy_record(r.cpu(0, i), 0, r.at(2, i), 0) });
+    let typed = time("copy, processor-only heap -> ring: typed (twin made at the ring slot)", &mut |i| unsafe { views::copy_record(r.cpu(1, i), 0, r.at(3, i), 0) });
+    time("copy, processor-only heap -> ring: constant buffer", &mut |i| unsafe { views::copy_record(r.cpu(2, i), 0, r.at(4, i), 0) });
+    time("copy, processor-only heap -> ring: texture (kept with its address)", &mut |i| unsafe { views::copy_record(r.cpu(3, i), 0, r.at(5, i), 0) });
+    let p_raw = time("copy, persistent slot -> ring: raw (no twin)", &mut |i| unsafe { views::copy_record(r.persist(0, i), 0, r.at(6, i), 0) });
+    let p_typed = time("copy, persistent slot -> ring: typed (twin copied from the source's)", &mut |i| unsafe { views::copy_record(r.persist(1, i), 0, r.at(7, i), 0) });
+    println!("{:9.1} ns: what the twin adds to a copy from the processor-only heap; {:.1} ns from a persistent slot", typed - raw, p_typed - p_raw);
+    // Each ring slot takes a view of another kind every round (raw, typed, constants, texture in
+    // turn): no store to the slot table, the facts table or the kept-view bits can be left out.
+    time("copy, processor-only heap -> ring: another kind every round (raw, typed, constants, texture)", &mut |i| unsafe { views::copy_record(r.cpu(5, i + i / CPU_SPAN), 0, r.at(8, i), 0) });
+    time_mt("copy, processor-only heap -> ring: typed (twin made at the ring slot)", &|t, i| unsafe { views::copy_record(r.cpu(1, i), 0, r.at(10 + t, i), 0) });
+    time_mt("copy, processor-only heap -> ring: another kind every round", &|t, i| unsafe { views::copy_record(r.cpu(5, i + i / CPU_SPAN), 0, r.at(18 + t, i), 0) });
+    unsafe {
+        let res = mem::home_covering(r.tables_va as u64, 256, mem::Access::Read).unwrap().resource;
+        let heap = |flags: D3D12_DESCRIPTOR_HEAP_FLAGS| -> ID3D12DescriptorHeap {
+            r.dev12.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: CPU_SPAN as u32, Flags: flags, NodeMask: 0 }).unwrap()
+        };
+        let (cpu_a, vis) = (heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE));
+        let incr = r.dev12.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let h = |heap: &ID3D12DescriptorHeap, i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + (i % CPU_SPAN) * incr };
+        let ty = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        time("driver alone: raw buffer view made in a processor-only heap", &mut |i| r.dev12.CreateShaderResourceView(&res, Some(&raw_srv((i % 1024) as u64 * 64, 16)), h(&cpu_a, i)));
+        time("driver alone: raw buffer view made in a shader-visible heap", &mut |i| r.dev12.CreateShaderResourceView(&res, Some(&raw_srv((i % 1024) as u64 * 64, 16)), h(&vis, i)));
+        time("driver alone: descriptor copied, processor-only -> shader-visible", &mut |i| r.dev12.CopyDescriptorsSimple(1, h(&vis, i), h(&cpu_a, i), ty));
+    }
+
+    println!("-- item 3: a draw's check of its table entries (fill_holes)");
+    // A new table every draw, 16 slots further on (the game cuts each draw's table from the ring).
+    let tables = |case: usize, i: usize| r.at(case, (i * 16) % (CPU_SPAN - 512)) as u64;
+    for (name, explicit, declared, textures, case) in [
+        ("11 named entries, table not declared; buffer views only", 11u32, 0u32, false, 0usize),
+        ("11 named entries, 96 declared; buffer views only", 11, 96, false, 0),
+        ("11 named entries, 96 declared; every fourth entry a texture view", 11, 96, true, 1),
+        ("22 named entries, 192 declared; every fourth entry a texture view", 22, 192, true, 1),
+        ("22 named entries, 256 declared; every fourth entry a texture view", 22, 256, true, 1),
+    ] {
+        let layout = r.layout(explicit, declared, textures);
+        let mut st = engine::ListState::default();
+        time(&format!("fill_holes, a new table each draw: {name}"), &mut |i| {
+            st.table(1, tables(case, i));
+            engine::test_fill_holes(&mut st, &layout);
+        });
+    }
+    let layout = r.layout(22, 192, true);
+    let mut st = engine::ListState::default();
+    st.table(1, tables(1, 0));
+    time("fill_holes, the same table every draw (the list's clean cache): 22 named, 192 declared, textures", &mut |_| engine::test_fill_holes(&mut st, &layout));
+    // Eight lists at once, each checking its draws' tables while the others do.
+    let states: Vec<std::sync::Mutex<engine::ListState>> = (0..THREADS).map(|_| Default::default()).collect();
+    time_mt("fill_holes, a new table each draw: 22 named entries, 192 declared; every fourth a texture view", &|t, i| {
+        let mut st = states[t].lock().unwrap();
+        st.table(1, tables(1, i + 7 * t));
+        engine::test_fill_holes(&mut st, &layout);
+    });
+    let _ = call!(r.dev, 2, fn() -> u32,);
+}
+
+/// CARD (`VICTORY_CARD=1`, run alone): where the processor is, by source line, inside the paths
+/// `cpu_paths_costs_on_the_card` times (see `sampler`): the calling thread alone, then the same
+/// thread while seven others do the same work on their own slots.
+/// `VICTORY_CARD=1 CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo test --release -p gfx --lib cpu_paths_profile_on_the_card -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn cpu_paths_profile_on_the_card() {
+    if !cpu_card() {
+        return;
+    }
+    let r = CpuRig::new();
+    println!("graphics heap on mem's path with no lock: {}", r.fast_heap);
+    r.sources();
+    let secs = 2.0;
+    // Thread 0 sampled; with `others`, seven more threads run the row on their own slots meanwhile.
+    let profile = |what: &str, others: bool, f: CpuRow| {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 1..if others { 8 } else { 1 } {
+                let stop = &stop;
+                s.spawn(move || {
+                    engine::TEST_ENGINE.set(true);
+                    let mut i = 0usize;
+                    while !stop.load(Relaxed) {
+                        f(t, i);
+                        i += 1;
+                    }
+                });
+            }
+            sampler::profile(&format!("{what}{}", if others { " (one of eight threads)" } else { "" }), secs, |i| f(0, i));
+            stop.store(true, Relaxed);
+        });
+    };
+    for others in [false, true] {
+        profile("view at an address, processor-only heap: typed, tables part", others, &|t, i| r.typed_view(r.tables_va, i, r.cpu(24 + t, i)));
+        profile("constant buffer, processor-only heap: tables part", others, &|t, i| r.constants(r.tables_va, i, r.cpu(32 + t, i)));
+        profile("constant buffer, processor-only heap: cached part", others, &|t, i| r.constants(r.cached_va, i, r.cpu(40 + t, i)));
+        profile("copy, processor-only heap -> ring: typed (twin made at the ring slot)", others, &|t, i| unsafe { views::copy_record(r.cpu(1, i), 0, r.at(10 + t, i), 0) });
+        profile("copy, processor-only heap -> ring: another kind every round", others, &|t, i| unsafe { views::copy_record(r.cpu(5, i + i / CPU_SPAN), 0, r.at(18 + t, i), 0) });
+    }
+    let layout = r.layout(22, 192, true);
+    let mut st = engine::ListState::default();
+    sampler::profile("fill_holes, a new table each draw: 22 named entries, 192 declared; every fourth a texture view", secs, |i| {
+        st.table(1, r.at(1, (i * 16) % (CPU_SPAN - 512)) as u64);
+        engine::test_fill_holes(&mut st, &layout);
+    });
+    let _ = call!(r.dev, 2, fn() -> u32,);
+}
+
+/// The kept-view bytes and block stamps a draw's table check reads (`Views::ring_range_clean`),
+/// on WARP: a texture view kept with its address but not due leaves its declared range clean (no
+/// slot-by-slot walk); it turns due when its texture's home changes between two draws, with no
+/// store to its slot, and the second draw makes it again; a slot goes due, resolved and due again
+/// by stores and by a second home change. After every step the block-level answer is the one the
+/// slots give one by one (`test_range_clean_by_slot`), also over 3,000 seeded steps of copies and
+/// home changes.
+#[test]
+fn kept_views_in_a_declared_range_are_checked_by_block_and_made_again_when_due() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    engine::TEST_ENGINE.set(true);
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+    let (table, ring, _) = view_table(dev);
+    let v = views::get().unwrap();
+    let (a, b, host_base) = v.unfolded_ring_geom().expect("the tests' ring has a host slot for every game slot");
+
+    // This test's own slots: 256 of the ring from a block's first slot, and persistent sources.
+    const FIRST: usize = 92_160;
+    let s0 = (ring - table) / 32 + FIRST;
+    assert_eq!(s0 % 64, 0);
+    let slot = |i: usize| ring + 32 * (FIRST + i);
+    let src = |i: usize| table + 32 * (FIRST + i);
+    let clean = |i: usize, n: usize| v.ring_range_clean(s0 + i, n, a, b, host_base);
+    let by_slot = |i: usize, n: usize| v.test_range_clean_by_slot(s0 + i, n, a, host_base);
+    let kept = |i: usize| v.test_kept(s0 + i).0;
+    let stamp_of = |i: usize| v.test_kept(s0 + i).1;
+    // A clean check stamps the blocks it read with the epoch (another test's home change may
+    // move the epoch meanwhile: then the stamps are of the older one, and nothing is said).
+    let clean_stamps = |i: usize, n: usize| -> bool {
+        let e0 = pending::due_epoch();
+        let c = clean(i, n);
+        c && (pending::due_epoch() != e0 || (i..i + n).step_by(64).all(|j| stamp_of(j) == e0 & 0xffff_ffff))
+    };
+
+    // A buffer's home and two texture addresses: A with a texture there, B with none yet.
+    let buf = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 0x1000, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let tex = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+    let (buf_va, a_va, b_va) = (0x5c80_0000_0000usize, 0x5c00_0000_0000usize, 0x5c00_0010_0000usize);
+    let cbuf = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ);
+    mem::set_home(buf_va, 0x1000, &real_resource(cbuf).unwrap(), 0);
+    let texture = || real_resource(committed(dev, D3D12_HEAP_TYPE_DEFAULT, &tex, D3D12_RESOURCE_STATE_COMMON)).unwrap();
+    let textures = [texture(), texture(), texture(), texture()];
+    mem::set_home(a_va, 0x10000, &textures[0], 0);
+    let buffer_view = |h: usize| {
+        let d = CpuSrvAt(
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 16, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+            },
+            (buf_va + 0x100) as u64, 0x40, 0, 0,
+        );
+        call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const CpuSrvAt, usize), &D3D12_RESOURCE_DESC { Width: 256, ..buf }, &d, h);
+    };
+    let texture_view = |va: usize, h: usize| {
+        let d = CpuSrvAt(
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: tex.Format, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            },
+            va as u64, 0, 0, 0,
+        );
+        call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const CpuSrvAt, usize), &tex, &d, h);
+    };
+    let copy = |from: usize, to: usize| unsafe { views::copy_record(from, 0, to, 0) };
+    // Sources: 0 a buffer view, 1 a view over A's texture, 2 a view at B (null, kept, due).
+    buffer_view(src(0));
+    texture_view(a_va, src(1));
+    texture_view(b_va, src(2));
+    assert!(pending::noted(src(1)) && pending::kept(src(2)));
+
+    // 1. Buffer views only: every range clean, its blocks stamped.
+    for i in 0..256 {
+        copy(src(0), slot(i));
+    }
+    assert!(by_slot(0, 256) && clean_stamps(0, 256), "a clean check stamps each block");
+
+    // 2. A kept view that is not due leaves its range clean, and the stamp stands.
+    let before = stamp_of(64);
+    copy(src(1), slot(70));
+    assert_eq!(kept(70), 1, "kept, not due");
+    assert!(pending::noted(slot(70)));
+    assert_eq!(stamp_of(64), before, "a store of a view that is not due leaves the block's stamp");
+    assert!(clean(0, 256) && by_slot(0, 256), "a kept view that needs no remake: no walk");
+
+    // 3. A draw over the table (4 named entries, 128 declared): nothing made again.
+    let layout = {
+        let views: String = (0..4).map(|e| format!("view\t1\t{e}\tsrv\traw\t0\t0\n")).collect();
+        let bind = engine::parse(&format!("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\n{views}table\t1\t128\n")).unwrap();
+        engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap().1
+    };
+    let mut st = engine::ListState::default();
+    let mut draw = |table_at: usize| {
+        st.table(1, slot(table_at) as u64);
+        engine::test_fill_holes(&mut st, &layout);
+    };
+    draw(0);
+    assert!(pending::noted(slot(70)) && clean(0, 256));
+
+    // 4. The home at A changes between two draws: no store to slot 70, its view is due.
+    mem::set_home(a_va, 0x10000, &textures[1], 0);
+    assert!(pending::kept(slot(70)), "its texture's home changed");
+    assert_ne!(stamp_of(64), pending::due_epoch() & 0xffff_ffff, "the epoch moved: the block's stamp is of another epoch");
+    assert_eq!(kept(70), 1, "the byte is as stored until a check reads the block");
+    assert!(!by_slot(0, 256) && !clean(0, 256), "the range holds a view that is due");
+    assert_eq!(kept(70), 2, "the check found it");
+    assert!(clean(0, 64) && clean(128, 128) && !clean(64, 64) && !clean(70, 1) && clean(71, 57), "only ranges holding the slot are walked");
+    // The second draw (the same table, the same list) makes it again over the new texture.
+    draw(0);
+    assert!(pending::noted(slot(70)), "made again at the draw after the change");
+    assert_eq!(kept(70), 1);
+    assert!(by_slot(0, 256) && clean_stamps(0, 256), "clean again, the block stamped again");
+
+    // 5. A copy from a source whose view is due (the persistent slot still names the old home)
+    // is due at its store; the draw makes the ring's copy again.
+    assert!(pending::kept(src(1)));
+    copy(src(1), slot(71));
+    assert_eq!(kept(71), 2, "due at the store");
+    assert_eq!(stamp_of(64), 0, "a due view stored: the block's stamp cleared");
+    assert!(!clean(0, 256) && !by_slot(0, 256));
+    draw(0);
+    assert!(pending::noted(slot(71)) && clean(0, 256) && by_slot(0, 256));
+
+    // 6. One slot: due (a null view: no texture at B), resolved by a store, due again by a home
+    // change, made again by the next draw.
+    copy(src(2), slot(90));
+    assert_eq!(kept(90), 2);
+    assert!(!clean(0, 256) && !by_slot(0, 256));
+    draw(0);
+    assert!(pending::kept(slot(90)) && !clean(0, 256), "no texture at B yet: still due after a draw");
+    texture_view(a_va, src(3));
+    assert!(pending::noted(src(3)));
+    copy(src(3), slot(90));
+    assert_eq!(kept(90), 1, "resolved by the store of a view that is not due");
+    assert!(by_slot(0, 256) && clean_stamps(0, 256), "the block is stamped again once no slot of it is due");
+    mem::set_home(a_va, 0x10000, &textures[2], 0);
+    assert!(pending::kept(slot(90)) && pending::kept(slot(70)) && pending::kept(slot(71)), "every view over A is due again");
+    assert!(!clean(0, 256) && !by_slot(0, 256));
+    draw(0);
+    assert!(pending::noted(slot(90)) && pending::noted(slot(70)) && pending::noted(slot(71)), "all made again by the next draw");
+    assert!(clean(0, 256) && by_slot(0, 256));
+    // The texture arrives at B: a slot holding the null view is made over it at its draw.
+    copy(src(2), slot(91));
+    mem::set_home(b_va, 0x10000, &textures[3], 0);
+    assert!(!clean(64, 64));
+    draw(0);
+    assert!(pending::noted(slot(91)), "the texture is there now: made over it");
+    // Nothing in the span is due now.
+    assert!(clean(0, 256) && by_slot(0, 256));
+
+    // A named entry that is due is made again at the draw too (the named entries' span is read
+    // whole first: it is not clean), and so is one never written (a null view of its own).
+    mem::set_home(a_va, 0x10000, &textures[0], 0);
+    copy(src(3), slot(2));
+    assert!(pending::kept(slot(2)), "a named entry holding a view over the changed home");
+    draw(0);
+    assert!(pending::noted(slot(2)) && clean(0, 256) && by_slot(0, 256), "the named entry made again");
+
+    // 7. Seeded steps on two spans in step: copies of each kind into the same random slots of
+    // both, home changes at A now and then, draws over both. The first span's draws check by
+    // span and by block; the second's look at every entry one by one (`TEST_FILL_BY_SLOT`, the
+    // check as it was before blocks). After each step a random range of the first span answers
+    // as its slots do one by one, and after each draw both spans hold due and made-again views
+    // at the same slots: a view is made again at the same draw either way.
+    let slot_y = |i: usize| ring + 32 * (FIRST + 512 + i);
+    for i in 0..256 {
+        copy(src(0), slot(i));
+        copy(src(0), slot_y(i));
+    }
+    let mut st_y = engine::ListState::default();
+    let mut draw_y = |table_at: usize| {
+        engine::TEST_FILL_BY_SLOT.set(true);
+        st_y.table(1, slot_y(table_at) as u64);
+        engine::test_fill_holes(&mut st_y, &layout);
+        engine::TEST_FILL_BY_SLOT.set(false);
+    };
+    let same = |step: usize| {
+        for j in 0..256 {
+            assert_eq!((pending::kept(slot(j)), pending::noted(slot(j))), (pending::kept(slot_y(j)), pending::noted(slot_y(j))), "step {step}: slot {j} by block and one by one");
+        }
+    };
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as usize % n
+    };
+    let mut home = 0usize;
+    let (mut draws, mut remade) = (0usize, 0usize);
+    for step in 0..3000 {
+        match next(16) {
+            k @ 0..=12 => {
+                let from = src(match k {
+                    0..=6 => 0,
+                    7..=9 => 3,
+                    10..=11 => 1,
+                    _ => 2,
+                });
+                let i = next(256);
+                copy(from, slot(i));
+                copy(from, slot_y(i));
+            }
+            // A fresh view over A's texture now (a source that is not due).
+            13 => texture_view(a_va, src(3)),
+            14 if step % 5 == 0 => {
+                home = (home + 1) % 3;
+                mem::set_home(a_va, 0x10000, &textures[home], 0);
+            }
+            _ => {
+                let t = next(128);
+                let due = (t..t + 128).filter(|&j| pending::kept(slot(j))).count();
+                draw(t);
+                draw_y(t);
+                draws += 1;
+                remade += due - (t..t + 128).filter(|&j| pending::kept(slot(j))).count();
+                same(step);
+            }
+        }
+        let (i, n) = (next(256), 1 + next(200));
+        let n = n.min(256 - i);
+        assert_eq!(clean(i, n), by_slot(i, n), "step {step}: range [{i}, {}) by block and by slot", i + n);
+        if step % 16 == 0 {
+            same(step);
+        }
+    }
+    same(3000);
+    assert!(draws > 100 && remade > 100, "the steps drew {draws} times and made {remade} views again");
+    mem::clear_home(a_va, 0x10000);
+    mem::clear_home(b_va, 0x10000);
+    mem::clear_home(buf_va, 0x1000);
+    engine::TEST_ENGINE.set(false);
+    let _ = call!(dev, 2, fn() -> u32,);
+}

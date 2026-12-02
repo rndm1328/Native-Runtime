@@ -116,9 +116,22 @@ pub(crate) struct Views {
     /// `AtomicU32`s in the same cacheline: plain non-locked stores, zero `LOCK CMPXCHG`, half
     /// the cacheline touches on `copy_record`).
     slot_meta: Box<[(AtomicU32, AtomicU32)]>,
-    /// L2-resident 1-bit-per-game-slot bitmap: bit `s` is 1 iff `slot_meta[s].1 != 0`. Lets
-    /// `engine::fill_holes` skip `slot_meta` loads on all buffer slots and batch-check ranges.
-    slot_has_pending: Box<[std::sync::atomic::AtomicU64]>,
+    /// Per game slot, one byte: `KEPT_NONE` iff `slot_meta[s].1 == 0`, else `KEPT_CLEAN` (the
+    /// kept view needed no remake when it was stored) or `KEPT_DUE` (it did: a null view, or one
+    /// whose texture's home changed). A byte each, so a store is a plain store: the inlined copy
+    /// makes no locked instruction between its stores to write-combined memory when a slot's
+    /// kind changes. Lets `engine::fill_holes` skip `slot_meta` loads on all buffer slots.
+    /// `KEPT_DUE` may be set where the slot's view is not due (a store raced a check): the slot
+    /// is then looked at one by one, which reads `slot_meta` and decides. It is never clear
+    /// where a block's stamp (`slot_kept_blocks`) says the block was checked.
+    slot_kept: Box<[std::sync::atomic::AtomicU8]>,
+    /// Per 64 game slots: `(invalidations << 32) | stamp`. `stamp` is the low half of
+    /// `pending::due_epoch()` at which a check of the block's bytes found no slot due (0: not
+    /// known). A kept view turns due with no store to its slot only when its texture's home
+    /// changes, which moves the epoch: a stamp of another epoch is checked again. A store of a
+    /// due view into the block clears the stamp and counts an invalidation, so a check that
+    /// read the bytes before that store cannot stamp the block after it (`block_clean_slow`).
+    slot_kept_blocks: Box<[std::sync::atomic::AtomicU64]>,
     /// Diag-only flat owner table per game slot: `(owner, dim + 1)` (`0` dim = unset). Replaces
     /// 278M+ `OWNERS` shard mutex locks on `copy_record` / view creation in diag builds.
     #[cfg(debug_assertions)]
@@ -129,6 +142,13 @@ pub(crate) struct Views {
     /// fence of its last submission has passed, about two frames).
     spare: std::sync::Mutex<std::collections::VecDeque<(u32, u64)>>,
 }
+
+/// `Views::slot_kept`: the slot keeps no view; one that needed no remake when stored; one that is due.
+const KEPT_NONE: u8 = 0;
+const KEPT_CLEAN: u8 = 1;
+const KEPT_DUE: u8 = 2;
+/// `Views::slot_kept_blocks`: the stamp half.
+const KEPT_STAMP: u64 = 0xffff_ffff;
 
 /// Presents a given-back host slot waits before it is taken again (lists in flight: two frames).
 const SPARE_AFTER: u64 = 3;
@@ -197,7 +217,8 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         twin_mirror_state: (0..host_slots()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         twin_shadow_tid: OnceLock::new(),
         slot_meta: (0..slots).map(|_| (AtomicU32::new(0), AtomicU32::new(0))).collect(),
-        slot_has_pending: (0..slots.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        slot_kept: (0..slots).map(|_| std::sync::atomic::AtomicU8::new(KEPT_NONE)).collect(),
+        slot_kept_blocks: (0..slots.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         #[cfg(debug_assertions)]
         slot_owners: (0..slots).map(|_| (std::sync::atomic::AtomicUsize::new(0), AtomicU32::new(0))).collect(),
         spare: Default::default(),
@@ -578,17 +599,31 @@ impl Views {
     fn slot_pending_id(&self, s: usize) -> u32 {
         self.slot_meta[s].1.load(Acquire)
     }
+    /// After `slot_meta[s].1` took `pid`: the slot's byte, and for a view that is due the
+    /// block's stamp. The byte is stored before `needs_check` is read: a home change that
+    /// marks `pid` after that read moves `pending::due_epoch()` after its mark, so the next
+    /// check of the block finds this byte and reads the mark.
     #[inline]
-    fn set_slot_pending_bit(&self, s: usize, nonzero: bool) {
-        let word = &self.slot_has_pending[s >> 6];
-        let bit = 1u64 << (s & 63);
-        let cur = word.load(Relaxed);
-        if nonzero {
-            if (cur & bit) == 0 {
-                word.fetch_or(bit, Release);
-            }
-        } else if (cur & bit) != 0 {
-            word.fetch_and(!bit, Release);
+    fn set_slot_kept(&self, s: usize, pid: u32) {
+        let b = &self.slot_kept[s];
+        let want = if pid == 0 { KEPT_NONE } else { KEPT_CLEAN };
+        if b.load(Relaxed) != want {
+            b.store(want, Release);
+        }
+        if pid != 0 && crate::pending::needs_check(pid) {
+            self.slot_kept_due(s);
+            crate::pending::bump_change_epoch();
+        }
+    }
+    /// Slot `s` keeps a view that is due: its byte first, then the block's stamp cleared and
+    /// an invalidation counted in one step (a check in flight then fails to stamp the block).
+    #[cold]
+    fn slot_kept_due(&self, s: usize) {
+        self.slot_kept[s].store(KEPT_DUE, Release);
+        let st = &self.slot_kept_blocks[s >> 6];
+        let mut v = st.load(Acquire);
+        while let Err(now) = st.compare_exchange_weak(v, ((v >> 32).wrapping_add(1)) << 32, AcqRel, Acquire) {
+            v = now;
         }
     }
     #[inline]
@@ -596,10 +631,7 @@ impl Views {
         let slot = &self.slot_meta[s].1;
         if slot.load(Relaxed) != pid {
             slot.store(pid, Release);
-            self.set_slot_pending_bit(s, pid != 0);
-            if pid != 0 && crate::pending::needs_check(pid) {
-                crate::pending::bump_change_epoch();
-            }
+            self.set_slot_kept(s, pid);
         }
     }
     fn was_written(&self, h: u32) -> bool {
@@ -1903,11 +1935,7 @@ impl Views {
     /// game slot `s` and optional `unfolded_ring_geom()`.
     #[inline]
     pub(crate) fn slot_hole_check(&self, s: usize, unfolded: Option<(usize, usize, u32)>) -> (u32, bool) {
-        let pid = if (self.slot_has_pending[s >> 6].load(Acquire) >> (s & 63)) & 1 != 0 {
-            self.slot_pending_id(s)
-        } else {
-            0
-        };
+        let pid = if self.slot_kept[s].load(Acquire) != KEPT_NONE { self.slot_pending_id(s) } else { 0 };
         match unfolded {
             Some((a, b, host_base)) if s >= a && s < b => {
                 // Unfolded ring: host slot `h` belongs exclusively to game slot `s` forever.
@@ -1926,8 +1954,10 @@ impl Views {
             }
         }
     }
-    /// Fast word-level check for a contiguous unfolded ring range `[s_start, s_start + count)`:
-    /// returns `true` iff every slot in the range is already written (`own`) and has `pending_id == 0`.
+    /// Fast block-level check for a contiguous unfolded ring range `[s_start, s_start + count)`:
+    /// returns `true` iff every slot in the range is already written (`own`) and keeps no view
+    /// that is due (`pending_id == 0`, or `pending::needs_check` of it false): the slots
+    /// `fill_holes` would do nothing at. A kept view that needs no remake leaves its range clean.
     #[inline]
     pub(crate) fn ring_range_clean(&self, s_start: usize, count: usize, a: usize, b: usize, host_base: u32) -> bool {
         if count == 0 {
@@ -1937,16 +1967,17 @@ impl Views {
         if s_start < a || s_end > b {
             return false;
         }
-        // Check `slot_has_pending` bitmap word-by-word.
+        // Each 64-slot block's stamp: checked at this epoch, no slot of it due. The epoch is read
+        // before any byte, so a home change after this read leaves a stamp of an older epoch.
+        let stamp = crate::pending::due_epoch() & KEPT_STAMP;
         let mut s = s_start;
         while s < s_end {
-            let bit_off = s & 63;
-            let take = (64 - bit_off).min(s_end - s);
-            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit_off };
-            if (self.slot_has_pending[s >> 6].load(Acquire) & mask) != 0 {
+            let blk = s >> 6;
+            let st = self.slot_kept_blocks[blk].load(Acquire);
+            if (stamp == 0 || st & KEPT_STAMP != stamp) && !self.block_clean_slow(blk, st, stamp, s_start, s_end) {
                 return false;
             }
-            s += take;
+            s = (blk + 1) << 6;
         }
         // Check `written` bitmap word-by-word.
         let mut h = (host_base as usize) + (s_start - a);
@@ -1961,6 +1992,49 @@ impl Views {
             h += take;
         }
         true
+    }
+    /// Block `blk` has no stamp of this epoch (`st`: its word as read): every slot of it is
+    /// looked at. A slot is due when its byte says so, or when it keeps a view whose
+    /// `pending::needs_check` is true by now (its texture's home changed after the store: the
+    /// byte is made `KEPT_DUE`). With none due, the block takes `stamp`, unless a due view was
+    /// stored into it since `st` was read (the compare fails on the invalidation count).
+    /// Returns whether no slot of the block inside `[from, to)` is due.
+    #[cold]
+    fn block_clean_slow(&self, blk: usize, st: u64, stamp: u64, from: usize, to: usize) -> bool {
+        let (lo, hi) = (blk << 6, ((blk + 1) << 6).min(self.slots));
+        let (mut block_due, mut range_due) = (false, false);
+        for j in lo..hi {
+            let due = match self.slot_kept[j].load(Acquire) {
+                KEPT_NONE => false,
+                KEPT_CLEAN => {
+                    let due = crate::pending::needs_check(self.slot_meta[j].1.load(Acquire));
+                    if due {
+                        self.slot_kept[j].store(KEPT_DUE, Release);
+                    }
+                    due
+                }
+                _ => true,
+            };
+            if due {
+                block_due = true;
+                range_due |= j >= from && j < to;
+            }
+        }
+        if !block_due && stamp != 0 {
+            let _ = self.slot_kept_blocks[blk].compare_exchange(st, st & !KEPT_STAMP | stamp, AcqRel, Relaxed);
+        }
+        !range_due
+    }
+    /// Tests: slot `s`'s kept byte and its block's stamp half.
+    #[cfg(test)]
+    pub(crate) fn test_kept(&self, s: usize) -> (u8, u64) {
+        (self.slot_kept[s].load(Acquire), self.slot_kept_blocks[s >> 6].load(Acquire) & KEPT_STAMP)
+    }
+    /// Tests: what `ring_range_clean` must answer, slot by slot from `slot_meta` and the written
+    /// bits alone (no byte, no stamp).
+    #[cfg(test)]
+    pub(crate) fn test_range_clean_by_slot(&self, s_start: usize, count: usize, a: usize, host_base: u32) -> bool {
+        (s_start..s_start + count).all(|s| !crate::pending::needs_check(self.slot_meta[s].1.load(Acquire)) && self.was_written(host_base + (s - a) as u32))
     }
     /// Number of game slots in the view table.
     #[inline]
@@ -2180,10 +2254,7 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
                 let dm = &v.slot_meta[ds];
                 if dm.1.load(Relaxed) != src_pid {
                     dm.1.store(src_pid, Release);
-                    v.set_slot_pending_bit(ds, src_pid != 0);
-                    if src_pid != 0 && crate::pending::needs_check(src_pid) {
-                        crate::pending::bump_change_epoch();
-                    }
+                    v.set_slot_kept(ds, src_pid);
                 }
                 if dm.0.load(Relaxed) != src_tid {
                     dm.0.store(src_tid, Release);

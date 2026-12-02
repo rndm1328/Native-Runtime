@@ -3149,14 +3149,16 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     // views linear buffer memory (never a texture colocated at the same virtual address).
     tell_gpu_use(GpuUse::Buffer { va: addr, len: bytes as u64 });
     o3::record_cbv(game, addr, bytes);
-    let Some(home) = mem::home_covering(addr, bytes as u64, mem::Access::Read).or_else(|| mem::buffer_home(addr, mem::Access::Read)) else {
+    // The home is used inside this call only: lent (no reference counted on the graphics heap's
+    // one buffer, which every recording thread's constant buffers are over).
+    let Some(home) = mem::home_covering_lent(addr, bytes as u64, mem::Access::Read).or_else(|| mem::buffer_home(addr, mem::Access::Read).map(mem::HomeLent::from)) else {
         if !views::write_view_meta_fused(game, 0, [0; views::FACT_WORDS], addr, 0) {
             views::set_address(game, addr);
         }
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home (a null view)", return viewcache::srv(&dev, std::ptr::null_mut(), Some(&raw(0, 0)), h));
     };
-    mem::card_reads(&home, bytes as u64, mem::Use::View);
+    mem::card_reads_lent(&home, bytes as u64, mem::Use::View);
     if real_constants() {
         let facts = [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0];
         if !views::write_view_meta_fused(game, 0, facts, addr, 0) {
@@ -3171,7 +3173,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         }
         if home.gpu != 0 && home.gpu % 256 == 0 {
             REAL_CBVS.hit();
-            return viewcache::cbv_at(&dev, home.resource.as_raw(), home.gpu, bytes, h, addr);
+            return viewcache::cbv_at(&dev, home.resource(), home.gpu, bytes, h, addr);
         }
         off_256("a constant-buffer view", addr, home.gpu, &CBVS_OFF256);
         return viewcache::cbv(&dev, std::ptr::null_mut(), 0, 0, h);
@@ -3199,7 +3201,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         views::set_facts(game, facts);
     }
     let d = raw((home.offset - rem as u64) / 4, (rem + span).div_ceil(4).max(1));
-    viewcache::srv_buf(&dev, home.resource.as_raw(), &d, h, addr, true);
+    viewcache::srv_buf(&dev, home.resource(), &d, h, addr, true);
 }
 
 /// A committed resource just made (`real`, a raw ID3D12Resource) counted against `owner` while it
@@ -4521,7 +4523,8 @@ fn tell_gpu_use(u: GpuUse) {
 /// What a view at a game address is over: a buffer home at an offset, or a texture's own resource
 /// paired with its cached `D3D12_RESOURCE_DESC` (avoids redundant `GetDesc()` COM calls).
 enum AtHome {
-    Buffer(mem::GpuHome),
+    /// Lent for the length of the view's making (`mem::HomeLent`).
+    Buffer(mem::HomeLent),
     Texture(ID3D12Resource, D3D12_RESOURCE_DESC),
     /// Skip mode (diag): a texture view at an address with no texture there, made a null view.
     NoTexture,
@@ -4588,18 +4591,19 @@ fn zero_watch(game: usize, addr: u64, texture: bool) {
 
 static ACROSS_LOGGED: AtomicU32 = AtomicU32::new(0);
 fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
-    if VIEWS_AT_LOGGED.fetch_add(1, Relaxed) < 16 {
+    // (The count is read before it is added to: one shared word every thread's view wrote to.)
+    if VIEWS_AT_LOGGED.load(Relaxed) < 16 && VIEWS_AT_LOGGED.fetch_add(1, Relaxed) < 16 {
         host::log!("gfx: view at {addr:#x}: resource dim {} {}x{}x{} format {} flags {:#x}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.Format.0, r.Flags.0);
     }
     if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         tell_gpu_use(GpuUse::Buffer { va: addr, len: r.Width });
         // The home holding the whole buffer first (a smaller resource's home may sit at its start).
-        return match mem::home_covering(addr, r.Width, access).or_else(|| mem::home_for(addr, access)) {
+        return match mem::home_covering_lent(addr, r.Width, access).or_else(|| mem::home_for(addr, access).map(mem::HomeLent::from)) {
             Some(h) => {
                 if h.contiguous < r.Width && ACROSS_LOGGED.fetch_add(1, Relaxed) < 32 {
                     host::log!("gfx: a buffer of {} bytes at {addr:#x} with no home over all of it: the home at its start holds {} (offset {:#x}, a {} resource); {}", r.Width, h.contiguous, h.offset, if h.is_buffer() { "buffer" } else { "texture" }, mem::describe(addr as usize));
                 }
-                mem::card_reads(&h, r.Width, mem::Use::View);
+                mem::card_reads_lent(&h, r.Width, mem::Use::View);
                 AtHome::Buffer(h)
             }
             None => {
@@ -4777,7 +4781,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             mem::viewed(va, b.NumElements as u64 * elem);
             if engine::on() && !structured_on_host_raw(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-                if let Some((_held, use_real, use_off, use_left, first, clamped_n)) = resolve_title_buffer(va, home.resource.as_raw(), off, left, elem, b.NumElements, raw) {
+                if let Some((_held, use_real, use_off, use_left, first, clamped_n)) = resolve_title_buffer(va, home.resource(), off, left, elem, b.NumElements, raw) {
                     if fused {
                         let tid = raw_twin_intern(use_real, use_off, use_left, clamped_n as u64 * elem, raw, false);
                         if !views::write_view_meta_fused(game, 0, facts, va, tid) {
@@ -4808,7 +4812,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
                 views::set_address(game, va);
                 views::set_remainder(game, rem);
             }
-            viewcache::srv_buf(dev, home.resource.as_raw(), &raw_srv(first, n), h, va, false)
+            viewcache::srv_buf(dev, home.resource(), &raw_srv(first, n), h, va, false)
         }
         AtHome::Texture(t, td) if view_fits_desc(&td, v.ViewDimension.0, false, addr) => {
             if !views::write_view_meta_fused(game, 0, facts, 0, 0) {
@@ -4899,7 +4903,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             bufwrites::record(va, span, bufwrites::KIND_UAV_VIEW);
             if engine::on() && !structured_on_host_raw(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
-                if let Some((_held, use_real, use_off, use_left, first, clamped_n)) = resolve_title_buffer(va, home.resource.as_raw(), off, left, elem, b.NumElements, raw) {
+                if let Some((_held, use_real, use_off, use_left, first, clamped_n)) = resolve_title_buffer(va, home.resource(), off, left, elem, b.NumElements, raw) {
                     raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
                     let (f, stride) = title_buffer_form(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride);
                     let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: clamped_n, StructureByteStride: stride, ..b } }, ..v };
@@ -4912,7 +4916,7 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, addr + b.FirstElement * elem);
             set_view_remainder(game, rem);
-            viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
+            viewcache::uav(dev, home.resource(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
         }
         AtHome::Texture(t, td) if view_fits_desc(&td, v.ViewDimension.0, true, addr) => {
             match uav_on_dropped(t.as_raw(), Some(&v)) {

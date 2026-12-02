@@ -66,7 +66,7 @@ pub fn note_gpu_write(va: u64, len: u64, kind: u8) {
     ownership::note_gpu_write(va, len, kind);
     o3::note_gpu_write(va, len);
 }
-pub use homes::{aligned_home, outer_filled, has_any_texture_home, has_texture_home, buffer_home, buffer_homes, card_reads, on_homes_changed, registered_covering, registered_home, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_for, home_gen, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, Use};
+pub use homes::{aligned_home, outer_filled, has_any_texture_home, has_texture_home, buffer_home, buffer_homes, card_reads, card_reads_lent, on_homes_changed, registered_covering, registered_home, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_covering_lent, home_for, home_gen, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, HomeLent, Use};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{area_shared_fallback, area_shared_home, area_shared_placed, area_shared_twinned, buffer_made, live_resource_at, resource_made, resource_released, resource_spans, AreaFallback, ResourceHome, Span};
 pub use release::{drop_from_working_set, pool_page_in_window, pool_page_in_window_now, pool_page_wholly, pool_page_window_filled};

@@ -2486,6 +2486,32 @@ fn contiguous_pc_graphics_heap_uses_lock_free_fast_path_and_invalidates_on_overr
     assert_ne!(h0.pc, h1.pc, "each Part sub-region preserves its exact class index");
     assert_eq!(gpu_at((gh_base + PAGE) as u64, Access::Read, 256), Some((h0.gpu - 0x200 + PAGE as u64, (3 * PAGE) as u64)));
 
+    // The same home lent (`home_covering_lent`): the graphics heap's buffer with no reference
+    // counted, every field as the counted form answers, the view's bytes counted the same.
+    // (The references an object holds: one added, then what its release answers.)
+    let refs = |r: &ID3D12Resource| -> u32 {
+        let raw = windows::core::Interface::as_raw(r);
+        std::mem::forget(r.clone());
+        unsafe {
+            let vt = *(raw as *const *const [usize; 3]);
+            let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute((*vt)[2]);
+            release(raw)
+        }
+    };
+    let held = refs(&h1.resource);
+    let k = (h1.pc - 1) as usize;
+    let counted = homes::read_bytes(k);
+    let lent = home_covering_lent((gh_base + 2 * PAGE + 0x100) as u64, 512, Access::Read).expect("part 2 lent via FAST_GH");
+    assert_eq!(refs(&h1.resource), held, "lent from the graphics heap: no reference counted");
+    assert_eq!(lent.resource(), windows::core::Interface::as_raw(&h1.resource));
+    assert_eq!((lent.offset, lent.gpu, lent.contiguous, lent.pc, lent.is_buffer()), (h1.offset, h1.gpu, h1.contiguous, h1.pc, true));
+    card_reads_lent(&lent, 512, Use::View);
+    assert_eq!(homes::read_bytes(k), (counted.0, counted.1 + 512), "a lent home's view bytes are counted as a counted home's");
+    drop(lent);
+    assert_eq!(refs(&h1.resource), held);
+    assert!(home_covering_lent((gh_base + 3 * PAGE) as u64, (2 * PAGE) as u64, Access::Read).is_none(), "a range past the heap's end has no covering home, lent or counted");
+    assert!(home_covering((gh_base + 3 * PAGE) as u64, (2 * PAGE) as u64, Access::Read).is_none());
+
     // Registering an inner card buffer inside `gh_base` immediately invalidates `FAST_GH` and wins.
     let card_buf: ID3D12Resource = unsafe {
         let desc = D3D12_RESOURCE_DESC {
@@ -2505,6 +2531,14 @@ fn contiguous_pc_graphics_heap_uses_lock_free_fast_path_and_invalidates_on_overr
     let card_va = unsafe { card_buf.GetGPUVirtualAddress() };
     set_home(gh_base + PAGE, PAGE, &card_buf, 0);
     assert_eq!(gpu_at((gh_base + PAGE + 64) as u64, Access::Read, 64), Some((card_va + 64, (PAGE - 64) as u64)));
+    // A registered home is lent with its reference held (its registration may go any time).
+    let held = refs(&card_buf);
+    let lent = home_covering_lent((gh_base + PAGE + 64) as u64, 64, Access::Read).expect("the registered home");
+    assert_eq!(lent.resource(), windows::core::Interface::as_raw(&card_buf));
+    assert_eq!((lent.offset, lent.gpu, lent.pc), (64, card_va + 64, 0));
+    assert_eq!(refs(&card_buf), held + 1, "one reference for the life of the lent home");
+    drop(lent);
+    assert_eq!(refs(&card_buf), held);
     clear_home(gh_base + PAGE, PAGE);
 
     // Unmapping pages drops backing cleanly.
