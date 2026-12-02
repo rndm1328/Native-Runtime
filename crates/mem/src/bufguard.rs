@@ -103,6 +103,12 @@ fn filter_mask() -> u8 {
     mask
 }
 
+/// Tests of other modules: set the cached filter (`0x80` = off) and get the previous value back.
+#[cfg(test)]
+pub(crate) fn swap_filter_for_test(v: u8) -> u8 {
+    FILTER_CACHE.swap(v, Ordering::SeqCst)
+}
+
 #[inline]
 pub fn on() -> bool {
     filter_mask() != 0
