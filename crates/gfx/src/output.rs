@@ -82,17 +82,49 @@ fn scale(chosen: u32, now: u32, n: u32, game: bool) -> f32 {
     }
 }
 
+static SECOND: host::Counter = host::Counter::new("gfx: the settings' second size set to the fitted display size (the game read it before the fit; VICTORY_OUTPUT)");
+
 /// Site `gfx_output_option` (X-727: the start's read of the option block, at its byte copy;
 /// registers: the block, the settings): the byte copy the site replaced, and the block's display
 /// size fitted before the game reads it (the next instruction).
+///
+/// The game has by then already read the block once: the settings' second size (the size its
+/// screen-space passes are laid out in: the videos and pictures before the world), which is the
+/// block's own second size when the block's byte says it has one, else the display size. Read
+/// before the fit, it stayed at the game's own output while the output shrank. So the game's read
+/// is done again after the fit: with no second size of its own, and the settings' second size
+/// still the display size the game read (anything else is not that read: left, and logged), the
+/// settings' second size is the fitted display size.
+///
+/// Seen at a 1440-line output: with the second size left at 3840x2160, the pictures and videos
+/// before the world covered the top-left 2/3 of the frame each way (output/own is that ratio);
+/// with it set to the fitted size they fill the frame, and the world is as it was.
 ///
 /// # Safety
 /// Called by the site only, with the block and the settings.
 pub(crate) unsafe extern "system" fn option(block: usize, settings: usize, _: usize, _: usize) {
     unsafe {
-        *((settings + 0x13c) as *mut u8) = *((block + 0x1e8) as *const u8);
+        let own_second = *((block + 0x1e8) as *const u8);
+        *((settings + 0x13c) as *mut u8) = own_second;
         let (pw, ph) = ((block + 0x204) as *mut u32, (block + 0x208) as *mut u32);
-        (*pw, *ph) = fitted(*pw, *ph, "display option");
+        let chosen = (*pw, *ph);
+        let f = fitted(chosen.0, chosen.1, "display option");
+        (*pw, *ph) = f;
+        if f == chosen {
+            return;
+        }
+        let (sw, sh) = ((settings + 0x134) as *mut u32, (settings + 0x138) as *mut u32);
+        let was = (*sw, *sh);
+        if own_second == 0 && was != chosen {
+            host::log!("gfx: output: the settings' second size is {}x{}, not the display size {}x{} the game read: left as it is (VICTORY_OUTPUT)", was.0, was.1, chosen.0, chosen.1);
+        } else if own_second == 0 {
+            (*sw, *sh) = f;
+            if SECOND.hit() <= 4 {
+                host::log!("gfx: output: the settings' second size {}x{} set to the fitted {}x{} (VICTORY_OUTPUT)", was.0, was.1, f.0, f.1);
+            }
+        } else {
+            host::log!("gfx: output: the block has a second size of its own, {}x{}: left as the game set it (VICTORY_OUTPUT fits the display size only)", was.0, was.1);
+        }
     }
 }
 
@@ -258,5 +290,52 @@ mod tests {
         assert_eq!(out, [3840, 2160], "off: the game's function as it was");
         unsafe { render_scale(up.as_mut_ptr() as usize, 0, 0, 0) };
         assert_eq!(up[0x90 / 4], GAME_SCALE, "off: the game's instruction as it was");
+    }
+
+    /// The settings' second size is read by the game before the site fits the display size: at a
+    /// fitted output it follows the fit (the videos before the world covered 2/3 of a 1440-line
+    /// frame while it did not), unless the block has a second size of its own; off, or with a
+    /// choice already small enough, the settings are as the game wrote them.
+    #[test]
+    fn the_settings_second_size_follows_the_fitted_display_size() {
+        let word = |v: &[u8], at: usize| u32::from_le_bytes(v[at..at + 4].try_into().unwrap());
+        let put = |v: &mut [u8], at: usize, x: u32| v[at..at + 4].copy_from_slice(&x.to_le_bytes());
+        // The block and the settings as the site finds them: the display size (w, h), the block's
+        // own second size and its byte, and the settings' second size as the game's read left it.
+        let run_seeded = |lines: u32, (w, h): (u32, u32), own: Option<(u32, u32)>, seed: Option<(u32, u32)>| {
+            let mut block = vec![0u8; 0x300];
+            let mut settings = vec![0u8; 0x200];
+            put(&mut block, 0x204, w);
+            put(&mut block, 0x208, h);
+            if let Some((ow, oh)) = own {
+                block[0x1e8] = 1;
+                put(&mut block, 0x1ec, ow);
+                put(&mut block, 0x1f0, oh);
+            }
+            let read = seed.unwrap_or(own.unwrap_or((w, h)));
+            put(&mut settings, 0x134, read.0);
+            put(&mut settings, 0x138, read.1);
+            // Its neighbours, which the site must leave alone.
+            put(&mut settings, 0x130, 0x1111_1111);
+            TEST_SWITCH.with(|t| t.set((lines, false)));
+            unsafe { option(block.as_mut_ptr() as usize, settings.as_mut_ptr() as usize, 0, 0) };
+            TEST_SWITCH.with(|t| t.set((0, false)));
+            assert_eq!((word(&settings, 0x130), settings[0x13c]), (0x1111_1111, own.is_some() as u8));
+            assert_eq!((word(&block, 0x1ec), word(&block, 0x1f0)), own.unwrap_or((0, 0)), "the block's own second size is never written");
+            ((word(&block, 0x204), word(&block, 0x208)), (word(&settings, 0x134), word(&settings, 0x138)))
+        };
+        let run = |lines, size, own| run_seeded(lines, size, own, None);
+        assert_eq!(run(1440, (3840, 2160), None), ((2560, 1440), (2560, 1440)), "fitted: the second size is the fitted display size");
+        assert_eq!(run(1080, (3840, 2160), None), ((1920, 1080), (1920, 1080)));
+        assert_eq!(run(0, (3840, 2160), None), ((3840, 2160), (3840, 2160)), "off: as the game wrote them");
+        assert_eq!(run(1440, (1920, 1080), None), ((1920, 1080), (1920, 1080)), "a choice already small enough: nothing written");
+        assert_eq!(run(1440, (3840, 2160), Some((1920, 1080))), ((2560, 1440), (1920, 1080)), "a second size of the block's own is kept");
+        assert_eq!(run(0, (3840, 2160), Some((1920, 1080))), ((3840, 2160), (1920, 1080)), "off, with a second size of its own");
+        // A value no write of ours could leave: off and already small enough write nothing, and a
+        // second size that is not the game's read of the display size is not ours to set.
+        const OTHER: (u32, u32) = (7, 9);
+        assert_eq!(run_seeded(0, (3840, 2160), None, Some(OTHER)), ((3840, 2160), OTHER), "off: not written");
+        assert_eq!(run_seeded(1440, (1920, 1080), None, Some(OTHER)), ((1920, 1080), OTHER), "already small enough: not written");
+        assert_eq!(run_seeded(1440, (3840, 2160), None, Some(OTHER)), ((2560, 1440), OTHER), "not the game's read: left");
     }
 }
