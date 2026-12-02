@@ -8440,14 +8440,14 @@ impl<'a> Lower<'a> {
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let p = match name {
-                    "s_min_u32" => pred::IULT,
-                    "s_max_u32" => pred::IUGT,
-                    "s_min_i32" => pred::SLT,
-                    _ => pred::SGT,
+                let op = match name {
+                    "s_max_i32" => 37, // IMax
+                    "s_min_i32" => 38, // IMin
+                    "s_max_u32" => 39, // UMax
+                    _ => 40,           // UMin
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                let i32t = self.s.t.i32;
+                (self.s.op(c, "binary.i32", Attr::ReadNone, i32t, op, &[a, b]), None)
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -12812,14 +12812,14 @@ impl<'a> Lower<'a> {
             }
             "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let p = match name {
-                    "v_max_i32" => pred::SGT,
-                    "v_min_i32" => pred::SLT,
-                    "v_max_u32" => pred::IUGT,
-                    _ => pred::IULT,
+                let op = match name {
+                    "v_max_i32" => 37, // IMax
+                    "v_min_i32" => 38, // IMin
+                    "v_max_u32" => 39, // UMax
+                    _ => 40,           // UMin
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                self.s.m.select(c, t, a, b)
+                let i32t = self.s.t.i32;
+                self.s.op(c, "binary.i32", Attr::ReadNone, i32t, op, &[a, b])
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -12917,29 +12917,25 @@ impl<'a> Lower<'a> {
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                let (min_op, max_op) = if signed { (38, 37) } else { (40, 39) };
+                let i32t = self.s.t.i32;
+                let pick = |l: &mut Self, op, x, y| {
+                    l.s.op(c, "binary.i32", Attr::ReadNone, i32t, op, &[x, y])
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = pick(self, min_op, a, b);
+                        pick(self, min_op, t, d)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = pick(self, max_op, a, b);
+                        pick(self, max_op, t, d)
                     }
                     _ => {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
+                        let lo = pick(self, min_op, a, b);
+                        let hi = pick(self, max_op, a, b);
+                        let t = pick(self, min_op, hi, d);
+                        pick(self, max_op, lo, t)
                     }
                 }
             }

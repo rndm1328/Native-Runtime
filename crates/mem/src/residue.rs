@@ -130,6 +130,9 @@ pub(crate) fn arm(views: &[usize], reads: bool) {
     let (protect, held) = if reads { (PAGE_NOACCESS, Held::All) } else { (PAGE_READONLY, Held::Writes) };
     let mut a = ARMED.lock().unwrap_or_else(|e| e.into_inner());
     for &va in views {
+        if reads {
+            crate::source_regions::invalidate(va, PAGE);
+        }
         let mut old = PAGE_PROTECTION_FLAGS(0);
         if unsafe { VirtualProtect(va as _, PAGE, protect, &mut old) }.is_ok() {
             a.insert(va, held);

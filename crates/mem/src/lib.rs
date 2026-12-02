@@ -48,6 +48,8 @@ pub mod ownership;
 mod pages;
 mod release;
 mod resident;
+mod source_regions;
+pub use source_regions::{is_committed_readable, is_direct_readable};
 mod residue;
 mod resources;
 mod ring;
@@ -339,6 +341,7 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
     let (len, regions_gone) = freed_range(addr, size, kind & RELEASE != 0);
     // Free listeners: every decommit or release, with no lock of mem's held (a copy of the list).
     if len != 0 {
+        source_regions::invalidate(addr, len);
         coherent_mirror::unregister_region(addr, len);
         gh_mirror::range_freed(addr, len);
         card::range_freed(addr, len);
@@ -354,6 +357,8 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
         for f in l {
             f(addr, len);
         }
+    } else if size != 0 {
+        source_regions::invalidate(addr, size);
     }
     if len == 0 || (regions_gone == 0 && !homes::any_over(addr, len)) {
         return;
@@ -367,6 +372,15 @@ static REGIONS_CACHE: RwLock<Vec<Region>> = RwLock::new(Vec::new());
 /// Compact hot metadata mirror of `State::regions`: `(base, size, home, class_idx, card_only)`
 /// so `homes::region_home` and `homes::gpu_at` never clone `Region` or scan class-name strings.
 static REGIONS_META: RwLock<Vec<(usize, usize, Home, u8, bool)>> = RwLock::new(Vec::new());
+
+/// Fast read-only lookup of the smallest `mem`-tracked region `(base, size)` containing `va`.
+pub(crate) fn region_bounds_at(va: usize) -> Option<(usize, usize)> {
+    let m = REGIONS_META.read().unwrap_or_else(|e| e.into_inner());
+    m.iter()
+        .filter(|&&(base, size, ..)| size != 0 && va >= base && va < base.saturating_add(size))
+        .min_by_key(|&&(_, size, ..)| size)
+        .map(|&(base, size, ..)| (base, size))
+}
 
 fn sync_regions_cache(regions: &[Region]) {
     {

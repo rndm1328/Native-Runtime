@@ -32,8 +32,8 @@ static LISTS: [ListShard; LIST_SHARDS] = [const { ListShard(Mutex::new(None)) };
 #[allow(clippy::type_complexity)]
 static LAST: Mutex<Option<HashMap<usize, Vec<(usize, ID3D12Fence, u64, u64)>>>> = Mutex::new(None);
 static LAST_COUNT: AtomicUsize = AtomicUsize::new(0);
-/// Real resources behind real target and depth view handles.
-static VIEWS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+/// Real resources behind real target and depth view handles: `(real_res, read_only_dsv)`.
+static VIEWS: RwLock<Option<HashMap<usize, (usize, bool)>>> = RwLock::new(None);
 
 /// Registered streaming window buffer parts: `(va_lo, va_hi, res_raw)`.
 static WINDOW_PARTS: RwLock<Vec<(u64, u64, usize)>> = RwLock::new(Vec::new());
@@ -256,22 +256,54 @@ pub(crate) fn touch_batch(list: *mut c_void, resources: &[usize]) {
 
 /// A target or depth view made at real handle `h` over real resource `res` (null: a null view).
 pub(crate) fn view(h: usize, res: *mut c_void) {
-    let mut g = VIEWS.lock().unwrap();
+    view_with_ro(h, res, false);
+}
+
+/// Like [`view`], recording whether a depth-stencil view was created read-only
+/// (`D3D12_DSV_FLAG_READ_ONLY_DEPTH`, plus `READ_ONLY_STENCIL` for planar depth).
+pub(crate) fn view_with_ro(h: usize, res: *mut c_void, read_only_dsv: bool) {
+    let mut g = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(HashMap::new);
     if res.is_null() {
         m.remove(&h);
     } else {
-        m.insert(h, res as usize);
+        m.insert(h, (res as usize, read_only_dsv));
     }
+}
+
+/// Look up `(real_resource, read_only_dsv)` for a real RTV/DSV descriptor handle.
+#[inline]
+pub(crate) fn view_info(h: usize) -> Option<(usize, bool)> {
+    let g = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+    g.as_ref()?.get(&h).copied()
 }
 
 /// Real list `list` writes through the views at real handles `hs` (bound or cleared).
 pub(crate) fn through(list: *mut c_void, hs: &[usize]) {
-    let res: Vec<usize> = {
-        let g = VIEWS.lock().unwrap();
-        hs.iter().filter_map(|h| g.as_ref()?.get(h).copied()).collect()
-    };
-    touch_batch(list, &res);
+    let mut stack = [0usize; 9];
+    let mut overflow = Vec::new();
+    let mut n = 0usize;
+    {
+        let g = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = g.as_ref() {
+            for h in hs {
+                if let Some(&(r, _)) = m.get(h) {
+                    if n < stack.len() {
+                        stack[n] = r;
+                        n += 1;
+                    } else {
+                        overflow.push(r);
+                    }
+                }
+            }
+        }
+    }
+    if n > 0 {
+        touch_batch(list, &stack[..n]);
+    }
+    if !overflow.is_empty() {
+        touch_batch(list, &overflow);
+    }
 }
 
 /// A game list's PC lists start again: what they noted goes.

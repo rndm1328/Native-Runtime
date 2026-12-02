@@ -47,7 +47,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -209,13 +209,36 @@ fn entry<'a>(m: &'a mut HashMap<usize, (Shape, Vec<u32>)>, real: usize, made: u3
 
 /// The subresource ranges of each texture that gfx has initialised with a discard of its own
 /// (lib.rs: the game's first barrier out of the undefined layout into a target layout).
-static INITIALISED: Mutex<Option<HashMap<usize, Vec<[u64; 3]>>>> = Mutex::new(None);
+/// Sharded 32 ways with `RwLock` so repeated checks on already-initialised textures take a
+/// shared read lock with no cross-thread contention.
+#[repr(align(64))]
+struct InitShard(RwLock<Option<HashMap<usize, Vec<[u64; 3]>>>>);
+impl InitShard {
+    const fn new() -> Self {
+        Self(RwLock::new(None))
+    }
+}
+static INITIALISED: [InitShard; LIST_SHARDS] = [const { InitShard::new() }; LIST_SHARDS];
+
+#[inline]
+fn init_shard(real: usize) -> &'static RwLock<Option<HashMap<usize, Vec<[u64; 3]>>>> {
+    let h = (real as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59;
+    &INITIALISED[h as usize & (LIST_SHARDS - 1)].0
+}
 
 /// Whether subresources `sub` (a barrier's range words) of texture `real` have not yet been
 /// initialised by a discard of gfx's own since the texture was made: true once per range.
 pub(crate) fn first_discard(real: *mut c_void, sub: [u64; 3]) -> bool {
-    let mut g = INITIALISED.lock().unwrap_or_else(|e| e.into_inner());
-    let ranges = g.get_or_insert_with(HashMap::new).entry(real as usize).or_default();
+    let key = real as usize;
+    let shard = init_shard(key);
+    {
+        let g = shard.read().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().and_then(|m| m.get(&key)).is_some_and(|ranges| ranges.contains(&sub)) {
+            return false;
+        }
+    }
+    let mut g = shard.write().unwrap_or_else(|e| e.into_inner());
+    let ranges = g.get_or_insert_with(HashMap::new).entry(key).or_default();
     if ranges.contains(&sub) {
         return false;
     }
@@ -226,16 +249,21 @@ pub(crate) fn first_discard(real: *mut c_void, sub: [u64; 3]) -> bool {
 /// Clear `real`'s initialised ranges when an overlapping placed target on the shared area heap
 /// takes over its heap pages, so `real`'s next activation out of `UNDEFINED` gets `DISCARD` again.
 pub(crate) fn uninitialise(real: usize) {
-    if let Some(m) = INITIALISED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    let shard = init_shard(real);
+    {
+        let g = shard.read().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_none_or(|m| !m.contains_key(&real)) {
+            return;
+        }
+    }
+    if let Some(m) = shard.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
         m.remove(&real);
     }
 }
 
 /// Texture `real` was made in layout `layout` (a new texture at that address: its old layouts gone).
 pub(crate) fn made(real: *mut c_void, layout: u32) {
-    if let Some(m) = INITIALISED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        m.remove(&(real as usize));
-    }
+    uninitialise(real as usize);
     if !on() {
         OFF.lock().unwrap().get_or_insert_with(HashMap::new).insert(real as usize, layout);
         return;
@@ -561,19 +589,50 @@ type FenceKey = (usize, bool);
 #[allow(clippy::type_complexity)]
 static DEFERRED: Mutex<Option<HashMap<(usize, usize), Vec<(FenceKey, u64)>>>> = Mutex::new(None);
 
-/// Snapshot completed fence values for every entry in `QFENCES` once per `fixup()`/`own_move()`.
-fn qfences_completed() -> ([(FenceKey, u64); 32], usize) {
-    let mut out = [((0usize, false), 0u64); 32];
-    let mut n = 0usize;
-    if let Some(m) = QFENCES.lock().unwrap().as_ref() {
-        for (&fk, (f, _)) in m.iter() {
-            if n < out.len() {
-                out[n] = (fk, unsafe { f.GetCompletedValue() });
-                n += 1;
-            }
+/// Snapshot of completed fence values for every entry in `QFENCES`.
+/// Uses an inline 32-slot buffer on the hot path (normal runs have < 10 queues) and spills to a
+/// `Vec` if more than 32 queue fences exist (e.g. across many queues in a single process).
+enum FenceSnap {
+    Inline([(FenceKey, u64); 32], usize),
+    Heap(Vec<(FenceKey, u64)>),
+}
+
+impl FenceSnap {
+    #[inline]
+    fn empty() -> Self {
+        Self::Inline([((0usize, false), 0u64); 32], 0)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(FenceKey, u64)] {
+        match self {
+            Self::Inline(buf, n) => &buf[..*n],
+            Self::Heap(v) => v.as_slice(),
         }
     }
-    (out, n)
+}
+
+/// Snapshot completed fence values for every entry in `QFENCES` once per `fixup()`/`own_move()`.
+fn qfences_completed() -> FenceSnap {
+    let g = QFENCES.lock().unwrap();
+    let Some(m) = g.as_ref() else {
+        return FenceSnap::empty();
+    };
+    if m.len() <= 32 {
+        let mut out = [((0usize, false), 0u64); 32];
+        let mut n = 0usize;
+        for (&fk, (f, _)) in m.iter() {
+            out[n] = (fk, unsafe { f.GetCompletedValue() });
+            n += 1;
+        }
+        FenceSnap::Inline(out, n)
+    } else {
+        let mut out = Vec::with_capacity(m.len());
+        for (&fk, (f, _)) in m.iter() {
+            out.push((fk, unsafe { f.GetCompletedValue() }));
+        }
+        FenceSnap::Heap(out)
+    }
 }
 
 #[inline]
@@ -679,12 +738,12 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
     {
         let mut g = SUBMITTED.lock().unwrap();
         let mut de_g = DEFERRED.lock().unwrap();
-        let (snap_buf, snap_len) = if de_g.as_ref().is_some_and(|m| !m.is_empty()) {
+        let snap_store = if de_g.as_ref().is_some_and(|m| !m.is_empty()) {
             qfences_completed()
         } else {
-            ([((0usize, false), 0u64); 32], 0)
+            FenceSnap::empty()
         };
-        let snap = &snap_buf[..snap_len];
+        let snap = snap_store.as_slice();
         let mut ns_g = NOT_SURE.lock().unwrap();
         let mut q_g = QUEUES.lock().unwrap();
         let m = g.get_or_insert_with(Default::default);
@@ -1068,7 +1127,16 @@ pub(crate) fn executed(queue: &ID3D12CommandQueue, reused: Option<(&ID3D12Fence,
         let fk = (k, false);
         let mut g = QFENCES.lock().unwrap();
         let m = g.get_or_insert_with(Default::default);
-        m.entry(fk).or_insert_with(|| (qf.clone(), 0));
+        match m.get_mut(&fk) {
+            Some((cur, v)) if cur.as_raw() != qf.as_raw() => {
+                *cur = qf.clone();
+                *v = 0;
+            }
+            Some(_) => {}
+            None => {
+                m.insert(fk, (qf.clone(), 0));
+            }
+        }
         (fk, qv)
     } else {
         let fk = (k, true);
@@ -1218,6 +1286,9 @@ fn this_device_slow(now: usize) {
     for shard in &LISTS {
         *shard.0.lock().unwrap() = None;
     }
+    for shard in &INITIALISED {
+        *shard.0.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     *NOT_SURE.lock().unwrap() = None;
     *QUEUES.lock().unwrap() = None;
     *WAITS.lock().unwrap() = None;
@@ -1261,8 +1332,8 @@ pub fn own_move(list: &ID3D12GraphicsCommandList7, res: &ID3D12Resource, sub: Op
         let pending = {
             let de_g = DEFERRED.lock().unwrap();
             if de_g.as_ref().is_some_and(|d| !d.is_empty()) {
-                let (snap_buf, snap_len) = qfences_completed();
-                let snap = &snap_buf[..snap_len];
+                let snap_store = qfences_completed();
+                let snap = snap_store.as_slice();
                 de_g.as_ref().is_some_and(|d| d.iter().any(|((r, _), v)| *r == real && v.iter().any(|&(fk, x)| done_for(snap, fk) < x)))
             } else {
                 false

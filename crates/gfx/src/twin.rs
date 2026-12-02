@@ -8,13 +8,14 @@
 //! unordered layout except around its copies.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// Real depth texture -> its twin.
-static TWINS: Mutex<Option<HashMap<usize, Arc<Twin>>>> = Mutex::new(None);
+static TWINS: RwLock<Option<HashMap<usize, Arc<Twin>>>> = RwLock::new(None);
 
 pub(crate) static MADE: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write, given a colour twin the shaders write");
 /// ponytail: the twin takes no target views (none seen, lane H); a target view on a twinned
@@ -23,6 +24,7 @@ pub(crate) static TARGETS: host::Counter = host::Counter::new("gfx: render-targe
 pub(crate) static VIEWS: host::Counter = host::Counter::new("gfx: unordered-access views on a depth texture, made on its colour twin");
 pub(crate) static NO_PLANE: host::Counter = host::Counter::new("gfx: unordered-access views on a depth plane with no twin (the console's 16-bit depth with stencil, made 24-bit: null)");
 static ENTERED: host::Counter = host::Counter::new("gfx: depth-twin copies depth -> twin (a barrier into the unordered or target layout)");
+pub(crate) static ENTER_ELIDED_IN_STEP: host::Counter = host::Counter::new("gfx: depth-twin depth -> twin copies elided because depth remained read-only since Leave (VICTORY_TWIN_IN_STEP)");
 static LEFT: host::Counter = host::Counter::new("gfx: depth-twin copies twin -> depth (a barrier out of the unordered or target layout)");
 static SEEN: [host::Counter; 2] = [
     host::Counter::new("gfx: depth textures with a twin given an unordered-access view (each counted once: the rest need no twin)"),
@@ -30,9 +32,10 @@ static SEEN: [host::Counter; 2] = [
 ];
 static INSIDE: host::Counter = host::Counter::new("gfx: barriers between the unordered and target layouts on a depth texture with a twin (made on the twin)");
 
-/// One colour plane twin with cached dimensions/bpp so `copy()` never calls `GetDesc()` per sync.
+/// One colour plane twin with cached format/dimensions/bpp so view/copy paths never call `GetDesc()`.
 struct PlaneTwin {
     plane: u32,
+    fmt: DXGI_FORMAT,
     res: ID3D12Resource,
     width: u64,
     height: u32,
@@ -60,6 +63,9 @@ unsafe impl Sync for Twin {}
 impl Twin {
     pub(crate) fn plane(&self, p: u32) -> Option<&ID3D12Resource> {
         self.planes.iter().find(|x| x.plane == p).map(|x| &x.res)
+    }
+    pub(crate) fn plane_with_fmt(&self, p: u32) -> Option<(&ID3D12Resource, DXGI_FORMAT)> {
+        self.planes.iter().find(|x| x.plane == p).map(|x| (&x.res, x.fmt))
     }
     pub(crate) fn resources(&self) -> impl Iterator<Item = &ID3D12Resource> {
         self.planes.iter().map(|x| &x.res)
@@ -111,16 +117,22 @@ pub(crate) fn view_plane(v: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> u32 {
     if slice == 1 || matches!(v.Format, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT | DXGI_FORMAT_X24_TYPELESS_G8_UINT) { 1 } else { 0 }
 }
 
-/// A view format twin `t` takes for a game view format: one of the twin's own family as given,
-/// any other (a depth, stencil, typeless or absent one) the twin's plain reading (R16_UNORM,
-/// R32_FLOAT, R8_UINT), as the depth texture's shader views read it.
-pub(crate) fn view_format(f: DXGI_FORMAT, t: &ID3D12Resource) -> DXGI_FORMAT {
-    let (own, plain): (&[i32], DXGI_FORMAT) = match unsafe { t.GetDesc() }.Format {
+/// A view format a twin of cached typeless format `twin_fmt` takes for a game view format: one
+/// of the twin's own family as given, any other (a depth, stencil, typeless or absent one) the
+/// twin's plain reading (R16_UNORM, R32_FLOAT, R8_UINT), as the depth texture's shader views read it.
+pub(crate) fn view_format_for(f: DXGI_FORMAT, twin_fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    let (own, plain): (&[i32], DXGI_FORMAT) = match twin_fmt {
         DXGI_FORMAT_R8_TYPELESS => (&[61, 62, 63, 64], DXGI_FORMAT_R8_UINT),
         DXGI_FORMAT_R32_TYPELESS => (&[41, 42, 43], DXGI_FORMAT_R32_FLOAT),
         _ => (&[54, 56, 57, 58, 59], DXGI_FORMAT_R16_UNORM),
     };
     if own.contains(&f.0) { f } else { plain }
+}
+
+/// A view format twin `t` takes for a game view format (retained for tests/callers without cached `fmt`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn view_format(f: DXGI_FORMAT, t: &ID3D12Resource) -> DXGI_FORMAT {
+    view_format_for(f, unsafe { t.GetDesc() }.Format)
 }
 
 /// Whether a texture of the game's flags and this PC description gets a twin.
@@ -151,7 +163,7 @@ pub(crate) fn make(dev: &ID3D12Device10, d: &D3D12_RESOURCE_DESC1) -> Option<Twi
         let r = unsafe { ID3D12Resource::from_raw(r) };
         mem::ledger::resource("gfx: depth twins", &r);
         let bpp = match f { DXGI_FORMAT_R8_TYPELESS => 1, DXGI_FORMAT_R16_TYPELESS => 2, _ => 4 };
-        planes.push(PlaneTwin { plane, res: r, width: td.Width, height: td.Height, bpp });
+        planes.push(PlaneTwin { plane, fmt: f, res: r, width: td.Width, height: td.Height, bpp });
     }
     MADE.hit();
     Some(Twin { planes, planar: crate::planar(d.Format), aliased: false, mips: d.MipLevels.max(1) as u32, slices: d.DepthOrArraySize.max(1) as u32, seen: Default::default() })
@@ -167,7 +179,7 @@ pub(crate) fn from_placed_plane(plane: u32, fmt: DXGI_FORMAT, res: ID3D12Resourc
     };
     MADE.hit();
     Twin {
-        planes: vec![PlaneTwin { plane, res, width: d.Width, height: d.Height, bpp }],
+        planes: vec![PlaneTwin { plane, fmt, res, width: d.Width, height: d.Height, bpp }],
         planar: crate::planar(d.Format),
         aliased: true,
         mips: d.MipLevels.max(1) as u32,
@@ -177,24 +189,24 @@ pub(crate) fn from_placed_plane(plane: u32, fmt: DXGI_FORMAT, res: ID3D12Resourc
 }
 
 /// lane H: any twin made (the view paths look twins up only then).
-pub(crate) static ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static ANY: AtomicBool = AtomicBool::new(false);
 pub(crate) static READS: host::Counter = host::Counter::new("gfx: shader-resource views on a depth texture with a twin (made on the depth texture: they read the twin's writes only after a barrier out of the unordered layout)");
 pub(crate) static DEPTH_VIEWS: host::Counter = host::Counter::new("gfx: depth-stencil views on a depth texture with a twin");
 const SYNCS: [&str; 2] = ["gfx: depth-twin syncs twin -> depth (card copies, a shader write reaching the depth side)", "gfx: depth-twin syncs depth -> twin (card copies, the depth side reaching the shaders)"];
 const SYNC_KB: [&str; 2] = ["gfx: depth-twin sync KB copied twin -> depth", "gfx: depth-twin sync KB copied depth -> twin"];
 
 pub(crate) fn add(depth: usize, twin: Twin) {
-    ANY.store(true, std::sync::atomic::Ordering::Relaxed);
-    TWINS.lock().unwrap().get_or_insert_with(HashMap::new).insert(depth, Arc::new(twin));
+    ANY.store(true, Release);
+    TWINS.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(depth, Arc::new(twin));
 }
 
 pub(crate) fn of(depth: usize) -> Option<Arc<Twin>> {
-    TWINS.lock().unwrap().as_ref()?.get(&depth).cloned()
+    TWINS.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&depth).cloned()
 }
 
 /// At the depth texture's release: the twin, to be held until the card is past.
 pub(crate) fn remove(depth: usize) -> Option<Arc<Twin>> {
-    TWINS.lock().unwrap().as_mut()?.remove(&depth)
+    TWINS.write().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&depth)
 }
 
 /// What a game barrier entry on a depth texture with a twin needs around the game's batch.
@@ -229,21 +241,180 @@ fn set(w: &mut u64, side: u32, v: i32) {
     *w = *w & !(0xffff_ffffu64 << side) | (v as u32 as u64) << side;
 }
 
+#[cfg(test)]
+static TEST_IN_STEP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=env, 1=off, 2=on
+
+#[cfg(test)]
+pub(crate) fn test_set_in_step(enabled: Option<bool>) {
+    TEST_IN_STEP.store(
+        match enabled {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Release,
+    );
+}
+
+/// Whether read-only depth-twin `Enter` copy elision is enabled (default on; opt-out via
+/// `VICTORY_TWIN_IN_STEP=0`).
+pub(crate) fn in_step_on() -> bool {
+    #[cfg(test)]
+    match TEST_IN_STEP.load(Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TWIN_IN_STEP").as_deref() != Ok("0"))
+}
+
+/// Whether `l` is a strictly read-only Enhanced Barrier texture layout (excludes `COMMON`,
+/// `UNDEFINED`, `PRESENT`, and all write layouts).
+#[inline]
+pub(crate) fn is_read_only_layout(l: u32) -> bool {
+    matches!(
+        D3D12_BARRIER_LAYOUT(l as i32),
+        D3D12_BARRIER_LAYOUT_GENERIC_READ
+            | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ
+            | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ
+            | D3D12_BARRIER_LAYOUT_SHADER_RESOURCE
+            | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE
+            | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE
+            | D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ
+            | D3D12_BARRIER_LAYOUT_COPY_SOURCE
+            | D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE
+            | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE
+            | D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE
+    )
+}
+
+const READ_ONLY_ACCESS_MASK: u32 = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+    | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+    | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+    | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0) as u32;
+
+/// Whether `a` contains strictly read-only access bits (or `NO_ACCESS`); rejects `COMMON` (`0`)
+/// and any write access bit (`RENDER_TARGET`, `UNORDERED_ACCESS`, `DEPTH_STENCIL_WRITE`,
+/// `COPY_DEST`, `RESOLVE_DEST`, etc.).
+#[inline]
+pub(crate) fn is_read_only_access(a: u32) -> bool {
+    a == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 || (a != 0 && (a & !READ_ONLY_ACCESS_MASK) == 0)
+}
+
+#[inline]
+fn is_whole_subresource(sub: [u64; 3]) -> bool {
+    sub[0] as u32 == u32::MAX && (sub[0] >> 32) as u32 == 0
+}
+
+/// Per-command-list tracking of whole-resource twinned depth textures whose depth plane and colour
+/// UAV twin are currently proven byte-identical (`in_step`) after a whole-resource `Leave` copy
+/// into a strictly read-only layout, with no intervening write/discard/clear/copy.
+#[derive(Default)]
+pub(crate) struct ListState {
+    any: AtomicBool,
+    in_step: Mutex<Vec<usize>>,
+}
+
+impl ListState {
+    #[inline]
+    pub(crate) fn is_in_step(&self, real: usize) -> bool {
+        if real == 0 || !self.any.load(Acquire) {
+            return false;
+        }
+        self.in_step.lock().unwrap_or_else(|e| e.into_inner()).contains(&real)
+    }
+
+    pub(crate) fn mark_in_step(&self, real: usize) {
+        if real == 0 {
+            return;
+        }
+        let mut g = self.in_step.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.contains(&real) {
+            g.push(real);
+        }
+        self.any.store(true, Release);
+    }
+
+    #[inline]
+    pub(crate) fn invalidate(&self, real: usize) {
+        if real == 0 || !self.any.load(Acquire) {
+            return;
+        }
+        let mut g = self.in_step.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = g.iter().position(|&r| r == real) {
+            g.swap_remove(pos);
+            if g.is_empty() {
+                self.any.store(false, Release);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&self) {
+        if !self.any.load(Acquire) {
+            return;
+        }
+        let mut g = self.in_step.lock().unwrap_or_else(|e| e.into_inner());
+        g.clear();
+        self.any.store(false, Release);
+    }
+
+    /// Update `in_step` for a non-twin -> non-twin texture barrier on `real`: keep `in_step` only
+    /// across strictly read-only layouts and accesses with no `DISCARD` flag; invalidate otherwise.
+    #[inline]
+    pub(crate) fn note_non_twin_barrier(&self, real: usize, before: u32, after: u32, acc_before: u32, acc_after: u32, discard: bool) {
+        if real == 0 || !self.any.load(Acquire) {
+            return;
+        }
+        if !discard
+            && is_read_only_layout(before)
+            && is_read_only_layout(after)
+            && is_read_only_access(acc_before)
+            && is_read_only_access(acc_after)
+        {
+            return;
+        }
+        self.invalidate(real);
+    }
+}
+
 /// The game's texture barrier entry `e` (words as Direct3D 12 lays them; layouts `before` and
 /// `after` already the PC's numbers) on a depth texture with twin `twin`: rewritten in place.
 /// Between the unordered and target layouts it is the twin's; into them the depth texture goes to
 /// the common layout as a copy source, out of them it leaves the common layout as a copy dest.
-pub(crate) fn rewrite(e: &mut [u64], twin: &Twin, before: &mut u32, after: &mut u32) -> Option<Op> {
+/// When `state` is provided, tracks whole-resource read-only `in_step` state to elide redundant
+/// `depth -> twin` `Enter` copies when the depth plane stayed read-only since `Leave`.
+pub(crate) fn rewrite_tracked(
+    e: &mut [u64],
+    real: usize,
+    twin: &Twin,
+    before: &mut u32,
+    after: &mut u32,
+    state: Option<&ListState>,
+) -> Option<Op> {
     let (b, a) = (IN.contains(before), IN.contains(after));
     let common = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
     let undef = D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32;
+    let acc_before = e[1] as u32;
+    let acc_after = (e[1] >> 32) as u32;
     let discard = (e[7] as u32 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32) != 0;
+    let whole = is_whole_subresource([e[4], e[5], e[6]]);
+    let can_track = state.is_some() && in_step_on() && !twin.aliased;
     if b || a {
         // The discard flag names layouts the twin now takes.
         e[7] = 0;
     }
     match (b, a) {
         (true, true) if !twin.planar => {
+            if let Some(st) = state {
+                st.invalidate(real);
+            }
             INSIDE.hit();
             e[3] = twin.planes[0].res.as_raw() as u64;
             for side in [0, 32] {
@@ -254,6 +425,9 @@ pub(crate) fn rewrite(e: &mut [u64], twin: &Twin, before: &mut u32, after: &mut 
             None
         }
         (true, true) => {
+            if let Some(st) = state {
+                st.invalidate(real);
+            }
             // The depth texture rests in the common layout; the twins get their barrier after.
             INSIDE.hit();
             for side in [0, 32] {
@@ -264,12 +438,34 @@ pub(crate) fn rewrite(e: &mut [u64], twin: &Twin, before: &mut u32, after: &mut 
         }
         (false, true) => {
             if discard || *before == undef {
+                if let Some(st) = state {
+                    st.invalidate(real);
+                }
                 // Contents are explicitly undefined/discarded: transition depth to COMMON with no copy.
                 set(&mut e[0], 32, D3D12_BARRIER_SYNC_ALL.0);
                 set(&mut e[1], 32, D3D12_BARRIER_ACCESS_COMMON.0);
                 *after = common;
                 if twin.aliased { Some(Op::ActivateTwin) } else { None }
+            } else if can_track
+                && whole
+                && state.is_some_and(|st| st.is_in_step(real))
+                && is_read_only_layout(*before)
+                && is_read_only_access(acc_before)
+            {
+                // Depth stayed strictly read-only since `Leave` copied `twin -> depth`: the twin
+                // already holds identical bytes, so park depth in COMMON and elide `Enter` copy.
+                if let Some(st) = state {
+                    st.invalidate(real);
+                }
+                ENTER_ELIDED_IN_STEP.hit();
+                set(&mut e[0], 32, D3D12_BARRIER_SYNC_ALL.0);
+                set(&mut e[1], 32, D3D12_BARRIER_ACCESS_COMMON.0);
+                *after = common;
+                None
             } else {
+                if let Some(st) = state {
+                    st.invalidate(real);
+                }
                 set(&mut e[0], 32, D3D12_BARRIER_SYNC_COPY.0);
                 set(&mut e[1], 32, D3D12_BARRIER_ACCESS_COPY_SOURCE.0);
                 *after = common;
@@ -278,20 +474,40 @@ pub(crate) fn rewrite(e: &mut [u64], twin: &Twin, before: &mut u32, after: &mut 
         }
         (true, false) => {
             if discard || *after == undef {
+                if let Some(st) = state {
+                    st.invalidate(real);
+                }
                 // Leaving into UNDEFINED or with DISCARD: no live bytes to carry back to depth.
                 set(&mut e[0], 0, D3D12_BARRIER_SYNC_ALL.0);
                 set(&mut e[1], 0, D3D12_BARRIER_ACCESS_COMMON.0);
                 *before = common;
                 None
             } else {
+                if let Some(st) = state {
+                    if can_track && whole && is_read_only_layout(*after) && is_read_only_access(acc_after) {
+                        st.mark_in_step(real);
+                    } else {
+                        st.invalidate(real);
+                    }
+                }
                 set(&mut e[0], 0, D3D12_BARRIER_SYNC_COPY.0);
                 set(&mut e[1], 0, D3D12_BARRIER_ACCESS_COPY_DEST.0);
                 *before = common;
                 Some(Op::Leave)
             }
         }
-        (false, false) => None,
+        (false, false) => {
+            if let Some(st) = state {
+                st.note_non_twin_barrier(real, *before, *after, acc_before, acc_after, discard);
+            }
+            None
+        }
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn rewrite(e: &mut [u64], twin: &Twin, before: &mut u32, after: &mut u32) -> Option<Op> {
+    rewrite_tracked(e, 0, twin, before, after, None)
 }
 
 fn word(lo: i32, hi: i32) -> u64 {
@@ -715,5 +931,109 @@ mod tests {
         assert!(subs_may_overlap(slice(2), slice(2)));
         assert!(subs_may_overlap(slice(0), whole));
         assert!(subs_may_overlap(whole, slice(3)));
+    }
+
+    #[test]
+    fn in_step_elides_readonly_reenter_and_invalidates_on_every_hazard() {
+        let u = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32;
+        let sr = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
+        let dsr = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ.0 as u32;
+        let dsw = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
+        let common = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+        let cs = D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32;
+        let acc_ua = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+        let acc_sr = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+        let acc_dsr = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32;
+        let acc_dsw = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32;
+        let acc_cs = D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32;
+        let acc_common = D3D12_BARRIER_ACCESS_COMMON.0 as u32;
+        let whole = [u32::MAX as u64, 0, 0];
+        let partial = [0u64, 0, 0];
+        let mk = |ab: u32, aa: u32, sub: [u64; 3], flags: u32| -> [u64; 8] {
+            [0, ab as u64 | (aa as u64) << 32, 0, 0, sub[0], sub[1], sub[2], flags as u64]
+        };
+
+        let dummy = Twin { planes: Vec::new(), mips: 1, slices: 1, planar: false, aliased: false, seen: std::sync::atomic::AtomicU8::new(0) };
+        let aliased = Twin { planes: Vec::new(), mips: 1, slices: 1, planar: false, aliased: true, seen: std::sync::atomic::AtomicU8::new(0) };
+        let res = 0x1000usize;
+        test_set_in_step(Some(true));
+
+        // 1. Leave (UA -> SR) marks in_step; RO transition (SR -> DSR -> CS) keeps it;
+        //    re-entering UA elides the depth -> twin copy and clears in_step!
+        let st = ListState::default();
+        let before_elided = ENTER_ELIDED_IN_STEP.get();
+        let mut e = mk(acc_ua, acc_sr, whole, 0);
+        let (mut b, mut a) = (u, sr);
+        assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        assert!(st.is_in_step(res));
+
+        st.note_non_twin_barrier(res, sr, dsr, acc_sr, acc_dsr, false);
+        assert!(st.is_in_step(res));
+        st.note_non_twin_barrier(res, dsr, cs, acc_dsr, acc_cs, false);
+        assert!(st.is_in_step(res));
+
+        let mut e = mk(acc_cs, acc_ua, whole, 0);
+        let (mut b, mut a) = (cs, u);
+        assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), None, "read-only Enter elided");
+        assert_eq!(a, common);
+        assert_eq!(ENTER_ELIDED_IN_STEP.get(), before_elided + 1);
+        assert!(!st.is_in_step(res), "entering UA clears in_step because shaders may write twin");
+
+        // 2. Write layout (SR -> DSW) invalidates in_step -> next Enter MUST copy.
+        let mut e = mk(acc_ua, acc_sr, whole, 0);
+        let (mut b, mut a) = (u, sr);
+        assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        assert!(st.is_in_step(res));
+        st.note_non_twin_barrier(res, sr, dsw, acc_sr, acc_dsw, false);
+        assert!(!st.is_in_step(res));
+        let mut e = mk(acc_dsw, acc_ua, whole, 0);
+        let (mut b, mut a) = (dsw, u);
+        assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Enter));
+
+        // 3. COMMON layout/access, DISCARD, Clear/Copy invalidate, Reset, partial subresource,
+        //    aliased twin, and VICTORY_TWIN_IN_STEP=0 all prevent elision.
+        let mut e = mk(acc_ua, acc_sr, whole, 0);
+        let (mut b, mut a) = (u, sr);
+        assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        st.note_non_twin_barrier(res, sr, common, acc_sr, acc_common, false);
+        assert!(!st.is_in_step(res), "COMMON invalidates in_step");
+
+        let mut e = mk(acc_ua, acc_sr, whole, 0);
+        let (mut b, mut a) = (u, sr);
+        assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        st.note_non_twin_barrier(res, sr, sr, acc_sr, acc_sr, true);
+        assert!(!st.is_in_step(res), "DISCARD invalidates in_step");
+
+        let mut e = mk(acc_ua, acc_sr, whole, 0);
+        let (mut b, mut a) = (u, sr);
+        assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        st.invalidate(res); // ClearDepthStencilView / CopyTextureRegion / CopyResource / writable DSV
+        assert!(!st.is_in_step(res));
+
+        let mut e = mk(acc_ua, acc_sr, whole, 0);
+        let (mut b, mut a) = (u, sr);
+        assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        st.clear(); // Reset
+        assert!(!st.is_in_step(res));
+
+        // Partial subresource never marks or elides.
+        let mut e = mk(acc_ua, acc_sr, partial, 0);
+        let (mut b, mut a) = (u, sr);
+        assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        assert!(!st.is_in_step(res));
+
+        // Aliased twin never elides.
+        let mut e = mk(acc_ua, acc_sr, whole, 0);
+        let (mut b, mut a) = (u, sr);
+        assert_eq!(rewrite_tracked(&mut e, res, &aliased, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        assert!(!st.is_in_step(res));
+
+        // Opt-out switch disables elision.
+        test_set_in_step(Some(false));
+        let mut e = mk(acc_ua, acc_sr, whole, 0);
+        let (mut b, mut a) = (u, sr);
+        assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        assert!(!st.is_in_step(res));
+        test_set_in_step(None);
     }
 }

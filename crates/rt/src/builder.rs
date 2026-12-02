@@ -1407,6 +1407,8 @@ unsafe fn stride32(d: &mut D3D12_RAYTRACING_GEOMETRY_DESC) -> bool {
     false
 }
 
+static DIRECT_READS: host::Counter = host::Counter::new("rt: game memory reads served by direct copy via mem::source_regions (ReadProcessMemory skipped)");
+
 /// Copy `dst.len()` bytes of the game's memory at game address `at` into `dst` (translating a
 /// streaming-pool address through the pool's processor window). False when they cannot be read.
 unsafe fn read_game_into(at: u64, dst: &mut [u8]) -> bool {
@@ -1420,6 +1422,13 @@ unsafe fn read_game_into(at: u64, dst: &mut [u8]) -> bool {
         _ => at,
     };
     let _stage = stage::enter(stage::RT_READ);
+    if mem::is_direct_readable(cpu as usize, dst.len()) {
+        // SAFETY: `mem::is_direct_readable` verified committed, readable, non-WC memory in a
+        // persistent `mem`-tracked region outside the dynamic streaming-pool windows.
+        std::ptr::copy_nonoverlapping(cpu as *const u8, dst.as_mut_ptr(), dst.len());
+        DIRECT_READS.hit();
+        return true;
+    }
     let mut got = 0usize;
     // SAFETY: a copy by the kernel into our own buffer; an unreadable source fails the call.
     ReadProcessMemory(GetCurrentProcess(), cpu as *const _, dst.as_mut_ptr() as *mut _, dst.len(), Some(&mut got)).is_ok() && got == dst.len()

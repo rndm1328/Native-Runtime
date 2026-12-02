@@ -642,6 +642,9 @@ fn install_veh() {
 }
 
 fn protect(va: usize, len: usize, p: PAGE_PROTECTION_FLAGS) -> bool {
+    if p == PAGE_NOACCESS {
+        crate::source_regions::invalidate(va, len);
+    }
     let mut old = PAGE_PROTECTION_FLAGS(0);
     unsafe { VirtualProtect(va as _, len, p, &mut old) }.is_ok()
 }

@@ -1160,6 +1160,7 @@ impl Pages {
     /// Unmap one real Windows view previously recorded in `cpu_kernel_views`, restoring its
     /// placeholder and decrementing `sections[kv.section].views`.
     fn cpu_kernel_unmap_raw(&mut self, kb: usize, kv: View) {
+        crate::source_regions::invalidate(kb, kv.len);
         UNMAP_VIEW_CALLS.hit();
         let t = std::time::Instant::now();
         let unmap_ok = unsafe {
@@ -1567,6 +1568,7 @@ impl Pages {
             if v.virtual_only {
                 GPU_WIN_UNMAPS_SKIPPED.add(((hi - lo) / PAGE) as u64);
             } else {
+                crate::source_regions::invalidate(b, v.len);
                 UNMAP_VIEW_CALLS.hit();
                 let t = std::time::Instant::now();
                 let unmap_ok = unsafe {

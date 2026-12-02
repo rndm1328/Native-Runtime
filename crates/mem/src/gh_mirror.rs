@@ -44,10 +44,15 @@ const MAX_UAV_WORDS: usize = 64;
 /// VRAM mirror; smaller per-buffer writes latch their specific 64 KiB pages in `uav_pages`.
 const WHOLE_HEAP_WRITE_CUTOFF: u64 = 64 << 20;
 
+struct WatchBuf(Vec<*mut std::ffi::c_void>);
+unsafe impl Send for WatchBuf {}
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MIRROR_BASE: AtomicUsize = AtomicUsize::new(0);
 static MIRROR_END: AtomicUsize = AtomicUsize::new(0);
-static FLUSH_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes `flush()` and owns the reusable `GetWriteWatch` output buffer so `flush()` only
+/// takes `MIRROR.read()`, never blocking concurrent `heap_at()` / `binding_for()` readers.
+static FLUSH_LOCK: Mutex<WatchBuf> = Mutex::new(WatchBuf(Vec::new()));
 
 static INSTALLED: host::Counter = host::Counter::new(
     "mem: graphics heap moved to unified CPU-cached MEM_WRITE_WATCH + GPU_UPLOAD VRAM mirror",
@@ -154,8 +159,6 @@ struct MirrorState {
     vram_res: ID3D12Resource,
     _pc_heap: ID3D12Heap,
     binding: Arc<MirrorBinding>,
-    /// Reusable `GetWriteWatch` output buffer (one slot per 4 KiB page, allocated once).
-    watch_buf: Vec<*mut std::ffi::c_void>,
 }
 unsafe impl Send for MirrorState {}
 unsafe impl Sync for MirrorState {}
@@ -347,7 +350,6 @@ pub(crate) fn install_at(
         uav_any: AtomicBool::new(false),
     });
 
-    let watch_buf = vec![std::ptr::null_mut(); len / SYS_PAGE];
     let state = MirrorState {
         base: va,
         len,
@@ -356,7 +358,6 @@ pub(crate) fn install_at(
         vram_res: vram_res.clone(),
         _pc_heap: pc_heap,
         binding: Arc::clone(&binding),
-        watch_buf,
     };
 
     *MIRROR.write().unwrap() = Some(state);
@@ -374,23 +375,28 @@ pub fn flush() {
     if !ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    let _serial = FLUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut guard = MIRROR.write().unwrap_or_else(|e| e.into_inner());
-    let Some(m) = guard.as_mut() else {
+    let mut watch_guard = FLUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = MIRROR.read().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_ref() else {
         return;
     };
+    let need = (m.len / SYS_PAGE).max(1);
+    if watch_guard.0.len() < need {
+        watch_guard.0.resize(need, std::ptr::null_mut());
+    }
+    let watch_buf = &mut watch_guard.0;
     let t0 = std::time::Instant::now();
     let mut total_pages = 0usize;
     let mut total_bytes = 0usize;
     loop {
-        let mut count = m.watch_buf.len();
+        let mut count = watch_buf.len();
         let mut gran = 0u32;
         let rc = unsafe {
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
                 m.base as *const std::ffi::c_void,
                 m.len,
-                Some(m.watch_buf.as_mut_ptr()),
+                Some(watch_buf.as_mut_ptr()),
                 Some(&mut count),
                 Some(&mut gran),
             )
@@ -400,7 +406,7 @@ pub fn flush() {
         }
         let page_sz = (gran as usize).max(SYS_PAGE);
         // Sort returned addresses so adjacent dirty pages coalesce into single wide WC memcpys.
-        let slice = &mut m.watch_buf[..count];
+        let slice = &mut watch_buf[..count];
         slice.sort_unstable_by_key(|&p| p as usize);
         let mut run_start = 0usize;
         let mut run_len = 0usize;
@@ -436,7 +442,7 @@ pub fn flush() {
             }
         }
         flush_run(run_start, run_len, &mut total_bytes);
-        if count < m.watch_buf.len() {
+        if count < watch_buf.len() {
             break;
         }
     }

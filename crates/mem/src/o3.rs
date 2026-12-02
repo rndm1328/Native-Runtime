@@ -496,6 +496,9 @@ fn install_veh() {
 }
 
 fn protect_chunks(lo: usize, hi: usize, prot: PAGE_PROTECTION_FLAGS) -> Vec<(usize, usize)> {
+    if prot == PAGE_NOACCESS && hi > lo {
+        crate::source_regions::invalidate(lo, hi - lo);
+    }
     let mut ok_ranges = Vec::new();
     let mut at = lo;
     while at < hi {

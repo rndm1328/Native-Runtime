@@ -177,6 +177,9 @@ const BATCH: u32 = 64;
 pub static BATCH_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// A background texture copy batch is open (wire's flusher and `before_submits` flush it).
 pub static TEX_BATCH_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A priority (actively bound / described) texture copy is in the open `q_tex` batch, so
+/// `before_submits` flushes `q_tex` immediately rather than waiting for the 4 ms flusher tick.
+pub static TEX_PRIORITY_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Texture NULL unmaps were queued since the last `unmap_fence` signal (wire's flusher signals it).
 pub static UNMAP_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BATCHES: host::Counter = host::Counter::new("stream: copy-queue submissions (batches)");
@@ -2795,6 +2798,9 @@ fn readable_now(va: u64, len: u64) -> bool {
     if len == 0 {
         return true;
     }
+    if mem::is_committed_readable(va as usize, len as usize) {
+        return true;
+    }
     use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows::Win32::System::Threading::GetCurrentProcess;
     const SYS_PAGE: u64 = 4096;
@@ -3393,7 +3399,7 @@ impl D3dCard {
 
     /// Join `s` into `q_tex`'s open batch and auto-flush once any per-batch cap (copies, tiles,
     /// tile ops, or upload bytes) is reached. Returns the `tex_fence` value covering this copy.
-    fn submit_tex(&mut self, mut s: Slot, upload: ID3D12Resource, dst: &ID3D12Resource, wait: bool, class: u16, bytes: u64) -> windows::core::Result<u64> {
+    fn submit_tex(&mut self, mut s: Slot, upload: ID3D12Resource, dst: &ID3D12Resource, wait: bool, priority: bool, class: u16, bytes: u64) -> windows::core::Result<u64> {
         let val = s.value;
         let should_flush = {
             let tq = self.tex.as_mut().expect("submit_tex without TexQueue");
@@ -3407,6 +3413,9 @@ impl D3dCard {
             tq.batched += 1;
             tq.open = Some(s);
             TEX_BATCH_OPEN.store(true, std::sync::atomic::Ordering::Release);
+            if priority {
+                TEX_PRIORITY_OPEN.store(true, std::sync::atomic::Ordering::Release);
+            }
             tq.batched >= TEX_BATCH_COPIES
                 || tq.open_tiles >= TEX_BATCH_TILES
                 || tq.open_tile_ops >= TEX_BATCH_TILE_OPS
@@ -3498,9 +3507,10 @@ impl D3dCard {
     }
 
     /// Flush `q_tex`'s open batch and register its game-queue fence wait AFTER `Op::Run` is
-    /// queued. Clears `TEX_BATCH_OPEN` under `wire_lock`.
+    /// queued. Clears `TEX_PRIORITY_OPEN` and `TEX_BATCH_OPEN` under `wire_lock`.
     pub fn flush_tex(&mut self) -> windows::core::Result<()> {
         let Some(tq) = self.tex.as_mut() else {
+            TEX_PRIORITY_OPEN.store(false, std::sync::atomic::Ordering::Release);
             TEX_BATCH_OPEN.store(false, std::sync::atomic::Ordering::Release);
             return Ok(());
         };
@@ -3508,6 +3518,7 @@ impl D3dCard {
             tq.sub.push_many(tq.tile_buf.drain(..));
         }
         let Some(s) = tq.open.take() else {
+            TEX_PRIORITY_OPEN.store(false, std::sync::atomic::Ordering::Release);
             TEX_BATCH_OPEN.store(false, std::sync::atomic::Ordering::Release);
             return Ok(());
         };
@@ -3536,6 +3547,7 @@ impl D3dCard {
         }
         // Clear AFTER registering the game-queue fence wait so `before_submits()` never skips
         // `wire_lock` before `(self.wait)` has populated every queue's `waits`.
+        TEX_PRIORITY_OPEN.store(false, std::sync::atomic::Ordering::Release);
         TEX_BATCH_OPEN.store(false, std::sync::atomic::Ordering::Release);
         Ok(())
     }
@@ -4642,6 +4654,13 @@ impl D3dCard {
     /// The pool's lock held again: a filled job goes on the copy queue, unless its range was
     /// freed or sent again meanwhile (then it is dropped: nothing of it reached the card).
     pub fn finish(&mut self, j: Job) {
+        self.finish_with_priority(j, true);
+    }
+
+    /// Like [`finish`], indicating whether this texture upload belongs to an actively bound
+    /// priority batch (`priority == true` sets `TEX_PRIORITY_OPEN` so `before_submits` flushes
+    /// `q_tex` immediately; `false` lets speculative background arrivals coalesce on the flusher).
+    pub fn finish_with_priority(&mut self, j: Job, priority: bool) {
         if self.tickets.get(&j.range) != Some(&j.ticket) {
             self.stale_job();
             return;
@@ -4651,7 +4670,7 @@ impl D3dCard {
                 if let Some((h, n)) = heap {
                     self.add_heap(h, n, false);
                 }
-                self.finish_levels(j.range, va, &subs, &res, j.up)
+                self.finish_levels(j.range, va, &subs, &res, j.up, priority)
             }
             What::Buffer { gpu, dst } => self.finish_buffer(j.range, gpu, j.len, dst, j.up),
             What::Whole { .. } | What::Rows { .. } | What::Page { .. } => unreachable!("finished by finish_whole, finish_rows and finish_page"),
@@ -4881,7 +4900,7 @@ impl D3dCard {
         Ok(())
     }
 
-    fn finish_levels(&mut self, range: u64, va: u64, subs: &[u32], res: &ID3D12Resource, up: Upload) -> windows::core::Result<()> {
+    fn finish_levels(&mut self, range: u64, va: u64, subs: &[u32], res: &ID3D12Resource, up: Upload, priority: bool) -> windows::core::Result<()> {
         let (reserved, last_sync, last_unmap) = {
             let t = &self.textures[&va];
             (t.reserved, t.last_sync_val, t.last_unmap_val)
@@ -4900,7 +4919,7 @@ impl D3dCard {
         }
         let len = up.len as u64;
         if on_tex {
-            let val = self.copy_levels_on_tex(res, subs, up)?;
+            let val = self.copy_levels_on_tex(res, subs, up, priority)?;
             if let Some(t) = self.textures.get_mut(&va) {
                 t.last_tex_val = t.last_tex_val.max(val);
             }
@@ -6656,7 +6675,7 @@ impl D3dCard {
     }
 
     /// A filled upload of background streamed texture subresources copied into `res` on `q_tex`.
-    fn copy_levels_on_tex(&mut self, res: &ID3D12Resource, subs: &[u32], mut up: Upload) -> windows::core::Result<u64> {
+    fn copy_levels_on_tex(&mut self, res: &ID3D12Resource, subs: &[u32], mut up: Upload, priority: bool) -> windows::core::Result<u64> {
         let s = self.slot_tex(OpenTouch::Res(res.as_raw() as usize))?;
         for (k, &sub) in subs.iter().enumerate() {
             let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: unsafe { std::mem::transmute_copy(res) }, Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub } };
@@ -6664,7 +6683,7 @@ impl D3dCard {
             unsafe { s.list.CopyTextureRegion(&dst, 0, 0, 0, &from, None) };
         }
         let bytes = up.len as u64;
-        let val = self.submit_tex(s, up.buf.clone(), res, true, host::frames::COPY_CLASS_TEX_LEVELS, bytes)?;
+        let val = self.submit_tex(s, up.buf.clone(), res, true, priority, host::frames::COPY_CLASS_TEX_LEVELS, bytes)?;
         up.submitted();
         if let Some(tq) = self.tex.as_mut() {
             tq.retire_uploads.push_back((val, up.run));
@@ -7304,7 +7323,10 @@ impl Card for D3dCard {
         if newly_filled {
             set_filled(w.filled, tile, true);
         }
-        self.page_queue.push((tile, gen, page, lo, hi));
+        // Widen partial sub-tile arrivals on a freshly mapped VRAM tile to the full 64 KiB page
+        // so the newly allocated tile never retains uninitialized VRAM bytes outside `lo..hi`.
+        let (copy_lo, copy_hi) = if newly_filled { (0, crate::pool::TILE) } else { (lo, hi) };
+        self.page_queue.push((tile, gen, page, copy_lo, copy_hi));
     }
 
     /// Window tile `tile` left the GPU view: its card memory goes back once the queue passes

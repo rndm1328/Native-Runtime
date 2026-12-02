@@ -38,10 +38,20 @@ pub struct Pattern {
     xterm: Vec<u32>,
     yterm: Vec<u32>,
     zterm: Vec<u32>,
+    /// Precomputed byte-scaled offsets within the block (`xterm * bpe`, `yterm * bpe`, and
+    /// aligned run starts `xbyte[ri * r]`) for branchless block-slab detile/tile loops.
+    xbyte: Vec<usize>,
+    ybyte: Vec<usize>,
+    xrun_byte: Vec<usize>,
     /// What bit k of the block's x, y and z coordinates XORs into the element index.
     hx: Vec<u32>,
     hy: Vec<u32>,
     hz: Vec<u32>,
+    /// Precomputed periodic byte-scaled XOR LUTs (`len = 1 << h*.len()`, indexed by `b & (len - 1)`)
+    /// when `h*.len() <= 12`, eliminating per-block bit-scan loops.
+    hx_byte: Vec<usize>,
+    hy_byte: Vec<usize>,
+    hz_byte: Vec<usize>,
     /// The map read backwards: the (x, y, z) inside the block that element-index bit i alone
     /// stands for (a block at block coordinates 0).
     inv: Vec<(u32, u32, u32)>,
@@ -141,17 +151,42 @@ impl Pattern {
             mx.iter().enumerate().all(|(j, &m)| j == i || m & bit == 0) && my.iter().chain(&mz).chain(&hx).chain(&hy).chain(&hz).all(|&m| m & bit == 0)
         });
         let run = if clean { 1 << k } else { 1 };
+        let xterm: Vec<u32> = (0..bw as u32).map(|v| spread(&mx, v)).collect();
+        let yterm: Vec<u32> = (0..bh as u32).map(|v| spread(&my, v)).collect();
+        let zterm: Vec<u32> = (0..bd as u32).map(|v| spread(&mz, v)).collect();
+        let xbyte: Vec<usize> = xterm.iter().map(|&e| e as usize * bpe).collect();
+        let ybyte: Vec<usize> = yterm.iter().map(|&e| e as usize * bpe).collect();
+        let r_clamped = run.min(bw);
+        let xrun_byte: Vec<usize> = (0..bw / r_clamped).map(|ri| xbyte[ri * r_clamped]).collect();
+        let high_lut = |masks: &[u32]| -> Vec<usize> {
+            if masks.len() <= 12 {
+                (0..(1usize << masks.len()))
+                    .map(|v| Pattern::high(masks, v) as usize * bpe)
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        let hx_byte = high_lut(&hx);
+        let hy_byte = high_lut(&hy);
+        let hz_byte = high_lut(&hz);
         Some(Pattern {
             bpe,
             bw,
             bh,
             bd,
-            xterm: (0..bw as u32).map(|v| spread(&mx, v)).collect(),
-            yterm: (0..bh as u32).map(|v| spread(&my, v)).collect(),
-            zterm: (0..bd as u32).map(|v| spread(&mz, v)).collect(),
+            xterm,
+            yterm,
+            zterm,
+            xbyte,
+            ybyte,
+            xrun_byte,
             hx,
             hy,
             hz,
+            hx_byte,
+            hy_byte,
+            hz_byte,
             inv,
             plain,
             tail_w: bw / 2,
@@ -195,11 +230,44 @@ impl Pattern {
         (x as usize, y as usize, z as usize)
     }
 
+    /// Byte-scaled XOR contribution of block coordinate `bx` along X.
+    #[inline(always)]
+    fn hx_bytes(&self, bx: usize) -> usize {
+        let n = self.hx_byte.len();
+        if n > 0 {
+            self.hx_byte[bx & (n - 1)]
+        } else {
+            Pattern::high(&self.hx, bx) as usize * self.bpe
+        }
+    }
+
+    /// Byte-scaled XOR contribution of block coordinate `by` along Y.
+    #[inline(always)]
+    fn hy_bytes(&self, by: usize) -> usize {
+        let n = self.hy_byte.len();
+        if n > 0 {
+            self.hy_byte[by & (n - 1)]
+        } else {
+            Pattern::high(&self.hy, by) as usize * self.bpe
+        }
+    }
+
+    /// Byte-scaled XOR contribution of block/slice coordinate `bz` along Z.
+    #[inline(always)]
+    fn hz_bytes(&self, bz: usize) -> usize {
+        let n = self.hz_byte.len();
+        if n > 0 {
+            self.hz_byte[bz & (n - 1)]
+        } else {
+            Pattern::high(&self.hz, bz) as usize * self.bpe
+        }
+    }
+
     /// What block plane `bz` of a volume XORs into its offsets (the XOR modes' z bits above the
     /// block), in bytes.
     #[inline]
     pub fn plane_xor(&self, bz: usize) -> usize {
-        Pattern::high(&self.hz, bz) as usize * self.bpe
+        self.hz_bytes(bz)
     }
 
     /// Bits of the 256-byte line's elements that are x bits (the plain modes' row-pitch rule).
@@ -227,11 +295,8 @@ impl Pattern {
     pub fn offset(&self, w: usize, x: usize, y: usize) -> usize {
         let (bx, by) = (x / self.bw, y / self.bh);
         let block = by * w.div_ceil(self.bw) + bx;
-        let mut e = self.xterm[x % self.bw] ^ self.yterm[y % self.bh];
-        if !self.hx.is_empty() || !self.hy.is_empty() {
-            e ^= Pattern::high(&self.hx, bx) ^ Pattern::high(&self.hy, by);
-        }
-        block * self.block_bytes() + e as usize * self.bpe
+        let off = self.xbyte[x % self.bw] ^ self.ybyte[y % self.bh] ^ self.hx_bytes(bx) ^ self.hy_bytes(by);
+        block * self.block_bytes() + off
     }
 
     /// Byte offset of element (x, y, z) in a volume level `w` x `h` elements: block planes of
@@ -241,11 +306,251 @@ impl Pattern {
         let (bx, by, bz) = (x / self.bw, y / self.bh, z / self.bd);
         let plane = bz * w.div_ceil(self.bw) * h.div_ceil(self.bh);
         let block = plane + by * w.div_ceil(self.bw) + bx;
-        let mut e = self.xterm[x % self.bw] ^ self.yterm[y % self.bh] ^ self.zterm[z % self.bd];
-        if !self.hx.is_empty() || !self.hy.is_empty() || !self.hz.is_empty() {
-            e ^= Pattern::high(&self.hx, bx) ^ Pattern::high(&self.hy, by) ^ Pattern::high(&self.hz, bz);
+        let off = self.xbyte[x % self.bw]
+            ^ self.ybyte[y % self.bh]
+            ^ (self.zterm[z % self.bd] as usize * self.bpe)
+            ^ self.hx_bytes(bx)
+            ^ self.hy_bytes(by)
+            ^ self.hz_bytes(bz);
+        block * self.block_bytes() + off
+    }
+}
+
+/// Const-generic inner block-row detile (`tiled_blk` -> `lin_base`) for fixed run width `N`.
+///
+/// # Safety
+/// `tiled_blk` must be valid for reads up to `bb` bytes, every `xb ^ block_xor ^ yb + N <= bb`,
+/// and `lin_base` must be valid for writes across `ybytes.len()` rows of stride `pitch`,
+/// each writing `xruns.len() * N` bytes.
+#[inline(always)]
+unsafe fn detile_block_rows<const N: usize>(
+    tiled_blk: *const u8,
+    mut lin_row: *mut u8,
+    pitch: usize,
+    ybytes: &[usize],
+    xruns: &[usize],
+    block_xor: usize,
+    bb: usize,
+) {
+    for &yb in ybytes {
+        let row_xor = block_xor ^ yb;
+        let mut lin = lin_row;
+        for &xb in xruns {
+            let off = xb ^ row_xor;
+            debug_assert!(off + N <= bb);
+            unsafe {
+                let v = std::ptr::read_unaligned(tiled_blk.add(off) as *const [u8; N]);
+                std::ptr::write_unaligned(lin as *mut [u8; N], v);
+                lin = lin.add(N);
+            }
         }
-        block * self.block_bytes() + e as usize * self.bpe
+        lin_row = unsafe { lin_row.add(pitch) };
+    }
+}
+
+/// Const-generic inner block-row tile (`lin_base` -> `tiled_blk`) for fixed run width `N`.
+///
+/// # Safety
+/// `tiled_blk` must be valid for writes up to `bb` bytes, every `xb ^ block_xor ^ yb + N <= bb`,
+/// and `lin_base` must be valid for reads across `ybytes.len()` rows of stride `pitch`,
+/// each reading `xruns.len() * N` bytes.
+#[inline(always)]
+unsafe fn tile_block_rows<const N: usize>(
+    tiled_blk: *mut u8,
+    mut lin_row: *const u8,
+    pitch: usize,
+    ybytes: &[usize],
+    xruns: &[usize],
+    block_xor: usize,
+    bb: usize,
+) {
+    for &yb in ybytes {
+        let row_xor = block_xor ^ yb;
+        let mut lin = lin_row;
+        for &xb in xruns {
+            let off = xb ^ row_xor;
+            debug_assert!(off + N <= bb);
+            unsafe {
+                let v = std::ptr::read_unaligned(lin as *const [u8; N]);
+                std::ptr::write_unaligned(tiled_blk.add(off) as *mut [u8; N], v);
+                lin = lin.add(N);
+            }
+        }
+        lin_row = unsafe { lin_row.add(pitch) };
+    }
+}
+
+/// Block-slab 2D detiler (`by -> bx -> ly -> run`) using precomputed byte-scaled LUTs and
+/// const-generic run transfers so each console block stays hot in L1d and avoids per-run
+/// divisions, `Pattern::high` loops, and bounds checks.
+fn detile2d(p: &Pattern, wp: usize, w: usize, h: usize, slice: usize, src: &[u8], dst: &mut [u8], pitch: usize) {
+    let (bb, nbx, r) = (p.block_bytes(), wp.div_ceil(p.bw), p.run.min(p.bw));
+    if p.bh == 1 && p.bd == 1 && r == p.bw {
+        let row_bytes = w * p.bpe;
+        let src_stride = nbx * bb;
+        if row_bytes == pitch && pitch == src_stride {
+            dst[..h * row_bytes].copy_from_slice(&src[..h * row_bytes]);
+        } else {
+            for y in 0..h {
+                dst[y * pitch..][..row_bytes].copy_from_slice(&src[y * src_stride..][..row_bytes]);
+            }
+        }
+        return;
+    }
+    let nby = h.div_ceil(p.bh);
+    let nbx_w = w.div_ceil(p.bw);
+    let need_src = ((nby - 1) * nbx + (nbx_w - 1)) * bb + bb;
+    if src.len() < need_src {
+        spans2d(p, wp, w, h, slice, |x, y, off, n| dst[y * pitch + x * p.bpe..][..n].copy_from_slice(&src[off..off + n]));
+        return;
+    }
+    let sz_b = p.hz_bytes(slice);
+    let run_bytes = r * p.bpe;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    for by in 0..nby {
+        let y0 = by * p.bh;
+        let rows = (h - y0).min(p.bh);
+        let ybytes = &p.ybyte[..rows];
+        let hy_sz = p.hy_bytes(by) ^ sz_b;
+        let block_row = by * nbx * bb;
+        let lin_y0 = y0 * pitch;
+        for bx in 0..nbx_w {
+            let x0 = bx * p.bw;
+            let bx_elems = (w - x0).min(p.bw);
+            let full_runs = bx_elems / r;
+            let tail_elems = bx_elems % r;
+            let block_xor = hy_sz ^ p.hx_bytes(bx);
+            let tiled_blk = unsafe { src_ptr.add(block_row + bx * bb) };
+            let lin_base = unsafe { dst_ptr.add(lin_y0 + x0 * p.bpe) };
+            if full_runs > 0 {
+                let xruns = &p.xrun_byte[..full_runs];
+                unsafe {
+                    match run_bytes {
+                        32 => detile_block_rows::<32>(tiled_blk, lin_base, pitch, ybytes, xruns, block_xor, bb),
+                        16 => detile_block_rows::<16>(tiled_blk, lin_base, pitch, ybytes, xruns, block_xor, bb),
+                        8 => detile_block_rows::<8>(tiled_blk, lin_base, pitch, ybytes, xruns, block_xor, bb),
+                        4 => detile_block_rows::<4>(tiled_blk, lin_base, pitch, ybytes, xruns, block_xor, bb),
+                        2 => detile_block_rows::<2>(tiled_blk, lin_base, pitch, ybytes, xruns, block_xor, bb),
+                        1 => detile_block_rows::<1>(tiled_blk, lin_base, pitch, ybytes, xruns, block_xor, bb),
+                        _ => {
+                            let mut lin_row = lin_base;
+                            for &yb in ybytes {
+                                let row_xor = block_xor ^ yb;
+                                let mut lin = lin_row;
+                                for &xb in xruns {
+                                    let off = xb ^ row_xor;
+                                    debug_assert!(off + run_bytes <= bb);
+                                    std::ptr::copy_nonoverlapping(tiled_blk.add(off), lin, run_bytes);
+                                    lin = lin.add(run_bytes);
+                                }
+                                lin_row = lin_row.add(pitch);
+                            }
+                        }
+                    }
+                }
+            }
+            if tail_elems > 0 {
+                let tail_bytes = tail_elems * p.bpe;
+                let xb_tail = p.xbyte[full_runs * r];
+                let lin_tail_off = full_runs * run_bytes;
+                unsafe {
+                    let mut lin_row = lin_base.add(lin_tail_off);
+                    for &yb in ybytes {
+                        let off = xb_tail ^ block_xor ^ yb;
+                        debug_assert!(off + tail_bytes <= bb);
+                        std::ptr::copy_nonoverlapping(tiled_blk.add(off), lin_row, tail_bytes);
+                        lin_row = lin_row.add(pitch);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Block-slab 2D tiler (`by -> bx -> ly -> run`), inverse of [`detile2d`].
+fn tile2d(p: &Pattern, wp: usize, w: usize, h: usize, slice: usize, src: &[u8], pitch: usize, dst: &mut [u8]) {
+    let (bb, nbx, r) = (p.block_bytes(), wp.div_ceil(p.bw), p.run.min(p.bw));
+    if p.bh == 1 && p.bd == 1 && r == p.bw {
+        let row_bytes = w * p.bpe;
+        let dst_stride = nbx * bb;
+        if row_bytes == pitch && pitch == dst_stride {
+            dst[..h * row_bytes].copy_from_slice(&src[..h * row_bytes]);
+        } else {
+            for y in 0..h {
+                dst[y * dst_stride..][..row_bytes].copy_from_slice(&src[y * pitch..][..row_bytes]);
+            }
+        }
+        return;
+    }
+    let nby = h.div_ceil(p.bh);
+    let nbx_w = w.div_ceil(p.bw);
+    let need_dst = ((nby - 1) * nbx + (nbx_w - 1)) * bb + bb;
+    if dst.len() < need_dst {
+        spans2d(p, wp, w, h, slice, |x, y, off, n| dst[off..off + n].copy_from_slice(&src[y * pitch + x * p.bpe..][..n]));
+        return;
+    }
+    let sz_b = p.hz_bytes(slice);
+    let run_bytes = r * p.bpe;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    for by in 0..nby {
+        let y0 = by * p.bh;
+        let rows = (h - y0).min(p.bh);
+        let ybytes = &p.ybyte[..rows];
+        let hy_sz = p.hy_bytes(by) ^ sz_b;
+        let block_row = by * nbx * bb;
+        let lin_y0 = y0 * pitch;
+        for bx in 0..nbx_w {
+            let x0 = bx * p.bw;
+            let bx_elems = (w - x0).min(p.bw);
+            let full_runs = bx_elems / r;
+            let tail_elems = bx_elems % r;
+            let block_xor = hy_sz ^ p.hx_bytes(bx);
+            let tiled_blk = unsafe { dst_ptr.add(block_row + bx * bb) };
+            let lin_base = unsafe { src_ptr.add(lin_y0 + x0 * p.bpe) };
+            if full_runs > 0 {
+                let xruns = &p.xrun_byte[..full_runs];
+                unsafe {
+                    match run_bytes {
+                        32 => tile_block_rows::<32>(tiled_blk, lin_base, pitch, ybytes, xruns, block_xor, bb),
+                        16 => tile_block_rows::<16>(tiled_blk, lin_base, pitch, ybytes, xruns, block_xor, bb),
+                        8 => tile_block_rows::<8>(tiled_blk, lin_base, pitch, ybytes, xruns, block_xor, bb),
+                        4 => tile_block_rows::<4>(tiled_blk, lin_base, pitch, ybytes, xruns, block_xor, bb),
+                        2 => tile_block_rows::<2>(tiled_blk, lin_base, pitch, ybytes, xruns, block_xor, bb),
+                        1 => tile_block_rows::<1>(tiled_blk, lin_base, pitch, ybytes, xruns, block_xor, bb),
+                        _ => {
+                            let mut lin_row = lin_base;
+                            for &yb in ybytes {
+                                let row_xor = block_xor ^ yb;
+                                let mut lin = lin_row;
+                                for &xb in xruns {
+                                    let off = xb ^ row_xor;
+                                    debug_assert!(off + run_bytes <= bb);
+                                    std::ptr::copy_nonoverlapping(lin, tiled_blk.add(off), run_bytes);
+                                    lin = lin.add(run_bytes);
+                                }
+                                lin_row = lin_row.add(pitch);
+                            }
+                        }
+                    }
+                }
+            }
+            if tail_elems > 0 {
+                let tail_bytes = tail_elems * p.bpe;
+                let xb_tail = p.xbyte[full_runs * r];
+                let lin_tail_off = full_runs * run_bytes;
+                unsafe {
+                    let mut lin_row = lin_base.add(lin_tail_off);
+                    for &yb in ybytes {
+                        let off = xb_tail ^ block_xor ^ yb;
+                        debug_assert!(off + tail_bytes <= bb);
+                        std::ptr::copy_nonoverlapping(lin_row, tiled_blk.add(off), tail_bytes);
+                        lin_row = lin_row.add(pitch);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -253,13 +558,13 @@ impl Pattern {
 /// bytes a row of elements.
 pub fn detile(p: &Pattern, src: &[u8], w: usize, h: usize, dst: &mut [u8], pitch: usize) {
     assert!(w > 0 && h > 0 && pitch >= w * p.bpe && dst.len() >= (h - 1) * pitch + w * p.bpe);
-    spans2d(p, w, w, h, 0, |x, y, off, n| dst[y * pitch + x * p.bpe..][..n].copy_from_slice(&src[off..off + n]));
+    detile2d(p, w, w, h, 0, src, dst, pitch);
 }
 
 /// A level from row-major `src` (`pitch` bytes a row) to console layout `dst`.
 pub fn tile(p: &Pattern, src: &[u8], w: usize, h: usize, pitch: usize, dst: &mut [u8]) {
     assert!(dst.len() >= p.level_bytes(w, h) && src.len() >= (h - 1) * pitch + w * p.bpe);
-    spans2d(p, w, w, h, 0, |x, y, off, n| dst[off..off + n].copy_from_slice(&src[y * pitch + x * p.bpe..][..n]));
+    tile2d(p, w, w, h, 0, src, pitch, dst);
 }
 
 /// `spans` for a 2D level from block 0 (no tail, one plane), `wp` elements a row in the layout
@@ -699,7 +1004,7 @@ pub fn detile_level(p: &Pattern, l: &Level, src: &[u8], dst: &mut [u8], pitch: u
     }
     assert!(pitch >= l.w * p.bpe && dst.len() >= (l.d - 1) * slice_pitch + (l.h - 1) * pitch + l.w * p.bpe);
     if l.tail.is_none() && l.d == 1 && l.zplane == 0 {
-        spans2d(p, l.w.max(l.pitch), l.w, l.h, l.slice, |x, y, off, n| dst[y * pitch + x * p.bpe..][..n].copy_from_slice(&src[off..off + n]));
+        detile2d(p, l.w.max(l.pitch), l.w, l.h, l.slice, src, dst, pitch);
         return;
     }
     let ox = l.tail.map_or(0, |t| t.0);
@@ -714,7 +1019,7 @@ pub fn tile_level(p: &Pattern, l: &Level, src: &[u8], pitch: usize, slice_pitch:
         return;
     }
     if l.tail.is_none() && l.d == 1 && l.zplane == 0 {
-        spans2d(p, l.w.max(l.pitch), l.w, l.h, l.slice, |x, y, off, n| dst[off..off + n].copy_from_slice(&src[y * pitch + x * p.bpe..][..n]));
+        tile2d(p, l.w.max(l.pitch), l.w, l.h, l.slice, src, pitch, dst);
         return;
     }
     let ox = l.tail.map_or(0, |t| t.0);
@@ -1260,6 +1565,54 @@ mod tests {
                 detile(p, &tiled, w, h, &mut back, pitch);
                 for y in 0..h {
                     assert_eq!(back[y * pitch..][..w * p.bpe], linear[y * pitch..][..w * p.bpe], "{w}x{h}, bpe {}, row {y}", p.bpe);
+                }
+            }
+        }
+    }
+
+    /// Block-slab `detile2d`/`tile2d` (with precomputed byte-scaled LUTs and const-generic
+    /// `N`-byte transfers) matches reference `spans2d` byte-for-byte across plain and XOR modes,
+    /// non-zero array slices (`hz_byte`), odd dimensions (`tail_elems != 0`), and wider pitches.
+    #[test]
+    fn block_slab_matches_spans2d_across_modes_slices_and_tails() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        };
+        for mode in [0u32, 1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27] {
+            for bpe in [1usize, 2, 4, 8, 16] {
+                let Some(p) = console(mode, bpe) else { continue };
+                if p.bd != 1 {
+                    continue;
+                }
+                for &(w, h, slice) in &[
+                    (1usize, 1usize, 0usize),
+                    (7, 5, 3),
+                    (p.bw + 3, p.bh + 5, 5),
+                    ((p.bw * 2).saturating_sub(1).max(1), (p.bh * 2).saturating_sub(3).max(1), 7),
+                ] {
+                    let wp = w + 11;
+                    let pitch = (w * bpe + 19).next_multiple_of(4);
+                    let tiled_len = wp.div_ceil(p.bw) * h.div_ceil(p.bh) * p.block_bytes();
+                    let src_tiled: Vec<u8> = (0..tiled_len).map(|_| next()).collect();
+                    let mut fast_lin = vec![0xAAu8; h * pitch];
+                    let mut ref_lin = vec![0xAAu8; h * pitch];
+                    detile2d(p, wp, w, h, slice, &src_tiled, &mut fast_lin, pitch);
+                    spans2d(p, wp, w, h, slice, |x, y, off, n| {
+                        ref_lin[y * pitch + x * bpe..][..n].copy_from_slice(&src_tiled[off..off + n]);
+                    });
+                    assert_eq!(fast_lin, ref_lin, "detile2d mode {mode} bpe {bpe} {w}x{h} slice {slice}");
+
+                    let mut fast_tiled = vec![0x55u8; tiled_len];
+                    let mut ref_tiled = vec![0x55u8; tiled_len];
+                    tile2d(p, wp, w, h, slice, &fast_lin, pitch, &mut fast_tiled);
+                    spans2d(p, wp, w, h, slice, |x, y, off, n| {
+                        ref_tiled[off..off + n].copy_from_slice(&fast_lin[y * pitch + x * bpe..][..n]);
+                    });
+                    assert_eq!(fast_tiled, ref_tiled, "tile2d mode {mode} bpe {bpe} {w}x{h} slice {slice}");
                 }
             }
         }

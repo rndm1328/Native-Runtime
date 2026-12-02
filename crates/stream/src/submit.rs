@@ -1816,6 +1816,13 @@ fn exec_run_list(
             Err(e) => {
                 REFUSED.hit();
                 host::log!("stream: the copy queue refused the signal of {value}: {e}");
+                // CPU-signal the fence so waiters (and `signalled` watermarks) unblock cleanly
+                // rather than deadlocking if the device was removed.
+                let _ = fence.Signal(value);
+                s.signalled.store(value, Ordering::Release);
+                if s.is_primary_sync {
+                    note_copy_signalled(value);
+                }
             }
         }
     }

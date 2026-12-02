@@ -751,7 +751,18 @@ fn cube_array_as_2d() -> bool {
 
 /// A shader-resource view (None: the resource's default view).
 pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    srv_inner(dev, res, d, dest, false);
+    srv_inner(dev, res, d, dest, false, None);
+}
+
+/// Like [`srv`], reusing the caller's cached PC `D3D12_RESOURCE_DESC` to avoid a COM `GetDesc()`.
+pub(crate) fn srv_with_desc(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    rdesc: Option<D3D12_RESOURCE_DESC>,
+    d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    srv_inner(dev, res, d, dest, false, rdesc);
 }
 
 /// A buffer shader-resource view at title address `va` (`from_cbv`: originated in `make_cbv`,
@@ -778,7 +789,7 @@ pub(crate) fn srv_buf(
             return buf_srv_direct(dev, res, d, dest, limit);
         }
     }
-    srv_inner(dev, res, Some(d), dest, bypass);
+    srv_inner(dev, res, Some(d), dest, bypass, None);
 }
 
 /// Direct buffer SRV creation for validated buffer views (skips `GetDesc()`, texture checks,
@@ -937,12 +948,19 @@ pub(crate) fn test_srv_with_bypass(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
     bypass: bool,
 ) {
-    srv_inner(dev, res, Some(d), dest, bypass);
+    srv_inner(dev, res, Some(d), dest, bypass, None);
 }
 
-fn srv_inner(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE, bypass: bool) {
-    // Query `GetDesc()` once instead of 4-5 separate COM vtable calls per view.
-    let rdesc = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
+fn srv_inner(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    d: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    bypass: bool,
+    rdesc_hint: Option<D3D12_RESOURCE_DESC>,
+) {
+    // Reuse caller's cached `ResourcePre::pc_desc` when available; else query `GetDesc()` once.
+    let rdesc = rdesc_hint.or_else(|| unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() }));
     // A texture made to deny shader reads (the console's hint) takes no view: a null one.
     let denied = rdesc.is_some_and(|r| r.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0);
     if denied {
@@ -1158,8 +1176,13 @@ fn fits_desc(d: Option<&D3D12_RESOURCE_DESC>, view: i32) -> bool {
 /// resource lets the view kind and has the dimension the view names. A void call that fails
 /// validation removes the device, so a misfit is logged once per shape and made null instead.
 pub(crate) fn target_fits(res: *mut c_void, view: i32, depth: bool) -> bool {
-    let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&res) }) else { return true };
-    let d = unsafe { r.GetDesc() };
+    let d = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
+    target_fits_desc(d.as_ref(), view, depth)
+}
+
+/// Like [`target_fits`], reusing a cached `D3D12_RESOURCE_DESC` to avoid a COM `GetDesc()`.
+pub(crate) fn target_fits_desc(d: Option<&D3D12_RESOURCE_DESC>, view: i32, depth: bool) -> bool {
+    let Some(d) = d else { return true };
     let flag = if depth { D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL } else { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET };
     let dim = match (depth, view) {
         (false, 1) => D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -1184,7 +1207,19 @@ pub(crate) fn target_fits(res: *mut c_void, view: i32, depth: bool) -> bool {
 
 /// An unordered-access view (None: the resource's default view).
 pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    uav_inner(dev, res, counter, d, dest, false);
+    uav_inner(dev, res, counter, d, dest, false, None);
+}
+
+/// Like [`uav`], reusing the caller's cached PC `D3D12_RESOURCE_DESC` to avoid a COM `GetDesc()`.
+pub(crate) fn uav_with_desc(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    rdesc: Option<D3D12_RESOURCE_DESC>,
+    counter: *mut c_void,
+    d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    uav_inner(dev, res, counter, d, dest, false, rdesc);
 }
 
 /// A buffer unordered-access view at title address `va`: bypasses the view cache and `GetDesc()`
@@ -1205,7 +1240,7 @@ pub(crate) fn uav_buf(
             return buf_uav_direct(dev, res, d, dest, limit);
         }
     }
-    uav_inner(dev, res, counter, Some(d), dest, bypass);
+    uav_inner(dev, res, counter, Some(d), dest, bypass, None);
 }
 
 /// Direct buffer UAV creation for validated buffer views (skips `GetDesc()`, texture checks,
@@ -1269,8 +1304,9 @@ fn uav_inner(
     d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
     bypass: bool,
+    rdesc_hint: Option<D3D12_RESOURCE_DESC>,
 ) {
-    let rdesc = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
+    let rdesc = rdesc_hint.or_else(|| unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() }));
     let d = d.map(|d| {
         let f = crate::packed_view(res, crate::pcrange::format(d.Format, "an unordered-access view"));
         let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: if d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER { f } else { texture_view_format_desc(rdesc.as_ref(), f, false) }, ..*d };

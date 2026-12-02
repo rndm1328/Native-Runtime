@@ -757,7 +757,7 @@ fn tex_workers() -> &'static TexWorkers {
                     crate::wire::set_thread_known_prio(windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL.0);
                     loop {
                         enum Deq {
-                            Sends(Vec<(u64, u64, u64, u64)>),
+                            Sends(Vec<(u64, u64, u64, u64)>, bool),
                             #[cfg(test)]
                             Test(Box<dyn FnOnce() + Send>),
                         }
@@ -783,7 +783,7 @@ fn tex_workers() -> &'static TexWorkers {
                                     if q.priority.is_empty() && q.normal.is_empty() {
                                         q.latest.clear();
                                     }
-                                    break Deq::Sends(out);
+                                    break Deq::Sends(out, true);
                                 }
                                 match q.normal.pop_front() {
                                     Some(TexItem::Send(first)) => {
@@ -806,7 +806,7 @@ fn tex_workers() -> &'static TexWorkers {
                                         if q.priority.is_empty() && q.normal.is_empty() {
                                             q.latest.clear();
                                         }
-                                        break Deq::Sends(out);
+                                        break Deq::Sends(out, false);
                                     }
                                     #[cfg(test)]
                                     Some(TexItem::Test(f)) => break Deq::Test(f),
@@ -818,10 +818,10 @@ fn tex_workers() -> &'static TexWorkers {
                             }
                         };
                         match work {
-                            Deq::Sends(batch) => {
+                            Deq::Sends(batch, priority) => {
                                 TEX_BATCHES_RUN.hit();
                                 TEX_SENDS_PROCESSED.add(batch.len() as u64);
-                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || crate::wire::convert_batch(batch))).is_err() {
+                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || crate::wire::convert_batch(batch, priority))).is_err() {
                                     PANICKED.hit();
                                 }
                             }

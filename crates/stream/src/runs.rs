@@ -157,16 +157,10 @@ impl Runs {
             s == 0 && l == sizes[c]
         };
 
-        // 1. Lowest non-draining partly-used chunk with a single contiguous run >= len (1 range, 1 heap).
-        if let Some(k) = self.free.iter().enumerate().position(|(k, &(c, _, l))| {
-            !self.is_draining(c) && !is_wholly_free(&self.free, &self.sizes, k) && l >= len
-        }) {
-            let (c, s) = self.take_at(k, len, 1);
-            return Some(vec![(c, s, len)]);
-        }
-
-        // 2. Lowest non-draining partly-used chunk whose combined free runs >= len (still 1 heap = 1 UTM call).
-        let mut chosen_chunk: Option<usize> = None;
+        // Collect per-chunk free totals once so Steps 1 & 2 pack the tightest-fit (fullest)
+        // non-draining partly-used chunk first (letting sparser chunks drain to empty for
+        // `release_empty`) and Step 4 spans the fewest chunks (largest-free-first).
+        let mut chunk_stats: Vec<(usize, usize, usize, u64, bool)> = Vec::new();
         {
             let mut idx = 0;
             while idx < self.free.len() {
@@ -178,12 +172,36 @@ impl Runs {
                     idx += 1;
                 }
                 let wholly = idx - start_idx == 1 && is_wholly_free(&self.free, &self.sizes, start_idx);
-                if !self.is_draining(c) && !wholly && sum >= len {
-                    chosen_chunk = Some(c);
-                    break;
+                chunk_stats.push((c, start_idx, idx, sum, wholly));
+            }
+        }
+
+        // 1. Tightest-fit (min total free) non-draining partly-used chunk with a single contiguous
+        //    run >= len (1 range, 1 heap; tie-break by lowest chunk index).
+        let mut best_single: Option<(u64, usize, usize)> = None; // (chunk_free_sum, chunk_id, run_idx)
+        for &(c, start_idx, end_idx, sum, wholly) in &chunk_stats {
+            if self.is_draining(c) || wholly || sum < len {
+                continue;
+            }
+            if let Some(rel) = self.free[start_idx..end_idx].iter().position(|&(_, _, l)| l >= len) {
+                let cand = (sum, c, start_idx + rel);
+                if best_single.is_none_or(|b| (cand.0, cand.1) < (b.0, b.1)) {
+                    best_single = Some(cand);
                 }
             }
         }
+        if let Some((_, _, k)) = best_single {
+            let (c, s) = self.take_at(k, len, 1);
+            return Some(vec![(c, s, len)]);
+        }
+
+        // 2. Tightest-fit (min total free >= len) non-draining partly-used chunk whose combined
+        //    free runs >= len (still 1 heap = 1 UTM call; tie-break by lowest chunk index).
+        let chosen_chunk = chunk_stats
+            .iter()
+            .filter(|&&(c, _, _, sum, wholly)| !self.is_draining(c) && !wholly && sum >= len)
+            .min_by_key(|&&(c, _, _, sum, _)| (sum, c))
+            .map(|&(c, ..)| c);
         if let Some(target_c) = chosen_chunk {
             let (mut out, mut left) = (Vec::new(), len);
             let mut i = self.free.iter().position(|&(c, _, _)| c == target_c).unwrap();
@@ -209,24 +227,34 @@ impl Runs {
             return Some(vec![(c, s, len)]);
         }
 
-        // 4. Multi-chunk fallback: lowest non-draining chunks first, then draining chunks if needed.
+        // 4. Multi-chunk fallback: largest-free non-draining chunks first (minimizing distinct
+        //    heaps / UpdateTileMappings calls), then draining chunks if needed.
+        let mut non_draining_order: Vec<(u64, usize)> = chunk_stats
+            .iter()
+            .filter(|&&(c, ..)| !self.is_draining(c))
+            .map(|&(c, _, _, sum, _)| (sum, c))
+            .collect();
+        non_draining_order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let (mut out, mut left) = (Vec::new(), len);
-        let mut i = 0;
-        while left > 0 && i < self.free.len() {
-            let (c, s, l) = self.free[i];
-            if self.is_draining(c) {
-                i += 1;
+        for (_, target_c) in non_draining_order {
+            if left == 0 {
+                break;
+            }
+            let Some(mut i) = self.free.iter().position(|&(c, _, _)| c == target_c) else {
                 continue;
+            };
+            while left > 0 && i < self.free.len() && self.free[i].0 == target_c {
+                let (c, s, l) = self.free[i];
+                let n = l.min(left);
+                if n == l {
+                    self.free.remove(i);
+                } else {
+                    self.free[i] = (c, s + n, l - n);
+                    i += 1;
+                }
+                out.push((c, s, n));
+                left -= n;
             }
-            let n = l.min(left);
-            if n == l {
-                self.free.remove(i);
-            } else {
-                self.free[i] = (c, s + n, l - n);
-                i += 1;
-            }
-            out.push((c, s, n));
-            left -= n;
         }
         while left > 0 {
             let (c, s, l) = self.free[0];
@@ -804,5 +832,33 @@ mod tests {
         // Taking 12 pieces spans c1's remaining 8 free first, then overflows into next-fullest c0!
         let span = r.take_pieces_for_compact(12, &[c3]).unwrap();
         assert_eq!(span, vec![(c1, 92, 8), (c0, 40, 4)], "tops off c1 completely before touching c0");
+    }
+
+    #[test]
+    fn take_pieces_packs_tightest_fit_partly_used_and_spans_largest_free_first() {
+        let mut r = Runs::new(100);
+        let (c0, c1, c2, _c3) = (r.add(100), r.add(100), r.add(100), r.add(100));
+        // c0: 40 free (60 used); c1: 15 free (85 used, tightest fit!); c2: 70 free (30 used); c3: wholly free spare.
+        r.free.clear();
+        r.free.push((c0, 60, 40));
+        r.free.push((c1, 85, 15));
+        r.free.push((c2, 30, 70));
+        r.free.push((_c3, 0, 100));
+
+        // Step 1: 10 units fits in c1 (15 free < 40 < 70), packing the fullest partly-used chunk first.
+        assert_eq!(r.take_pieces(10), Some(vec![(c1, 85, 10)]));
+        // Step 2 (split runs within one chunk): c1 has 5 free; c0 has 10+12=22 free (neither >= 20),
+        // and c2 has 15+15=30 free (neither >= 20). Taking 20 picks tighter-fit c0 (22 free < 30 free).
+        r.free.clear();
+        r.free.push((c0, 10, 10));
+        r.free.push((c0, 30, 12));
+        r.free.push((c1, 95, 5));
+        r.free.push((c2, 10, 15));
+        r.free.push((c2, 30, 15));
+        assert_eq!(r.take_pieces(20), Some(vec![(c0, 10, 10), (c0, 30, 10)]));
+
+        // Step 4 (multi-chunk fallback): c0 has 2 free, c1 has 5 free, c2 has 30 free.
+        // Taking 34 spans largest-free first: c2 (30) + c1 (4), skipping tiny c0!
+        assert_eq!(r.take_pieces(34), Some(vec![(c2, 10, 15), (c2, 30, 15), (c1, 95, 4)]));
     }
 }

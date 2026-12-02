@@ -34,7 +34,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::{Once, RwLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -278,7 +278,12 @@ impl Mirror {
     }
 }
 
-static MIRROR: Mutex<Option<Mirror>> = Mutex::new(None);
+// SAFETY: `Mirror` holds free-threaded D3D12 COM objects and plain metadata; all mutations
+// run under `MIRROR.write()` while concurrent shared readers hold `MIRROR.read()`.
+unsafe impl Send for Mirror {}
+unsafe impl Sync for Mirror {}
+
+static MIRROR: RwLock<Option<Mirror>> = RwLock::new(None);
 
 fn enabled() -> bool {
     #[cfg(test)]
@@ -341,7 +346,7 @@ unsafe extern "system" fn coherent_mirror_veh(ep: *mut EXCEPTION_POINTERS) -> i3
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let page = fault_va & !(PAGE - 1);
-    let mut g = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = MIRROR.write().unwrap_or_else(|e| e.into_inner());
     let Some(m) = g.as_mut() else {
         return EXCEPTION_CONTINUE_SEARCH;
     };
@@ -374,7 +379,7 @@ pub(crate) fn register_region(base: usize, size: usize, section_backed: bool) {
     if size == 0 || !enabled() {
         return;
     }
-    let mut g = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = MIRROR.write().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(Mirror::default);
     if !m.regions.iter().any(|r| r.base == base && r.size == size) {
         m.regions.push(RegionSpan {
@@ -393,7 +398,7 @@ pub(crate) fn unregister_region(base: usize, size: usize) {
         return;
     }
     let end = base.saturating_add(size);
-    let mut g = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = MIRROR.write().unwrap_or_else(|e| e.into_inner());
     let Some(m) = g.as_mut() else { return };
     m.regions
         .retain(|r| r.base + r.size <= base || r.base >= end);
@@ -441,7 +446,7 @@ fn note_non_bind_access_slow(va: usize, len: usize) {
     let span = len.max(1);
     let p0 = va & !(PAGE - 1);
     let p1 = va.saturating_add(span - 1) & !(PAGE - 1);
-    let mut g = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = MIRROR.write().unwrap_or_else(|e| e.into_inner());
     let Some(m) = g.as_mut() else { return };
     let mut p = p0;
     loop {
@@ -475,7 +480,7 @@ pub fn discard_list(list_id: usize) {
     if list_id == 0 || !HAS_LIST_REFS.load(Ordering::Acquire) {
         return;
     }
-    let mut g = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = MIRROR.write().unwrap_or_else(|e| e.into_inner());
     let Some(m) = g.as_mut() else { return };
     if let Some(ls) = m.dyn_by_list.remove(&list_id) {
         for b_idx in ls.blocks {
@@ -639,17 +644,59 @@ pub fn bind_vb_ib(list_id: usize, allow_dynamic: bool, addr: u64, bytes: u64) ->
 }
 
 fn bind_vb_ib_slow(list_id: usize, allow_dynamic: bool, va: usize, len: usize) -> Option<u64> {
-    let mut g = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let p0 = va & !(PAGE - 1);
+    let p1 = (va + len - 1) & !(PAGE - 1);
+    let num_pages = (p1 - p0) / PAGE + 1;
+
+    // Shared-read fast path: rejects out-of-region and blacklisted ranges and serves already-bound
+    // clean contiguous static hits across concurrent render threads without taking `MIRROR.write()`.
+    {
+        let g = MIRROR.read().unwrap_or_else(|e| e.into_inner());
+        let m = g.as_ref()?;
+        let reg = m
+            .regions
+            .iter()
+            .copied()
+            .find(|r| va >= r.base && va.saturating_add(len) <= r.base.saturating_add(r.size))?;
+        for k in 0..num_pages {
+            if m.blacklisted.contains(&(p0 + k * PAGE)) {
+                return None;
+            }
+        }
+        if reg.section_backed && num_pages <= MAX_STATIC_MULTI_PAGES {
+            if let Some(pool) = m.static_pool.as_ref() {
+                if let Some(first_sp) = m.static_pages.get(&p0) {
+                    let base_slot = first_sp.slot;
+                    let all_clean_contiguous = !first_sp.dirty
+                        && (0..num_pages).all(|k| {
+                            let p = p0 + k * PAGE;
+                            !m.dynamic_pages.contains(&p)
+                                && m.static_pages
+                                    .get(&p)
+                                    .is_some_and(|sp| !sp.dirty && sp.slot == base_slot + k)
+                        });
+                    if all_clean_contiguous {
+                        let list_already_recorded = list_id == 0
+                            || m.static_by_list.get(&list_id).is_some_and(|slots| {
+                                (0..num_pages).all(|k| slots.contains(&(base_slot + k)))
+                            });
+                        if list_already_recorded {
+                            STATIC_HITS.hit();
+                            return Some(pool.gpu + (base_slot * PAGE + (va - p0)) as u64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut g = MIRROR.write().unwrap_or_else(|e| e.into_inner());
     let m = g.as_mut()?;
     let reg = m
         .regions
         .iter()
         .copied()
         .find(|r| va >= r.base && va.saturating_add(len) <= r.base.saturating_add(r.size))?;
-
-    let p0 = va & !(PAGE - 1);
-    let p1 = (va + len - 1) & !(PAGE - 1);
-    let num_pages = (p1 - p0) / PAGE + 1;
 
     // Never shadow any range touching a blacklisted (GPU Write / Unknown sync cell) page.
     for k in 0..num_pages {
@@ -860,7 +907,7 @@ pub fn flush(fence: &ID3D12Fence, value: u64, list_ids: &[usize]) {
     if !dirty_static && !has_lists {
         return;
     }
-    let mut g = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = MIRROR.write().unwrap_or_else(|e| e.into_inner());
     let Some(m) = g.as_mut() else { return };
     let mut copied_any = false;
 
@@ -1033,7 +1080,7 @@ mod tests {
         let base = ptr as usize;
 
         {
-            let mut g = MIRROR.lock().unwrap();
+            let mut g = MIRROR.write().unwrap();
             *g = Some(Mirror {
                 allow_upload_fallback: true,
                 test_dev: Some(dev.clone()),
@@ -1065,7 +1112,7 @@ mod tests {
         // Complete fence 1 so subsequent flushes treat slot 0 as idle (testing fault threshold).
         unsafe { fence.Signal(1).unwrap() };
         let mirrored_val = {
-            let g = MIRROR.lock().unwrap();
+            let g = MIRROR.read().unwrap();
             let m = g.as_ref().unwrap();
             let slot = m.static_pages[&base].slot;
             let cpu = m.static_pool.as_ref().unwrap().cpu + slot * PAGE;
@@ -1115,7 +1162,7 @@ mod tests {
         );
         flush(&fence, 6, &[LIST_A]);
         {
-            let g = MIRROR.lock().unwrap();
+            let g = MIRROR.read().unwrap();
             let m = g.as_ref().unwrap();
             let b = &m.dyn_blocks[0];
             assert_eq!(unsafe { *(b.cpu as *const u64) }, 0xDEAD_BEEF);
@@ -1136,7 +1183,7 @@ mod tests {
 
         discard_list(LIST_A);
         unregister_region(base, size);
-        *MIRROR.lock().unwrap() = None;
+        *MIRROR.write().unwrap() = None;
         unsafe {
             let _ = VirtualFree(ptr, 0, MEM_RELEASE);
         }
@@ -1156,7 +1203,7 @@ mod tests {
         let base = ptr as usize;
 
         {
-            let mut g = MIRROR.lock().unwrap();
+            let mut g = MIRROR.write().unwrap();
             *g = Some(Mirror {
                 allow_upload_fallback: true,
                 test_dev: Some(dev.clone()),
@@ -1180,7 +1227,7 @@ mod tests {
         flush(&compute_fence, 1, &[COMPUTE_LIST]);
         unsafe { compute_fence.Signal(1).unwrap() };
         {
-            let mut g = MIRROR.lock().unwrap();
+            let mut g = MIRROR.write().unwrap();
             let m = g.as_mut().unwrap();
             assert!(
                 m.dyn_by_list.contains_key(&DIRECT_LIST),
@@ -1197,7 +1244,7 @@ mod tests {
         unsafe { *(base as *mut u64) = 0x2222_3333_4444_5555 };
         flush(&direct_fence, 7, &[DIRECT_LIST]);
         {
-            let mut g = MIRROR.lock().unwrap();
+            let mut g = MIRROR.write().unwrap();
             let m = g.as_mut().unwrap();
             let b = &mut m.dyn_blocks[0];
             assert_eq!(unsafe { *(b.cpu as *const u64) }, 0x2222_3333_4444_5555);
@@ -1214,7 +1261,7 @@ mod tests {
         assert!(bind_vb_ib(DISCARDED_LIST, true, base as u64, 512).is_some());
         discard_list(DISCARDED_LIST);
         {
-            let mut g = MIRROR.lock().unwrap();
+            let mut g = MIRROR.write().unwrap();
             let m = g.as_mut().unwrap();
             assert!(m.dyn_blocks[0].is_free(), "discard_list released block pin");
         }
@@ -1236,7 +1283,7 @@ mod tests {
         // Tamper VRAM slot offset +0 sentinel? We verify offset +64 updated & page promoted.
         let diff_before = STATIC_DIFF_FLUSHES.get();
         let slot_idx = {
-            let g = MIRROR.lock().unwrap();
+            let g = MIRROR.read().unwrap();
             g.as_ref().unwrap().static_pages[&page1].slot
         };
         flush(&direct_fence, 11, &[S_LIST2]);
@@ -1246,7 +1293,7 @@ mod tests {
             "in-flight dirty static page used sub-page diff flush"
         );
         {
-            let g = MIRROR.lock().unwrap();
+            let g = MIRROR.read().unwrap();
             let m = g.as_ref().unwrap();
             assert!(
                 !m.static_pages.contains_key(&page1) && m.dynamic_pages.contains(&page1),
@@ -1263,14 +1310,14 @@ mod tests {
         discard_list(S_LIST1);
         discard_list(S_LIST2);
         {
-            let mut g = MIRROR.lock().unwrap();
+            let mut g = MIRROR.write().unwrap();
             let pool = g.as_mut().unwrap().static_pool.as_mut().unwrap();
             pool.reclaim_retired();
             assert!(!pool.slots[slot_idx].used, "retired static slot reclaimed after fence");
         }
 
         unregister_region(base, size);
-        *MIRROR.lock().unwrap() = None;
+        *MIRROR.write().unwrap() = None;
         unsafe {
             let _ = VirtualFree(ptr, 0, MEM_RELEASE);
         }

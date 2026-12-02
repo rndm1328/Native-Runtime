@@ -1076,17 +1076,40 @@ static FLUSHER_PANICKED: host::Counter = host::Counter::new("stream: flusher ste
 static LONG_BATCHES: host::Counter = host::Counter::new("stream: copy batches seen open over 50 ms (the game's queues wait for their value)");
 static LONG_TICKETS: host::Counter = host::Counter::new("stream: gate tickets seen unpassed over 500 ms (the game's queues wait for them)");
 
-/// Flush open background `q_tex` batches on game `ExecuteCommandLists` (`before_submits`) so
-/// every draw/dispatch queue waits on `q_tex`'s `UpdateTileMappings` and `CopyTextureRegion`
-/// fence before reading newly updated textures. On by default; set `VICTORY_TEX_SUBMIT_FLUSH=0`
-/// only for diagnostics.
-fn tex_submit_flush_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TEX_SUBMIT_FLUSH").as_deref() != Ok("0"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TexSubmitFlush {
+    Off,
+    Priority,
+    All,
 }
 
-/// Flush any open copy batch (`q_sync` and `q_tex`) before a game command-list submission under a
-/// single `wire_lock` acquisition so no copy or tile mapping races with `ExecuteCommandLists`.
+/// Controls when `before_submits` flushes open `q_tex` batches on game `ExecuteCommandLists`:
+/// - default / `priority`: flush immediately when an actively bound priority texture is in the
+///   open `q_tex` batch (`TEX_PRIORITY_OPEN`), while letting speculative background arrivals
+///   coalesce cleanly on the 4 ms flusher tick + auto-flush thresholds.
+/// - `all`: flush on any open `q_tex` batch (`TEX_BATCH_OPEN`).
+/// - `0`: never flush `q_tex` on game submits (diagnostic only).
+fn tex_submit_flush_mode() -> TexSubmitFlush {
+    static MODE: std::sync::OnceLock<TexSubmitFlush> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_TEX_SUBMIT_FLUSH").ok().as_deref() {
+        Some("0") | Some("off") => TexSubmitFlush::Off,
+        Some("all") => TexSubmitFlush::All,
+        _ => TexSubmitFlush::Priority,
+    })
+}
+
+#[inline]
+fn tex_submit_flush_due() -> bool {
+    match tex_submit_flush_mode() {
+        TexSubmitFlush::Off => false,
+        TexSubmitFlush::Priority => crate::card::TEX_PRIORITY_OPEN.load(std::sync::atomic::Ordering::Acquire),
+        TexSubmitFlush::All => crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire),
+    }
+}
+
+/// Flush any open copy batch (`q_sync` and priority/all `q_tex`) before a game command-list
+/// submission under a single `wire_lock` acquisition so no copy or tile mapping races with
+/// `ExecuteCommandLists`.
 fn flush_open_for_submit() {
     let mut g = wire_lock!();
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
@@ -1095,7 +1118,7 @@ fn flush_open_for_submit() {
                 host::log!("stream: a sync copy batch refused: {e}");
             }
         }
-        if tex_submit_flush_on() && crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire) {
+        if tex_submit_flush_due() {
             if let Err(e) = c.flush_tex() {
                 host::log!("stream: a tex copy batch refused: {e}");
             }
@@ -1505,9 +1528,7 @@ fn before_submits() {
         work.dispatch();
     }
     crate::card::settle_window_copies();
-    if crate::card::BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire)
-        || (tex_submit_flush_on() && crate::card::TEX_BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire))
-    {
+    if crate::card::BATCH_OPEN.load(std::sync::atomic::Ordering::Acquire) || tex_submit_flush_due() {
         flush_open_for_submit();
     }
     crate::card::check_settled_at_submit();
@@ -1937,7 +1958,7 @@ pub fn console_size(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DES
 /// and `TASK_GATE`, makes plans under one `wire_lock!(task)` hold, runs all staging allocations
 /// and conversions without the lock (reading through mem's own view of the pool's pages), then
 /// records all ready jobs on the copy queue under a single `wire_lock!(task)` hold.
-pub(crate) fn convert_batch(batch: Vec<(u64, u64, u64, u64)>) {
+pub(crate) fn convert_batch(batch: Vec<(u64, u64, u64, u64)>, priority: bool) {
     if crate::card::tex_pacing_on() {
         let pacer = LIVE_TEX_PACER.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(p) = pacer {
@@ -2006,7 +2027,7 @@ pub(crate) fn convert_batch(batch: Vec<(u64, u64, u64, u64)>) {
                 drop(_flight);
             }
             if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-                c.finish(job);
+                c.finish_with_priority(job, priority);
             }
         }
     }
