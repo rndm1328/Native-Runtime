@@ -2305,6 +2305,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         // A list leaves the holders before its state goes (release_later walks them); what it
         // held is dropped off-thread so COM releases do not stall the caller.
         if k == Kind::List {
+            mem::coherent_mirror_discard_list(this as usize);
             not_holding(this);
             let discarded = std::mem::take(&mut *pre_list(this).held.lock().unwrap());
             drop_held_batch(discarded);
@@ -7508,6 +7509,7 @@ fn submit(this: usize, game: &[usize]) -> (u64, u64, u64, u64, u64) {
         before_ticks = host::frames::qpc().saturating_sub(tb0);
     }
     let this = this as *mut c_void;
+    let game_ids = game;
     let game: Vec<*mut c_void> = game.iter().map(|&l| l as *mut c_void).collect();
     let game = &game[..];
     let parts: Vec<sched::Part> = game.iter().flat_map(|&l| sched::parts(l)).collect();
@@ -7529,7 +7531,7 @@ fn submit(this: usize, game: &[usize]) -> (u64, u64, u64, u64, u64) {
         // first; they belong to the value signalled after these lists (lane B).
         let next_signal = q.signalled.load(Relaxed) + 1;
         mem::ring_flush(fence, next_signal);
-        mem::flush_mirrors(fence, next_signal);
+        mem::flush_mirrors(fence, next_signal, game_ids);
         // The first submissions in full (the card's stop after frame one): lists, waits, signal.
         static SUBMITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if first(&SUBMITS, 48) {
@@ -8332,6 +8334,7 @@ unsafe extern "system" fn list_close(this: *mut c_void) -> HRESULT {
 unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(58, "list_reset");
     host::frames::issuing();
+    mem::coherent_mirror_discard_list(this as usize);
     states::reset(this);
     views::truth::reset(this as usize);
     writers::reset(&sched::parts(this).iter().map(|p| p.list).collect::<Vec<_>>());
@@ -8683,6 +8686,10 @@ static IA_AT_ZERO: host::Counter = host::Counter::new("gfx: index or vertex buff
 /// buffer, the view no larger than the sink (Direct3D bounds the reads by the view's size, so a
 /// larger one would read past it).
 pub(crate) fn card_range(addr: u64, bytes: u64) -> (u64, u64) {
+    card_range_for_list(0, false, addr, bytes)
+}
+
+fn card_range_for_list(list_id: usize, allow_dynamic: bool, addr: u64, bytes: u64) -> (u64, u64) {
     if addr == 0 {
         if bytes == 0 {
             return (0, 0);
@@ -8692,7 +8699,7 @@ pub(crate) fn card_range(addr: u64, bytes: u64) -> (u64, u64) {
         }
         return (sink_va(), bytes.min(SINK));
     }
-    if let Some(gpu) = mem::coherent_vb_ib_gpu(addr, bytes) {
+    if let Some(gpu) = mem::coherent_vb_ib_gpu(list_id, allow_dynamic, addr, bytes) {
         return (gpu, bytes);
     }
     // mem's address-only lookup (lane B a61ffca): no resource clone or driver call per bind; the
@@ -8721,16 +8728,17 @@ pub(crate) fn card_range(addr: u64, bytes: u64) -> (u64, u64) {
     }
 }
 
-/// Like `card_range`, and also returns the backing real `ID3D12Resource*` when the home is a
-/// buffer so `list_index_buffer` can record `bound_ib` for draw-time `states::read(..., INDEX_BUFFER)`.
+/// Like `card_range_for_list`, and also returns the backing real `ID3D12Resource*` when the home
+/// is a buffer so `list_index_buffer` can record `bound_ib` for draw-time
+/// `states::read(..., INDEX_BUFFER)`.
 /// Note: D3D12 does NOT access or promote a buffer at `IASetIndexBuffer` alone — only when an
 /// indexed draw (`DrawIndexedInstanced` / `ExecuteIndirect(DrawIndexed)`) executes.
-fn card_range_with_resource(addr: u64, bytes: u64) -> (u64, u64, *mut c_void) {
+fn card_range_with_resource(list_id: usize, allow_dynamic: bool, addr: u64, bytes: u64) -> (u64, u64, *mut c_void) {
     if addr == 0 {
         let (a, n) = card_range(0, bytes);
         return (a, n, std::ptr::null_mut());
     }
-    if let Some(gpu) = mem::coherent_vb_ib_gpu(addr, bytes) {
+    if let Some(gpu) = mem::coherent_vb_ib_gpu(list_id, allow_dynamic, addr, bytes) {
         return (gpu, bytes, std::ptr::null_mut());
     }
     let home = mem::home_covering_lent(addr, bytes.max(1), mem::Access::Read)
@@ -8750,11 +8758,12 @@ fn card_range_with_resource(addr: u64, bytes: u64) -> (u64, u64, *mut c_void) {
 /// DrawIndexed program's vertex index is the raw index).
 unsafe extern "system" fn list_index_buffer(this: *mut c_void, v: *const D3D12_INDEX_BUFFER_VIEW) {
     let _ours = crate::ours_sampled(59, "list_index_buffer");
+    let allow_dynamic = !pre_list(this).reruns.load(Relaxed);
     let mut ib_res = std::ptr::null_mut();
     let real = (!v.is_null()).then(|| {
         let mut d = unsafe { *v };
         (d.BufferLocation, d.SizeInBytes) = {
-            let (a, n, res) = card_range_with_resource(d.BufferLocation, d.SizeInBytes as u64);
+            let (a, n, res) = card_range_with_resource(this as usize, allow_dynamic, d.BufferLocation, d.SizeInBytes as u64);
             ib_res = res;
             (a, n as u32)
         };
@@ -8771,6 +8780,7 @@ unsafe extern "system" fn list_index_buffer(this: *mut c_void, v: *const D3D12_I
 /// bound at their homes for the input layout the stream declares.
 unsafe extern "system" fn list_vertex_buffers(this: *mut c_void, start: u32, n: u32, views: *const D3D12_VERTEX_BUFFER_VIEW) {
     let _ours = crate::ours_sampled(60, "list_vertex_buffers");
+    let allow_dynamic = !pre_list(this).reruns.load(Relaxed);
     // At most 32 slots (Direct3D 12's): on the stack, no allocation per call.
     let n = n.min(32);
     let mut vs = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -8789,7 +8799,7 @@ unsafe extern "system" fn list_vertex_buffers(this: *mut c_void, start: u32, n: 
     }
     for v in vs.iter_mut() {
         (v.BufferLocation, v.SizeInBytes) = {
-            let (a, n) = card_range(v.BufferLocation, v.SizeInBytes as u64);
+            let (a, n) = card_range_for_list(this as usize, allow_dynamic, v.BufferLocation, v.SizeInBytes as u64);
             (a, n as u32)
         };
     }
@@ -9373,7 +9383,11 @@ unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64
         TEXTURE_BYTES_COPIES.hit();
         mem::home_covering(src, bytes, mem::Access::Read)
     });
-    let (Some(d), Some(s)) = (mem::home_for(dst, mem::Access::Write), s) else {
+    let (Some(d), Some(s)) = (
+        mem::home_covering(dst, bytes, mem::Access::Write)
+            .or_else(|| mem::home_for(dst, mem::Access::Write)),
+        s,
+    ) else {
         host::log!("gfx: list slot 62: copy of {bytes} bytes {src:#x} -> {dst:#x} (flags {flags:#x}): an address with no home");
         host::stop!("gfx: a memory copy between game addresses with no home (skipped)", return);
     };

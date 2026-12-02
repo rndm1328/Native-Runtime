@@ -64,8 +64,11 @@ static SPLIT: host::Counter = host::Counter::new("mem: game resources split over
 /// is not all ours). Spans are in address order and cover the range.
 pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
     let (va, len) = (va as usize, len as usize);
-    // One home already covers it (the graphics heap on the card, or laid out by address in the
-    // fallback): nothing to split.
+    // One home already covers it (the graphics heap on the card, an active unified `gh_mirror`,
+    // or laid out by address in the fallback): nothing to split.
+    if crate::gh_mirror::contains_whole(va, len) {
+        return None;
+    }
     if on_card(va, len) && PIECES.lock().unwrap().range(..=va).next_back().is_some_and(|(&b, p)| va + len <= b + p.len) {
         return None;
     }
@@ -345,7 +348,12 @@ fn made(va: u64, raw_len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Res
             return ResourceHome::Card;
         }
         _ => {
-            // Whole inside a range already on the card (the graphics heap's one buffer): its home.
+            // Whole inside a unified `gh_mirror` range or a range already on the card (the
+            // graphics heap's one buffer): its home.
+            if let Some((heap, buffer, offset)) = crate::gh_mirror::vram_home(va, len) {
+                IN_PIECE.hit();
+                return ResourceHome::Upload { heap, buffer, offset };
+            }
             let pieces = PIECES.lock().unwrap();
             return match pieces.range(..=va).next_back().filter(|(&b, p)| va + len <= b + p.len) {
                 Some((&b, p)) => {
@@ -1386,7 +1394,7 @@ pub(crate) fn graphics_heap_mapped(at: Option<usize>) {
 fn move_graphics_heap(regions: &[crate::Region], gh: &crate::Region) {
     let (base, gh_hi) = (gh.base, gh.base + gh.size);
     let lo = regions.iter().find(|r| r.what == "graphics heap part (tables and constants)" && r.base >= base && r.base < gh_hi).map_or(base, |r| r.base);
-    let use_mirror = crate::gh_mirror::on() && !graphics_heap_goes_to_card();
+    let use_mirror = crate::gh_mirror::on();
     let hi = if use_mirror || graphics_heap_cached_on_card() {
         gh_hi
     } else {
@@ -1549,14 +1557,10 @@ pub(crate) fn force_graphics_heap_on_card(on: bool) -> GraphicsHeapModeGuard {
     GraphicsHeapModeGuard(prev)
 }
 
-/// Whether the graphics heap's 174 MiB (`tables and constants` + `write-combined` + `cached`)
-/// moves onto a unified `GPU_UPLOAD` heap (`VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=1`). Default
-/// `false` (keeps the entire 185 MiB graphics heap unified in one CPU-cached PC-memory heap):
-/// splitting `cached` off onto a separate PC resource truncates the title's single 174 MiB
-/// global graphics-heap SRV at `tables and constants` to 74 MiB (zeroing GPU reads into the
-/// upper 100 MiB), while putting `cached` directly on write-combined `GPU_UPLOAD` VRAM doubles
-/// CPU frame time due to slow WC reads. Until a unified 174 MiB `MEM_WRITE_WATCH` + `DEFAULT`
-/// VRAM mirror is implemented, unified PC memory gives both 0 truncation and full CPU read speed.
+/// Whether the graphics heap's console write-combined parts (`tables and constants` +
+/// `write-combined`, 74 MiB) move directly onto a `GPU_UPLOAD` heap (default `true`; set
+/// `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0` to keep all 174 MiB unified in PC memory, or set
+/// `VICTORY_MEM_GH_MIRROR=1` to use the opt-in unified `MEM_WRITE_WATCH` + `GPU_UPLOAD` mirror).
 pub(crate) fn graphics_heap_goes_to_card() -> bool {
     #[cfg(test)]
     {
@@ -1566,18 +1570,17 @@ pub(crate) fn graphics_heap_goes_to_card() -> bool {
         }
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() != Ok("0"))
 }
 
-/// Whether `graphics heap part (cached)` is included in the unified graphics-heap `GPU_UPLOAD`
-/// buffer. Default `true`: the title binds one contiguous 174 MiB buffer view starting at
-/// `tables and constants` through the end of `cached`; splitting `cached` off onto a separate
-/// PC-memory resource truncates that single view to 74 MiB so GPU reads into the upper 100 MiB
-/// return zeros. Set `VICTORY_MEM_GRAPHICS_HEAP_CACHED_ON_CARD=0` only for diagnostics (or set
-/// `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0` to keep all 174 MiB unified in PC memory).
+/// Whether `graphics heap part (cached)` (100 MiB) is also placed directly onto write-combined
+/// `GPU_UPLOAD` VRAM. Default `false` (moves only the console-WC parts `tables and constants` +
+/// `write-combined` directly onto `GPU_UPLOAD`, keeping `cached` in 100% coherent CPU-cached PC
+/// RAM on dual-slot `FAST_GH` so CPU reads stay fast and per-buffer GPU writes stay coherent).
+/// Set `VICTORY_MEM_GRAPHICS_HEAP_CACHED_ON_CARD=1` to include `cached`.
 pub(crate) fn graphics_heap_cached_on_card() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_CACHED_ON_CARD").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_CACHED_ON_CARD").as_deref() == Ok("1"))
 }
 
 /// Whether the graphics heap at `base` has moved its card-read parts onto the card.
@@ -1743,20 +1746,24 @@ mod probe {
             used += k;
         }
         let h = crate::home((gh + 8 * M) as u64).expect("a home");
-        assert_eq!(h.contiguous, 48 * M as u64, "one unified card buffer covering tables + write-combined + cached");
-        assert_eq!(h.pc, 0, "unified graphics heap lives on GPU_UPLOAD VRAM");
-        assert_eq!(unsafe { h.resource.GetDesc() }.Width, 48 * M as u64);
+        assert_eq!(h.contiguous, 32 * M as u64, "one card buffer covering the console-WC parts (tables + write-combined)");
+        assert_eq!(h.pc, 0, "tables + write-combined live on GPU_UPLOAD VRAM");
+        assert_eq!(unsafe { h.resource.GetDesc() }.Width, 32 * M as u64);
         assert!(!on_card(gh, 8 * M), "the descriptor slots below it stay PC memory");
-        assert!(on_card(gh + 40 * M, 16 * M), "cached part stays inside the unified card buffer so a whole-heap view is never truncated");
+        assert!(!on_card(gh + 40 * M, 16 * M), "the CPU-cached part stays CPU-cached PC memory by default");
         assert_eq!(crate::pages::NOT_LAID_OUT.get(), not_laid_out, "a moved heap's PC-memory parts need no layout (none refused)");
         assert_eq!(unsafe { *((gh + 40 * M + 8) as *const u64) }, 0, "a fresh page");
         assert_eq!(unsafe { *((gh + 40 * M) as *const u64) }, 0xcafe, "the first page mapped (cached part) carries its bytes");
         assert_eq!(crate::home((gh + 8 * M + 8) as u64).map(|x| x.offset), Some(8));
-        // Second lookup into cached hits lock-free FAST_GH on the unified card buffer.
-        let hl = crate::home_covering_lent((gh + 40 * M + 0x100) as u64, 256, crate::Access::Read).expect("cached lent via card FAST_GH");
-        assert_eq!((hl.offset, hl.contiguous, hl.pc), (32 * M as u64 + 0x100, (16 * M - 0x100) as u64, 0));
-        // One contiguous card buffer covers tables + write-combined + cached, so no resource split occurs.
-        assert!(resource_spans((gh + 8 * M) as u64, (48 * M) as u64).is_none(), "unified card graphics heap must not split");
+        let hc = crate::home((gh + 40 * M) as u64).expect("cached part opens as PC home");
+        assert_eq!(hc.contiguous, 16 * M as u64);
+        assert_ne!(hc.pc, 0);
+        // Second lookup into cached hits the dual-slot lock-free FAST_GH without COM AddRef/Release.
+        let hl = crate::home_covering_lent((gh + 40 * M + 0x100) as u64, 256, crate::Access::Read).expect("cached lent via dual FAST_GH");
+        assert_eq!((hl.offset, hl.contiguous, hl.pc), (0x100, (16 * M - 0x100) as u64, hc.pc));
+        // A buffer spanning tables + write-combined + cached splits cleanly across card + PC homes.
+        let spans = resource_spans((gh + 8 * M) as u64, (48 * M) as u64).expect("split across WC card + cached PC");
+        assert_eq!(spans.len(), 3);
         // 64 KiB phase aliases work on the GPU_UPLOAD graphics heap for 12-byte typed views.
         let ah = crate::aligned_home((gh + 8 * M + 0x20020) as u64, 12).expect("phase 1 alias on GPU_UPLOAD graphics heap");
         assert_eq!(ah.offset, 0x10020);

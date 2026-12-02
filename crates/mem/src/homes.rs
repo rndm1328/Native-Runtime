@@ -621,7 +621,7 @@ pub fn home_gen() -> u64 {
 }
 
 #[inline]
-fn bump_home_gen() {
+pub(crate) fn bump_home_gen() {
     HOME_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 

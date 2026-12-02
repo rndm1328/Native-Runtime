@@ -1,24 +1,29 @@
-//! Unified CPU-cached `MEM_WRITE_WATCH` + `GPU_UPLOAD` (ReBAR VRAM) mirror for `graphics heap`
-//! (`tables and constants` + `write-combined` + `cached`: ~174 MiB contiguous).
+//! Opt-in unified CPU-cached `MEM_WRITE_WATCH` + `GPU_UPLOAD` (ReBAR VRAM) mirror for `graphics
+//! heap` (`tables and constants` + `write-combined` + `cached`: ~174 MiB contiguous).
 //!
-//! Solves three constraints simultaneously on ReBAR GPUs:
-//! 1. **Zero split truncation**: the title's single ~174 MiB global buffer view at `tables and
-//!    constants` covers the entire span through the end of `cached` on one contiguous VRAM buffer.
-//! 2. **Zero write-combine CPU read penalty**: the game's virtual address `[base, base + len)`
-//!    stays in 100% L1/L2/L3 CPU-cached private RAM (`MEM_WRITE_WATCH`), eliminating the 2× CPU
-//!    frame-time regression observed when `cached` was placed directly on WC BAR memory.
-//! 3. **Zero PCIe reads on read-only views + full GPU->CPU UAV coherence**:
+//! Enable explicitly with `VICTORY_MEM_GH_MIRROR=1` (when `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD` is
+//! not set). Default OFF: the default graphics-heap layout places the console-WC parts (`tables
+//! and constants` + `write-combined`, 74 MiB) directly on `GPU_UPLOAD` VRAM with zero write-watch
+//! or double-copy overhead, and keeps `cached` (100 MiB) in 100% coherent CPU-cached PC memory so
+//! per-buffer GPU writes (`Access::Write`) never split-brain against pre-existing or whole-heap
+//! SRVs or cause render-thread wait deadlocks / `GetWriteWatch` flush overhead.
+//!
+//! When enabled:
+//! 1. **Zero split truncation**: the title's single ~174 MiB global buffer resource/view at
+//!    `tables and constants` covers the entire span through the end of `cached` on one contiguous
+//!    VRAM buffer (`vram_home` / `contains_whole`).
+//! 2. **Zero write-combine CPU read penalty**: `[base, base + len)` stays in CPU-cached private
+//!    RAM (`MEM_WRITE_WATCH`).
+//! 3. **Dirty CPU->VRAM flush + per-buffer UAV fallback**:
 //!    - At `queue_execute` (`flush()`), `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` harvests dirty
-//!      4 KiB pages with zero page faults, coalesces contiguous runs, and copies them into the
-//!      persistently-mapped `GPU_UPLOAD` VRAM mirror at >25 GB/s followed by `_mm_sfence()`.
+//!      4 KiB pages, coalesces contiguous runs, and copies them from `MEM_WRITE_WATCH` RAM into
+//!      the persistently-mapped `GPU_UPLOAD` VRAM mirror followed by `_mm_sfence()`. Copying
+//!      `RAM -> VRAM` never modifies `pc_res` (`MEM_WRITE_WATCH` RAM), so dirty CPU writes on
+//!      64 KiB pages that also host a UAV buffer are still flushed into `vram_res` instead of
+//!      leaving `vram_res` readers seeing stale zeros.
 //!    - Any 64 KiB page touched by a per-buffer GPU write (`Access::Write`, `bytes < 64 MiB`) is
-//!      latched in the lock-free `uav_pages` bitmap and served from `pc_res` (an
-//!      `OpenExistingHeapFromAddress` buffer over the exact same CPU-cached RAM) so GPU UAV /
-//!      `CopyBufferRegion` writes remain 100% coherent with CPU reads and are never overwritten by
-//!      `flush()`.
-//!
-//! Default ON on hardware `D3D12_HEAP_TYPE_GPU_UPLOAD` GPUs when `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD`
-//! is not explicitly overridden; disable with `VICTORY_MEM_GH_MIRROR=0`.
+//!      latched in `uav_pages`, bumps `homes::bump_home_gen()`, and routes subsequent per-buffer
+//!      accesses on that page to `pc_res` (`OpenExistingHeapFromAddress`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -104,7 +109,10 @@ impl MirrorBinding {
         if bytes >= WHOLE_HEAP_WRITE_CUTOFF {
             return false;
         }
-        let span = (bytes.max(1) as usize).min(self.len.saturating_sub(off));
+        // Unsized root UAV writes (`bytes == 0`) do not carry a byte extent; latch at least a
+        // full 64 KiB span starting at `off` (covering any cross-page tail) rather than 1 byte.
+        let raw_span = if bytes == 0 { PAGE64 } else { bytes as usize };
+        let span = raw_span.min(self.len.saturating_sub(off));
         if span == 0 {
             return false;
         }
@@ -122,6 +130,7 @@ impl MirrorBinding {
         }
         if newly_marked > 0 {
             self.uav_any.store(true, Ordering::Release);
+            crate::homes::bump_home_gen();
             UAV_PAGES_MARKED.add(newly_marked);
         }
         true
@@ -153,28 +162,22 @@ unsafe impl Sync for MirrorState {}
 
 static MIRROR: RwLock<Option<MirrorState>> = RwLock::new(None);
 
-/// Whether the unified `MEM_WRITE_WATCH` + `GPU_UPLOAD` graphics-heap mirror is enabled.
-/// Default ON unless `VICTORY_MEM_GH_MIRROR=0` or `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD` is set
-/// explicitly (`=0` keeps pure PC memory; `=1` forces direct WC `GPU_UPLOAD` placement).
+/// Whether the opt-in unified `MEM_WRITE_WATCH` + `GPU_UPLOAD` graphics-heap mirror is enabled.
+/// Default OFF (`VICTORY_MEM_GH_MIRROR=1` enables it unless `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD`
+/// is explicitly set).
 pub(crate) fn on() -> bool {
     #[cfg(test)]
     {
-        if std::env::var("VICTORY_MEM_GH_MIRROR").as_deref() == Ok("0") {
-            return false;
-        }
-        return false; // unit tests opt in explicitly via `install_for_test` so existing GH tests stay untouched
+        return false; // unit tests opt in explicitly via `install_at` so existing GH tests stay deterministic
     }
     #[cfg(not(test))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            if std::env::var("VICTORY_MEM_GH_MIRROR").as_deref() == Ok("0") {
-                return false;
-            }
             if std::env::var_os("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").is_some() {
                 return false;
             }
-            true
+            std::env::var("VICTORY_MEM_GH_MIRROR").as_deref() == Ok("1")
         })
     }
 }
@@ -206,6 +209,32 @@ pub(crate) fn contains(va: usize, len: usize) -> bool {
     let lo = MIRROR_BASE.load(Ordering::Relaxed);
     let hi = MIRROR_END.load(Ordering::Relaxed);
     va < hi && va.saturating_add(len) > lo
+}
+
+/// Fast lock-free check whether `[va, va + len)` lies wholly inside an installed `gh_mirror` range.
+#[inline]
+pub(crate) fn contains_whole(va: usize, len: usize) -> bool {
+    if !ACTIVE.load(Ordering::Acquire) || len == 0 {
+        return false;
+    }
+    let lo = MIRROR_BASE.load(Ordering::Relaxed);
+    let hi = MIRROR_END.load(Ordering::Relaxed);
+    va >= lo && va.saturating_add(len) <= hi
+}
+
+/// Backing unified `GPU_UPLOAD` mirror `(heap, buffer, offset)` for `resources::made` when
+/// `[va, va + len)` lies wholly inside the active `gh_mirror` range (prevents 3-part splits on
+/// the title's whole-heap buffer resource).
+pub(crate) fn vram_home(va: usize, len: usize) -> Option<(ID3D12Heap, ID3D12Resource, u64)> {
+    if !contains_whole(va, len) {
+        return None;
+    }
+    let g = MIRROR.read().unwrap_or_else(|e| e.into_inner());
+    let m = g.as_ref()?;
+    if va < m.base || va.saturating_add(len) > m.base + m.len {
+        return None;
+    }
+    Some((m.vram_heap.clone(), m.vram_res.clone(), (va - m.base) as u64))
 }
 
 /// Install the unified `MEM_WRITE_WATCH` + `GPU_UPLOAD` mirror at exact game address `[va, va+len)`
@@ -393,10 +422,10 @@ pub fn flush() {
             if addr < base || addr + page_sz > end {
                 continue;
             }
-            let p64 = (addr - base) / PAGE64;
-            if m.binding.is_uav_page64(p64) {
-                continue;
-            }
+            // Note: do NOT skip UAV-latched 64 KiB pages here. `flush()` copies from CPU RAM
+            // (`m.base` == `pc_res`) into `vram_res` and never writes to `pc_res`; skipping these
+            // pages starved `vram_res` (and whole-heap / pre-existing SRVs) of CPU writes to
+            // unrelated buffers sharing the same 64 KiB page.
             total_pages += 1;
             if run_len > 0 && addr == run_start + run_len {
                 run_len += page_sz;
@@ -496,17 +525,25 @@ mod tests {
         flush();
         assert_eq!(FLUSH_CALLS.get(), calls_before);
 
-        // Per-buffer GPU write on page64 #2 routes to coherent pc_res (and latches uav_pages so
-        // subsequent reads on page64 #2 also hit pc_res, while flush() skips page64 #2).
+        // Whole-range check: unified mirror prevents resource_spans splitting and answers vram_home.
+        assert!(contains_whole(base, len));
+        assert!(vram_home(base, len).is_some());
+        assert!(crate::resource_spans(base as u64, len as u64).is_none());
+
+        // Per-buffer GPU write on page64 #2 routes to coherent pc_res, bumps home_gen, and latches
+        // uav_pages so subsequent per-buffer reads on page64 #2 also hit pc_res, while CPU writes
+        // to page64 #2 are still flushed into vram_res (no stale-zero starvation for shared pages).
+        let gen0 = crate::home_gen();
         let h_write2 = crate::home_covering_lent((base + 2 * PAGE64) as u64, 4096, crate::Access::Write).unwrap();
         assert_eq!(h_write2.resource(), binding.pc_res.as_raw(), "per-buffer GPU write routes to coherent PC fallback");
         assert_ne!(h_write2.pc, 0);
+        assert!(crate::home_gen() > gen0, "new UAV page latch bumps home_gen");
         let h_read2 = crate::home_covering_lent((base + 2 * PAGE64) as u64, 4096, crate::Access::Read).unwrap();
         assert_eq!(h_read2.resource(), binding.pc_res.as_raw(), "subsequent read on UAV page hits coherent PC fallback");
         assert!(!binding.is_uav_range(0, WHOLE_HEAP_WRITE_CUTOFF), "whole-heap global SRV stays on unified VRAM mirror");
         unsafe { *((base + 2 * PAGE64) as *mut u8) = 0xEE };
         flush();
-        assert_eq!(mirror_byte(2 * PAGE64), 0, "UAV-latched page skipped by CPU->VRAM flush");
+        assert_eq!(mirror_byte(2 * PAGE64), 0xEE, "CPU write on UAV-latched 64 KiB page still flushes to vram_res");
 
         // Whole-heap write (>= 64 MiB) does not latch UAV pages.
         assert!(!binding.note_write(0, WHOLE_HEAP_WRITE_CUTOFF));

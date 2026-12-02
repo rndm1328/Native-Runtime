@@ -59,13 +59,20 @@ mod viewed;
 
 pub use budget::{prepare_ram_log, ram_error_line, set_streamed};
 pub use card::{attach_device, gpu_upload_heap, in_write_only_pool, internal_gpu_upload_on, supports_gpu_upload, write_combined, write_combined_range, write_only_heaps, WINDOW};
-pub use coherent_mirror::bind_vb_ib as coherent_vb_ib_gpu;
+pub use coherent_mirror::{
+    bind_vb_ib as coherent_vb_ib_gpu, discard_list as coherent_mirror_discard_list,
+};
 
 /// Flush CPU-cached -> VRAM mirrors (`gh_mirror` dirty 4 KiB pages and `coherent_mirror`
-/// dirty static + pending dynamic VB/IB slices) immediately before `ExecuteCommandLists`.
-pub fn flush_mirrors(fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, value: u64) {
+/// dirty static + pending dynamic VB/IB slices for `list_ids`) immediately before
+/// `ExecuteCommandLists`.
+pub fn flush_mirrors(
+    fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    value: u64,
+    list_ids: &[usize],
+) {
     gh_mirror::flush();
-    coherent_mirror::flush(fence, value);
+    coherent_mirror::flush(fence, value, list_ids);
 }
 
 /// Record a GPU write targeting `[va, va + len)` (`kind`: 0 UAV view, 1 root UAV, 2 copy dest,
