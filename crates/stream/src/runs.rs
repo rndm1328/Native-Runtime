@@ -43,7 +43,16 @@ impl Runs {
 
     /// A run of `len` units starting at a multiple of `align`: (chunk, start). None when no
     /// chunk has room: make one of `chunk_for(len)` units and `add` it.
+    ///
+    /// Prefers non-draining partly-used chunks before touching a wholly-free spare chunk so
+    /// emptied chunks stay wholly free for `release_empty` / `release_empties` (matching
+    /// `take_pieces`). Falls back to draining chunks last.
     pub fn take(&mut self, len: u64, align: u64) -> Option<(usize, u64)> {
+        if let Some(k) = self.free.iter().position(|&(c, s, l)| {
+            !self.is_draining(c) && !(s == 0 && l == self.sizes[c]) && s.next_multiple_of(align) + len <= s + l
+        }) {
+            return Some(self.take_at(k, len, align));
+        }
         if let Some(k) = self.free.iter().position(|&(c, s, l)| !self.is_draining(c) && s.next_multiple_of(align) + len <= s + l) {
             return Some(self.take_at(k, len, align));
         }
@@ -558,6 +567,19 @@ mod tests {
     }
 
     #[test]
+    fn take_prefers_partly_used_chunk_over_wholly_free_spare() {
+        let mut r = Runs::new(16);
+        let (c0, c1) = (r.add(16), r.add(16));
+        // Dirty c1 while leaving lower-indexed c0 wholly free (simulates c0 emptying out).
+        assert_eq!(r.take(16, 1), Some((c0, 0)));
+        assert_eq!(r.take(4, 1), Some((c1, 0)));
+        r.give(c0, 0, 16);
+        // Next take must pack into partly-used c1 rather than dirtying wholly-free spare c0.
+        assert_eq!(r.take(4, 1), Some((c1, 4)));
+        assert_eq!(r.release_empties(0), vec![(c0, 16)], "wholly-free spare c0 stayed empty");
+    }
+
+    #[test]
     fn take_pieces_prefers_single_partly_used_heap_over_wholly_free_spare() {
         let mut r = Runs::new(16);
         let (c0, c1) = (r.add(16), r.add(16));
@@ -626,7 +648,9 @@ mod tests {
         assert_eq!(moved2, vec![(c1, 60, 15)]);
         assert_eq!(moved3, vec![(c1, 75, 20)]);
 
-        // A normal take while c2 and c3 are draining also avoids c2 and c3 (uses c0 / c1).
+        // A normal take while c2 and c3 are draining packs partly-used c1 first (preserving spare c0),
+        // then falls back to c0 once c1 is full — avoiding draining c2 and c3 in both cases.
+        assert_eq!(r.take(5, 1), Some((c1, 95)));
         assert_eq!(r.take(5, 1), Some((c0, 0)));
 
         // Once c2 and c3's retired runs return, both become wholly free and are released.
@@ -636,6 +660,7 @@ mod tests {
 
         // With only one partly used chunk left (c1: 95 used, 5 free), no further chunk can empty.
         r.give(c0, 0, 5); // c0 wholly free again
+        r.give(c1, 95, 5); // c1 back to 95 used, 5 free
         assert!(r.compact_candidates(&[0, 95, 0, 0], 4, 3, 0).is_empty(), "never ping-pongs into empty spare c0");
     }
 

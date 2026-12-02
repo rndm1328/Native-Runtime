@@ -256,10 +256,11 @@ pub fn make_heap(device: &ID3D12Device, tiles: u64, flags: D3D12_HEAP_FLAGS) -> 
 pub const TEXTURE_TILES: D3D12_HEAP_FLAGS = D3D12_HEAP_FLAGS(D3D12_HEAP_FLAG_DENY_BUFFERS.0 | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES.0);
 pub const WINDOW_HEAP: D3D12_HEAP_FLAGS = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
 
-/// A small-texture heap: 64 MiB in 4 KiB units.
-const SMALL_CHUNK: u64 = 16384;
+/// A small-texture heap: 16 MiB in 4 KiB units (4× finer than 64 MiB so emptied heaps drain).
+const SMALL_CHUNK: u64 = 4096;
 /// Maximum size (in 64 KiB tiles) of a non-reserved streamed texture placed at 64 KiB alignment
-/// inside a shared `placed_heaps` chunk (32 MiB = half a 64 MiB heap; larger falls back to committed).
+/// inside a shared `placed_heaps` chunk (8 MiB = half a 16 MiB heap; larger falls back to committed
+/// so oversized arrays/volumes free 100% immediately on drop without pinning a shared heap).
 const PLACED_MAX_TILES: u64 = TILE_CHUNK / 2;
 static SMALL_MADE: host::Counter = host::Counter::new("stream: small streamed textures placed at 4 KiB in shared heaps (no 64 KiB tile per level)");
 static PLACED_MADE: host::Counter = host::Counter::new("stream: non-reserved streamed textures placed at 64 KiB in shared heaps (no CreateCommittedResource3)");
@@ -292,15 +293,16 @@ fn placed_on() -> bool {
 
 /// Maximum 64 KiB tile count for placing 2D single-slice streamed textures directly in shared
 /// `placed_heaps` instead of creating reserved resources + `UpdateTileMappings` (`0` disables;
-/// default `4` = 256 KiB eliminates ~50% of all reserved-texture `UpdateTileMappings` map/unmap
-/// calls and WDDM paging queue contention). Auto-disabled while `OVER_BUDGET` is active.
+/// default `8` = 512 KiB covers up to 512x512 BC7/BC3/BC5 mip chains and eliminates the bulk of
+/// reserved-texture `UpdateTileMappings` map/unmap calls and WDDM paging queue contention).
+/// Auto-disabled while `OVER_BUDGET` is active.
 fn placed_2d_max_tiles() -> u64 {
     static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
         std::env::var("VICTORY_PLACED_2D_TILES")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(4)
+            .unwrap_or(8)
     })
 }
 
@@ -497,7 +499,7 @@ const PERIODIC_MAX_WIN_TILES: usize = 512;
 const OVER_BUDGET_MAX_TEX_ITEMS: usize = 128;
 const OVER_BUDGET_MAX_WIN_TILES: usize = 1024;
 /// Maximum wall-clock time a periodic or over-budget compaction pass may hold `wire_lock`.
-const COMPACT_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+const COMPACT_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_micros(1500);
 static RESERVED_REUSED: host::Counter = host::Counter::new("stream: reserved textures reused from pool (no CreateReservedResource2)");
 static RESERVED_CREATED: host::Counter = host::Counter::new("stream: reserved textures created via CreateReservedResource2 (pool miss)");
 static RESERVED_PREWARMED: host::Counter = host::Counter::new("stream: reserved texture shells pre-warmed off-lock (0 VRAM)");
@@ -870,6 +872,9 @@ pub struct D3dCard {
     /// Cached console texture layout shapes (`layout::Shape::of`) by shape key so churning
     /// streamed textures avoid recomputing mip tables and allocating `Vec<Level>` under `wire_lock`.
     shape_cache: HashMap<(i32, u64, u32, u16, u16, u32, u32, u32), Option<(&'static Pattern, std::sync::Arc<[Level]>, usize, u32, crate::ledger::Proof)>>,
+    /// Cached `ID3D12Device::GetResourceTiling` results by `(Dimension, ReservedKey)` so repeated
+    /// reserved textures avoid calling into Direct3D under `wire_lock`.
+    tiling_cache: HashMap<(i32, ReservedKey), (D3D12_PACKED_MIP_INFO, Vec<D3D12_SUBRESOURCE_TILING>)>,
     /// This card's own share of MAPPED_FRAMES, NOT_BINK and MAPPED_WRITES (the counters are the
     /// process's; tests read these beside other tests' cards).
     mapped_seen: [u64; 3],
@@ -1377,13 +1382,14 @@ pub fn window_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_WINDOW_BUFFER").map_or(true, |v| v != "0"))
 }
 
-/// Tiles in a new heap of card memory (64 MiB), bytes in a new upload buffer (64 MiB); a larger
-/// request gets a piece its own size.
-const TILE_CHUNK: u64 = 1024;
+/// Tiles in a new heap of card memory (16 MiB = 256 × 64 KiB tiles, 4× finer than 64 MiB so
+/// pinned tiles strand 4× less VRAM and sparse heaps drain back to Windows), bytes in a new
+/// upload buffer (64 MiB); a larger request gets a piece its own size.
+const TILE_CHUNK: u64 = 256;
 const UPLOAD_CHUNK: u64 = 64 << 20;
-static TILE_HEAPS: host::Counter = host::Counter::new("stream: card heaps made for streamed textures' tiles (64 MiB, more as needed)");
+static TILE_HEAPS: host::Counter = host::Counter::new("stream: card heaps made for streamed textures' tiles (16 MiB, more as needed)");
 static SPARES_GIVEN: host::Counter = host::Counter::new("stream: bytes of wholly free card heaps released over the card's budget (the spares too)");
-static COMPACT_PASSES: host::Counter = host::Counter::new("stream: heap compaction passes run (VICTORY_HEAP_COMPACT=1)");
+static COMPACT_PASSES: host::Counter = host::Counter::new("stream: heap compaction passes run (VICTORY_HEAP_COMPACT=0: off)");
 static COMPACT_TEX_HEAPS: host::Counter = host::Counter::new("stream: texture tile heaps chosen for compaction");
 static COMPACT_TEX_TILES: host::Counter = host::Counter::new("stream: texture 64 KiB tiles moved by heap compaction");
 static COMPACT_WIN_HEAPS: host::Counter = host::Counter::new("stream: window tile heaps chosen for compaction");
@@ -1391,7 +1397,7 @@ static COMPACT_WIN_TILES: host::Counter = host::Counter::new("stream: window 64 
 
 fn compact_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_HEAP_COMPACT").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_HEAP_COMPACT").as_deref() != Ok("0"))
 }
 /// When mem last asked for card memory back (over Windows' budget): no heap is made ahead
 /// for 2 s after.
@@ -2419,7 +2425,7 @@ impl D3dCard {
             None
         };
 
-        Ok(D3dCard { sub, tex, unmap, tile_buf: Vec::new(), sync_waited_tex: 0, sync_waited_unmap: 0, sync_gpu_waited_tex: 0, sync_gpu_waited_unmap: 0, staging_last_over1: None, staging_idle_grace: std::time::Duration::from_secs(10), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, reserved_seen: HashMap::new(), open: None, batched: 0, open_wait: false, open_class: 0, open_tiles: 0, open_since: None, open_res: Vec::new(), open_win_tiles: Vec::new(), open_unknown: false, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), last_page_chunk: None, urgent_gate, page_queue: Vec::new(), retire_pages: VecDeque::new(), compact_buf: None, last_compact: None, last_empty_compact: None, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_fits_cache: HashMap::new(), small_ok: small_on(), placed_tiles: Runs::new(TILE_CHUNK), placed_heaps: Vec::new(), placed_fits_cache: HashMap::new(), placed_ok: placed_on(), shape_cache: HashMap::new(), mapped_seen: [0; 3], stale_jobs: 0, #[cfg(test)] heaps_inline: std::sync::atomic::AtomicU64::new(0), retire_small: VecDeque::new(), retire_placed: VecDeque::new(), known: Known::default(), dropper: Dropper::new() })
+        Ok(D3dCard { sub, tex, unmap, tile_buf: Vec::new(), sync_waited_tex: 0, sync_waited_unmap: 0, sync_gpu_waited_tex: 0, sync_gpu_waited_unmap: 0, staging_last_over1: None, staging_idle_grace: std::time::Duration::from_secs(10), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, reserved_seen: HashMap::new(), open: None, batched: 0, open_wait: false, open_class: 0, open_tiles: 0, open_since: None, open_res: Vec::new(), open_win_tiles: Vec::new(), open_unknown: false, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), last_page_chunk: None, urgent_gate, page_queue: Vec::new(), retire_pages: VecDeque::new(), compact_buf: None, last_compact: None, last_empty_compact: None, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_fits_cache: HashMap::new(), small_ok: small_on(), placed_tiles: Runs::new(TILE_CHUNK), placed_heaps: Vec::new(), placed_fits_cache: HashMap::new(), placed_ok: placed_on(), shape_cache: HashMap::new(), tiling_cache: HashMap::new(), mapped_seen: [0; 3], stale_jobs: 0, #[cfg(test)] heaps_inline: std::sync::atomic::AtomicU64::new(0), retire_small: VecDeque::new(), retire_placed: VecDeque::new(), known: Known::default(), dropper: Dropper::new() })
     }
 
     pub(crate) fn urgent_gate(&self) -> std::sync::Arc<crate::submit::UrgentGate> {
@@ -4556,11 +4562,24 @@ impl D3dCard {
             TEX_WHOLE.hit();
         }
         let (mips, subs) = (levels.len() as u32, levels.len() as u32 * slices);
-        let (mut tiling, mut packed, mut n) = (if reserved { vec![D3D12_SUBRESOURCE_TILING::default(); subs as usize] } else { Vec::new() }, D3D12_PACKED_MIP_INFO::default(), subs);
         let t0 = std::time::Instant::now();
-        if reserved {
-            unsafe { self.device.GetResourceTiling(&res, None, Some(&mut packed), None, Some(&mut n), 0, tiling.as_mut_ptr()) };
-        }
+        let (tiling, packed) = if reserved {
+            let tkey = (desc.Dimension.0, reserved_key(&desc));
+            if let Some((cached_packed, cached_tiling)) = self.tiling_cache.get(&tkey) {
+                (cached_tiling.clone(), *cached_packed)
+            } else {
+                let mut tiling = vec![D3D12_SUBRESOURCE_TILING::default(); subs as usize];
+                let mut packed = D3D12_PACKED_MIP_INFO::default();
+                let mut n = subs;
+                unsafe { self.device.GetResourceTiling(&res, None, Some(&mut packed), None, Some(&mut n), 0, tiling.as_mut_ptr()) };
+                if self.tiling_cache.len() < 4096 {
+                    self.tiling_cache.insert(tkey, (packed, tiling.clone()));
+                }
+                (tiling, packed)
+            }
+        } else {
+            (Vec::new(), D3D12_PACKED_MIP_INFO::default())
+        };
         let t1 = std::time::Instant::now();
         mem::set_home(va as usize, len as usize, &res, 0);
         host::meter::count("stream: a texture description under the wire lock, microseconds: of the first, the tiling asked of Direct3D", (t1 - t0).as_micros() as u64, false);
@@ -5195,7 +5214,7 @@ impl D3dCard {
         let t = std::time::Instant::now();
         self.compacting = true;
         let tex_moved = self.compact_texture_heaps(max_heaps, max_used_quarters, keep_free, max_tex_items, allow_inline_create, t, max_hold).unwrap_or(0);
-        let win_moved = if max_hold.is_some_and(|lim| t.elapsed() >= lim) {
+        let win_moved = if max_hold.is_some_and(|lim| t.elapsed() >= lim || crate::wire::game_waiting()) {
             COMPACT_BUDGET_PAUSED.hit();
             0
         } else {
@@ -5276,7 +5295,7 @@ impl D3dCard {
         }
         let mut planned: Vec<TexMove> = Vec::with_capacity(items.len());
         for (va, sub_opt) in items {
-            if !planned.is_empty() && max_hold.is_some_and(|lim| started.elapsed() >= lim) {
+            if !planned.is_empty() && max_hold.is_some_and(|lim| started.elapsed() >= lim || crate::wire::game_waiting()) {
                 partial = true;
                 COMPACT_BUDGET_PAUSED.hit();
                 break;
@@ -5497,7 +5516,7 @@ impl D3dCard {
         let chunk_size = if max_hold.is_some() { 64usize } else { TILE_CHUNK as usize };
         let mut total_moved = 0u64;
         for chunk in tiles.chunks(chunk_size) {
-            if total_moved > 0 && max_hold.is_some_and(|lim| started.elapsed() >= lim) {
+            if total_moved > 0 && max_hold.is_some_and(|lim| started.elapsed() >= lim || crate::wire::game_waiting()) {
                 partial = true;
                 COMPACT_BUDGET_PAUSED.hit();
                 break;
@@ -6931,7 +6950,12 @@ mod tests {
         // and not releasable as they are (what moving its one tile away would give back).
         let f = card.tiles.fill();
         assert_eq!((f.empty, f.partly_free, f.quarters), (0, TILE_CHUNK - 1, [1, 0, 0, 1]));
-        assert!(card.fill_line().starts_with("textures held 128 MB, free 63 MB, of it 63 MB inside 2 heaps not wholly free (by used quarter [1, 0, 0, 1]) and 0 MB in 0 wholly free; window held 0 MB"), "{}", card.fill_line());
+        let held_mb = (2 * TILE_CHUNK * crate::pool::TILE) >> 20;
+        let free_mb = ((TILE_CHUNK - 1) * crate::pool::TILE) >> 20;
+        let want_prefix = format!(
+            "textures held {held_mb} MB, free {free_mb} MB, of it {free_mb} MB inside 2 heaps not wholly free (by used quarter [1, 0, 0, 1]) and 0 MB in 0 wholly free; window held 0 MB"
+        );
+        assert!(card.fill_line().starts_with(&want_prefix), "{}", card.fill_line());
         assert_eq!(card.give_spares(), 0, "a heap with one live tile stays");
         assert!(card.tile_heaps.iter().all(|h| h.is_some()));
         // Its tile let go behind a copy not yet passed (the fence's next value).
@@ -7897,8 +7921,8 @@ mod fill_tests {
         let va2 = va1 + 0x0100_0000;
         let d = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 512,
-            Height: 512,
+            Width: 1024,
+            Height: 1024,
             DepthOrArraySize: 1,
             MipLevels: 4,
             Format: DXGI_FORMAT_BC7_UNORM,
@@ -7909,6 +7933,7 @@ mod fill_tests {
         let mut ids = 0u64;
         card.texture(va1, &d, &mut |_, _| { ids += 1; ids });
         assert!(card.textures[&va1].reserved);
+        assert_eq!(card.tiling_cache.len(), 1, "first reserved texture caches GetResourceTiling result");
         card.drop_texture(va1);
         assert_eq!(card.retire_reserved.len(), 1);
         // Advance copy fence past retire point and reclaim.
@@ -7926,6 +7951,7 @@ mod fill_tests {
         card.texture(va2, &d, &mut |_, _| { ids += 1; ids });
         assert_eq!(RESERVED_REUSED.get(), before + 1, "second texture reused pooled reserved shell");
         assert_eq!(card.free_reserved_count, 0);
+        assert_eq!(card.tiling_cache.len(), 1, "second texture reused cached GetResourceTiling entry");
         mem::clear_home(0, 0);
     }
 

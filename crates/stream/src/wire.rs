@@ -346,6 +346,13 @@ static LONG_WAITS: host::Counter = host::Counter::new("stream: holds of the wire
 static GAME_LONG_WIRE_WAITS: host::Counter = host::Counter::new("stream: game-thread wire lock waits >= 5 ms");
 static GAME_SPIN_WON: host::Counter = host::Counter::new("stream: game-thread wire lock contentions won in brief spin without kernel sleep");
 static LET_GAME_IN: host::Counter = host::Counter::new("stream: conversion batches that gave up the wire lock between two of their jobs to a waiting game thread");
+static LET_GAME_IN_BG: host::Counter = host::Counter::new("stream: arrival batches that gave up the wire lock between items to a waiting game thread");
+
+/// True when at least one game thread is waiting on `wire_lock`.
+#[inline]
+pub(crate) fn game_waiting() -> bool {
+    GAME_WAITING.load(std::sync::atomic::Ordering::Acquire) > 0
+}
 
 /// Between two jobs a conversion task does under one hold of the lock: a game thread blocked on
 /// the lock takes it first. The task lets go and takes the lock again as any task does, behind the
@@ -1592,7 +1599,7 @@ fn on_gpu_use(u: gfx::GpuUse) {
             }
             // The card texture or shared heap a new description needs is made between two takes of
             // the lock, not under it (run 17: this site held the lock 13.8 s, creation inside it).
-            let pre = {
+            let mut pre = {
                 let mut g = wire_lock!();
                 let Some(l) = live(&mut g) else { return };
                 match premake(l, va, &desc) {
@@ -1606,55 +1613,82 @@ fn on_gpu_use(u: gfx::GpuUse) {
                     other => other,
                 }
             };
-            match pre {
-                crate::card::Pre::Heap(h) => {
-                    let t_mk = std::time::Instant::now();
-                    let kind = h.kind();
-                    let is_placed = h.is_placed();
-                    let _flight = HEAP_MAKING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
-                    // Re-check under single-flight gate: another thread may already have added a heap.
-                    let needed = {
-                        let mut g = wire_lock!();
-                        live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| h.recheck_needed(c))
-                    };
-                    let heap = match needed {
-                        Some((dev, tiles)) => crate::card::PreHeap::make_with(&dev, tiles, is_placed),
-                        None => {
-                            crate::card::D3dCard::note_heap_race_saved();
-                            None
-                        }
-                    };
-                    let made_us = t_mk.elapsed().as_micros() as u64;
-                    if heap.is_some() {
-                        host::frames::add_tex_make_us(made_us);
-                    }
-                    let work = {
-                        let mut g = wire_lock!();
-                        let Some(l) = live(&mut g) else { return };
-                        if let (Some((heap_obj, tiles, placed)), Some(c)) = (heap, l.card.as_mut()) {
-                            if placed {
-                                c.add_placed_heap(heap_obj, tiles);
-                            } else {
-                                c.add_small_heap(heap_obj, tiles);
+            // After creating a shared heap off-lock (`Pre::Heap`), re-run `premake` so
+            // `CreatePlacedResource2` ALSO runs off `wire_lock` via `Pre::Make` instead of inline.
+            for attempt in 0..2 {
+                match pre {
+                    crate::card::Pre::Heap(h) => {
+                        let t_mk = std::time::Instant::now();
+                        let kind = h.kind();
+                        let is_placed = h.is_placed();
+                        let _flight = HEAP_MAKING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+                        // Re-check under single-flight gate: another thread may already have added a heap.
+                        let needed = {
+                            let mut g = wire_lock!();
+                            live(&mut g).and_then(|l| l.card.as_ref()).and_then(|c| h.recheck_needed(c))
+                        };
+                        let heap = match needed {
+                            Some((dev, tiles)) => crate::card::PreHeap::make_with(&dev, tiles, is_placed),
+                            None => {
+                                crate::card::D3dCard::note_heap_race_saved();
+                                None
                             }
+                        };
+                        let made_us = t_mk.elapsed().as_micros() as u64;
+                        if heap.is_some() {
+                            host::frames::add_tex_make_us(made_us);
                         }
-                        describe_texture(l, va, desc, None)
-                    };
-                    drop(_flight);
-                    work.dispatch();
+                        let next = {
+                            let mut g = wire_lock!();
+                            let Some(l) = live(&mut g) else { return };
+                            if let (Some((heap_obj, tiles, placed)), Some(c)) = (heap, l.card.as_mut()) {
+                                if placed {
+                                    c.add_placed_heap(heap_obj, tiles);
+                                } else {
+                                    c.add_small_heap(heap_obj, tiles);
+                                }
+                            }
+                            if attempt == 0 {
+                                match premake(l, va, &desc) {
+                                    crate::card::Pre::Nothing => {
+                                        drop(g);
+                                        drop(_flight);
+                                        return;
+                                    }
+                                    crate::card::Pre::Here => {
+                                        let work = describe_texture(l, va, desc, None);
+                                        drop(g);
+                                        drop(_flight);
+                                        work.dispatch();
+                                        return;
+                                    }
+                                    other => Some(other),
+                                }
+                            } else {
+                                let work = describe_texture(l, va, desc, None);
+                                drop(g);
+                                drop(_flight);
+                                work.dispatch();
+                                return;
+                            }
+                        };
+                        drop(_flight);
+                        pre = next.unwrap();
+                    }
+                    crate::card::Pre::Make(p) => {
+                        let t_mk = std::time::Instant::now();
+                        let made = p.make();
+                        host::frames::add_tex_make_us(t_mk.elapsed().as_micros() as u64);
+                        let work = {
+                            let mut g = wire_lock!();
+                            let Some(l) = live(&mut g) else { return };
+                            describe_texture(l, va, desc, made)
+                        };
+                        work.dispatch();
+                        return;
+                    }
+                    crate::card::Pre::Nothing | crate::card::Pre::Here => return,
                 }
-                crate::card::Pre::Make(p) => {
-                    let t_mk = std::time::Instant::now();
-                    let made = p.make();
-                    host::frames::add_tex_make_us(t_mk.elapsed().as_micros() as u64);
-                    let work = {
-                        let mut g = wire_lock!();
-                        let Some(l) = live(&mut g) else { return };
-                        describe_texture(l, va, desc, made)
-                    };
-                    work.dispatch();
-                }
-                crate::card::Pre::Nothing | crate::card::Pre::Here => unreachable!(),
             }
         }
     }
@@ -2136,39 +2170,58 @@ pub fn arrived_batch(items: &[Arrived]) {
     if !any_live {
         return;
     }
-    let work = {
-        let g = wire_lock!(bg);
-        let mut g = if need > 0 { window_tiles_ahead(g, need) } else { g };
+    let mut g = wire_lock!(bg);
+    let mut rem_need = need;
+    if rem_need > 0 {
+        g = window_tiles_ahead(g, rem_need);
+    }
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 && game_waiting() {
+            let work = live(&mut g).map(report);
+            drop(g);
+            if let Some(w) = work {
+                w.dispatch();
+            }
+            LET_GAME_IN_BG.hit();
+            g = wire_lock!(bg);
+            if rem_need > 0 {
+                g = window_tiles_ahead(g, rem_need);
+            }
+        }
         let Some(l) = live(&mut g) else { return };
-        for item in items {
-            match item {
-                Arrived::At { va, len } => {
-                    let base = if *va >= l.cpu && *va < l.cpu + l.window {
-                        l.cpu
-                    } else if *va >= l.gpu && *va < l.gpu + l.window {
-                        l.gpu
-                    } else {
-                        continue;
-                    };
-                    match l.card.as_mut() {
-                        Some(c) => l.pool.arrived_span(*va - base, *len, &at, c),
-                        None => l.pool.arrived_span(*va - base, *len, &at, &mut NoCard),
-                    }
+        match item {
+            Arrived::At { va, len } => {
+                let base = if *va >= l.cpu && *va < l.cpu + l.window {
+                    l.cpu
+                } else if *va >= l.gpu && *va < l.gpu + l.window {
+                    l.gpu
+                } else {
+                    continue;
+                };
+                let tiles = ((*va + *len).div_ceil(crate::pool::TILE)).saturating_sub(*va / crate::pool::TILE);
+                rem_need = rem_need.saturating_sub(tiles);
+                match l.card.as_mut() {
+                    Some(c) => l.pool.arrived_span(*va - base, *len, &at, c),
+                    None => l.pool.arrived_span(*va - base, *len, &at, &mut NoCard),
                 }
-                Arrived::Pages { idx, off, len } => {
-                    if idx.is_empty() {
-                        continue;
-                    }
-                    match l.card.as_mut() {
-                        Some(c) => l.pool.arrived(idx, *off, *len, &at, c),
-                        None => l.pool.arrived(idx, *off, *len, &at, &mut NoCard),
-                    }
+            }
+            Arrived::Pages { idx, off, len } => {
+                if idx.is_empty() {
+                    continue;
+                }
+                rem_need = rem_need.saturating_sub(idx.len() as u64);
+                match l.card.as_mut() {
+                    Some(c) => l.pool.arrived(idx, *off, *len, &at, c),
+                    None => l.pool.arrived(idx, *off, *len, &at, &mut NoCard),
                 }
             }
         }
-        report(l)
-    };
-    work.dispatch();
+    }
+    let work = live(&mut g).map(report);
+    drop(g);
+    if let Some(w) = work {
+        w.dispatch();
+    }
 }
 
 pub fn arrived_at(va: u64, len: u64) {
