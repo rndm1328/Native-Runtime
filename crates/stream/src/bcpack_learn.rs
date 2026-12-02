@@ -152,7 +152,7 @@ fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
 /// Solves a 64-entry 3-bit pair rank table (`rank4`, `rank5`, `rank3a`) purely from high-contrast
 /// 8-step (`a0 > a1`) spatial co-occurrence (`h_co`, `v_co`, `f0`), breaking the `x <-> 7 - x`
 /// global reflection symmetry using 6-step (`a0 < a1`) brightness order (`5 < 0 < 1 < 2 < 3 < 4 < 7 < 6`)
-/// and constant-block (`a0 == a1`) identity (`0`).
+/// first and falling back to constant-block (`a0 == a1`) identity (`0`) only when 6-step blocks are absent.
 /// Each output byte encodes `(hi_pixel << 4) | lo_pixel` with `lo, hi in 0..8`.
 fn solve_pair_rank(
     h_co: &[[u64; 64]; 64],
@@ -166,25 +166,15 @@ fn solve_pair_rank(
     // 64 possible (lo, hi) pairs encoded as index 0..64 (`lo + 8*hi`).
     let unpack = |v: usize| -> (u8, u8) { ((v & 7) as u8, (v >> 3) as u8) };
 
-    // Brightness order in BC4 6-step mode (a0 < a1):
-    // index 5 = 0.0 (pos 0), 0 = a0 (pos 1), 1..4 = ramp (pos 2..5), 7 = a1 (pos 6), 6 = 1.0 (pos 7).
-    const POS6: [u8; 8] = [1, 2, 3, 4, 5, 0, 7, 6];
-
-    // Precompute 64x64 pairwise scores for 8-step linear mode and 6-step mode.
+    // Precompute 64x64 pairwise scores for 8-step linear fallback.
     let mut sh = [[0i64; 64]; 64];
     let mut sv = [[0i64; 64]; 64];
     let mut u_int = [0i64; 64];
-    let mut sh6 = [[0i64; 64]; 64];
-    let mut sv6 = [[0i64; 64]; 64];
-    let mut u6 = [0i64; 64];
 
     for u in 0..64 {
         let (u0, u1) = unpack(u);
         let di = i64::from(u0.abs_diff(u1));
         u_int[u] = if di == 0 { 6 } else { 3 - di * 2 };
-        let (p0, p1) = (POS6[usize::from(u0)], POS6[usize::from(u1)]);
-        let di6 = i64::from(p0.abs_diff(p1));
-        u6[u] = if di6 == 0 { 6 } else { 3 - di6 * 2 };
         for v in 0..64 {
             let (v0, v1) = unpack(v);
             let dh = i64::from(u1.abs_diff(v0));
@@ -192,73 +182,296 @@ fn solve_pair_rank(
             let dv0 = i64::from(u0.abs_diff(v0));
             let dv1 = i64::from(u1.abs_diff(v1));
             sv[u][v] = (if dv0 == 0 { 4 } else { 2 - dv0 * 2 }) + (if dv1 == 0 { 4 } else { 2 - dv1 * 2 });
-
-            let (q0, q1) = (POS6[usize::from(v0)], POS6[usize::from(v1)]);
-            let dh6 = i64::from(p1.abs_diff(q0));
-            sh6[u][v] = if dh6 == 0 { 6 } else { 3 - dh6 * 2 };
-            let dv60 = i64::from(p0.abs_diff(q0));
-            let dv61 = i64::from(p1.abs_diff(q1));
-            sv6[u][v] = (if dv60 == 0 { 4 } else { 2 - dv60 * 2 }) + (if dv61 == 0 { 4 } else { 2 - dv61 * 2 });
         }
     }
 
-    // Stage 1: solve the 8-step linear ordering purely from high-contrast 8-step blocks (`a0 > a1`).
-    // This recovers the 0..7 ramp cleanly up to the single global reflection `x <-> 7 - x`.
-    let mut unary = [[0i64; 64]; 64];
-    for s in 0..64 {
-        let w0 = f0[s] as i64;
-        for v in 0..64 {
-            unary[s][v] = w0 * u_int[v];
+    let mut row_h = [0u64; 64];
+    let mut row_v = [0u64; 64];
+    let mut row_hv = [0u64; 64];
+    let mut tot_hv = 0u64;
+    for a in 0..64 {
+        for b in 0..64 {
+            let wh = h_co[a][b];
+            let wv = v_co[a][b];
+            row_h[a] += wh;
+            row_h[b] += wh;
+            row_v[a] += wv;
+            row_v[b] += wv;
+            row_hv[a] += wh + wv;
+            row_hv[b] += wh + wv;
+            tot_hv += wh + wv;
         }
     }
+    let max_f0 = f0.iter().copied().max().unwrap_or(0);
+    let max_rhv = row_hv.iter().copied().max().unwrap_or(0) as f64;
+    let active_syms: Vec<usize> = (0..64).filter(|&s| f0[s] > 0 && row_hv[s] > 0).collect();
 
-    // Initial assignment: smooth values matched to most frequent symbols.
-    let mut vals: Vec<usize> = (0..64).collect();
-    vals.sort_by_key(|&v| {
-        let (a, b) = unpack(v);
-        let diff = a.abs_diff(b);
-        let edge = a.min(7 - a) + b.min(7 - b);
-        (diff, edge, a, b)
-    });
-    let mut syms: Vec<usize> = (0..64).collect();
-    syms.sort_by(|&a, &b| f0[b].cmp(&f0[a]).then(a.cmp(&b)));
+    // Stage 1: Exact Held-Karp Constant-8 Chain + EM-PMI Hungarian when enough symbols are active.
     let mut map = [0usize; 64];
-    for (&s, &v) in syms.iter().zip(vals.iter()) {
-        map[s] = v;
-    }
-
-    let contrib = |s: usize, val: usize, cur: &[usize; 64]| -> i64 {
-        let mut acc = unary[s][val];
-        for t in 0..64 {
-            let tv = if t == s { val } else { cur[t] };
-            let h1 = h_co[s][t] as i64;
-            if h1 != 0 { acc += h1 * sh[val][tv]; }
-            let v1 = v_co[s][t] as i64;
-            if v1 != 0 { acc += v1 * sv[val][tv]; }
-            if t != s {
-                let h2 = h_co[t][s] as i64;
-                if h2 != 0 { acc += h2 * sh[tv][val]; }
-                let v2 = v_co[t][s] as i64;
-                if v2 != 0 { acc += v2 * sv[tv][val]; }
+    let solved_em = if tot_hv > 0 && active_syms.len() >= 8 {
+        // Consider all non-negligible symbols (>= max_f0 / 10_000) so rarer interior constant
+        // pairs in skewed alpha distributions (like BC3 alpha) are never truncated out, while
+        // bounded Bayesian smoothing blocks tiny-sample noise without crushing valid interior pairs.
+        let min_f = (max_f0 / 10_000).max(1);
+        let mut cand_c: Vec<usize> = active_syms.iter().copied().filter(|&s| f0[s] >= min_f).collect();
+        if cand_c.len() < 8 {
+            cand_c = active_syms.clone();
+        }
+        let smooth = (max_rhv * 0.00005).clamp(16.0, 200.0);
+        // Constant pairs (k, k) repeat cleanly horizontally (h[a][a] high), whereas non-constant
+        // horizontal-edge pairs (a, b) with a != b rarely self-transition horizontally.
+        cand_c.sort_by(|&a, &b| {
+            let ra = (2.0 * h_co[a][a] as f64 + 0.5 * v_co[a][a] as f64)
+                / (row_h[a] as f64 + 0.25 * row_v[a] as f64 + smooth);
+            let rb = (2.0 * h_co[b][b] as f64 + 0.5 * v_co[b][b] as f64)
+                / (row_h[b] as f64 + 0.25 * row_v[b] as f64 + smooth);
+            rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b))
+        });
+        let c8: [usize; 8] = std::array::from_fn(|i| cand_c[i]);
+        let tot_hv_f = tot_hv.max(1) as f64;
+        // 2-hop transition profile cosine similarity across all 64 symbols complements direct 1-hop PMI
+        // when constant pairs transition primarily through intermediate ramp pairs.
+        let mut prof8 = [[0.0f64; 64]; 8];
+        let mut norm8_p = [0.0f64; 8];
+        for i in 0..8 {
+            let ci = c8[i];
+            let mut n2 = 0.0;
+            for m in 0..64 {
+                if m == ci {
+                    continue;
+                }
+                let w = (h_co[ci][m] + h_co[m][ci] + v_co[ci][m] + v_co[m][ci]) as f64;
+                prof8[i][m] = w;
+                n2 += w * w;
+            }
+            norm8_p[i] = n2.sqrt().max(1e-12);
+        }
+        let mut pmi8 = [[0.0f64; 8]; 8];
+        for i in 0..8 {
+            for j in 0..8 {
+                let sab = (h_co[c8[i]][c8[j]] + h_co[c8[j]][c8[i]] + v_co[c8[i]][c8[j]] + v_co[c8[j]][c8[i]]) as f64;
+                let pa = (row_hv[c8[i]] as f64) / (2.0 * tot_hv_f);
+                let pb = (row_hv[c8[j]] as f64) / (2.0 * tot_hv_f);
+                let pmi = ((sab / (2.0 * tot_hv_f) + 1e-12) / (pa * pb + 1e-12)).ln();
+                let dot: f64 = (0..64).map(|m| prof8[i][m] * prof8[j][m]).sum();
+                let cos2 = dot / (norm8_p[i] * norm8_p[j]);
+                pmi8[i][j] = pmi + 4.0 * cos2;
             }
         }
-        acc
-    };
-
-    let score8 = |cur: &[usize; 64]| -> i64 {
-        let mut tot = 0i64;
-        for a in 0..64 {
-            let va = cur[a];
-            tot += unary[a][va];
-            for b in 0..64 {
-                let vb = cur[b];
-                tot += (h_co[a][b] as i64) * sh[va][vb] + (v_co[a][b] as i64) * sv[va][vb];
+        // Held-Karp exact DP for maximum-weight Hamiltonian path on the 8 constant pairs.
+        let mut dp = [[f64::NEG_INFINITY; 8]; 256];
+        let mut par = [[255usize; 8]; 256];
+        for i in 0..8 {
+            dp[1 << i][i] = 0.0;
+        }
+        for mask in 1..256usize {
+            for last in 0..8 {
+                if dp[mask][last] == f64::NEG_INFINITY {
+                    continue;
+                }
+                for nxt in 0..8 {
+                    if mask & (1 << nxt) != 0 {
+                        continue;
+                    }
+                    let v = dp[mask][last] + pmi8[last][nxt];
+                    if v > dp[mask | (1 << nxt)][nxt] {
+                        dp[mask | (1 << nxt)][nxt] = v;
+                        par[mask | (1 << nxt)][nxt] = last;
+                    }
+                }
             }
         }
-        tot
+        let mut end = (0..8)
+            .max_by(|&a, &b| dp[255][a].partial_cmp(&dp[255][b]).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or(0);
+        let mut chain = [0usize; 8];
+        let mut m = 255usize;
+        for pos in (0..8).rev() {
+            chain[pos] = c8[end];
+            let prev = par[m][end];
+            m ^= 1 << end;
+            end = prev;
+        }
+
+        // Bootstrap 64x64 Hungarian assignment from directional PMI to C0..C7.
+        let mut cost64 = vec![vec![0i64; 64]; 64];
+        for s in 0..64 {
+            let fs = row_hv[s].max(1) as f64;
+            let mut p0_sc = [0.0f64; 8];
+            let mut p1_sc = [0.0f64; 8];
+            for v in 0..8 {
+                let ck = chain[v];
+                let fc = row_hv[ck].max(1) as f64;
+                let l = ((h_co[ck][s] as f64 + 0.5) / (fc * fs)).ln();
+                let r = ((h_co[s][ck] as f64 + 0.5) / (fc * fs)).ln();
+                let vt = ((v_co[ck][s] as f64 + v_co[s][ck] as f64 + 0.5) / (2.0 * fc * fs)).ln();
+                p0_sc[v] = l + 0.7 * vt;
+                p1_sc[v] = r + 0.7 * vt;
+            }
+            let conf = (f0[s] as f64 + 1.0).ln();
+            for u in 0..64 {
+                let (a, b) = (u & 7, u >> 3);
+                let sc = p0_sc[a] + p1_sc[b] - 0.15 * (a.abs_diff(b) as f64);
+                cost64[s][u] = -(sc * conf * 100_000.0) as i64;
+            }
+        }
+        let a0 = min_cost_assign(&cost64, 64);
+        for s in 0..64 {
+            map[s] = a0[s];
+        }
+
+        // 12 iterations of 8x8 EM-PMI Hungarian with learned horizontal/vertical transition kernels
+        // and internal pair smoothness prior.
+        let norm8 = |mat: &[[f64; 8]; 8]| -> [[f64; 8]; 8] {
+            let mut tot = 0.0;
+            let mut r = [0.0; 8];
+            let mut c = [0.0; 8];
+            for i in 0..8 {
+                for j in 0..8 {
+                    tot += mat[i][j];
+                    r[i] += mat[i][j];
+                    c[j] += mat[i][j];
+                }
+            }
+            let mut out = [[0.0; 8]; 8];
+            for i in 0..8 {
+                for j in 0..8 {
+                    out[i][j] = ((mat[i][j] * tot) / (r[i] * c[j])).ln();
+                }
+            }
+            out
+        };
+        for _it in 0..12 {
+            let mut ah = [[0.5f64; 8]; 8];
+            let mut av = [[0.5f64; 8]; 8];
+            for a in 0..64 {
+                let (a0, a1) = (map[a] & 7, map[a] >> 3);
+                for b in 0..64 {
+                    let (b0, b1) = (map[b] & 7, map[b] >> 3);
+                    let wh = h_co[a][b] as f64;
+                    if wh > 0.0 {
+                        ah[a1][b0] += wh;
+                    }
+                    let wv = v_co[a][b] as f64;
+                    if wv > 0.0 {
+                        av[a0][b0] += wv;
+                        av[a1][b1] += wv;
+                    }
+                }
+            }
+            let lh = norm8(&ah);
+            let lv = norm8(&av);
+            for s in 0..64 {
+                let (mut nl, mut nr) = ([0.0; 8], [0.0; 8]);
+                let (mut nt0, mut nt1, mut nb0, mut nb1) = ([0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8]);
+                let (mut wl, mut wr, mut wt, mut wb) = (0.0, 0.0, 0.0, 0.0);
+                for t in 0..64 {
+                    let (t0, t1) = (map[t] & 7, map[t] >> 3);
+                    if h_co[t][s] > 0 {
+                        let w = h_co[t][s] as f64;
+                        nl[t1] += w;
+                        wl += w;
+                    }
+                    if h_co[s][t] > 0 {
+                        let w = h_co[s][t] as f64;
+                        nr[t0] += w;
+                        wr += w;
+                    }
+                    if v_co[t][s] > 0 {
+                        let w = v_co[t][s] as f64;
+                        nt0[t0] += w;
+                        nt1[t1] += w;
+                        wt += w;
+                    }
+                    if v_co[s][t] > 0 {
+                        let w = v_co[s][t] as f64;
+                        nb0[t0] += w;
+                        nb1[t1] += w;
+                        wb += w;
+                    }
+                }
+                let mut sc0 = [0.0f64; 8];
+                let mut sc1 = [0.0f64; 8];
+                for x in 0..8 {
+                    for y in 0..8 {
+                        if wl > 0.0 {
+                            sc0[x] += (nl[y] / wl) * lh[y][x];
+                        }
+                        if wr > 0.0 {
+                            sc1[x] += (nr[y] / wr) * lh[x][y];
+                        }
+                        if wt > 0.0 {
+                            sc0[x] += (nt0[y] / wt) * lv[y][x];
+                            sc1[x] += (nt1[y] / wt) * lv[y][x];
+                        }
+                        if wb > 0.0 {
+                            sc0[x] += (nb0[y] / wb) * lv[x][y];
+                            sc1[x] += (nb1[y] / wb) * lv[x][y];
+                        }
+                    }
+                }
+                let conf = (f0[s] as f64 + 1.0).ln();
+                for u in 0..64 {
+                    let (a, b) = (u & 7, u >> 3);
+                    let sc = sc0[a] + sc1[b] + 0.40 * lh[a][b];
+                    cost64[s][u] = -(sc * conf * 100_000.0) as i64;
+                }
+            }
+            let asg = min_cost_assign(&cost64, 64);
+            let mut changed = false;
+            for s in 0..64 {
+                if map[s] != asg[s] {
+                    map[s] = asg[s];
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        true
+    } else {
+        false
     };
 
-    let hill_climb = |map: &mut [usize; 64]| {
+    if !solved_em {
+        // Fallback 2-opt hill climb for tiny/synthetic inputs with fewer than 8 active symbols.
+        let mut unary = [[0i64; 64]; 64];
+        for s in 0..64 {
+            let w0 = f0[s] as i64;
+            for v in 0..64 {
+                unary[s][v] = w0 * u_int[v];
+            }
+        }
+        let mut vals: Vec<usize> = (0..64).collect();
+        vals.sort_by_key(|&v| {
+            let (a, b) = unpack(v);
+            let diff = a.abs_diff(b);
+            let edge = a.min(7 - a) + b.min(7 - b);
+            (diff, edge, a, b)
+        });
+        let mut syms: Vec<usize> = (0..64).collect();
+        syms.sort_by(|&a, &b| f0[b].cmp(&f0[a]).then(a.cmp(&b)));
+        for (&s, &v) in syms.iter().zip(vals.iter()) {
+            map[s] = v;
+        }
+        let contrib = |s: usize, val: usize, cur: &[usize; 64]| -> i64 {
+            let mut acc = unary[s][val];
+            for t in 0..64 {
+                let tv = if t == s { val } else { cur[t] };
+                let h1 = h_co[s][t] as i64;
+                if h1 != 0 { acc += h1 * sh[val][tv]; }
+                let v1 = v_co[s][t] as i64;
+                if v1 != 0 { acc += v1 * sv[val][tv]; }
+                if t != s {
+                    let h2 = h_co[t][s] as i64;
+                    if h2 != 0 { acc += h2 * sh[tv][val]; }
+                    let v2 = v_co[t][s] as i64;
+                    if v2 != 0 { acc += v2 * sv[tv][val]; }
+                }
+            }
+            acc
+        };
         for _iter in 0..40 {
             let mut improved = false;
             for a in 0..64 {
@@ -268,13 +481,13 @@ fn solve_pair_rank(
                         + (h_co[b][a] as i64) * sh[vb][va]
                         + (v_co[a][b] as i64) * sv[va][vb]
                         + (v_co[b][a] as i64) * sv[vb][va];
-                    let before = contrib(a, va, map) + contrib(b, vb, map) - cross_before;
+                    let before = contrib(a, va, &map) + contrib(b, vb, &map) - cross_before;
                     map.swap(a, b);
                     let cross_after = (h_co[a][b] as i64) * sh[vb][va]
                         + (h_co[b][a] as i64) * sh[va][vb]
                         + (v_co[a][b] as i64) * sv[vb][va]
                         + (v_co[b][a] as i64) * sv[va][vb];
-                    let after = contrib(a, vb, map) + contrib(b, va, map) - cross_after;
+                    let after = contrib(a, vb, &map) + contrib(b, va, &map) - cross_after;
                     if after > before {
                         improved = true;
                     } else {
@@ -286,67 +499,64 @@ fn solve_pair_rank(
                 break;
             }
         }
-    };
-
-    hill_climb(&mut map);
-
-    // Check cyclic shifts x pixel-swap on the 8-step objective to escape shifted local optima.
-    let mut best8 = map;
-    let mut best8_sc = score8(&best8);
-    for shift in 0..8u8 {
-        for sw in [false, true] {
-            if shift == 0 && !sw {
-                continue;
-            }
-            let mut cand = [0usize; 64];
-            for s in 0..64 {
-                let (mut a, mut b) = unpack(map[s]);
-                a = (a + shift) & 7;
-                b = (b + shift) & 7;
-                if sw {
-                    std::mem::swap(&mut a, &mut b);
-                }
-                cand[s] = usize::from(a) | (usize::from(b) << 3);
-            }
-            hill_climb(&mut cand);
-            let sc = score8(&cand);
-            if sc > best8_sc {
-                best8_sc = sc;
-                best8 = cand;
-            }
-        }
     }
-    map = best8;
 
-    // Stage 2: break the exact `x <-> 7 - x` 8-step reflection symmetry using constant blocks
-    // (`a0 == a1` emits `(0, 0)`) and 6-step mode (`a0 < a1` has asymmetric order POS6).
+    // Stage 2: break the exact `x <-> 7 - x` 8-step reflection symmetry.
+    // In 6-step mode (`a0 < a1`), `POS6` has 7 adjacent pairs: 3 are reflection-invariant
+    // (`(0,1)`, `(3,4)`, `(7,6)`), 1 collides with sharp `0.0 <-> 1.0` cutout edges (`(1,2)` is
+    // the reflection of `(6,5)`), and 3 (`(0,5)`, `(2,3)`, `(4,7)`) are strictly asymmetric
+    // true-orientation signals across both smooth 6-step ramps and binary cutout masks.
+    let is_pure_pos6_adj = |a: u8, b: u8| -> bool {
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        matches!((lo, hi), (0, 5) | (2, 3) | (4, 7))
+    };
     let mut flipped = [0usize; 64];
     for s in 0..64 {
         let (a, b) = unpack(map[s]);
         flipped[s] = usize::from(7 - a) | (usize::from(7 - b) << 3);
     }
-    let orient_score = |cur: &[usize; 64]| -> i128 {
-        let sum_eq: u64 = f_eq.iter().sum();
-        if sum_eq > 0 {
-            let eq0: u64 = (0..64).filter(|&s| cur[s] == 0).map(|s| f_eq[s]).sum();
-            let eq7: u64 = (0..64).filter(|&s| cur[s] == 63).map(|s| f_eq[s]).sum();
-            if eq0 != eq7 {
-                return i128::from(eq0) - i128::from(eq7);
-            }
-        }
+    let sum_f6: u64 = f6.iter().sum();
+    let score_f6 = |cur: &[usize; 64]| -> i128 {
         let mut sc = 0i128;
         for a in 0..64 {
-            let va = cur[a];
-            sc += i128::from(f6[a]) * i128::from(u6[va]);
+            let (u0, u1) = unpack(cur[a]);
+            if is_pure_pos6_adj(u0, u1) {
+                sc += i128::from(f6[a]);
+            }
             for b in 0..64 {
-                let vb = cur[b];
-                if h6[a][b] != 0 { sc += i128::from(h6[a][b]) * i128::from(sh6[va][vb]); }
-                if v6[a][b] != 0 { sc += i128::from(v6[a][b]) * i128::from(sv6[va][vb]); }
+                if h6[a][b] == 0 && v6[a][b] == 0 {
+                    continue;
+                }
+                let (v0, v1) = unpack(cur[b]);
+                if h6[a][b] != 0 && is_pure_pos6_adj(u1, v0) {
+                    sc += i128::from(h6[a][b]);
+                }
+                if v6[a][b] != 0 {
+                    let sv = i128::from(is_pure_pos6_adj(u0, v0)) + i128::from(is_pure_pos6_adj(u1, v1));
+                    if sv != 0 {
+                        sc += i128::from(v6[a][b]) * sv;
+                    }
+                }
             }
         }
         sc
     };
-    let best_map = if orient_score(&flipped) > orient_score(&map) { flipped } else { map };
+    let use_flipped = if sum_f6 >= 64 {
+        let s_map = score_f6(&map);
+        let s_flip = score_f6(&flipped);
+        if s_map != s_flip {
+            s_flip > s_map
+        } else {
+            let eq_map: u64 = (0..64).filter(|&s| map[s] == 0).map(|s| f_eq[s]).sum();
+            let eq_flip: u64 = (0..64).filter(|&s| flipped[s] == 0).map(|s| f_eq[s]).sum();
+            eq_flip > eq_map
+        }
+    } else {
+        let eq_map: u64 = (0..64).filter(|&s| map[s] == 0).map(|s| f_eq[s]).sum();
+        let eq_flip: u64 = (0..64).filter(|&s| flipped[s] == 0).map(|s| f_eq[s]).sum();
+        eq_flip > eq_map
+    };
+    let best_map = if use_flipped { flipped } else { map };
 
     let mut out = [0u8; 64];
     for s in 0..64 {
@@ -357,174 +567,391 @@ fn solve_pair_rank(
 }
 
 /// Solves a 256-entry 2x2 BC1 quad rank table (`rank1`, `rank3c`) purely from `ir == 0` spatial
-/// co-occurrence plus `ir != 0` modular residual statistics (`f_res`, `ref_res`).
+/// co-occurrence (`h_co`, `v_co`, diagonal corner `d1_co`, `d2_co`), `ir == 0` constant-endpoint
+/// (`c0 == c1`) identity votes (`f_eq`), and `ir != 0` modular residual statistics (`f_res`, `ref_res`).
 /// Byte encoding: `p0 | (p1 << 2) | (p2 << 4) | (p3 << 6)` (`p0=(0,0), p1=(1,0), p2=(0,1), p3=(1,1)`).
+#[allow(clippy::too_many_arguments)]
 fn solve_quad_rank(
     h_co: &[[u64; 256]; 256],
     v_co: &[[u64; 256]; 256],
+    d1_co: &[[u64; 256]; 256],
+    d2_co: &[[u64; 256]; 256],
     f0: &[u64; 256],
+    f_eq: &[u64; 256],
     f_res: &[u64; 256],
     ref_res: &[[u64; 256]; 256],
 ) -> [u8; 256] {
-    let mut sh = vec![0i8; 256 * 256];
-    let mut sv = vec![0i8; 256 * 256];
-    let mut srr = vec![0i8; 256 * 256];
-    let mut u_int = [0i64; 256];
-    let mut u_res = [0i64; 256];
+    let sum_fr_raw: u64 = f_res.iter().sum();
+    let sum_eq_raw: u64 = f_eq.iter().sum();
 
-    for u in 0..256usize {
-        let up = [u & 3, (u >> 2) & 3, (u >> 4) & 3, (u >> 6) & 3];
-        let di = up[0].abs_diff(up[1]) + up[2].abs_diff(up[3]) + up[0].abs_diff(up[2]) + up[1].abs_diff(up[3]);
-        let eqi = usize::from(up[0] == up[1]) + usize::from(up[2] == up[3]) + usize::from(up[0] == up[2]) + usize::from(up[1] == up[3]);
-        u_int[u] = (eqi as i64) * 3 - (di as i64) * 2;
-        let mut ur = eqi as i64;
-        for &r in &up {
-            let c = r.min(4 - r) as i64;
-            ur += if r == 0 { 8 } else { 2 - c * 3 };
-        }
-        u_res[u] = ur;
-        for v in 0..256usize {
-            let vp = [v & 3, (v >> 2) & 3, (v >> 4) & 3, (v >> 6) & 3];
-            let dh = up[1].abs_diff(vp[0]) + up[3].abs_diff(vp[2]);
-            let dv = up[2].abs_diff(vp[0]) + up[3].abs_diff(vp[1]);
-            let eq_h = usize::from(up[1] == vp[0]) + usize::from(up[3] == vp[2]);
-            let eq_v = usize::from(up[2] == vp[0]) + usize::from(up[3] == vp[1]);
-            sh[u * 256 + v] = (eq_h as i8) * 3 - (dh as i8) * 2;
-            sv[u * 256 + v] = (eq_v as i8) * 3 - (dv as i8) * 2;
-            let wp = [(up[0] + vp[0]) & 3, (up[1] + vp[1]) & 3, (up[2] + vp[2]) & 3, (up[3] + vp[3]) & 3];
-            let dl = wp[0].abs_diff(up[0]) + wp[1].abs_diff(up[1]) + wp[2].abs_diff(up[2]) + wp[3].abs_diff(up[3]);
-            let eql = usize::from(wp[0] == up[0]) + usize::from(wp[1] == up[1]) + usize::from(wp[2] == up[2]) + usize::from(wp[3] == up[3]);
-            let dw = wp[0].abs_diff(wp[1]) + wp[2].abs_diff(wp[3]) + wp[0].abs_diff(wp[2]) + wp[1].abs_diff(wp[3]);
-            srr[u * 256 + v] = (eql as i8) * 4 - (dl as i8) * 3 - (dw as i8);
+    let mut row_hv = [0u64; 256];
+    let mut tot_hv = 0u64;
+    let mut tot_d = 0u64;
+    for a in 0..256 {
+        for b in 0..256 {
+            let wh = h_co[a][b];
+            let wv = v_co[a][b];
+            row_hv[a] += wh + wv;
+            row_hv[b] += wh + wv;
+            tot_hv += wh + wv;
+            tot_d += d1_co[a][b] + d2_co[a][b];
         }
     }
+    let active_f0 = (0..256).filter(|&s| f0[s] > 0 && row_hv[s] > 0).count();
 
-    let sum_f0: u64 = f0.iter().sum::<u64>().max(1);
-    let sum_fr: u64 = f_res.iter().sum::<u64>().max(1);
-    let res_scale = ((sum_f0 as f64) / (sum_fr as f64)).clamp(0.25, 4.0);
-    let mut unary = vec![[0i64; 256]; 256];
-    for s in 0..256 {
-        let w0 = f0[s] as i64;
-        let wr = ((f_res[s] as f64) * res_scale) as i64;
-        for v in 0..256 {
-            unary[s][v] = w0 * u_int[v] + wr * u_res[v];
+    let mut best_map = [0u8; 256];
+
+    if tot_hv > 0 && active_f0 >= 16 {
+        // Stage 1: Identify the 4 constant quads (highest self-transition fraction among the top 16
+        // most frequent symbols) and order them along the 0-1-2-3 ramp by pairwise PMI.
+        let mut top16: Vec<usize> = (0..256).filter(|&s| f0[s] > 0 && row_hv[s] > 0).collect();
+        top16.sort_by(|&a, &b| f0[b].cmp(&f0[a]).then(a.cmp(&b)));
+        top16.truncate(16);
+        let max_rhv = row_hv.iter().copied().max().unwrap_or(0) as f64;
+        let smooth = (max_rhv * 0.001).max(4.0);
+        top16.sort_by(|&a, &b| {
+            let ra = (h_co[a][a] + v_co[a][a]) as f64 / (row_hv[a] as f64 + smooth);
+            let rb = (h_co[b][b] + v_co[b][b]) as f64 / (row_hv[b] as f64 + smooth);
+            rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b))
+        });
+        let c4 = [top16[0], top16[1], top16[2], top16[3]];
+        let tot_hv_f = tot_hv.max(1) as f64;
+        let mut prof4 = vec![[0.0f64; 256]; 4];
+        let mut norm4_p = [0.0f64; 4];
+        for i in 0..4 {
+            let ci = c4[i];
+            let mut n2 = 0.0;
+            for m in 0..256 {
+                if m == ci {
+                    continue;
+                }
+                let w = (h_co[ci][m] + h_co[m][ci] + v_co[ci][m] + v_co[m][ci]) as f64;
+                prof4[i][m] = w;
+                n2 += w * w;
+            }
+            norm4_p[i] = n2.sqrt().max(1e-12);
         }
-    }
+        let mut pair_sc = [[0.0f64; 4]; 4];
+        for i in 0..4 {
+            for j in 0..4 {
+                let (a, b) = (c4[i], c4[j]);
+                let sab = (h_co[a][b] + h_co[b][a] + v_co[a][b] + v_co[b][a]) as f64;
+                let pa = (row_hv[a] as f64) / (2.0 * tot_hv_f);
+                let pb = (row_hv[b] as f64) / (2.0 * tot_hv_f);
+                let pmi = ((sab / (2.0 * tot_hv_f) + 1e-12) / (pa * pb + 1e-12)).ln();
+                let dot: f64 = (0..256).map(|m| prof4[i][m] * prof4[j][m]).sum();
+                let cos2 = dot / (norm4_p[i] * norm4_p[j]);
+                pair_sc[i][j] = pmi + 4.0 * cos2;
+            }
+        }
+        const PERMS4: [[usize; 4]; 24] = [
+            [0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 2, 3, 1], [0, 3, 1, 2], [0, 3, 2, 1],
+            [1, 0, 2, 3], [1, 0, 3, 2], [1, 2, 0, 3], [1, 2, 3, 0], [1, 3, 0, 2], [1, 3, 2, 0],
+            [2, 0, 1, 3], [2, 0, 3, 1], [2, 1, 0, 3], [2, 1, 3, 0], [2, 3, 0, 1], [2, 3, 1, 0],
+            [3, 0, 1, 2], [3, 0, 2, 1], [3, 1, 0, 2], [3, 1, 2, 0], [3, 2, 0, 1], [3, 2, 1, 0],
+        ];
+        let mut best_c = c4;
+        let mut best_p_sc = f64::NEG_INFINITY;
+        for pr in PERMS4 {
+            let sc = pair_sc[pr[0]][pr[1]] + pair_sc[pr[1]][pr[2]] + pair_sc[pr[2]][pr[3]]
+                - 0.5 * (pair_sc[pr[0]][pr[2]] + pair_sc[pr[1]][pr[3]] + pair_sc[pr[0]][pr[3]]);
+            if sc > best_p_sc {
+                best_p_sc = sc;
+                best_c = [c4[pr[0]], c4[pr[1]], c4[pr[2]], c4[pr[3]]];
+            }
+        }
+        let rev_c = if sum_fr_raw > 0 {
+            f_res[best_c[3]] > f_res[best_c[0]]
+        } else {
+            f_eq[best_c[3]] > f_eq[best_c[0]]
+        };
+        if rev_c {
+            best_c.reverse();
+        }
 
-    // Build sparse neighbor lists for fast 2-opt evaluation.
-    let mut h_out: Vec<Vec<(usize, i64)>> = vec![Vec::new(); 256];
-    let mut h_in: Vec<Vec<(usize, i64)>> = vec![Vec::new(); 256];
-    let mut v_out: Vec<Vec<(usize, i64)>> = vec![Vec::new(); 256];
-    let mut v_in: Vec<Vec<(usize, i64)>> = vec![Vec::new(); 256];
-    let mut rr_out: Vec<Vec<(usize, i64)>> = vec![Vec::new(); 256];
-    let mut rr_in: Vec<Vec<(usize, i64)>> = vec![Vec::new(); 256];
-    let mut rr_w = vec![[0i64; 256]; 256];
-    for i in 0..256 {
-        for j in 0..256 {
-            if h_co[i][j] > 0 {
-                h_out[i].push((j, h_co[i][j] as i64));
-                h_in[j].push((i, h_co[i][j] as i64));
-            }
-            if v_co[i][j] > 0 {
-                v_out[i].push((j, v_co[i][j] as i64));
-                v_in[j].push((i, v_co[i][j] as i64));
-            }
-            if ref_res[i][j] > 0 {
-                let w = ((ref_res[i][j] as f64) * res_scale) as i64;
-                if w > 0 {
-                    rr_w[i][j] = w;
-                    rr_out[i].push((j, w));
-                    rr_in[j].push((i, w));
+        // Bootstrap 256x256 Hungarian assignment from directional & corner PMI with C0..C3.
+        let mut p_score = vec![[[0.0f64; 4]; 4]; 256];
+        for s in 0..256 {
+            let fs = row_hv[s].max(1) as f64;
+            for v in 0..4 {
+                let ck = best_c[v];
+                let fc = row_hv[ck].max(1) as f64;
+                let l_pmi = ((h_co[ck][s] as f64 + 0.5) / (fc * fs)).ln();
+                let r_pmi = ((h_co[s][ck] as f64 + 0.5) / (fc * fs)).ln();
+                let t_pmi = ((v_co[ck][s] as f64 + 0.5) / (fc * fs)).ln();
+                let b_pmi = ((v_co[s][ck] as f64 + 0.5) / (fc * fs)).ln();
+                if tot_d > 0 {
+                    let c0_pmi = ((d1_co[ck][s] as f64 + 0.5) / (fc * fs)).ln();
+                    let c3_pmi = ((d1_co[s][ck] as f64 + 0.5) / (fc * fs)).ln();
+                    let c1_pmi = ((d2_co[ck][s] as f64 + 0.5) / (fc * fs)).ln();
+                    let c2_pmi = ((d2_co[s][ck] as f64 + 0.5) / (fc * fs)).ln();
+                    p_score[s][0][v] = l_pmi + t_pmi + 0.8 * c0_pmi;
+                    p_score[s][1][v] = r_pmi + t_pmi + 0.8 * c1_pmi;
+                    p_score[s][2][v] = l_pmi + b_pmi + 0.8 * c2_pmi;
+                    p_score[s][3][v] = r_pmi + b_pmi + 0.8 * c3_pmi;
+                } else {
+                    p_score[s][0][v] = l_pmi + t_pmi;
+                    p_score[s][1][v] = r_pmi + t_pmi;
+                    p_score[s][2][v] = l_pmi + b_pmi;
+                    p_score[s][3][v] = r_pmi + b_pmi;
                 }
             }
         }
-    }
+        let mut cost256 = vec![vec![0i64; 256]; 256];
+        for s in 0..256 {
+            let conf = (f0[s] as f64 + 1.0).ln();
+            for u in 0..256 {
+                let up = [u & 3, (u >> 2) & 3, (u >> 4) & 3, (u >> 6) & 3];
+                let sc = p_score[s][0][up[0]] + p_score[s][1][up[1]] + p_score[s][2][up[2]] + p_score[s][3][up[3]];
+                cost256[s][u] = -(sc * conf * 100_000.0) as i64;
+            }
+        }
+        let assign0 = min_cost_assign(&cost256, 256);
+        for s in 0..256 {
+            best_map[s] = assign0[s] as u8;
+        }
 
-    // Initial assignment: put 0 at the most frequent residual symbol, rest by smoothness.
-    let zero_sym = (0..256).max_by_key(|&s| f_res[s]).unwrap_or(0);
-    let mut vals: Vec<u8> = (1..=255u8).collect();
-    vals.sort_by_key(|&q| {
-        let p = [q & 3, (q >> 2) & 3, (q >> 4) & 3, (q >> 6) & 3];
-        let internal = p[0].abs_diff(p[1]) + p[2].abs_diff(p[3]) + p[0].abs_diff(p[2]) + p[1].abs_diff(p[3]);
-        (internal, p[0], p[1], p[2], p[3])
-    });
-    let mut syms: Vec<usize> = (0..256).filter(|&s| s != zero_sym).collect();
-    syms.sort_by(|&a, &b| f0[b].cmp(&f0[a]).then(a.cmp(&b)));
-    let mut map = [0u8; 256];
-    map[zero_sym] = 0;
-    for (&s, &v) in syms.iter().zip(vals.iter()) {
-        map[s] = v;
-    }
+        // 12 iterations of 16x16 Edge-Pair EM-PMI + Diagonal Corner + Learned Internal Hungarian.
+        let norm_pmi4 = |mat: &[[f64; 4]; 4]| -> [[f64; 4]; 4] {
+            let mut tot = 0.0;
+            let mut r = [0.0; 4];
+            let mut c = [0.0; 4];
+            for i in 0..4 {
+                for j in 0..4 {
+                    tot += mat[i][j];
+                    r[i] += mat[i][j];
+                    c[j] += mat[i][j];
+                }
+            }
+            let mut out = [[0.0; 4]; 4];
+            for i in 0..4 {
+                for j in 0..4 {
+                    out[i][j] = ((mat[i][j] * tot) / (r[i] * c[j])).ln();
+                }
+            }
+            out
+        };
+        let norm_pmi16 = |mat: &[[f64; 16]; 16]| -> [[f64; 16]; 16] {
+            let mut tot = 0.0;
+            let mut r = [0.0; 16];
+            let mut c = [0.0; 16];
+            for i in 0..16 {
+                for j in 0..16 {
+                    tot += mat[i][j];
+                    r[i] += mat[i][j];
+                    c[j] += mat[i][j];
+                }
+            }
+            let mut out = [[0.0; 16]; 16];
+            for i in 0..16 {
+                for j in 0..16 {
+                    out[i][j] = ((mat[i][j] * tot) / (r[i] * c[j])).ln();
+                }
+            }
+            out
+        };
 
-    let contrib = |s: usize, val: usize, cur: &[u8; 256]| -> i64 {
-        let mut acc = unary[s][val];
-        for &(t, w) in &h_out[s] {
-            let tv = if t == s { val } else { usize::from(cur[t]) };
-            acc += w * i64::from(sh[val * 256 + tv]);
-        }
-        for &(t, w) in &h_in[s] {
-            if t == s { continue; }
-            acc += w * i64::from(sh[usize::from(cur[t]) * 256 + val]);
-        }
-        for &(t, w) in &v_out[s] {
-            let tv = if t == s { val } else { usize::from(cur[t]) };
-            acc += w * i64::from(sv[val * 256 + tv]);
-        }
-        for &(t, w) in &v_in[s] {
-            if t == s { continue; }
-            acc += w * i64::from(sv[usize::from(cur[t]) * 256 + val]);
-        }
-        for &(t, w) in &rr_out[s] {
-            let tv = if t == s { val } else { usize::from(cur[t]) };
-            acc += w * i64::from(srr[val * 256 + tv]);
-        }
-        for &(t, w) in &rr_in[s] {
-            if t == s { continue; }
-            acc += w * i64::from(srr[usize::from(cur[t]) * 256 + val]);
-        }
-        acc
-    };
+        for _it in 0..12 {
+            let mut adj_h = [[1.0f64; 4]; 4];
+            let mut adj_v = [[1.0f64; 4]; 4];
+            let mut adj_d = [[1.0f64; 4]; 4];
+            let mut pair_h = [[0.25f64; 16]; 16];
+            let mut pair_v = [[0.25f64; 16]; 16];
+            for a in 0..256 {
+                let ma = usize::from(best_map[a]);
+                let ap = [ma & 3, (ma >> 2) & 3, (ma >> 4) & 3, (ma >> 6) & 3];
+                let a_re = ap[1] | (ap[3] << 2);
+                let a_be = ap[2] | (ap[3] << 2);
+                for b in 0..256 {
+                    let mb = usize::from(best_map[b]);
+                    let bp = [mb & 3, (mb >> 2) & 3, (mb >> 4) & 3, (mb >> 6) & 3];
+                    let wh = h_co[a][b] as f64;
+                    if wh > 0.0 {
+                        adj_h[ap[1]][bp[0]] += wh;
+                        adj_h[ap[3]][bp[2]] += wh;
+                        pair_h[a_re][bp[0] | (bp[2] << 2)] += wh;
+                    }
+                    let wv = v_co[a][b] as f64;
+                    if wv > 0.0 {
+                        adj_v[ap[2]][bp[0]] += wv;
+                        adj_v[ap[3]][bp[1]] += wv;
+                        pair_v[a_be][bp[0] | (bp[1] << 2)] += wv;
+                    }
+                    let wd1 = d1_co[a][b] as f64;
+                    if wd1 > 0.0 {
+                        adj_d[ap[3]][bp[0]] += wd1;
+                    }
+                    let wd2 = d2_co[a][b] as f64;
+                    if wd2 > 0.0 {
+                        adj_d[ap[2]][bp[1]] += wd2;
+                    }
+                }
+            }
+            let lh = norm_pmi4(&adj_h);
+            let lv = norm_pmi4(&adj_v);
+            let ld = norm_pmi4(&adj_d);
+            let lph = norm_pmi16(&pair_h);
+            let lpv = norm_pmi16(&pair_v);
 
-    let total_score = |cur: &[u8; 256]| -> i64 {
-        let mut tot = 0i64;
-        for a in 0..256 {
-            let va = usize::from(cur[a]);
-            tot += unary[a][va];
-            for &(b, w) in &h_out[a] { tot += w * i64::from(sh[va * 256 + usize::from(cur[b])]); }
-            for &(b, w) in &v_out[a] { tot += w * i64::from(sv[va * 256 + usize::from(cur[b])]); }
-            for &(b, w) in &rr_out[a] { tot += w * i64::from(srr[va * 256 + usize::from(cur[b])]); }
+            for s in 0..256 {
+                let mut nl_p = [0.0f64; 16];
+                let mut nr_p = [0.0f64; 16];
+                let mut nt_p = [0.0f64; 16];
+                let mut nb_p = [0.0f64; 16];
+                let mut n_c = [[0.0f64; 4]; 4];
+                let (mut wl, mut wr, mut wt, mut wb, mut wc) = (0.0, 0.0, 0.0, 0.0, [0.0; 4]);
+                for t in 0..256 {
+                    let mt = usize::from(best_map[t]);
+                    let tp = [mt & 3, (mt >> 2) & 3, (mt >> 4) & 3, (mt >> 6) & 3];
+                    if h_co[t][s] > 0 { let w = h_co[t][s] as f64; nl_p[tp[1] | (tp[3] << 2)] += w; wl += w; }
+                    if h_co[s][t] > 0 { let w = h_co[s][t] as f64; nr_p[tp[0] | (tp[2] << 2)] += w; wr += w; }
+                    if v_co[t][s] > 0 { let w = v_co[t][s] as f64; nt_p[tp[2] | (tp[3] << 2)] += w; wt += w; }
+                    if v_co[s][t] > 0 { let w = v_co[s][t] as f64; nb_p[tp[0] | (tp[1] << 2)] += w; wb += w; }
+                    if d1_co[t][s] > 0 { let w = d1_co[t][s] as f64; n_c[0][tp[3]] += w; wc[0] += w; }
+                    if d2_co[t][s] > 0 { let w = d2_co[t][s] as f64; n_c[1][tp[2]] += w; wc[1] += w; }
+                    if d2_co[s][t] > 0 { let w = d2_co[s][t] as f64; n_c[2][tp[1]] += w; wc[2] += w; }
+                    if d1_co[s][t] > 0 { let w = d1_co[s][t] as f64; n_c[3][tp[0]] += w; wc[3] += w; }
+                }
+                let mut edge_l = [0.0f64; 16];
+                let mut edge_r = [0.0f64; 16];
+                let mut edge_t = [0.0f64; 16];
+                let mut edge_b = [0.0f64; 16];
+                for e in 0..16 {
+                    for y in 0..16 {
+                        if wl > 0.0 { edge_l[e] += (nl_p[y] / wl) * lph[y][e]; }
+                        if wr > 0.0 { edge_r[e] += (nr_p[y] / wr) * lph[e][y]; }
+                        if wt > 0.0 { edge_t[e] += (nt_p[y] / wt) * lpv[y][e]; }
+                        if wb > 0.0 { edge_b[e] += (nb_p[y] / wb) * lpv[e][y]; }
+                    }
+                }
+                let mut corn_sc = [[0.0f64; 4]; 4];
+                for c in 0..4 {
+                    if wc[c] > 0.0 {
+                        for x in 0..4 {
+                            for y in 0..4 {
+                                corn_sc[c][x] += (n_c[c][y] / wc[c]) * ld[x][y];
+                            }
+                        }
+                    }
+                }
+                let conf = (f0[s] as f64 + 1.0).ln();
+                for u in 0..256 {
+                    let up = [u & 3, (u >> 2) & 3, (u >> 4) & 3, (u >> 6) & 3];
+                    let ext = edge_l[up[0] | (up[2] << 2)]
+                        + edge_r[up[1] | (up[3] << 2)]
+                        + edge_t[up[0] | (up[1] << 2)]
+                        + edge_b[up[2] | (up[3] << 2)]
+                        + 0.5 * (corn_sc[0][up[0]] + corn_sc[1][up[1]] + corn_sc[2][up[2]] + corn_sc[3][up[3]]);
+                    let int_sc = 0.25 * (lh[up[0]][up[1]] + lh[up[2]][up[3]] + lv[up[0]][up[2]] + lv[up[1]][up[3]]);
+                    cost256[s][u] = -((ext + int_sc) * conf * 100_000.0) as i64;
+                }
+            }
+            let assign = min_cost_assign(&cost256, 256);
+            let mut changed = false;
+            for s in 0..256 {
+                let v = assign[s] as u8;
+                if best_map[s] != v {
+                    best_map[s] = v;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
-        tot
-    };
-
-    let active: Vec<usize> = (0..256).filter(|&s| f0[s] > 0 || f_res[s] > 0).collect();
-    let hill_climb = |map: &mut [u8; 256], passes: usize| {
-        for _pass in 0..passes {
+    } else {
+        // Fallback 2-opt solver for tiny/synthetic tables with fewer than 16 active symbols.
+        let mut sh = vec![0i8; 256 * 256];
+        let mut sv = vec![0i8; 256 * 256];
+        let mut srr = vec![0i8; 256 * 256];
+        let mut u_int = [0i64; 256];
+        let mut u_res = [0i64; 256];
+        for u in 0..256usize {
+            let up = [u & 3, (u >> 2) & 3, (u >> 4) & 3, (u >> 6) & 3];
+            let di = up[0].abs_diff(up[1]) + up[2].abs_diff(up[3]) + up[0].abs_diff(up[2]) + up[1].abs_diff(up[3]);
+            let eqi = usize::from(up[0] == up[1]) + usize::from(up[2] == up[3]) + usize::from(up[0] == up[2]) + usize::from(up[1] == up[3]);
+            u_int[u] = (eqi as i64) * 3 - (di as i64) * 2;
+            let mut ur = eqi as i64;
+            for &r in &up {
+                let c = r.min(4 - r) as i64;
+                ur += if r == 0 { 8 } else { 2 - c * 3 };
+            }
+            u_res[u] = ur;
+            for v in 0..256usize {
+                let vp = [v & 3, (v >> 2) & 3, (v >> 4) & 3, (v >> 6) & 3];
+                let dh = up[1].abs_diff(vp[0]) + up[3].abs_diff(vp[2]);
+                let dv = up[2].abs_diff(vp[0]) + up[3].abs_diff(vp[1]);
+                let eq_h = usize::from(up[1] == vp[0]) + usize::from(up[3] == vp[2]);
+                let eq_v = usize::from(up[2] == vp[0]) + usize::from(up[3] == vp[1]);
+                sh[u * 256 + v] = (eq_h as i8) * 3 - (dh as i8) * 2;
+                sv[u * 256 + v] = (eq_v as i8) * 3 - (dv as i8) * 2;
+                let wp = [(up[0] + vp[0]) & 3, (up[1] + vp[1]) & 3, (up[2] + vp[2]) & 3, (up[3] + vp[3]) & 3];
+                let dl = wp[0].abs_diff(up[0]) + wp[1].abs_diff(up[1]) + wp[2].abs_diff(up[2]) + wp[3].abs_diff(up[3]);
+                let eql = usize::from(wp[0] == up[0]) + usize::from(wp[1] == up[1]) + usize::from(wp[2] == up[2]) + usize::from(wp[3] == up[3]);
+                let dw = wp[0].abs_diff(wp[1]) + wp[2].abs_diff(wp[3]) + wp[0].abs_diff(wp[2]) + wp[1].abs_diff(wp[3]);
+                srr[u * 256 + v] = (eql as i8) * 4 - (dl as i8) * 3 - (dw as i8);
+            }
+        }
+        let sum_f0: u64 = f0.iter().sum::<u64>().max(1);
+        let sum_fr: u64 = sum_fr_raw.max(1);
+        let res_scale = ((sum_f0 as f64) / (sum_fr as f64)).clamp(0.25, 4.0);
+        let mut unary = vec![[0i64; 256]; 256];
+        for s in 0..256 {
+            let w0 = f0[s] as i64;
+            let wr = ((f_res[s] as f64) * res_scale) as i64;
+            for v in 0..256 {
+                unary[s][v] = w0 * u_int[v] + wr * u_res[v];
+            }
+        }
+        let zero_sym = if sum_fr_raw > 0 {
+            (0..256).max_by_key(|&s| f_res[s]).unwrap_or(0)
+        } else if sum_eq_raw > 0 {
+            (0..256).max_by_key(|&s| f_eq[s]).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut vals: Vec<u8> = (1..=255u8).collect();
+        vals.sort_by_key(|&q| {
+            let p = [q & 3, (q >> 2) & 3, (q >> 4) & 3, (q >> 6) & 3];
+            let internal = p[0].abs_diff(p[1]) + p[2].abs_diff(p[3]) + p[0].abs_diff(p[2]) + p[1].abs_diff(p[3]);
+            (internal, p[0], p[1], p[2], p[3])
+        });
+        let mut syms: Vec<usize> = (0..256).filter(|&s| s != zero_sym).collect();
+        syms.sort_by(|&a, &b| f0[b].cmp(&f0[a]).then(a.cmp(&b)));
+        best_map[zero_sym] = 0;
+        for (&s, &v) in syms.iter().zip(vals.iter()) {
+            best_map[s] = v;
+        }
+        let active: Vec<usize> = (0..256).filter(|&s| f0[s] > 0 || f_res[s] > 0).collect();
+        let contrib = |s: usize, val: usize, cur: &[u8; 256]| -> i64 {
+            let mut acc = unary[s][val];
+            for t in 0..256 {
+                let tv = if t == s { val } else { usize::from(cur[t]) };
+                if h_co[s][t] > 0 { acc += (h_co[s][t] as i64) * i64::from(sh[val * 256 + tv]); }
+                if v_co[s][t] > 0 { acc += (v_co[s][t] as i64) * i64::from(sv[val * 256 + tv]); }
+                if ref_res[s][t] > 0 { acc += ((ref_res[s][t] as f64) * res_scale) as i64 * i64::from(srr[val * 256 + tv]); }
+                if t != s {
+                    if h_co[t][s] > 0 { acc += (h_co[t][s] as i64) * i64::from(sh[tv * 256 + val]); }
+                    if v_co[t][s] > 0 { acc += (v_co[t][s] as i64) * i64::from(sv[tv * 256 + val]); }
+                    if ref_res[t][s] > 0 { acc += ((ref_res[t][s] as f64) * res_scale) as i64 * i64::from(srr[tv * 256 + val]); }
+                }
+            }
+            acc
+        };
+        for _pass in 0..12 {
             let mut changed = false;
             for ia in 0..active.len() {
                 let a = active[ia];
                 for ib in (ia + 1)..active.len() {
                     let b = active[ib];
-                    let (va, vb) = (usize::from(map[a]), usize::from(map[b]));
-                    let cross_before = (h_co[a][b] as i64) * i64::from(sh[va * 256 + vb])
-                        + (h_co[b][a] as i64) * i64::from(sh[vb * 256 + va])
-                        + (v_co[a][b] as i64) * i64::from(sv[va * 256 + vb])
-                        + (v_co[b][a] as i64) * i64::from(sv[vb * 256 + va])
-                        + rr_w[a][b] * i64::from(srr[va * 256 + vb])
-                        + rr_w[b][a] * i64::from(srr[vb * 256 + va]);
-                    let before = contrib(a, va, map) + contrib(b, vb, map) - cross_before;
-                    map.swap(a, b);
-                    let cross_after = (h_co[a][b] as i64) * i64::from(sh[vb * 256 + va])
-                        + (h_co[b][a] as i64) * i64::from(sh[va * 256 + vb])
-                        + (v_co[a][b] as i64) * i64::from(sv[vb * 256 + va])
-                        + (v_co[b][a] as i64) * i64::from(sv[va * 256 + vb])
-                        + rr_w[a][b] * i64::from(srr[vb * 256 + va])
-                        + rr_w[b][a] * i64::from(srr[va * 256 + vb]);
-                    let after = contrib(a, vb, map) + contrib(b, va, map) - cross_after;
+                    let (va, vb) = (usize::from(best_map[a]), usize::from(best_map[b]));
+                    let before = contrib(a, va, &best_map) + contrib(b, vb, &best_map);
+                    best_map.swap(a, b);
+                    let after = contrib(a, vb, &best_map) + contrib(b, va, &best_map);
                     if after > before {
                         changed = true;
                     } else {
-                        map.swap(a, b);
+                        best_map.swap(a, b);
                     }
                 }
             }
@@ -532,32 +959,28 @@ fn solve_quad_rank(
                 break;
             }
         }
-    };
-
-    hill_climb(&mut map, 12);
-
-    // Check global reflection & negation symmetries of 2-bit quads and polish the best basin.
-    fn neg_quad(q: u8) -> u8 {
-        let p = |k: u32| ((4 - ((q >> (2 * k)) & 3)) & 3) << (2 * k);
-        p(0) | p(1) | p(2) | p(3)
     }
-    fn hflip(q: u8) -> u8 { ((q & 3) << 2) | ((q >> 2) & 3) | ((q & 0x30) << 2) | ((q >> 2) & 0x30) }
-    fn vflip(q: u8) -> u8 { ((q & 0x0f) << 4) | ((q >> 4) & 0x0f) }
-    fn hvflip(q: u8) -> u8 { hflip(vflip(q)) }
-    let tfs: [fn(u8) -> u8; 5] = [|q| q ^ 0xff, neg_quad, hflip, vflip, hvflip];
-    let mut best_map = map;
-    let mut best_sc = total_score(&best_map);
-    for tf in tfs {
-        let mut cand = [0u8; 256];
-        for s in 0..256 {
-            cand[s] = tf(map[s]);
+
+    // Stage 2: break the exact `x <-> 3 - x` (`q ^ 0xff`) reflection symmetry of 2-bit spatial
+    // co-occurrence using constant-endpoint (`c0 == c1`, always code 0 -> quad 0x00) and `ir != 0`
+    // zero-residual (quad 0x00) votes.
+    let orient_score = |cur: &[u8; 256]| -> i128 {
+        let mut sc = 0i128;
+        if sum_fr_raw > 0 {
+            let r0: u64 = (0..256).filter(|&s| cur[s] == 0x00).map(|s| f_res[s]).sum();
+            let r3: u64 = (0..256).filter(|&s| cur[s] == 0xff).map(|s| f_res[s]).sum();
+            sc += (i128::from(r0) - i128::from(r3)) * 4;
         }
-        hill_climb(&mut cand, 8);
-        let sc = total_score(&cand);
-        if sc > best_sc {
-            best_sc = sc;
-            best_map = cand;
+        if sum_eq_raw > 0 {
+            let e0: u64 = (0..256).filter(|&s| cur[s] == 0x00).map(|s| f_eq[s]).sum();
+            let e3: u64 = (0..256).filter(|&s| cur[s] == 0xff).map(|s| f_eq[s]).sum();
+            sc += i128::from(e0) - i128::from(e3);
         }
+        sc
+    };
+    let flipped: [u8; 256] = std::array::from_fn(|s| best_map[s] ^ 0xff);
+    if orient_score(&flipped) > orient_score(&best_map) {
+        best_map = flipped;
     }
     best_map
 }
@@ -572,17 +995,27 @@ struct Bc7CodeStats {
     pri_max_abs: i16,
     /// Per channel (0..4), max raw endpoint symbol byte seen (for rotation detection in modes 4/5).
     ep_max: [u8; 4],
-    /// Mode 4 index-selection vote: primary vs secondary all-zero on ir == 0 blocks.
+    /// Mode 4 index-selection vote: primary vs secondary all-zero on ir == 0 blocks (fallback).
     m4_pri_zero: u64,
     m4_sec_zero: u64,
-    /// On `ir == 0` blocks: count of times pixel `p` had MSB set for 2-bit (`u2 >= 2`) and 3-bit (`u3 >= 4`).
+    /// Mode 4 exact `er == 0`-rooted endpoint spread per channel: 5-bit and 6-bit linear diffs
+    /// (`|e0 - e1|` scaled to 0..255), cleanly separating `sel = 1` (3-bit on the 3 non-rotated
+    /// channels -> `oth_spread > rot_spread`) from `sel = 0` (`rot_spread > oth_spread`).
+    m4_rot_spread: u64,
+    m4_oth_spread: u64,
+    m4_spread_cnt: u64,
+    /// On `ir == 0` / exact-chain blocks: count of times pixel `p` had MSB set for 2-bit (`u2 >= 2`) and 3-bit (`u3 >= 4`).
     anchor_msb_b2: [u64; 16],
     anchor_msb_b3: [u64; 16],
-    /// On `ir == 0` blocks: pairwise sum of squared unsigned primary index diffs `sum (u[p] - u[q])^2`
-    /// for 2-bit (`u = x & 3`) and 3-bit (`u = x & 7`) modes.
+    /// On dict-rooted (`ir > i`) blocks (Pass 3 refinement for rare codes): soft anchor MSB violation counts.
+    dict_anchor_msb_b2: [u64; 16],
+    dict_anchor_msb_b3: [u64; 16],
+    /// On exact + Pass-3 dict-rooted blocks: pairwise sum of squared unsigned primary index diffs
+    /// `sum (u[p] - u[q])^2` for 2-bit (`u = x & 3`) and 3-bit (`u = x & 7`) modes.
     pair_diff2_b2: [[u64; 16]; 16],
     pair_diff2_b3: [[u64; 16]; 16],
     ir0_count: u64,
+    dict_count: u64,
 }
 
 impl Default for Bc7CodeStats {
@@ -597,11 +1030,17 @@ impl Default for Bc7CodeStats {
             ep_max: [0; 4],
             m4_pri_zero: 0,
             m4_sec_zero: 0,
+            m4_rot_spread: 0,
+            m4_oth_spread: 0,
+            m4_spread_cnt: 0,
             anchor_msb_b2: [0; 16],
             anchor_msb_b3: [0; 16],
+            dict_anchor_msb_b2: [0; 16],
+            dict_anchor_msb_b3: [0; 16],
             pair_diff2_b2: [[0; 16]; 16],
             pair_diff2_b3: [[0; 16]; 16],
             ir0_count: 0,
+            dict_count: 0,
         }
     }
 }
@@ -775,12 +1214,18 @@ fn solve_ctrl7(stats: &[Bc7CodeStats; 512]) -> ([u16; 512], usize) {
             by_rot[r].push(c);
         }
         for (r, pair) in by_rot.iter().enumerate() {
-            if pair.len() == 2 {
-                let score_sel1 = |c: usize| -> f64 {
-                    let st = &stats[c];
+            let score_sel1 = |c: usize| -> f64 {
+                let st = &stats[c];
+                if st.m4_spread_cnt >= 16 {
+                    // sel = 1 assigns 3-bit indices to the 3 non-rotated channels and 2-bit to the
+                    // single rotated channel, so blocks choose sel = 1 when oth_spread > rot_spread.
+                    (st.m4_oth_spread as f64 - st.m4_rot_spread as f64) / (st.m4_spread_cnt as f64)
+                } else {
                     let denom = (st.m4_pri_zero + st.m4_sec_zero).max(1) as f64;
                     (st.m4_sec_zero as f64 - st.m4_pri_zero as f64) / denom
-                };
+                }
+            };
+            if pair.len() == 2 {
                 let (c_sel1, c_sel0) = if score_sel1(pair[0]) >= score_sel1(pair[1]) {
                     (pair[0], pair[1])
                 } else {
@@ -791,8 +1236,7 @@ fn solve_ctrl7(stats: &[Bc7CodeStats; 512]) -> ([u16; 512], usize) {
                 mapped += 2;
             } else {
                 for &c in pair {
-                    let st = &stats[c];
-                    let sel = u16::from(st.m4_sec_zero >= st.m4_pri_zero);
+                    let sel = u16::from(score_sel1(c) >= 0.0);
                     ctrl[c] = (1 << 6) | (sel << 5) | ((r as u16) << 3) | 4;
                     mapped += 1;
                 }
@@ -822,11 +1266,18 @@ fn solve_ctrl7(stats: &[Bc7CodeStats; 512]) -> ([u16; 512], usize) {
         for (ci, &c) in assign_codes.iter().enumerate() {
             let st = &stats[c];
             let anchor_msb = if is_3bit { &st.anchor_msb_b3 } else { &st.anchor_msb_b2 };
+            let dict_msb = if is_3bit { &st.dict_anchor_msb_b3 } else { &st.dict_anchor_msb_b2 };
             let diff2 = if is_3bit { &st.pair_diff2_b3 } else { &st.pair_diff2_b2 };
-            let norm = st.ir0_count.max(1) as f64;
+            let norm = (st.ir0_count + st.dict_count).max(1) as f64;
             for p in 0..max_parts {
                 let a_viol = anchor_msb[usize::from(ANCHOR2[p])];
                 let anchor_pen = if a_viol > 0 { 10_000_000_000i64 + (a_viol.min(100_000) as i64) * 100_000 } else { 0 };
+                let dict_pen = if st.dict_count >= 4 {
+                    let rate = (dict_msb[usize::from(ANCHOR2[p])] as f64) / (st.dict_count as f64);
+                    (((rate - 0.05).max(0.0)) * 50_000_000.0) as i64
+                } else {
+                    0
+                };
                 let mask = PART2_MASK[p];
                 let (mut sum_in, mut w_in) = (0.0f64, 0.0f64);
                 let (mut sum_out, mut w_out) = (0.0f64, 0.0f64);
@@ -843,7 +1294,7 @@ fn solve_ctrl7(stats: &[Bc7CodeStats; 512]) -> ([u16; 512], usize) {
                 }
                 let avg_in = if w_in > 0.0 { sum_in / w_in } else { 0.0 };
                 let avg_out = if w_out > 0.0 { sum_out / w_out } else { 0.0 };
-                cost[ci][p] = anchor_pen + ((avg_in - avg_out) * 1_000_000.0) as i64;
+                cost[ci][p] = anchor_pen + dict_pen + ((avg_in - avg_out) * 1_000_000.0) as i64;
             }
         }
         let assigned = min_cost_assign(&cost, max_parts);
@@ -872,11 +1323,19 @@ fn solve_ctrl7(stats: &[Bc7CodeStats; 512]) -> ([u16; 512], usize) {
         for (ci, &c) in assign_codes.iter().enumerate() {
             let st = &stats[c];
             let anchor_msb = if is_3bit { &st.anchor_msb_b3 } else { &st.anchor_msb_b2 };
+            let dict_msb = if is_3bit { &st.dict_anchor_msb_b3 } else { &st.dict_anchor_msb_b2 };
             let diff2 = if is_3bit { &st.pair_diff2_b3 } else { &st.pair_diff2_b2 };
-            let norm = st.ir0_count.max(1) as f64;
+            let norm = (st.ir0_count + st.dict_count).max(1) as f64;
             for p in 0..max_parts {
                 let a_viol = anchor_msb[usize::from(ANCHOR3A[p])] + anchor_msb[usize::from(ANCHOR3B[p])];
                 let anchor_pen = if a_viol > 0 { 10_000_000_000i64 + (a_viol.min(100_000) as i64) * 100_000 } else { 0 };
+                let dict_pen = if st.dict_count >= 4 {
+                    let rate_a = (dict_msb[usize::from(ANCHOR3A[p])] as f64) / (st.dict_count as f64);
+                    let rate_b = (dict_msb[usize::from(ANCHOR3B[p])] as f64) / (st.dict_count as f64);
+                    ((((rate_a - 0.05).max(0.0) + (rate_b - 0.05).max(0.0)) * 50_000_000.0)) as i64
+                } else {
+                    0
+                };
                 let pack = PART3_PACK[p];
                 let (mut sum_in, mut w_in) = (0.0f64, 0.0f64);
                 let (mut sum_out, mut w_out) = (0.0f64, 0.0f64);
@@ -893,7 +1352,7 @@ fn solve_ctrl7(stats: &[Bc7CodeStats; 512]) -> ([u16; 512], usize) {
                 }
                 let avg_in = if w_in > 0.0 { sum_in / w_in } else { 0.0 };
                 let avg_out = if w_out > 0.0 { sum_out / w_out } else { 0.0 };
-                cost[ci][p] = anchor_pen + ((avg_in - avg_out) * 1_000_000.0) as i64;
+                cost[ci][p] = anchor_pen + dict_pen + ((avg_in - avg_out) * 1_000_000.0) as i64;
             }
         }
         let assigned = min_cost_assign(&cost, max_parts);
@@ -973,23 +1432,27 @@ fn circ_dist(a: usize, b: usize, m: usize) -> usize {
 struct DictGraphAcc<const NE: usize> {
     ep_bits: [u32; NE],
     wrap_xor: [u8; NE],
+    pairs: &'static [(usize, usize)],
     uses: [u64; DICT],
     anchor: Vec<[[u32; 256]; NE]>,
     wrap_pen: Vec<[[u32; 256]; NE]>,
     wrap_steps: Vec<[u64; NE]>,
     rel: HashMap<(u8, u8), [CircVote; NE]>,
+    pair_votes: Vec<Vec<CircVote>>,
 }
 
 impl<const NE: usize> DictGraphAcc<NE> {
-    fn new(ep_bits: [u32; NE], wrap_xor: [u8; NE]) -> Self {
+    fn new(ep_bits: [u32; NE], wrap_xor: [u8; NE], pairs: &'static [(usize, usize)]) -> Self {
         Self {
             ep_bits,
             wrap_xor,
+            pairs,
             uses: [0; DICT],
             anchor: vec![[[0u32; 256]; NE]; DICT],
             wrap_pen: vec![[[0u32; 256]; NE]; DICT],
             wrap_steps: vec![[0u64; NE]; DICT],
             rel: HashMap::new(),
+            pair_votes: vec![vec![CircVote::default(); pairs.len()]; DICT],
         }
     }
 
@@ -1016,24 +1479,25 @@ impl<const NE: usize> DictGraphAcc<NE> {
         }
     }
 
-    /// Commits per-chunk anchor observations with a per-(chunk, slot, ch) cap of `16` votes
+    /// Commits per-chunk anchor observations with a per-(chunk, slot, ch) cap of `32` votes
     /// so no single large texture dominates the global histogram.
     fn commit_chunk_anchors(&mut self, chunk_anc: &HashMap<(u8, usize), Vec<u8>>) {
+        const CAP: usize = 32;
         for (&(slot, k), vals) in chunk_anc {
             let n = vals.len();
             if n == 0 {
                 continue;
             }
             let hist = &mut self.anchor[usize::from(slot)][k];
-            if n <= 16 {
+            if n <= CAP {
                 for &v in vals {
                     let cell = &mut hist[usize::from(v)];
                     *cell = cell.saturating_add(1);
                 }
             } else {
-                // Evenly subsample 16 representative votes from this chunk.
-                for j in 0..16 {
-                    let v = vals[(j * n) / 16];
+                // Evenly subsample CAP representative votes from this chunk.
+                for j in 0..CAP {
+                    let v = vals[(j * n) / CAP];
                     let cell = &mut hist[usize::from(v)];
                     *cell = cell.saturating_add(1);
                 }
@@ -1051,6 +1515,16 @@ impl<const NE: usize> DictGraphAcc<NE> {
         }
     }
 
+    /// Commits per-chunk intra-block `(ep0, ep1)` pair-difference votes capped at `16.0` per chunk.
+    fn commit_chunk_pairs(&mut self, chunk_pairs: &HashMap<u8, Vec<CircVote>>) {
+        for (&slot, votes) in chunk_pairs {
+            let dst = &mut self.pair_votes[usize::from(slot)];
+            for (pi, v) in votes.iter().enumerate() {
+                dst[pi].merge_chunk(v, 16.0);
+            }
+        }
+    }
+
     fn feed_plain(&mut self, recs: &[u8], stride: usize, paired: bool, extract_res: impl Fn(&[u8]) -> [u8; NE]) {
         let n = recs.len() / stride;
         if n == 0 {
@@ -1058,6 +1532,7 @@ impl<const NE: usize> DictGraphAcc<NE> {
         }
         let mut root: Vec<Option<u8>> = vec![None; n];
         let mut acc = vec![[0u8; NE]; n];
+        let mut chunk_pairs: HashMap<u8, Vec<CircVote>> = HashMap::new();
         for i in 0..n {
             let s = &recs[i * stride..(i + 1) * stride];
             let (er, _) = refs(s, paired);
@@ -1084,8 +1559,19 @@ impl<const NE: usize> DictGraphAcc<NE> {
             }
             if let Some(sl) = root[i] {
                 self.uses[usize::from(sl)] += 1;
+                if !self.pairs.is_empty() {
+                    let pv = chunk_pairs.entry(sl).or_insert_with(|| vec![CircVote::default(); self.pairs.len()]);
+                    for (pi, &(a, b)) in self.pairs.iter().enumerate() {
+                        let bits = self.ep_bits[a];
+                        let mask = ((1u32 << bits) - 1) as u8;
+                        // dict[sl][a] - dict[sl][b] ~= acc[i][b] - acc[i][a] (mod 2^bits)
+                        let diff = acc[i][b].wrapping_sub(acc[i][a]) & mask;
+                        pv[pi].add_weighted(u32::from(diff), bits, 1.0);
+                    }
+                }
             }
         }
+        self.commit_chunk_pairs(&chunk_pairs);
         // For 16-byte formats (`paired == true`), 4KB_S places X0 at bit 2 (`u ^ 4`),
         // alongside `u ^ 1` (Y0) and `u ^ 2` (Y1). For 8-byte formats, `u ^ 1` and `u ^ 2`
         // are X0 and Y0.
@@ -1174,13 +1660,44 @@ impl<const NE: usize> DictGraphAcc<NE> {
     fn solve(&self) -> (Vec<[u8; NE]>, usize) {
         let mut dict = vec![[0u8; NE]; DICT];
         let mut any_solved = [false; DICT];
+        let mut ch_adj: Vec<Vec<Vec<(usize, usize, f64)>>> = Vec::with_capacity(NE);
+        let mut ch_anchor_tot: Vec<[u64; DICT]> = Vec::with_capacity(NE);
+        let mut ch_strong_anc: Vec<[bool; DICT]> = Vec::with_capacity(NE);
+        let mut ch_min_wp: Vec<[u32; DICT]> = Vec::with_capacity(NE);
+        let mut ch_wrap_center: Vec<[usize; DICT]> = Vec::with_capacity(NE);
+        let mut ch_solved: Vec<[bool; DICT]> = Vec::with_capacity(NE);
+
+        let wrap_pen_cost = |s: usize, k: usize, x: usize, min_w: u32, strong_anc: bool, tw: f64, cap_anc: usize| -> f64 {
+            let ws = self.wrap_steps[s][k];
+            if ws == 0 {
+                return 0.0;
+            }
+            let excess = self.wrap_pen[s][k][x].saturating_sub(min_w);
+            if excess == 0 {
+                return 0.0;
+            }
+            let rate = f64::from(excess) / (ws as f64);
+            if !strong_anc {
+                // Unanchored or flat/noisy-anchored slot: intra-chain non-wrapping constraints act
+                // as a strong barrier so the slot locks onto the wrap-free arc.
+                let w_scale = tw.max(20.0) * (cap_anc as f64);
+                w_scale * (120.0 * rate + 400.0 * rate * rate)
+            } else {
+                // Sharply anchored slot: scale gently with `tw` so a clear anchor peak resists
+                // occasional intentional modular wraps (`rate <= ~4%`) regardless of slot count,
+                // while still blocking catastrophic wrap cliffs (`rate >= ~10%`) on bimodal peaks.
+                let w_scale = tw.max(20.0) * (cap_anc as f64);
+                w_scale * (3.0 * rate + 40.0 * rate * rate)
+            }
+        };
 
         for k in 0..NE {
             let bits = self.ep_bits[k];
             let m = 1usize << bits;
             let mask = m - 1;
             let cap_anc = (m / 8).max(4);
-            let cap_rel = (m / 4).max(4);
+            let cap_rel = cap_anc;
+            let peak_rad = (m / 32).max(1);
             let xor = usize::from(self.wrap_xor[k]) & mask;
             let mid = ((m / 2) ^ xor) & mask;
 
@@ -1203,11 +1720,27 @@ impl<const NE: usize> DictGraphAcc<NE> {
             }
 
             let mut anchor_tot = [0u64; DICT];
+            let mut strong_anc = [false; DICT];
             let mut min_wp = [0u32; DICT];
             let mut wrap_arc_len = [m; DICT];
             let mut wrap_arc_center = [mid; DICT];
             for s in 0..DICT {
-                anchor_tot[s] = self.anchor[s][k][..m].iter().map(|&c| u64::from(c)).sum();
+                let hist = &self.anchor[s][k][..m];
+                let tot: u64 = hist.iter().map(|&c| u64::from(c)).sum();
+                anchor_tot[s] = tot;
+                if tot >= 24 {
+                    let mut best_win = 0u64;
+                    for c in 0..m {
+                        let mut win = u64::from(hist[c]);
+                        for d in 1..=peak_rad {
+                            win += u64::from(hist[(c + d) & mask]) + u64::from(hist[(c + m - d) & mask]);
+                        }
+                        if win > best_win {
+                            best_win = win;
+                        }
+                    }
+                    strong_anc[s] = best_win >= 24 && (best_win as f64) / (tot as f64) >= 0.26;
+                }
                 let ws = self.wrap_steps[s][k];
                 if ws > 0 {
                     let mw = self.wrap_pen[s][k][..m].iter().copied().min().unwrap_or(0);
@@ -1223,14 +1756,17 @@ impl<const NE: usize> DictGraphAcc<NE> {
                 let mut cost = 0.0f64;
                 let mut tw = 0.0f64;
                 let atot = anchor_tot[s];
+                let s_anc = strong_anc[s];
                 let anc_eff = if atot > 0 {
-                    let eff = (atot.min(600)) as f64;
+                    let eff = (atot.min(1200)) as f64;
                     let scale = eff / (atot as f64);
                     let hist = &self.anchor[s][k];
                     for v in 0..m {
                         let c = hist[v];
                         if c != 0 {
-                            cost += f64::from(c) * scale * (circ_dist(x, v, m).min(cap_anc) as f64);
+                            let d = circ_dist(x, v, m);
+                            let kd = (d.min(cap_anc) as f64) + 0.5 * (d.min(3) as f64);
+                            cost += f64::from(c) * scale * kd;
                         }
                     }
                     tw += eff;
@@ -1239,7 +1775,7 @@ impl<const NE: usize> DictGraphAcc<NE> {
                     0.0
                 };
                 // Normalize relative-edge total weight so noisy graph edges can never overpower
-                // a strongly-anchored slot, while still propagating fully into weak/unanchored slots.
+                // a sharply-anchored slot, while still propagating fully into weak/unanchored slots.
                 let mut rel_raw_w = 0.0f64;
                 let mut rel_raw_c = 0.0f64;
                 for &(t, diff, w) in &adj[s] {
@@ -1250,28 +1786,14 @@ impl<const NE: usize> DictGraphAcc<NE> {
                     }
                 }
                 if rel_raw_w > 0.0 {
-                    let rel_scale = if atot >= 16 && rel_raw_w > 0.5 * anc_eff {
-                        (0.5 * anc_eff) / rel_raw_w
-                    } else {
-                        1.0
-                    };
+                    let rel_cap = if s_anc { 0.25 * anc_eff } else if atot >= 16 { 0.5 * anc_eff } else { rel_raw_w };
+                    let rel_scale = if rel_raw_w > rel_cap { rel_cap / rel_raw_w } else { 1.0 };
                     cost += rel_raw_c * rel_scale;
                     tw += rel_raw_w * rel_scale;
                 }
-                let ws = self.wrap_steps[s][k];
-                if ws > 0 {
-                    let excess = self.wrap_pen[s][k][x].saturating_sub(min_wp[s]);
-                    if excess > 0 {
-                        let rate = f64::from(excess) / (ws as f64);
-                        let w_scale = tw.max(20.0) * (cap_anc as f64);
-                        // Steep excess-wrap barrier: a 1% excess wrap rate overwhelms anchor/rel
-                        // pull so no slot is dragged across a wraparound cliff.
-                        cost += w_scale * (120.0 * rate + 400.0 * rate * rate);
-                    }
-                    // Tiny tie-breaker toward the widest wrap-free arc center when anchors/edges are weak.
-                    if tw < 4.0 {
-                        cost += (circ_dist(x, wrap_arc_center[s], m) as f64) * 0.01;
-                    }
+                cost += wrap_pen_cost(s, k, x, min_wp[s], s_anc, tw, cap_anc);
+                if self.wrap_steps[s][k] > 0 && tw < 4.0 {
+                    cost += (circ_dist(x, wrap_arc_center[s], m) as f64) * 0.01;
                 }
                 cost
             };
@@ -1380,6 +1902,130 @@ impl<const NE: usize> DictGraphAcc<NE> {
                 dict[s][k] = cur[s];
                 any_solved[s] |= solved[s];
             }
+            ch_adj.push(adj);
+            ch_anchor_tot.push(anchor_tot);
+            ch_strong_anc.push(strong_anc);
+            ch_min_wp.push(min_wp);
+            ch_wrap_center.push(wrap_arc_center);
+            ch_solved.push(solved);
+        }
+
+        // Phase 6: joint intra-block `(ep0, ep1)` pair-consistency refinement so weakly anchored
+        // channels align with their partner endpoint rather than drifting independently.
+        if !self.pairs.is_empty() {
+            for _ in 0..8 {
+                let mut changed = false;
+                for s in 0..DICT {
+                    if !any_solved[s] {
+                        continue;
+                    }
+                    for k in 0..NE {
+                        if !ch_solved[k][s] {
+                            continue;
+                        }
+                        let bits = self.ep_bits[k];
+                        let m = 1usize << bits;
+                        let mask = m - 1;
+                        let cap_anc = (m / 8).max(4);
+                        let cap_rel = cap_anc;
+                        let atot = ch_anchor_tot[k][s];
+                        let s_anc = ch_strong_anc[k][s];
+                        let anc_eff = (atot.min(1200)) as f64;
+                        // Gather intra-block pair targets touching channel `k`.
+                        let mut p_targets: Vec<(usize, f64)> = Vec::new();
+                        for (pi, &(a, b)) in self.pairs.iter().enumerate() {
+                            if a != k && b != k {
+                                continue;
+                            }
+                            let partner = if a == k { b } else { a };
+                            if !ch_solved[partner][s] {
+                                continue;
+                            }
+                            let v = self.pair_votes[s][pi];
+                            if v.w < 4.0 {
+                                continue;
+                            }
+                            let conf = (v.cos.hypot(v.sin) / v.w).clamp(0.0, 1.0);
+                            if conf < 0.45 {
+                                continue;
+                            }
+                            let diff = v.solve(bits) as usize;
+                            // pair_votes[pi] estimates dict[a] - dict[b] (mod m).
+                            let tgt = if a == k {
+                                (usize::from(dict[s][partner]) + diff) & mask
+                            } else {
+                                (usize::from(dict[s][partner]) + m - diff) & mask
+                            };
+                            let mut w = v.w.min(120.0) * conf * conf;
+                            let pair_cap = if s_anc { 0.20 * anc_eff } else if atot >= 16 { 0.35 * anc_eff } else { w };
+                            if w > pair_cap {
+                                w = pair_cap;
+                            }
+                            p_targets.push((tgt, w));
+                        }
+                        if p_targets.is_empty() {
+                            continue;
+                        }
+                        let eval_joint = |x: usize| -> f64 {
+                            let mut cost = 0.0f64;
+                            let mut tw = 0.0f64;
+                            if atot > 0 {
+                                let scale = anc_eff / (atot as f64);
+                                let hist = &self.anchor[s][k];
+                                for v in 0..m {
+                                    let c = hist[v];
+                                    if c != 0 {
+                                        let d = circ_dist(x, v, m);
+                                        let kd = (d.min(cap_anc) as f64) + 0.5 * (d.min(3) as f64);
+                                        cost += f64::from(c) * scale * kd;
+                                    }
+                                }
+                                tw += anc_eff;
+                            }
+                            let mut rel_raw_w = 0.0f64;
+                            let mut rel_raw_c = 0.0f64;
+                            for &(t, diff, w) in &ch_adj[k][s] {
+                                if ch_solved[k][t] {
+                                    let tgt = (usize::from(dict[t][k]) + diff) & mask;
+                                    rel_raw_c += w * (circ_dist(x, tgt, m).min(cap_rel) as f64);
+                                    rel_raw_w += w;
+                                }
+                            }
+                            if rel_raw_w > 0.0 {
+                                let rel_cap = if s_anc { 0.25 * anc_eff } else if atot >= 16 { 0.5 * anc_eff } else { rel_raw_w };
+                                let rel_scale = if rel_raw_w > rel_cap { rel_cap / rel_raw_w } else { 1.0 };
+                                cost += rel_raw_c * rel_scale;
+                                tw += rel_raw_w * rel_scale;
+                            }
+                            for &(tgt, w) in &p_targets {
+                                cost += w * (circ_dist(x, tgt, m).min(cap_rel) as f64);
+                                tw += w;
+                            }
+                            cost += wrap_pen_cost(s, k, x, ch_min_wp[k][s], s_anc, tw, cap_anc);
+                            if self.wrap_steps[s][k] > 0 && tw < 4.0 {
+                                cost += (circ_dist(x, ch_wrap_center[k][s], m) as f64) * 0.01;
+                            }
+                            cost
+                        };
+                        let mut best_x = usize::from(dict[s][k]);
+                        let mut best_c = eval_joint(best_x);
+                        for x in 0..m {
+                            let c = eval_joint(x);
+                            if c + 1e-9 < best_c {
+                                best_c = c;
+                                best_x = x;
+                            }
+                        }
+                        if best_x != usize::from(dict[s][k]) {
+                            dict[s][k] = best_x as u8;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
         }
 
         let fitted = any_solved.iter().filter(|&&b| b).count();
@@ -1387,15 +2033,387 @@ impl<const NE: usize> DictGraphAcc<NE> {
     }
 }
 
+/// The 24 orthogonal 4x4 grid pixel edges `(p, q)` used for BC6H and BC7 intra-block index smoothness.
+const ORTHO4_EDGES: [(usize, usize); 24] = [
+    (0, 1), (1, 2), (2, 3), (4, 5), (5, 6), (6, 7), (8, 9), (9, 10), (10, 11), (12, 13), (13, 14), (14, 15),
+    (0, 4), (1, 5), (2, 6), (3, 7), (4, 8), (5, 9), (6, 10), (7, 11), (8, 12), (9, 13), (10, 14), (11, 15),
+];
+
+/// Precision-separated 4x4 primary index dictionary solver shared by BC6H (`zero_pref = 8`) and
+/// BC7 (`zero_pref = 0`). Keeps 4-bit (mod 16), 3-bit (mod 8), and 2-bit (mod 4) constraints
+/// separate so lower-precision modes never bias lower bits of higher-precision modes.
+struct IxDictAcc {
+    zero_pref: usize,
+    anchor_viol: Vec<[[u32; 16]; 16]>,
+    direct_b4: Vec<[[u32; 16]; 16]>,
+    direct_b3: Vec<[[u32; 8]; 16]>,
+    edge_b4: Vec<[[u32; 16]; 24]>,
+    edge_b3: Vec<[[u32; 8]; 24]>,
+    edge_b2: Vec<[[u32; 4]; 24]>,
+}
+
+impl IxDictAcc {
+    fn new(zero_pref: usize) -> Self {
+        Self {
+            zero_pref,
+            anchor_viol: vec![[[0u32; 16]; 16]; DICT],
+            direct_b4: vec![[[0u32; 16]; 16]; DICT],
+            direct_b3: vec![[[0u32; 8]; 16]; DICT],
+            edge_b4: vec![[[0u32; 16]; 24]; DICT],
+            edge_b3: vec![[[0u32; 8]; 24]; DICT],
+            edge_b2: vec![[[0u32; 4]; 24]; DICT],
+        }
+    }
+
+    #[inline]
+    fn feed_anchor(&mut self, sl: usize, ap: usize, a_val: u8, min_b: u8, b0: u8, viol_lt_8: bool) {
+        let mask_min = (0x0fu8 << (4 - min_b)) & 0x0f;
+        let mask4 = (0x0fu8 << (4 - b0)) & 0x0f;
+        let viol = &mut self.anchor_viol[sl][ap];
+        for cand in 0..16u8 {
+            let sum = ((cand & mask_min).wrapping_add(a_val)) & mask4;
+            let bad = if viol_lt_8 { sum < 8 } else { sum >= 8 };
+            if bad {
+                viol[usize::from(cand)] = viol[usize::from(cand)].saturating_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    fn feed_edge(&mut self, sl: usize, ei: usize, acc_p: u8, acc_q: u8, min_b: u8, b0: u8, w: u32) {
+        if min_b == 4 && b0 == 4 {
+            let diff = acc_q.wrapping_sub(acc_p) & 15;
+            let cell = &mut self.edge_b4[sl][ei][usize::from(diff)];
+            *cell = cell.saturating_add(w);
+        } else if min_b == 3 && b0 == 3 {
+            let diff3 = (acc_q.wrapping_sub(acc_p) >> 1) & 7;
+            let cell = &mut self.edge_b3[sl][ei][usize::from(diff3)];
+            *cell = cell.saturating_add(w);
+        } else if min_b == 2 && b0 == 2 {
+            let diff2 = (acc_q.wrapping_sub(acc_p) >> 2) & 3;
+            let cell = &mut self.edge_b2[sl][ei][usize::from(diff2)];
+            *cell = cell.saturating_add(w);
+        }
+    }
+
+    #[inline]
+    fn feed_direct(&mut self, sl: usize, acc_dict: &[u8; 16], acc_ir0: &[u8; 16], min_b: u8, b0: u8) {
+        if min_b == 4 && b0 == 4 {
+            for p in 0..16 {
+                let est = acc_ir0[p].wrapping_sub(acc_dict[p]) & 15;
+                let cell = &mut self.direct_b4[sl][p][usize::from(est)];
+                *cell = cell.saturating_add(1);
+            }
+        } else if min_b == 3 && b0 == 3 {
+            for p in 0..16 {
+                let est3 = (acc_ir0[p].wrapping_sub(acc_dict[p]) >> 1) & 7;
+                let cell = &mut self.direct_b3[sl][p][usize::from(est3)];
+                *cell = cell.saturating_add(1);
+            }
+        }
+    }
+
+    fn build_inc() -> [Vec<(usize, usize, bool)>; 16] {
+        let mut inc: [Vec<(usize, usize, bool)>; 16] = Default::default();
+        for (ei, &(p, q)) in ORTHO4_EDGES.iter().enumerate() {
+            inc[p].push((ei, q, true));
+            inc[q].push((ei, p, false));
+        }
+        inc
+    }
+
+    fn solve_slot(&self, d: usize, inc: &[Vec<(usize, usize, bool)>; 16]) -> [i16; 16] {
+        let mut et4 = [0u64; 24];
+        let mut et3 = [0u64; 24];
+        let mut et2 = [0u64; 24];
+        for ei in 0..24 {
+            et4[ei] = self.edge_b4[d][ei].iter().map(|&c| u64::from(c)).sum();
+            et3[ei] = self.edge_b3[d][ei].iter().map(|&c| u64::from(c)).sum();
+            et2[ei] = self.edge_b2[d][ei].iter().map(|&c| u64::from(c)).sum();
+        }
+        let mut dt4 = [0u64; 16];
+        let mut dt3 = [0u64; 16];
+        let mut has_b4 = [false; 16];
+        for p in 0..16 {
+            dt4[p] = self.direct_b4[d][p].iter().map(|&c| u64::from(c)).sum();
+            dt3[p] = self.direct_b3[d][p].iter().map(|&c| u64::from(c)).sum();
+            has_b4[p] = dt4[p] > 0 || inc[p].iter().any(|&(ei, _, _)| et4[ei] > 0);
+        }
+
+        let mut dir4_sharp = [0.15f64; 16];
+        let mut dir3_sharp = [0.15f64; 16];
+        for p in 0..16 {
+            if dt4[p] > 0 {
+                let d4 = &self.direct_b4[d][p];
+                let mut best_w = 0u32;
+                for c in 0..16 {
+                    let w = d4[c].saturating_add(d4[(c + 1) & 15]).saturating_add(d4[(c + 15) & 15]);
+                    if w > best_w { best_w = w; }
+                }
+                let frac = f64::from(best_w) / (dt4[p] as f64);
+                dir4_sharp[p] = ((frac - 3.0 / 16.0) / 0.45).clamp(0.10, 1.0);
+            }
+            if dt3[p] > 0 {
+                let d3 = &self.direct_b3[d][p];
+                let mut best_w = 0u32;
+                for c in 0..8 {
+                    let w = d3[c].saturating_add(d3[(c + 1) & 7]).saturating_add(d3[(c + 7) & 7]);
+                    if w > best_w { best_w = w; }
+                }
+                let frac = f64::from(best_w) / (dt3[p] as f64);
+                dir3_sharp[p] = ((frac - 3.0 / 8.0) / 0.35).clamp(0.10, 1.0);
+            }
+        }
+
+        let pixel_unary = |p: usize, x: usize| -> f64 {
+            let mut cost = f64::from(self.anchor_viol[d][p][x]) * 10_000.0;
+            // Scale inter-block direct anchors by peak sharpness above uniform noise so unanimous
+            // direct anchors remain authoritative while flat/noisy inter-block votes defer to edges.
+            if dt4[p] > 0 {
+                let eff = (dt4[p].min(400)) as f64 * (1.25 * dir4_sharp[p]);
+                let scale = eff / (dt4[p] as f64);
+                let dir = &self.direct_b4[d][p];
+                for v in 0..16 {
+                    if dir[v] != 0 {
+                        cost += f64::from(dir[v]) * scale * (circ_dist(x, v, 16).min(4) as f64);
+                    }
+                }
+            }
+            if dt3[p] > 0 {
+                let eff = (dt3[p].min(200)) as f64 * (1.25 * dir3_sharp[p]);
+                let scale = eff / (dt3[p] as f64);
+                let dir = &self.direct_b3[d][p];
+                let x3 = x >> 1;
+                for v in 0..8 {
+                    if dir[v] != 0 {
+                        cost += f64::from(dir[v]) * scale * (circ_dist(x3, v, 8).min(3) as f64) * 2.0;
+                    }
+                }
+            }
+            if dt4[p] == 0 && dt3[p] == 0 {
+                cost += (circ_dist(x, self.zero_pref, 16) as f64) * 0.01;
+            }
+            if !has_b4[p] {
+                cost += ((x & 1) as f64) * 0.001;
+            }
+            cost
+        };
+
+        let edge_cost = |ei: usize, dp: usize, dq: usize| -> f64 {
+            let mut c = 0.0f64;
+            if et4[ei] > 0 {
+                let diff = (dp + 16 - dq) & 15;
+                let eff = (et4[ei].min(400)) as f64;
+                let scale = eff / (et4[ei] as f64);
+                let hist = &self.edge_b4[d][ei];
+                for v in 0..16 {
+                    if hist[v] != 0 {
+                        c += f64::from(hist[v]) * scale * (circ_dist(diff, v, 16).min(4) as f64);
+                    }
+                }
+            }
+            if et3[ei] > 0 {
+                let diff3 = ((dp >> 1) + 8 - (dq >> 1)) & 7;
+                let eff = (et3[ei].min(200)) as f64;
+                let scale = eff / (et3[ei] as f64);
+                let hist = &self.edge_b3[d][ei];
+                for v in 0..8 {
+                    if hist[v] != 0 {
+                        c += f64::from(hist[v]) * scale * (circ_dist(diff3, v, 8).min(3) as f64) * 2.0;
+                    }
+                }
+            }
+            if et2[ei] > 0 {
+                let diff2 = ((dp >> 2) + 4 - (dq >> 2)) & 3;
+                let eff = (et2[ei].min(100)) as f64;
+                let scale = eff / (et2[ei] as f64);
+                let hist = &self.edge_b2[d][ei];
+                for v in 0..4 {
+                    if hist[v] != 0 {
+                        c += f64::from(hist[v]) * scale * (circ_dist(diff2, v, 4).min(2) as f64) * 2.0;
+                    }
+                }
+            }
+            c
+        };
+
+        // Build two complementary initializations: (1) maximum-confidence spanning tree rooted at
+        // universal anchor pixel 0 (prevents coordinate-descent islands when direct votes are noisy)
+        // and (2) independent per-pixel unary init; refine both and keep the lower total cost.
+        let mut edge_conf = [0.0f64; 24];
+        for ei in 0..24 {
+            let mut c = 0.0;
+            if et4[ei] > 0 {
+                let pk = self.edge_b4[d][ei].iter().copied().max().unwrap_or(0) as f64;
+                c += (pk / (et4[ei] as f64)) * ((et4[ei] as f64 + 1.0).ln());
+            }
+            if et3[ei] > 0 {
+                let pk = self.edge_b3[d][ei].iter().copied().max().unwrap_or(0) as f64;
+                c += 0.5 * (pk / (et3[ei] as f64)) * ((et3[ei] as f64 + 1.0).ln());
+            }
+            if et2[ei] > 0 {
+                let pk = self.edge_b2[d][ei].iter().copied().max().unwrap_or(0) as f64;
+                c += 0.25 * (pk / (et2[ei] as f64)) * ((et2[ei] as f64 + 1.0).ln());
+            }
+            edge_conf[ei] = c;
+        }
+        let mut init_tree = [self.zero_pref; 16];
+        let mut placed = [false; 16];
+        {
+            let mut best_x = self.zero_pref;
+            let mut best_c = f64::INFINITY;
+            for x in 0..16 {
+                let c = pixel_unary(0, x);
+                if c < best_c {
+                    best_c = c;
+                    best_x = x;
+                }
+            }
+            init_tree[0] = best_x;
+            placed[0] = true;
+        }
+        for _ in 1..16 {
+            let mut next_p = None;
+            let mut best_e = -1.0f64;
+            for p in 0..16 {
+                if placed[p] {
+                    continue;
+                }
+                let mut e_sum = 0.0;
+                for &(ei, nb, _) in &inc[p] {
+                    if placed[nb] {
+                        e_sum += edge_conf[ei];
+                    }
+                }
+                if e_sum > best_e {
+                    best_e = e_sum;
+                    next_p = Some(p);
+                }
+            }
+            let p = next_p.unwrap_or_else(|| (0..16).find(|&q| !placed[q]).unwrap());
+            let mut best_x = self.zero_pref;
+            let mut best_c = f64::INFINITY;
+            for x in 0..16 {
+                let mut c = pixel_unary(p, x);
+                for &(ei, nb, is_first) in &inc[p] {
+                    if placed[nb] {
+                        c += if is_first { edge_cost(ei, x, init_tree[nb]) } else { edge_cost(ei, init_tree[nb], x) };
+                    }
+                }
+                if c < best_c {
+                    best_c = c;
+                    best_x = x;
+                }
+            }
+            init_tree[p] = best_x;
+            placed[p] = true;
+        }
+        let mut init_unary = [self.zero_pref; 16];
+        for p in 0..16 {
+            let mut best_x = self.zero_pref;
+            let mut best_c = f64::INFINITY;
+            for x in 0..16 {
+                let c = pixel_unary(p, x);
+                if c < best_c {
+                    best_c = c;
+                    best_x = x;
+                }
+            }
+            init_unary[p] = best_x;
+        }
+
+        let total_ix_cost = |cand: &[usize; 16]| -> f64 {
+            let mut tot = 0.0f64;
+            for p in 0..16 {
+                tot += pixel_unary(p, cand[p]);
+            }
+            for (ei, &(p, q)) in ORTHO4_EDGES.iter().enumerate() {
+                tot += edge_cost(ei, cand[p], cand[q]);
+            }
+            tot
+        };
+
+        let refine = |mut cand: [usize; 16]| -> ([usize; 16], f64) {
+            for _sweep in 0..16 {
+                let mut changed = false;
+                for p in 0..16 {
+                    let mut best_x = cand[p];
+                    let mut best_c = pixel_unary(p, best_x)
+                        + inc[p]
+                            .iter()
+                            .map(|&(ei, nb, is_first)| if is_first { edge_cost(ei, best_x, cand[nb]) } else { edge_cost(ei, cand[nb], best_x) })
+                            .sum::<f64>();
+                    for x in 0..16 {
+                        if x == cand[p] {
+                            continue;
+                        }
+                        let c = pixel_unary(p, x)
+                            + inc[p]
+                                .iter()
+                                .map(|&(ei, nb, is_first)| if is_first { edge_cost(ei, x, cand[nb]) } else { edge_cost(ei, cand[nb], x) })
+                                .sum::<f64>();
+                        if c + 1e-9 < best_c {
+                            best_c = c;
+                            best_x = x;
+                        }
+                    }
+                    if best_x != cand[p] {
+                        cand[p] = best_x;
+                        changed = true;
+                    }
+                }
+                let mut best_all = cand;
+                let mut best_all_c = total_ix_cost(&cand);
+                for shift in 1..16 {
+                    let mut shifted = [0usize; 16];
+                    for p in 0..16 {
+                        shifted[p] = (cand[p] + shift) & 15;
+                    }
+                    let sc = total_ix_cost(&shifted);
+                    if sc + 1e-9 < best_all_c {
+                        best_all_c = sc;
+                        best_all = shifted;
+                    }
+                }
+                if best_all != cand {
+                    cand = best_all;
+                    changed = true;
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let c = total_ix_cost(&cand);
+            (cand, c)
+        };
+
+        let (cand_t, cost_t) = refine(init_tree);
+        let (cand_u, cost_u) = refine(init_unary);
+        let cur = if cost_u + 1e-9 < cost_t { cand_u } else { cand_t };
+
+        let mut ix = [0i16; 16];
+        for p in 0..16 {
+            ix[p] = if cur[p] >= 8 { cur[p] as i16 - 16 } else { cur[p] as i16 };
+        }
+        ix
+    }
+}
+
 /// Streaming full-chunk BC6H dictionary solver for `e[0]` and `e[1]` (top 8 bits of 16-bit
-/// working values, `wrap_xor = 0x80` since `bc6` flips bit 15 before packing).
+/// working values, `wrap_xor = 0x80` since `bc6` flips bit 15 before packing) and primary 4-bit
+/// index entries (enforcing exact BC6H anchor MSB=0 invariants, intra-block 4x4 smoothness, and
+/// direct `ir == 0` neighbor anchoring).
 struct Bc6DictAcc {
     ep: DictGraphAcc<6>,
+    ix: IxDictAcc,
 }
 
 impl Bc6DictAcc {
     fn new() -> Self {
-        Self { ep: DictGraphAcc::new([8; 6], [0x80; 6]) }
+        Self {
+            ep: DictGraphAcc::new([8; 6], [0x80; 6], &[(0, 3), (1, 4), (2, 5)]),
+            ix: IxDictAcc::new(8),
+        }
     }
 
     fn feed(&mut self, recs: &[u8]) {
@@ -1421,13 +2439,20 @@ impl Bc6DictAcc {
         let mut root: Vec<Option<u8>> = vec![None; n];
         let mut valid: Vec<bool> = vec![false; n];
         let mut e01 = vec![[0u16; 6]; n];
+
+        let mut root_ir: Vec<Option<u8>> = vec![None; n];
+        let mut valid_ir: Vec<bool> = vec![false; n];
+        let mut ix_acc: Vec<[u8; 16]> = vec![[0u8; 16]; n];
+        let mut ix_bits_v: Vec<u8> = vec![0; n];
+        let mut ix_min_b: Vec<u8> = vec![4; n];
+
         for i in 0..n {
             let s = &recs[i * 32..(i + 1) * 32];
             let mode = s[30].wrapping_add(1);
             if !(1..=14).contains(&mode) {
                 continue;
             }
-            let (er, _) = refs(s, true);
+            let (er, ir) = refs(s, true);
             let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
             let e0 = [wide(s[4], s[5]), wide(s[6], s[7]), wide(s[8], s[9])].map(z);
             let e1 = [wide(s[10], s[11]), wide(s[12], s[13]), wide(s[14], s[15])].map(z);
@@ -1456,76 +2481,145 @@ impl Bc6DictAcc {
                     }
                 }
             }
+
+            // Primary 4-bit top-nibble index chain tracking for BC6H (modes 1..=10: 3-bit 2-subset,
+            // modes 11..=14: 4-bit 1-subset). Because `bcpack::bc6` adds `1 << (bits - 1)` before
+            // packing, anchor MSB=0 corresponds to `sum >= 8` (violation when `sum < 8`).
+            let two = mode < 11;
+            let b0 = if two { 3u8 } else { 4u8 };
+            ix_bits_v[i] = b0;
+            let sh_ix = 4 - b0;
+            let mask4 = (0x0fu8 << sh_ix) & 0x0f;
+            let mut pix = [0u8; 16];
+            for k in 0..8 {
+                let pair = nibbles(s[22 + k], k < 6);
+                for h in 0..2 {
+                    pix[2 * k + h] = ((pair[h] as i32 as u8) << sh_ix) & mask4;
+                }
+            }
+            let (base_ix, r_ir, min_b, ok_ir) = if ir == 0 {
+                ([0u8; 16], None, b0, true)
+            } else if ir <= i {
+                let p_idx = i - ir;
+                let ok_i = valid_ir[p_idx] && (root_ir[p_idx].is_none() || b0 >= ix_bits_v[p_idx]);
+                (ix_acc[p_idx], root_ir[p_idx], ix_min_b[p_idx].min(b0), ok_i)
+            } else {
+                ([0u8; 16], Some((ir - i - 1) as u8), b0, true)
+            };
+            root_ir[i] = r_ir;
+            ix_min_b[i] = min_b;
+            valid_ir[i] = ok_ir;
+            if ok_ir {
+                for p in 0..16 {
+                    ix_acc[i][p] = (base_ix[p] & mask4).wrapping_add(pix[p]) & mask4;
+                }
+                if let Some(sl) = r_ir {
+                    let sl_i = usize::from(sl);
+                    let part = usize::from(s[31] & 31);
+                    let anchors: &[u8] = if two { &[0, ANCHOR2[part]] } else { &[0] };
+                    for &ap in anchors {
+                        self.ix.feed_anchor(sl_i, usize::from(ap), ix_acc[i][usize::from(ap)], min_b, b0, true);
+                    }
+                    if !two {
+                        for (ei, &(p, q)) in ORTHO4_EDGES.iter().enumerate() {
+                            self.ix.feed_edge(sl_i, ei, ix_acc[i][p], ix_acc[i][q], min_b, b0, 1);
+                        }
+                    } else {
+                        let pmask = PART2_MASK[part];
+                        for (ei, &(p, q)) in ORTHO4_EDGES.iter().enumerate() {
+                            if ((pmask >> p) & 1) == ((pmask >> q) & 1) {
+                                self.ix.feed_edge(sl_i, ei, ix_acc[i][p], ix_acc[i][q], min_b, b0, 1);
+                            }
+                        }
+                    }
+                }
+            }
         }
         let mut chunk_anc: HashMap<(u8, usize), Vec<u8>> = HashMap::new();
         let mut chunk_rel: HashMap<(u8, u8), [CircVote; 6]> = HashMap::new();
+        let mut chunk_pairs: HashMap<u8, Vec<CircVote>> = HashMap::new();
         for u in 0..n {
-            if !valid[u] {
-                continue;
+            if valid[u] {
+                if let Some(sl) = root[u] {
+                    let pv = chunk_pairs.entry(sl).or_insert_with(|| vec![CircVote::default(); 3]);
+                    for c in 0..3 {
+                        let diff = ((e01[u][3 + c] >> 8) as u8).wrapping_sub((e01[u][c] >> 8) as u8);
+                        pv[c].add_weighted(u32::from(diff), 8, 1.0);
+                    }
+                }
             }
             for v in [u ^ 1, u ^ 2, u ^ 4] {
-                if v >= n || v <= u || !valid[v] {
+                if v >= n || v <= u {
                     continue;
                 }
-                match (root[u], root[v]) {
-                    (Some(su), None) => {
-                        for k in 0..6 {
-                            let est = ((e01[v][k] >> 8) as u8).wrapping_sub((e01[u][k] >> 8) as u8);
-                            chunk_anc.entry((su, k)).or_default().push(est);
+                if valid[u] && valid[v] {
+                    match (root[u], root[v]) {
+                        (Some(su), None) => {
+                            for k in 0..6 {
+                                let est = ((e01[v][k] >> 8) as u8).wrapping_sub((e01[u][k] >> 8) as u8);
+                                chunk_anc.entry((su, k)).or_default().push(est);
+                            }
                         }
-                    }
-                    (None, Some(sv)) => {
-                        for k in 0..6 {
-                            let est = ((e01[u][k] >> 8) as u8).wrapping_sub((e01[v][k] >> 8) as u8);
-                            chunk_anc.entry((sv, k)).or_default().push(est);
+                        (None, Some(sv)) => {
+                            for k in 0..6 {
+                                let est = ((e01[u][k] >> 8) as u8).wrapping_sub((e01[v][k] >> 8) as u8);
+                                chunk_anc.entry((sv, k)).or_default().push(est);
+                            }
                         }
-                    }
-                    (Some(su), Some(sv)) if su != sv => {
-                        let (s1, s2, ru, rv) = if su < sv { (su, sv, e01[u], e01[v]) } else { (sv, su, e01[v], e01[u]) };
-                        let entry = chunk_rel.entry((s1, s2)).or_insert([CircVote::default(); 6]);
-                        for k in 0..6 {
-                            let diff = ((rv[k] >> 8) as u8).wrapping_sub((ru[k] >> 8) as u8);
-                            entry[k].add_weighted(u32::from(diff), 8, 1.0);
+                        (Some(su), Some(sv)) if su != sv => {
+                            let (s1, s2, ru, rv) = if su < sv { (su, sv, e01[u], e01[v]) } else { (sv, su, e01[v], e01[u]) };
+                            let entry = chunk_rel.entry((s1, s2)).or_insert([CircVote::default(); 6]);
+                            for k in 0..6 {
+                                let diff = ((rv[k] >> 8) as u8).wrapping_sub((ru[k] >> 8) as u8);
+                                entry[k].add_weighted(u32::from(diff), 8, 1.0);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                if valid_ir[u] && valid_ir[v] && ix_bits_v[u] == ix_bits_v[v] {
+                    match (root_ir[u], root_ir[v]) {
+                        (Some(su), None) => self.ix.feed_direct(usize::from(su), &ix_acc[u], &ix_acc[v], ix_min_b[u], ix_bits_v[u]),
+                        (None, Some(sv)) => self.ix.feed_direct(usize::from(sv), &ix_acc[v], &ix_acc[u], ix_min_b[v], ix_bits_v[v]),
+                        _ => {}
+                    }
                 }
             }
         }
         self.ep.commit_chunk_anchors(&chunk_anc);
         self.ep.commit_chunk_rel(chunk_rel);
+        self.ep.commit_chunk_pairs(&chunk_pairs);
     }
 
-    fn solve(&self) -> (Vec<[[u16; 3]; 4]>, usize) {
+    fn solve(&self) -> (Vec<([[u16; 3]; 4], [i16; 16])>, usize) {
         let (ep_bytes, fitted) = self.ep.solve();
+        let inc = IxDictAcc::build_inc();
         let mut out = Vec::with_capacity(DICT);
         for d in 0..DICT {
             let e0 = [u16::from(ep_bytes[d][0]) << 8, u16::from(ep_bytes[d][1]) << 8, u16::from(ep_bytes[d][2]) << 8];
             let e1 = [u16::from(ep_bytes[d][3]) << 8, u16::from(ep_bytes[d][4]) << 8, u16::from(ep_bytes[d][5]) << 8];
-            out.push([e0, e1, e0, e1]);
+            let ix = self.ix.solve_slot(d, &inc);
+            out.push(([e0, e1, e0, e1], ix));
         }
         (out, fitted)
     }
 }
 
 /// Streaming full-chunk BC7 dictionary solver: fits all 255 endpoint entries (`rows[0]` top 8 bits
-/// with separate RGB and alpha root tracking, per-chunk capped anchors/edges, and pure intra-chain
-/// non-wrapping cuts) and primary 4-bit index entries (enforcing exact BC7 anchor MSB=0 invariants
-/// plus `ir == 0` anchoring).
+/// in logical un-rotated RGBA order across all rotations `rot = 0..3`, with separate RGB and alpha
+/// root tracking, low-spread swap-immune anchors prioritizing >= 6-bit precision, intra-block
+/// `(ep0, ep1)` pair coupling, per-chunk capped anchors/edges, and bounded intra-chain non-wrapping)
+/// and precision-separated primary 4-bit index entries.
 struct Bc7DictAcc {
     ep: DictGraphAcc<8>,
-    /// Per `(dict_slot, pixel)` anchor MSB=0 violation count for each 4-bit candidate `x in 0..16`.
-    ix_anchor_viol: Vec<[[u32; 16]; 16]>,
-    /// Per `(dict_slot, pixel)` direct `ir == 0` neighbor estimate histogram on `0..16`.
-    ix_direct: Vec<[[u32; 16]; 16]>,
+    ix: IxDictAcc,
 }
 
 impl Bc7DictAcc {
     fn new() -> Self {
         Self {
-            ep: DictGraphAcc::new([8; 8], [0; 8]),
-            ix_anchor_viol: vec![[[0u32; 16]; 16]; DICT],
-            ix_direct: vec![[[0u32; 16]; 16]; DICT],
+            ep: DictGraphAcc::new([8; 8], [0; 8], &[(0, 1), (2, 3), (4, 5), (6, 7)]),
+            ix: IxDictAcc::new(0),
         }
     }
 
@@ -1552,14 +2646,16 @@ impl Bc7DictAcc {
         let mut root_rgb: Vec<Option<u8>> = vec![None; n];
         let mut root_a: Vec<Option<u8>> = vec![None; n];
         let mut valid_ep: Vec<bool> = vec![false; n];
-        let mut rot_of: Vec<u8> = vec![0; n];
         let mut has_alpha: Vec<bool> = vec![false; n];
+        let mut ep_prec: Vec<[u8; 4]> = vec![[0u8; 4]; n];
         let mut row0: Vec<[u16; 8]> = vec![[0u16; 8]; n];
 
         let mut root_ir: Vec<Option<u8>> = vec![None; n];
         let mut valid_ir: Vec<bool> = vec![false; n];
         let mut ix_acc: Vec<[u8; 16]> = vec![[0u8; 16]; n];
         let mut ix_bits_v: Vec<u8> = vec![0; n];
+        let mut ix_min_b: Vec<u8> = vec![4; n];
+        let mut chunk_pairs: HashMap<u8, Vec<CircVote>> = HashMap::new();
 
         for i in 0..n {
             let s = &recs[i * 32..(i + 1) * 32];
@@ -1569,10 +2665,10 @@ impl Bc7DictAcc {
                 continue;
             }
             let mode = usize::from(c & 7);
-            let rot = if matches!(mode, 4 | 5) { ((c >> 3) & 3) as u8 } else { 0 };
-            rot_of[i] = rot;
             let prec = prec_of(c);
-            let three = ((c & 0xff) >> 6) == 3;
+            ep_prec[i] = prec;
+            let subs = usize::from((c & 0xff) >> 6);
+            let three = subs == 3;
             let cols = if prec[3] > 0 { 8 } else { 6 };
             has_alpha[i] = cols == 8;
             let a = |v: u8| if three { 0 } else { v };
@@ -1604,9 +2700,18 @@ impl Bc7DictAcc {
                     let res = (u16::from(v >> 1) ^ if v & 1 != 0 { 0xffff } else { 0 }) << (16 - p);
                     row0[i][col] = (base[col] & mask).wrapping_add(res);
                 }
+                // `bcpack::bc7` keeps `ep.rows[0]` in un-rotated `[R0,R1,G0,G1,B0,B1,A0,A1]` order
+                // for every rotation `rot = 0..3`, so all rotations contribute directly.
                 if let Some(sl) = r_rgb {
                     self.ep.uses[usize::from(sl)] += 1;
-                    if er > 0 && er <= i && rot == 0 && rot_of[i - er] == 0 {
+                    let pv = chunk_pairs.entry(sl).or_insert_with(|| vec![CircVote::default(); 4]);
+                    for ch in 0..3 {
+                        if prec[ch] >= 5 {
+                            let diff = ((row0[i][2 * ch + 1] >> 8) as u8).wrapping_sub((row0[i][2 * ch] >> 8) as u8);
+                            pv[ch].add_weighted(u32::from(diff), 8, 1.0);
+                        }
+                    }
+                    if er > 0 && er <= i {
                         let p_idx = i - er;
                         for col in 0..6 {
                             if prec[col / 2] >= 5 {
@@ -1621,21 +2726,29 @@ impl Bc7DictAcc {
                     }
                 }
                 if let Some(sl_a) = r_a {
-                    if er > 0 && er <= i && rot == 0 && rot_of[i - er] == 0 && prec[3] >= 5 {
-                        let p_idx = i - er;
-                        for col in 6..8 {
-                            self.ep.note_smooth_step(
-                                usize::from(sl_a),
-                                col,
-                                (row0[p_idx][col] >> 8) as u8,
-                                (row0[i][col] >> 8) as u8,
-                            );
+                    if prec[3] >= 5 {
+                        let pv = chunk_pairs.entry(sl_a).or_insert_with(|| vec![CircVote::default(); 4]);
+                        let diff = ((row0[i][7] >> 8) as u8).wrapping_sub((row0[i][6] >> 8) as u8);
+                        pv[3].add_weighted(u32::from(diff), 8, 1.0);
+                        if er > 0 && er <= i {
+                            let p_idx = i - er;
+                            for col in 6..8 {
+                                self.ep.note_smooth_step(
+                                    usize::from(sl_a),
+                                    col,
+                                    (row0[p_idx][col] >> 8) as u8,
+                                    (row0[i][col] >> 8) as u8,
+                                );
+                            }
                         }
                     }
                 }
             }
 
             // Primary 4-bit top-nibble index chain tracking.
+            // To remain bit-exact against `bcpack::add_index` with `dict.bits[0] = 4`, track the
+            // chain's minimum bit-width `min_b` and invalidate chains that narrow after an addition
+            // (`b0 < ix_bits_v[p]`), which could otherwise lose a carry from the dropped LSBs.
             let b0 = BC7_IX_BITS[mode];
             ix_bits_v[i] = b0;
             let shift = 4 - b0;
@@ -1650,14 +2763,17 @@ impl Bc7DictAcc {
                     }
                 }
             }
-            let (base_ix, r_ir, ok_ir) = if ir == 0 {
-                ([0u8; 16], None, true)
+            let (base_ix, r_ir, min_b, ok_ir) = if ir == 0 {
+                ([0u8; 16], None, b0, true)
             } else if ir <= i {
-                (ix_acc[i - ir], root_ir[i - ir], valid_ir[i - ir])
+                let p_idx = i - ir;
+                let ok = valid_ir[p_idx] && (root_ir[p_idx].is_none() || b0 >= ix_bits_v[p_idx]);
+                (ix_acc[p_idx], root_ir[p_idx], ix_min_b[p_idx].min(b0), ok)
             } else {
-                ([0u8; 16], Some((ir - i - 1) as u8), true)
+                ([0u8; 16], Some((ir - i - 1) as u8), b0, true)
             };
             root_ir[i] = r_ir;
+            ix_min_b[i] = min_b;
             valid_ir[i] = ok_ir;
             if ok_ir {
                 for p in 0..16 {
@@ -1665,7 +2781,6 @@ impl Bc7DictAcc {
                 }
                 if let Some(sl) = r_ir {
                     let sl_i = usize::from(sl);
-                    let subs = usize::from((c & 0xff) >> 6);
                     let part = usize::from((c >> 8) & 63);
                     let anchors: &[u8] = match subs {
                         2 => &[0, ANCHOR2[part]],
@@ -1673,40 +2788,80 @@ impl Bc7DictAcc {
                         _ => &[0],
                     };
                     for &ap in anchors {
-                        let a_val = ix_acc[i][usize::from(ap)];
-                        let viol = &mut self.ix_anchor_viol[sl_i][usize::from(ap)];
-                        for cand in 0..16u8 {
-                            let sum = ((cand & mask4).wrapping_add(a_val)) & mask4;
-                            if sum >= 8 {
-                                viol[usize::from(cand)] = viol[usize::from(cand)].saturating_add(1);
+                        self.ix.feed_anchor(sl_i, usize::from(ap), ix_acc[i][usize::from(ap)], min_b, b0, false);
+                    }
+                    // Precision-separated intra-block orthogonal smoothness on same-subset pixel pairs.
+                    match subs {
+                        1 => {
+                            for (ei, &(p, q)) in ORTHO4_EDGES.iter().enumerate() {
+                                self.ix.feed_edge(sl_i, ei, ix_acc[i][p], ix_acc[i][q], min_b, b0, 1);
                             }
                         }
+                        2 => {
+                            let pmask = PART2_MASK[part];
+                            for (ei, &(p, q)) in ORTHO4_EDGES.iter().enumerate() {
+                                if ((pmask >> p) & 1) == ((pmask >> q) & 1) {
+                                    self.ix.feed_edge(sl_i, ei, ix_acc[i][p], ix_acc[i][q], min_b, b0, 1);
+                                }
+                            }
+                        }
+                        3 => {
+                            let pack = PART3_PACK[part];
+                            for (ei, &(p, q)) in ORTHO4_EDGES.iter().enumerate() {
+                                if ((pack >> (2 * p)) & 3) == ((pack >> (2 * q)) & 3) {
+                                    self.ix.feed_edge(sl_i, ei, ix_acc[i][p], ix_acc[i][q], min_b, b0, 1);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
         }
 
-        // Spatial neighbor comparisons (`u^1`, `u^2`, `u^4` cover Y0, Y1, X0 in 4KB_S 16B tiles),
-        // per-chunk capped, only unrotated pairs, and separate RGB vs alpha roots.
-        let mut chunk_anc: HashMap<(u8, usize), Vec<u8>> = HashMap::new();
+        // Spatial neighbor comparisons (`u^1`, `u^2`, `u^4`), prioritizing swap-immune low-spread
+        // `er == 0`-rooted neighbors (`|v0 - v1| <= 24`, 2x weight when both blocks have >= 6-bit
+        // precision) with automatic fallback to unconstrained votes when a chunk has no low-spread
+        // contacts for `(slot, col)`.
+        let mut chunk_anc_low: HashMap<(u8, usize), Vec<u8>> = HashMap::new();
+        let mut chunk_anc_any: HashMap<(u8, usize), Vec<u8>> = HashMap::new();
         let mut chunk_rel: HashMap<(u8, u8), [CircVote; 8]> = HashMap::new();
+        let mut push_anc = |sl: u8, ch: usize, dict_r: &[u16; 8], anc_r: &[u16; 8], p_hi: bool| {
+            let k0 = 2 * ch;
+            let k1 = 2 * ch + 1;
+            let v0 = (anc_r[k0] >> 8) as u8;
+            let v1 = (anc_r[k1] >> 8) as u8;
+            let est0 = v0.wrapping_sub((dict_r[k0] >> 8) as u8);
+            let est1 = v1.wrapping_sub((dict_r[k1] >> 8) as u8);
+            chunk_anc_any.entry((sl, k0)).or_default().push(est0);
+            chunk_anc_any.entry((sl, k1)).or_default().push(est1);
+            if v0.abs_diff(v1) <= 24 {
+                let copies = if p_hi { 2 } else { 1 };
+                let e0 = chunk_anc_low.entry((sl, k0)).or_default();
+                for _ in 0..copies {
+                    e0.push(est0);
+                }
+                let e1 = chunk_anc_low.entry((sl, k1)).or_default();
+                for _ in 0..copies {
+                    e1.push(est1);
+                }
+            }
+        };
         for u in 0..n {
             for v in [u ^ 1, u ^ 2, u ^ 4] {
                 if v >= n || v <= u {
                     continue;
                 }
-                if valid_ep[u] && valid_ep[v] && rot_of[u] == 0 && rot_of[v] == 0 {
+                if valid_ep[u] && valid_ep[v] {
                     match (root_rgb[u], root_rgb[v]) {
                         (Some(su), None) => {
-                            for k in 0..6 {
-                                let est = ((row0[v][k] >> 8) as u8).wrapping_sub((row0[u][k] >> 8) as u8);
-                                chunk_anc.entry((su, k)).or_default().push(est);
+                            for ch in 0..3 {
+                                push_anc(su, ch, &row0[u], &row0[v], ep_prec[u][ch] >= 6 && ep_prec[v][ch] >= 6);
                             }
                         }
                         (None, Some(sv)) => {
-                            for k in 0..6 {
-                                let est = ((row0[u][k] >> 8) as u8).wrapping_sub((row0[v][k] >> 8) as u8);
-                                chunk_anc.entry((sv, k)).or_default().push(est);
+                            for ch in 0..3 {
+                                push_anc(sv, ch, &row0[v], &row0[u], ep_prec[u][ch] >= 6 && ep_prec[v][ch] >= 6);
                             }
                         }
                         (Some(su), Some(sv)) if su != sv => {
@@ -1722,16 +2877,10 @@ impl Bc7DictAcc {
                     if has_alpha[u] && has_alpha[v] {
                         match (root_a[u], root_a[v]) {
                             (Some(su), None) => {
-                                for k in 6..8 {
-                                    let est = ((row0[v][k] >> 8) as u8).wrapping_sub((row0[u][k] >> 8) as u8);
-                                    chunk_anc.entry((su, k)).or_default().push(est);
-                                }
+                                push_anc(su, 3, &row0[u], &row0[v], ep_prec[u][3] >= 6 && ep_prec[v][3] >= 6);
                             }
                             (None, Some(sv)) => {
-                                for k in 6..8 {
-                                    let est = ((row0[u][k] >> 8) as u8).wrapping_sub((row0[v][k] >> 8) as u8);
-                                    chunk_anc.entry((sv, k)).or_default().push(est);
-                                }
+                                push_anc(sv, 3, &row0[v], &row0[u], ep_prec[u][3] >= 6 && ep_prec[v][3] >= 6);
                             }
                             (Some(su), Some(sv)) if su != sv => {
                                 let (s1, s2, ru, rv) = if su < sv { (su, sv, row0[u], row0[v]) } else { (sv, su, row0[v], row0[u]) };
@@ -1745,67 +2894,38 @@ impl Bc7DictAcc {
                         }
                     }
                 }
-                if valid_ir[u] && valid_ir[v] && ix_bits_v[u] == 4 && ix_bits_v[v] == 4 {
+                if valid_ir[u] && valid_ir[v] && ix_bits_v[u] == ix_bits_v[v] && ix_bits_v[u] >= 3 {
                     match (root_ir[u], root_ir[v]) {
-                        (Some(su), None) => {
-                            let si = usize::from(su);
-                            for p in 0..16 {
-                                let est = ix_acc[v][p].wrapping_sub(ix_acc[u][p]) & 15;
-                                let c = &mut self.ix_direct[si][p][usize::from(est)];
-                                *c = c.saturating_add(1);
-                            }
-                        }
-                        (None, Some(sv)) => {
-                            let si = usize::from(sv);
-                            for p in 0..16 {
-                                let est = ix_acc[u][p].wrapping_sub(ix_acc[v][p]) & 15;
-                                let c = &mut self.ix_direct[si][p][usize::from(est)];
-                                *c = c.saturating_add(1);
-                            }
-                        }
+                        (Some(su), None) => self.ix.feed_direct(usize::from(su), &ix_acc[u], &ix_acc[v], ix_min_b[u], ix_bits_v[u]),
+                        (None, Some(sv)) => self.ix.feed_direct(usize::from(sv), &ix_acc[v], &ix_acc[u], ix_min_b[v], ix_bits_v[v]),
                         _ => {}
                     }
                 }
             }
         }
+        let mut chunk_anc: HashMap<(u8, usize), Vec<u8>> = HashMap::with_capacity(chunk_anc_any.len());
+        for (key, any_vals) in chunk_anc_any {
+            if let Some(low_vals) = chunk_anc_low.remove(&key) {
+                chunk_anc.insert(key, low_vals);
+            } else {
+                chunk_anc.insert(key, any_vals);
+            }
+        }
         self.ep.commit_chunk_anchors(&chunk_anc);
         self.ep.commit_chunk_rel(chunk_rel);
+        self.ep.commit_chunk_pairs(&chunk_pairs);
     }
 
     fn solve(&self) -> (Vec<(u16, [[u16; 8]; 3], [i16; 16])>, usize) {
         let (ep_bytes, fitted) = self.ep.solve();
+        let inc = IxDictAcc::build_inc();
         let mut out = Vec::with_capacity(DICT);
         for d in 0..DICT {
             let mut rows = [[0u16; 8]; 3];
             for col in 0..8 {
                 rows[0][col] = u16::from(ep_bytes[d][col]) << 8;
             }
-            let mut ix = [0i16; 16];
-            for p in 0..16 {
-                let viol = &self.ix_anchor_viol[d][p];
-                let dir = &self.ix_direct[d][p];
-                let dtot: u64 = dir.iter().map(|&c| u64::from(c)).sum();
-                let mut best_x = 0usize;
-                let mut best_cost = f64::INFINITY;
-                for x in 0..16 {
-                    let mut cost = f64::from(viol[x]) * 1000.0;
-                    if dtot > 0 {
-                        for v in 0..16 {
-                            if dir[v] != 0 {
-                                cost += f64::from(dir[v]) * (circ_dist(x, v, 16).min(4) as f64);
-                            }
-                        }
-                    } else {
-                        // Prefer 0 when no direct neighbor evidence (preserving anchor MSB=0).
-                        cost += circ_dist(x, 0, 16) as f64 * 0.01;
-                    }
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_x = x;
-                    }
-                }
-                ix[p] = if best_x >= 8 { best_x as i16 - 16 } else { best_x as i16 };
-            }
+            let ix = self.ix.solve_slot(d, &inc);
             out.push((0x46u16, rows, ix));
         }
         (out, fitted)
@@ -1863,22 +2983,28 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
 
     // Sampling budgets per BC format: decode 100% of BC3/BC4/BC5/BC6H/BC7 chunks (so every
     // active dictionary slot and BC7 control code is observed with zero tail truncation), and
-    // 20,000 evenly distributed BC1 chunks spanning the full archive range.
-    let limits: [usize; 8] = [0, 20_000, 0, usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX];
+    // 50,000 evenly distributed BC1 chunks spanning the full archive range.
+    let limits: [usize; 8] = [0, 50_000, 0, usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX];
     let mut sampled_counts = [0usize; 8];
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 16);
 
-    // Co-occurrence, frequency, and residual transition accumulators.
+    // Co-occurrence, frequency, constant-endpoint, and residual transition accumulators.
     let mut h1 = Box::new([[0u64; 256]; 256]);
     let mut v1 = Box::new([[0u64; 256]; 256]);
+    let mut d1_1 = Box::new([[0u64; 256]; 256]);
+    let mut d2_1 = Box::new([[0u64; 256]; 256]);
     let mut rr1 = Box::new([[0u64; 256]; 256]);
     let mut f1 = [0u64; 256];
+    let mut feq1 = [0u64; 256];
     let mut fr1 = [0u64; 256];
 
     let mut h3c = Box::new([[0u64; 256]; 256]);
     let mut v3c = Box::new([[0u64; 256]; 256]);
+    let mut d1_3c = Box::new([[0u64; 256]; 256]);
+    let mut d2_3c = Box::new([[0u64; 256]; 256]);
     let mut rr3c = Box::new([[0u64; 256]; 256]);
     let mut f3c = [0u64; 256];
+    let mut feq3c = [0u64; 256];
     let mut fr3c = [0u64; 256];
 
     let mut h3a = [[0u64; 64]; 64];
@@ -1907,15 +3033,22 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
 
     let mut bc7_stats: Vec<Bc7CodeStats> = vec![Bc7CodeStats::default(); 512];
     let mut known_bc7_bits = [0u8; 512];
+    let mut known_bc7_mode = [255u8; 512];
+    let mut known_bc7_prec = [[0u8; 4]; 512];
+    let mut known_bc7_rot_ch = [3u8; 512];
     let bc7_mode_bits: [u8; 8] = [3, 3, 2, 2, 3, 2, 4, 2];
+    const BC7_EP_BITS: [[u8; 4]; 8] = [[4, 4, 4, 0], [6, 6, 6, 0], [5, 5, 5, 0], [7, 7, 7, 0], [5, 5, 5, 6], [7, 7, 7, 8], [7, 7, 7, 7], [5, 5, 5, 5]];
     let edges4: Vec<(usize, usize)> = grid4_edges().into_iter().map(|(a, b, _)| (a.min(b), a.max(b))).collect();
 
     // Streaming full-chunk graph + intra-chain non-wrapping dictionary accumulators.
-    let mut acc1 = DictGraphAcc::<6>::new([5, 6, 5, 5, 6, 5], [0; 6]);
-    let mut acc3 = DictGraphAcc::<8>::new([5, 6, 5, 5, 6, 5, 8, 8], [0, 0, 0, 0, 0, 0, 0x80, 0x80]);
-    let mut acc4 = DictGraphAcc::<2>::new([8, 8], [0x80, 0x80]);
-    let mut acc5 = DictGraphAcc::<4>::new([8, 8, 8, 8], [0x80; 4]);
+    let mut acc1 = DictGraphAcc::<6>::new([5, 6, 5, 5, 6, 5], [0; 6], &[(0, 3), (1, 4), (2, 5)]);
+    let mut acc3 = DictGraphAcc::<8>::new([5, 6, 5, 5, 6, 5, 8, 8], [0, 0, 0, 0, 0, 0, 0x80, 0x80], &[(0, 3), (1, 4), (2, 5), (6, 7)]);
+    let mut acc4 = DictGraphAcc::<2>::new([8, 8], [0x80, 0x80], &[(0, 1)]);
+    let mut acc5 = DictGraphAcc::<4>::new([8, 8, 8, 8], [0x80; 4], &[(0, 1), (2, 3)]);
     let mut acc6 = Bc6DictAcc::new();
+    // Sampled BC3/BC4/BC5 chunk descriptors re-streamed once `d3/d4/d5` are solved so 100% of
+    // `ir == 0` blocks (including dict-rooted `er > i` chains) classify cleanly as 8-step vs 6-step.
+    let mut bc345_refs: Vec<(usize, u64, usize, usize, u8)> = Vec::new();
     // Sampled BC7 chunk descriptors re-streamed once `ctrl7` is solved so all blocks feed `Bc7DictAcc`.
     let mut bc7_refs: Vec<(usize, u64, usize, usize)> = Vec::new();
 
@@ -1959,15 +3092,39 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
                 1 => {
                     let mut hist = [[0u8; 4]; 256];
                     let mut is_ir0 = [false; 256];
+                    let mut ep_hist = [[0u8; 6]; 256];
+                    let mut ep_ok = [false; 256];
                     for (bi, s) in recs.chunks_exact(stride).enumerate() {
-                        let (_, ir) = refs(s, false);
+                        let (er, ir) = refs(s, false);
+                        let (base_ep, ok) = if er == 0 {
+                            ([0u8; 6], true)
+                        } else if er <= bi && ep_ok[(bi - er) & 255] {
+                            (ep_hist[(bi - er) & 255], true)
+                        } else {
+                            ([0u8; 6], false)
+                        };
+                        let ep = [
+                            base_ep[0].wrapping_add(zz(s[2], 5)) & 31,
+                            base_ep[1].wrapping_add(zz(s[3], 6)) & 63,
+                            base_ep[2].wrapping_add(zz(s[4], 5)) & 31,
+                            base_ep[3].wrapping_add(zz(s[5], 5)) & 31,
+                            base_ep[4].wrapping_add(zz(s[6], 6)) & 63,
+                            base_ep[5].wrapping_add(zz(s[7], 5)) & 31,
+                        ];
+                        ep_hist[bi & 255] = ep;
+                        ep_ok[bi & 255] = ok;
                         let q = [usize::from(s[8]), usize::from(s[9]), usize::from(s[10]), usize::from(s[11])];
                         if ir == 0 {
                             for &x in &q { f1[x] += 1; }
+                            if ok && ep[0] == ep[3] && ep[1] == ep[4] && ep[2] == ep[5] {
+                                for &x in &q { feq1[x] += 1; }
+                            }
                             h1[q[0]][q[1]] += 1;
                             h1[q[2]][q[3]] += 1;
                             v1[q[0]][q[2]] += 1;
                             v1[q[1]][q[3]] += 1;
+                            d1_1[q[0]][q[3]] += 1;
+                            d2_1[q[1]][q[2]] += 1;
                             hist[bi & 255] = [s[8], s[9], s[10], s[11]];
                             is_ir0[bi & 255] = true;
                         } else {
@@ -1988,52 +3145,17 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
                 3 => {
                     let mut hist_c = [[0u8; 4]; 256];
                     let mut is_ir0_c = [false; 256];
-                    let mut ep_hist = [[0u8; 2]; 256];
-                    let mut ep_ok = [false; 256];
                     for (bi, s) in recs.chunks_exact(stride).enumerate() {
-                        let (er, ir) = refs(s, true);
-                        let (base, ok) = if er == 0 {
-                            ([0u8; 2], true)
-                        } else if er <= bi && ep_ok[(bi - er) & 255] {
-                            (ep_hist[(bi - er) & 255], true)
-                        } else {
-                            ([0u8; 2], false)
-                        };
-                        let ep = [base[0].wrapping_add(zz(s[4], 8)), base[1].wrapping_add(zz(s[5], 8))];
-                        ep_hist[bi & 255] = ep;
-                        ep_ok[bi & 255] = ok;
-                        let (a0, a1) = (ep[0] ^ 0x80, ep[1] ^ 0x80);
-
-                        let a: [usize; 8] = std::array::from_fn(|j| usize::from(s[6 + j] & 63));
+                        let (_, ir) = refs(s, true);
                         let q = [usize::from(s[20]), usize::from(s[21]), usize::from(s[22]), usize::from(s[23])];
                         if ir == 0 {
-                            if ok {
-                                if a0 == a1 {
-                                    for &x in &a { feq3a[x] += 1; }
-                                } else if a0 < a1 {
-                                    for &x in &a { f3a6[x] += 1; }
-                                    for row in 0..4 { h3a6[a[2 * row]][a[2 * row + 1]] += 1; }
-                                    for row in 0..3 {
-                                        v3a6[a[2 * row]][a[2 * (row + 1)]] += 1;
-                                        v3a6[a[2 * row + 1]][a[2 * (row + 1) + 1]] += 1;
-                                    }
-                                } else {
-                                    let wa: u64 = if a0 - a1 >= 12 { 8 } else if a0 - a1 >= 7 { 1 } else { 0 };
-                                    if wa > 0 {
-                                        for &x in &a { f3a[x] += wa; }
-                                        for row in 0..4 { h3a[a[2 * row]][a[2 * row + 1]] += wa; }
-                                        for row in 0..3 {
-                                            v3a[a[2 * row]][a[2 * (row + 1)]] += wa;
-                                            v3a[a[2 * row + 1]][a[2 * (row + 1) + 1]] += wa;
-                                        }
-                                    }
-                                }
-                            }
                             for &x in &q { f3c[x] += 1; }
                             h3c[q[0]][q[1]] += 1;
                             h3c[q[2]][q[3]] += 1;
                             v3c[q[0]][q[2]] += 1;
                             v3c[q[1]][q[3]] += 1;
+                            d1_3c[q[0]][q[3]] += 1;
+                            d2_3c[q[1]][q[2]] += 1;
                             hist_c[bi & 255] = [s[20], s[21], s[22], s[23]];
                             is_ir0_c[bi & 255] = true;
                         } else {
@@ -2048,107 +3170,49 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
                     acc3.feed_plain(&recs, stride, true, |s| {
                         [zz(s[14], 5), zz(s[16], 6), zz(s[18], 5), zz(s[15], 5), zz(s[17], 6), zz(s[19], 5), zz(s[4], 8), zz(s[5], 8)]
                     });
+                    bc345_refs.push((file_idx, file_off, src_len, blocks, 3));
                 }
                 4 => {
-                    let mut ep_hist = [[0u8; 2]; 256];
-                    let mut ep_ok = [false; 256];
-                    for (bi, s) in recs.chunks_exact(stride).enumerate() {
-                        let (er, ir) = refs(s, false);
-                        let (base, ok) = if er == 0 {
-                            ([0u8; 2], true)
-                        } else if er <= bi && ep_ok[(bi - er) & 255] {
-                            (ep_hist[(bi - er) & 255], true)
-                        } else {
-                            ([0u8; 2], false)
-                        };
-                        let ep = [base[0].wrapping_add(zz(s[2], 8)), base[1].wrapping_add(zz(s[3], 8))];
-                        ep_hist[bi & 255] = ep;
-                        ep_ok[bi & 255] = ok;
-                        if ir != 0 || !ok { continue; }
-                        let (a0, a1) = (ep[0] ^ 0x80, ep[1] ^ 0x80);
-                        let a: [usize; 8] = std::array::from_fn(|j| usize::from(s[4 + j] & 63));
-                        if a0 == a1 {
-                            for &x in &a { feq4[x] += 1; }
-                        } else if a0 < a1 {
-                            for &x in &a { f4_6[x] += 1; }
-                            for row in 0..4 { h4_6[a[2 * row]][a[2 * row + 1]] += 1; }
-                            for row in 0..3 {
-                                v4_6[a[2 * row]][a[2 * (row + 1)]] += 1;
-                                v4_6[a[2 * row + 1]][a[2 * (row + 1) + 1]] += 1;
-                            }
-                        } else {
-                            let w: u64 = if a0 - a1 >= 12 { 8 } else if a0 - a1 >= 7 { 1 } else { 0 };
-                            if w > 0 {
-                                for &x in &a { f4[x] += w; }
-                                for row in 0..4 { h4[a[2 * row]][a[2 * row + 1]] += w; }
-                                for row in 0..3 {
-                                    v4[a[2 * row]][a[2 * (row + 1)]] += w;
-                                    v4[a[2 * row + 1]][a[2 * (row + 1) + 1]] += w;
-                                }
-                            }
-                        }
-                    }
                     acc4.feed_plain(&recs, stride, false, |s| [zz(s[2], 8), zz(s[3], 8)]);
+                    bc345_refs.push((file_idx, file_off, src_len, blocks, 4));
                 }
                 5 => {
-                    let mut ep_hist = [[0u8; 4]; 256];
-                    let mut ep_ok = [false; 256];
-                    for (bi, s) in recs.chunks_exact(stride).enumerate() {
-                        let (er, ir) = refs(s, true);
-                        let (base, ok) = if er == 0 {
-                            ([0u8; 4], true)
-                        } else if er <= bi && ep_ok[(bi - er) & 255] {
-                            (ep_hist[(bi - er) & 255], true)
-                        } else {
-                            ([0u8; 4], false)
-                        };
-                        let ep: [u8; 4] = std::array::from_fn(|j| base[j].wrapping_add(zz(s[4 + j], 8)));
-                        ep_hist[bi & 255] = ep;
-                        ep_ok[bi & 255] = ok;
-                        if ir != 0 || !ok { continue; }
-                        for h in 0..2 {
-                            let (a0, a1) = (ep[2 * h] ^ 0x80, ep[2 * h + 1] ^ 0x80);
-                            let off = 8 + h * 8;
-                            let a: [usize; 8] = std::array::from_fn(|j| usize::from(s[off + j] & 63));
-                            if a0 == a1 {
-                                for &x in &a { feq5[x] += 1; }
-                            } else if a0 < a1 {
-                                for &x in &a { f5_6[x] += 1; }
-                                for row in 0..4 { h5_6[a[2 * row]][a[2 * row + 1]] += 1; }
-                                for row in 0..3 {
-                                    v5_6[a[2 * row]][a[2 * (row + 1)]] += 1;
-                                    v5_6[a[2 * row + 1]][a[2 * (row + 1) + 1]] += 1;
-                                }
-                            } else {
-                                let w: u64 = if a0 - a1 >= 12 { 8 } else if a0 - a1 >= 7 { 1 } else { 0 };
-                                if w > 0 {
-                                    for &x in &a { f5[x] += w; }
-                                    for row in 0..4 { h5[a[2 * row]][a[2 * row + 1]] += w; }
-                                    for row in 0..3 {
-                                        v5[a[2 * row]][a[2 * (row + 1)]] += w;
-                                        v5[a[2 * row + 1]][a[2 * (row + 1) + 1]] += w;
-                                    }
-                                }
-                            }
-                        }
-                    }
                     acc5.feed_plain(&recs, stride, true, |s| [zz(s[4], 8), zz(s[5], 8), zz(s[6], 8), zz(s[7], 8)]);
+                    bc345_refs.push((file_idx, file_off, src_len, blocks, 5));
                 }
                 6 => {
                     acc6.feed(&recs);
                 }
                 7 => {
-                    // Refresh known primary index bit widths every 200 chunks so ir != 0 blocks can
-                    // also reconstruct exact primary indices for anchor & edge-cut statistics.
-                    if sampled_counts[7] >= 200 && sampled_counts[7] % 200 == 0 {
+                    // Refresh known primary index bit widths and per-code endpoint precisions
+                    // every 100 chunks so ir != 0 blocks reconstruct exact primary indices and
+                    // er == 0-rooted Mode 4 blocks measure exact rotated vs non-rotated endpoint spreads.
+                    if sampled_counts[7] >= 100 && sampled_counts[7] % 100 == 0 {
                         for code in 0..512 {
                             if let Some(m) = classify_bc7_mode(&bc7_stats[code]) {
                                 known_bc7_bits[code] = bc7_mode_bits[m];
+                                known_bc7_mode[code] = m as u8;
+                                let mut prec = BC7_EP_BITS[m];
+                                if matches!(m, 4 | 5) {
+                                    let st = &bc7_stats[code];
+                                    let rot_ch = [3usize, 0, 1, 2]
+                                        .into_iter()
+                                        .max_by_key(|&ch| st.ep_max[ch])
+                                        .unwrap_or(3);
+                                    known_bc7_rot_ch[code] = rot_ch as u8;
+                                    if rot_ch != 3 {
+                                        prec.swap(3, rot_ch);
+                                    }
+                                } else if matches!(m, 0 | 1 | 3 | 6 | 7) {
+                                    prec[0] += 1;
+                                }
+                                known_bc7_prec[code] = prec;
                             }
                         }
                     }
-                    let use_recon = sampled_counts[7] >= 200;
+                    let use_recon = sampled_counts[7] >= 100;
                     let mut hist_ix = [(0u8, [0i16; 16]); 256];
+                    let mut hist_ep = [(false, [0u16; 8]); 256];
                     for (bi, s) in recs.chunks_exact(stride).enumerate() {
                         let code = (usize::from(s[31] & 15) << 5) | usize::from(s[30] & 31);
                         let st = &mut bc7_stats[code];
@@ -2161,7 +3225,51 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
                             let m = s[4 + 2 * ch].max(s[5 + 2 * ch]);
                             if m > st.ep_max[ch] { st.ep_max[ch] = m; }
                         }
-                        let (_, ir) = refs(s, true);
+                        let (er, ir) = refs(s, true);
+                        // Track exact er == 0-rooted row0 endpoints to determine Mode 4 sel bit cleanly.
+                        if use_recon {
+                            let km = known_bc7_mode[code];
+                            let prec = known_bc7_prec[code];
+                            let (ep_ok, base) = if km >= 8 {
+                                (false, [0u16; 8])
+                            } else if er == 0 {
+                                (true, [0u16; 8])
+                            } else if er <= bi && hist_ep[(bi - er) & 255].0 {
+                                (true, hist_ep[(bi - er) & 255].1)
+                            } else {
+                                (false, [0u16; 8])
+                            };
+                            if ep_ok {
+                                let three = matches!(km, 0 | 2);
+                                let a = |v: u8| if three { 0 } else { v };
+                                let st0 = [s[4], s[5], s[6], s[7], s[8], s[9], a(s[10]), a(s[11])];
+                                let mut r0 = [0u16; 8];
+                                let cols = if prec[3] > 0 { 8 } else { 6 };
+                                for col in 0..cols {
+                                    let p = u32::from(prec[col / 2]);
+                                    if p == 0 { continue; }
+                                    let mask = 0xffffu16 << (16 - p);
+                                    let v = st0[col];
+                                    let res = (u16::from(v >> 1) ^ if v & 1 != 0 { 0xffff } else { 0 }) << (16 - p);
+                                    r0[col] = (base[col] & mask).wrapping_add(res);
+                                }
+                                hist_ep[bi & 255] = (true, r0);
+                                if km == 4 {
+                                    let rot_ch = usize::from(known_bc7_rot_ch[code]);
+                                    let mut rs = 0u64;
+                                    let mut os = 0u64;
+                                    for ch in 0..4 {
+                                        let d = u64::from(((r0[2 * ch] >> 8) as u8).abs_diff((r0[2 * ch + 1] >> 8) as u8));
+                                        if ch == rot_ch { rs = d; } else { os = os.max(d); }
+                                    }
+                                    st.m4_rot_spread += rs;
+                                    st.m4_oth_spread += os;
+                                    st.m4_spread_cnt += 1;
+                                }
+                            } else {
+                                hist_ep[bi & 255] = (false, [0u16; 8]);
+                            }
+                        }
                         // Primary index residuals from s[22..30].
                         let mut pix = [0i16; 16];
                         let mut pri_all_zero = true;
@@ -2272,40 +3380,218 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
     }
     process_batch(&mut batch_meta, &mut batch_in);
 
-    let rank1 = solve_quad_rank(&h1, &v1, &f1, &fr1, &rr1);
-    let rank3a = solve_pair_rank(&h3a, &v3a, &f3a, &feq3a, &h3a6, &v3a6, &f3a6);
-    let rank3c = solve_quad_rank(&h3c, &v3c, &f3c, &fr3c, &rr3c);
-    let rank4 = solve_pair_rank(&h4, &v4, &f4, &feq4, &h4_6, &v4_6, &f4_6);
-    let rank5 = solve_pair_rank(&h5, &v5, &f5, &feq5, &h5_6, &v5_6, &f5_6);
-
-    let bc7_arr: &[Bc7CodeStats; 512] = bc7_stats.as_slice().try_into().unwrap();
-    let (ctrl7, bc7_codes_mapped) = solve_ctrl7(bc7_arr);
-
     let (d1, n1) = acc1.solve();
     let (d3, n3) = acc3.solve();
     let (d4, n4) = acc4.solve();
     let (d5, n5) = acc5.solve();
     let (d6, n6) = acc6.solve();
 
-    // Stream all BC7 chunks in parallel batches through `Bc7DictAcc` using the solved `ctrl7`.
-    let mut acc7 = Bc7DictAcc::new();
-    let mut cur_file: Option<(usize, File)> = None;
-    let mut bc7_batch: Vec<(u8, usize, Vec<u8>)> = Vec::with_capacity(BATCH);
-    for &(file_idx, file_off, src_len, blocks) in &bc7_refs {
-        let f = match &mut cur_file {
-            Some((idx, f)) if *idx == file_idx => f,
-            _ => {
-                let Ok(opened) = File::open(&per_file[file_idx].0) else { continue };
-                cur_file = Some((file_idx, opened));
-                &mut cur_file.as_mut().unwrap().1
+    // Pass 2A: Re-stream BC3/BC4/BC5 chunks using the solved `d3/d4/d5` endpoint dictionaries so
+    // 100% of `ir == 0` blocks (including dict-rooted `er > i` chains) classify cleanly as 8-step
+    // (`a0 > a1`), 6-step (`a0 < a1`), or constant (`a0 == a1`).
+    {
+        let mut cur_file: Option<(usize, File)> = None;
+        let mut b345_meta: Vec<u8> = Vec::with_capacity(BATCH);
+        let mut b345_in: Vec<(u8, usize, Vec<u8>)> = Vec::with_capacity(BATCH);
+        let feed_pair_half = |a0: u8,
+                              a1: u8,
+                              exact: bool,
+                              a: &[usize; 8],
+                              feq: &mut [u64; 64],
+                              f8: &mut [u64; 64],
+                              h8: &mut [[u64; 64]; 64],
+                              v8: &mut [[u64; 64]; 64],
+                              f6: &mut [u64; 64],
+                              h6: &mut [[u64; 64]; 64],
+                              v6: &mut [[u64; 64]; 64]| {
+            if a0 == a1 {
+                if exact {
+                    for &x in a { feq[x] += 1; }
+                }
+            } else if a0 < a1 {
+                // Require high contrast on dict-rooted blocks so small dict endpoint errors never
+                // misclassify 8-step/constant blocks into the 6-step orientation breaker.
+                let gap = a1 - a0;
+                let w6: u64 = if exact {
+                    if gap >= 12 { 8 } else { 1 }
+                } else if gap >= 16 {
+                    4
+                } else {
+                    0
+                };
+                if w6 > 0 {
+                    for &x in a { f6[x] += w6; }
+                    for row in 0..4 { h6[a[2 * row]][a[2 * row + 1]] += w6; }
+                    for row in 0..3 {
+                        v6[a[2 * row]][a[2 * (row + 1)]] += w6;
+                        v6[a[2 * row + 1]][a[2 * (row + 1) + 1]] += w6;
+                    }
+                }
+            } else {
+                let gap = a0 - a1;
+                let w: u64 = if exact {
+                    if gap >= 12 { 8 } else if gap >= 7 { 1 } else { 0 }
+                } else if gap >= 16 {
+                    8
+                } else {
+                    0
+                };
+                if w > 0 {
+                    for &x in a { f8[x] += w; }
+                    for row in 0..4 { h8[a[2 * row]][a[2 * row + 1]] += w; }
+                    for row in 0..3 {
+                        v8[a[2 * row]][a[2 * (row + 1)]] += w;
+                        v8[a[2 * row + 1]][a[2 * (row + 1) + 1]] += w;
+                    }
+                }
             }
         };
-        let mut src_buf = vec![0u8; src_len];
-        if f.seek(SeekFrom::Start(file_off)).is_err() || f.read_exact(&mut src_buf).is_err() {
-            continue;
+        let mut flush_b345 = |meta: &mut Vec<u8>, batch: &mut Vec<(u8, usize, Vec<u8>)>| {
+            if batch.is_empty() {
+                return;
+            }
+            for (kind, dec) in meta.drain(..).zip(decode_batch_parallel(batch, workers).into_iter()) {
+                let Some((recs, stride)) = dec else { continue };
+                match kind {
+                    3 => {
+                        let mut ep_hist = [[0u8; 8]; 256];
+                        let mut ep_ex = [false; 256];
+                        for (bi, s) in recs.chunks_exact(stride).enumerate() {
+                            let (er, ir) = refs(s, true);
+                            let (base, ex) = if er == 0 {
+                                ([0u8; 8], true)
+                            } else if er <= bi {
+                                (ep_hist[(bi - er) & 255], ep_ex[(bi - er) & 255])
+                            } else {
+                                (d3[er - bi - 1], false)
+                            };
+                            let ep = [
+                                base[0].wrapping_add(zz(s[14], 5)) & 31,
+                                base[1].wrapping_add(zz(s[16], 6)) & 63,
+                                base[2].wrapping_add(zz(s[18], 5)) & 31,
+                                base[3].wrapping_add(zz(s[15], 5)) & 31,
+                                base[4].wrapping_add(zz(s[17], 6)) & 63,
+                                base[5].wrapping_add(zz(s[19], 5)) & 31,
+                                base[6].wrapping_add(zz(s[4], 8)),
+                                base[7].wrapping_add(zz(s[5], 8)),
+                            ];
+                            ep_hist[bi & 255] = ep;
+                            ep_ex[bi & 255] = ex;
+                            if ir != 0 { continue; }
+                            if ex && ep[0] == ep[3] && ep[1] == ep[4] && ep[2] == ep[5] {
+                                for j in 0..4 { feq3c[usize::from(s[20 + j])] += 1; }
+                            }
+                            let a: [usize; 8] = std::array::from_fn(|j| usize::from(s[6 + j] & 63));
+                            feed_pair_half(ep[6] ^ 0x80, ep[7] ^ 0x80, ex, &a, &mut feq3a, &mut f3a, &mut h3a, &mut v3a, &mut f3a6, &mut h3a6, &mut v3a6);
+                        }
+                    }
+                    4 => {
+                        let mut ep_hist = [[0u8; 2]; 256];
+                        let mut ep_ex = [false; 256];
+                        for (bi, s) in recs.chunks_exact(stride).enumerate() {
+                            let (er, ir) = refs(s, false);
+                            let (base, ex) = if er == 0 {
+                                ([0u8; 2], true)
+                            } else if er <= bi {
+                                (ep_hist[(bi - er) & 255], ep_ex[(bi - er) & 255])
+                            } else {
+                                (d4[er - bi - 1], false)
+                            };
+                            let ep = [base[0].wrapping_add(zz(s[2], 8)), base[1].wrapping_add(zz(s[3], 8))];
+                            ep_hist[bi & 255] = ep;
+                            ep_ex[bi & 255] = ex;
+                            if ir != 0 { continue; }
+                            let a: [usize; 8] = std::array::from_fn(|j| usize::from(s[4 + j] & 63));
+                            feed_pair_half(ep[0] ^ 0x80, ep[1] ^ 0x80, ex, &a, &mut feq4, &mut f4, &mut h4, &mut v4, &mut f4_6, &mut h4_6, &mut v4_6);
+                        }
+                    }
+                    5 => {
+                        let mut ep_hist = [[0u8; 4]; 256];
+                        let mut ep_ex = [false; 256];
+                        for (bi, s) in recs.chunks_exact(stride).enumerate() {
+                            let (er, ir) = refs(s, true);
+                            let (base, ex) = if er == 0 {
+                                ([0u8; 4], true)
+                            } else if er <= bi {
+                                (ep_hist[(bi - er) & 255], ep_ex[(bi - er) & 255])
+                            } else {
+                                (d5[er - bi - 1], false)
+                            };
+                            let ep: [u8; 4] = std::array::from_fn(|j| base[j].wrapping_add(zz(s[4 + j], 8)));
+                            ep_hist[bi & 255] = ep;
+                            ep_ex[bi & 255] = ex;
+                            if ir != 0 { continue; }
+                            for h in 0..2 {
+                                let off = 8 + h * 8;
+                                let a: [usize; 8] = std::array::from_fn(|j| usize::from(s[off + j] & 63));
+                                feed_pair_half(ep[2 * h] ^ 0x80, ep[2 * h + 1] ^ 0x80, ex, &a, &mut feq5, &mut f5, &mut h5, &mut v5, &mut f5_6, &mut h5_6, &mut v5_6);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            batch.clear();
+        };
+        for &(file_idx, file_off, src_len, blocks, kind) in &bc345_refs {
+            let f = match &mut cur_file {
+                Some((idx, f)) if *idx == file_idx => f,
+                _ => {
+                    let Ok(opened) = File::open(&per_file[file_idx].0) else { continue };
+                    cur_file = Some((file_idx, opened));
+                    &mut cur_file.as_mut().unwrap().1
+                }
+            };
+            let mut src_buf = vec![0u8; src_len];
+            if f.seek(SeekFrom::Start(file_off)).is_err() || f.read_exact(&mut src_buf).is_err() {
+                continue;
+            }
+            b345_meta.push(kind);
+            b345_in.push((kind, blocks, src_buf));
+            if b345_in.len() >= BATCH {
+                flush_b345(&mut b345_meta, &mut b345_in);
+            }
         }
-        bc7_batch.push((7, blocks, src_buf));
-        if bc7_batch.len() >= BATCH {
+        flush_b345(&mut b345_meta, &mut b345_in);
+    }
+
+    let rank1 = solve_quad_rank(&h1, &v1, &d1_1, &d2_1, &f1, &feq1, &fr1, &rr1);
+    let rank3a = solve_pair_rank(&h3a, &v3a, &f3a, &feq3a, &h3a6, &v3a6, &f3a6);
+    let rank3c = solve_quad_rank(&h3c, &v3c, &d1_3c, &d2_3c, &f3c, &feq3c, &fr3c, &rr3c);
+    let rank4 = solve_pair_rank(&h4, &v4, &f4, &feq4, &h4_6, &v4_6, &f4_6);
+    let rank5 = solve_pair_rank(&h5, &v5, &f5, &feq5, &h5_6, &v5_6, &f5_6);
+
+    let (mut ctrl7, mut bc7_codes_mapped) = solve_ctrl7(bc7_stats.as_slice().try_into().unwrap());
+
+    // Pass 2B: Stream all BC7 chunks in parallel batches through `Bc7DictAcc` using initial `ctrl7`.
+    let mut acc7 = Bc7DictAcc::new();
+    {
+        let mut cur_file: Option<(usize, File)> = None;
+        let mut bc7_batch: Vec<(u8, usize, Vec<u8>)> = Vec::with_capacity(BATCH);
+        for &(file_idx, file_off, src_len, blocks) in &bc7_refs {
+            let f = match &mut cur_file {
+                Some((idx, f)) if *idx == file_idx => f,
+                _ => {
+                    let Ok(opened) = File::open(&per_file[file_idx].0) else { continue };
+                    cur_file = Some((file_idx, opened));
+                    &mut cur_file.as_mut().unwrap().1
+                }
+            };
+            let mut src_buf = vec![0u8; src_len];
+            if f.seek(SeekFrom::Start(file_off)).is_err() || f.read_exact(&mut src_buf).is_err() {
+                continue;
+            }
+            bc7_batch.push((7, blocks, src_buf));
+            if bc7_batch.len() >= BATCH {
+                for dec in decode_batch_parallel(&bc7_batch, workers) {
+                    if let Some((recs, _)) = dec {
+                        acc7.feed(&recs, &ctrl7);
+                    }
+                }
+                bc7_batch.clear();
+            }
+        }
+        if !bc7_batch.is_empty() {
             for dec in decode_batch_parallel(&bc7_batch, workers) {
                 if let Some((recs, _)) = dec {
                     acc7.feed(&recs, &ctrl7);
@@ -2314,15 +3600,115 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
             bc7_batch.clear();
         }
     }
-    if !bc7_batch.is_empty() {
-        for dec in decode_batch_parallel(&bc7_batch, workers) {
-            if let Some((recs, _)) = dec {
-                acc7.feed(&recs, &ctrl7);
+    let (d7, n7) = acc7.solve();
+
+    // Pass 3: Refine rare multi-subset BC7 partition codes (`ir0_count < 4096`) by adding
+    // dict-rooted (`ir > bi`) blocks reconstructed with the solved `d7` primary index dictionary.
+    let need_refine: [bool; 512] = std::array::from_fn(|code| {
+        ctrl7[code] != 0 && matches!(ctrl7[code] & 7, 0 | 1 | 2 | 3 | 7) && bc7_stats[code].ir0_count < 4096
+    });
+    if need_refine.iter().any(|&b| b) {
+        let mut cur_file: Option<(usize, File)> = None;
+        let mut bc7_batch: Vec<(u8, usize, Vec<u8>)> = Vec::with_capacity(BATCH);
+        let mut feed_refine = |recs: &[u8], stride: usize| {
+            let mut hist_ix = [(0u8, false, [0i16; 16]); 256];
+            for (bi, s) in recs.chunks_exact(stride).enumerate() {
+                let code = (usize::from(s[31] & 15) << 5) | usize::from(s[30] & 31);
+                let c = ctrl7[code];
+                if c == 0 {
+                    hist_ix[bi & 255] = (0, false, [0i16; 16]);
+                    continue;
+                }
+                let b = bc7_mode_bits[usize::from(c & 7)];
+                let (_, ir) = refs(s, true);
+                let mut pix = [0i16; 16];
+                for (ki, o) in [22usize, 24, 26, 28].into_iter().enumerate() {
+                    for bb in 0..2 {
+                        let pair = nibbles(s[o + bb], ki < 3);
+                        for h in 0..2 {
+                            pix[4 * ki + 2 * bb + h] = pair[h];
+                        }
+                    }
+                }
+                let (have_ix, from_dict, cur_ix) = if ir == 0 {
+                    let mut ix = [0i16; 16];
+                    for p in 0..16 { ix[p] = bc7_add_index(pix[p], b, 0, 0); }
+                    (true, false, ix)
+                } else if ir <= bi {
+                    let (rb, fd, rix) = hist_ix[(bi - ir) & 255];
+                    if rb != 0 {
+                        let mut ix = [0i16; 16];
+                        for p in 0..16 { ix[p] = bc7_add_index(pix[p], b, rix[p], rb); }
+                        (true, fd, ix)
+                    } else {
+                        (false, false, [0i16; 16])
+                    }
+                } else {
+                    let rix = d7[ir - bi - 1].2;
+                    let mut ix = [0i16; 16];
+                    for p in 0..16 { ix[p] = bc7_add_index(pix[p], b, rix[p], 4); }
+                    (true, true, ix)
+                };
+                hist_ix[bi & 255] = if have_ix { (b, from_dict, cur_ix) } else { (0, false, [0i16; 16]) };
+                if have_ix && from_dict && need_refine[code] {
+                    let st = &mut bc7_stats[code];
+                    if st.ir0_count + st.dict_count < 8192 {
+                        st.dict_count += 1;
+                        let mut u2 = [0u16; 16];
+                        let mut u3 = [0u16; 16];
+                        for p in 0..16 {
+                            let v2 = (cur_ix[p] as u16) & 3;
+                            let v3 = (cur_ix[p] as u16) & 7;
+                            u2[p] = v2;
+                            u3[p] = v3;
+                            if v2 >= 2 { st.dict_anchor_msb_b2[p] += 1; }
+                            if v3 >= 4 { st.dict_anchor_msb_b3[p] += 1; }
+                        }
+                        for &(i, j) in &edges4 {
+                            let d2 = i64::from(u2[i]) - i64::from(u2[j]);
+                            let d3 = i64::from(u3[i]) - i64::from(u3[j]);
+                            st.pair_diff2_b2[i][j] += (d2 * d2) as u64;
+                            st.pair_diff2_b3[i][j] += (d3 * d3) as u64;
+                        }
+                    }
+                }
+            }
+        };
+        for &(file_idx, file_off, src_len, blocks) in &bc7_refs {
+            let f = match &mut cur_file {
+                Some((idx, f)) if *idx == file_idx => f,
+                _ => {
+                    let Ok(opened) = File::open(&per_file[file_idx].0) else { continue };
+                    cur_file = Some((file_idx, opened));
+                    &mut cur_file.as_mut().unwrap().1
+                }
+            };
+            let mut src_buf = vec![0u8; src_len];
+            if f.seek(SeekFrom::Start(file_off)).is_err() || f.read_exact(&mut src_buf).is_err() {
+                continue;
+            }
+            bc7_batch.push((7, blocks, src_buf));
+            if bc7_batch.len() >= BATCH {
+                for dec in decode_batch_parallel(&bc7_batch, workers) {
+                    if let Some((recs, stride)) = dec {
+                        feed_refine(&recs, stride);
+                    }
+                }
+                bc7_batch.clear();
             }
         }
-        bc7_batch.clear();
+        if !bc7_batch.is_empty() {
+            for dec in decode_batch_parallel(&bc7_batch, workers) {
+                if let Some((recs, stride)) = dec {
+                    feed_refine(&recs, stride);
+                }
+            }
+            bc7_batch.clear();
+        }
+        let (refined_ctrl7, refined_mapped) = solve_ctrl7(bc7_stats.as_slice().try_into().unwrap());
+        ctrl7 = refined_ctrl7;
+        bc7_codes_mapped = refined_mapped;
     }
-    let (d7, n7) = acc7.solve();
 
     // Serialize into exact 77,982-byte stream.bcpack.bin layout (matches `bcpack::Tables::parse`).
     let mut out = Vec::with_capacity(TABLES_SIZE);
@@ -2360,15 +3746,17 @@ pub fn learn_from_game_dir(game_dir: &Path) -> Result<(Vec<u8>, LearnReport), St
         out.extend_from_slice(&[0u8; 32]);
     }
     // BC6H: 255 x (u8 mode + 12 u16 ep + u8 ix_mode + 16 i16 ix) = 255 x 58 bytes
-    for eps in &d6 {
+    for (eps, ix) in &d6 {
         out.push(11u8); // endpoint mode (unused in decode)
         for ep in eps {
             for &v in ep {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
-        out.push(11u8); // index mode 11 (4-bit indices, matches zero fallback)
-        out.extend_from_slice(&[0u8; 32]); // 16 i16 indices
+        out.push(11u8); // index mode 11 (4-bit indices)
+        for &v in ix {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
     }
     // BC7: 255 x (u16 ctrl + 24 u16 rows + 2 u8 bits + u16 widths_dup + 31 i16 ix) = 255 x 116 bytes
     for (c, rows, ix) in &d7 {
@@ -2458,7 +3846,7 @@ mod tests {
         };
         let enc_ref = |er: u8| -> (u8, u8) { (enc_zz(er, 8), 0) };
 
-        let mut acc = DictGraphAcc::<6>::new(ep_bits, [0; 6]);
+        let mut acc = DictGraphAcc::<6>::new(ep_bits, [0; 6], &[(0, 3), (1, 4), (2, 5)]);
         let n = 320usize;
         let stride = 12usize;
         for chunk in 0..8u8 {
@@ -2544,7 +3932,7 @@ mod tests {
 
         let true_s0 = [25u8, 50, 24, 21, 50, 20];
         let true_s1 = [22u8, 36, 15, 20, 35, 14];
-        let mut acc = DictGraphAcc::<6>::new(ep_bits, [0; 6]);
+        let mut acc = DictGraphAcc::<6>::new(ep_bits, [0; 6], &[(0, 3), (1, 4), (2, 5)]);
         let stride = 12usize;
 
         // 12 normal chunks anchoring s0 and s1 and stepping s0 smoothly across G in 40..62
@@ -2619,6 +4007,344 @@ mod tests {
         let (solved, _) = acc.solve();
         assert_eq!(solved[0][1], true_s0[1], "single outlier chunk must not pull well-anchored s0 green off peak");
         assert_eq!(solved[0][4], true_s0[4], "single outlier chunk must not pull well-anchored s0 green1 off peak");
+    }
+
+    /// Verifies that `solve_quad_rank` breaks the exact `q <-> q ^ 0xff` reflection symmetry
+    /// using `c0 == c1` constant-endpoint votes (`f_eq`) even when `f_res` is completely empty
+    /// (as in BC1, where `ir == 0` on every block).
+    #[test]
+    fn quad_rank_breaks_reflection_via_constant_endpoints_when_f_res_is_empty() {
+        // Synthetic rank table mapping symbols 0..256 to a known permutation.
+        let true_rank: [u8; 256] = std::array::from_fn(|s| (s as u8).wrapping_mul(37).wrapping_add(11));
+        let mut inv = [0usize; 256];
+        for (s, &v) in true_rank.iter().enumerate() {
+            inv[usize::from(v)] = s;
+        }
+        let mut h = Box::new([[0u64; 256]; 256]);
+        let mut v = Box::new([[0u64; 256]; 256]);
+        let mut d1_co = Box::new([[0u64; 256]; 256]);
+        let mut d2_co = Box::new([[0u64; 256]; 256]);
+        let mut f0 = [0u64; 256];
+        let mut feq = [0u64; 256];
+        let fr = [0u64; 256];
+        let rr = Box::new([[0u64; 256]; 256]);
+        // Populate symmetric spatial co-occurrence from smooth 2x2 quads (0x00, 0x55, 0xaa, 0xff
+        // and smooth 1-step edges), completely invariant under `q ^ 0xff`.
+        for q1 in 0..256usize {
+            let p1 = [q1 & 3, (q1 >> 2) & 3, (q1 >> 4) & 3, (q1 >> 6) & 3];
+            let d1 = p1[0].abs_diff(p1[1]) + p1[2].abs_diff(p1[3]) + p1[0].abs_diff(p1[2]) + p1[1].abs_diff(p1[3]);
+            if d1 > 2 {
+                continue;
+            }
+            let s1 = inv[q1];
+            f0[s1] += 100 >> d1;
+            for q2 in 0..256usize {
+                let p2 = [q2 & 3, (q2 >> 2) & 3, (q2 >> 4) & 3, (q2 >> 6) & 3];
+                let d2 = p2[0].abs_diff(p2[1]) + p2[2].abs_diff(p2[3]) + p2[0].abs_diff(p2[2]) + p2[1].abs_diff(p2[3]);
+                if d2 > 2 {
+                    continue;
+                }
+                let s2 = inv[q2];
+                let dh = p1[1].abs_diff(p2[0]) + p1[3].abs_diff(p2[2]);
+                let dv = p1[2].abs_diff(p2[0]) + p1[3].abs_diff(p2[1]);
+                let dc1 = p1[3].abs_diff(p2[0]);
+                let dc2 = p1[2].abs_diff(p2[1]);
+                if dh <= 1 { h[s1][s2] += 40 >> dh; }
+                if dv <= 1 { v[s1][s2] += 40 >> dv; }
+                if dc1 <= 1 { d1_co[s1][s2] += 40 >> dc1; }
+                if dc2 <= 1 { d2_co[s1][s2] += 40 >> dc2; }
+            }
+        }
+        // Only `feq` breaks `0x00 <-> 0xff` reflection.
+        feq[inv[0x00]] = 5000;
+        let solved = solve_quad_rank(&h, &v, &d1_co, &d2_co, &f0, &feq, &fr, &rr);
+        assert_eq!(solved[inv[0x00]], 0x00, "constant-block quad must map to 0x00, not reflected 0xff");
+        assert_eq!(solved[inv[0xff]], 0xff, "0xff must not invert onto 0x00");
+        assert_eq!(solved[inv[0x55]], 0x55, "1/3 ramp must keep orientation");
+        assert_eq!(solved[inv[0xaa]], 0xaa, "2/3 ramp must keep orientation");
+    }
+
+    /// Verifies that `solve_ctrl7` uses `er == 0`-rooted Mode 4 endpoint spreads (`oth_spread` vs
+    /// `rot_spread`) to assign `sel = 0` vs `sel = 1` cleanly even when `m4_sec_zero` is noisy.
+    #[test]
+    fn ctrl7_mode4_sel_uses_endpoint_spread_over_noisy_zero_counts() {
+        let mut stats: Vec<Bc7CodeStats> = vec![Bc7CodeStats::default(); 512];
+        // Pair of Mode 4 rot=1 codes (R channel widest: ep_max[0] == 63).
+        // Code 10 has rot_spread >> oth_spread (must be sel = 0) despite higher noisy m4_sec_zero.
+        stats[10].count = 100_000;
+        stats[10].r0a_nz = 50_000;
+        stats[10].r1_nz = 80_000;
+        stats[10].pri_max_abs = 4;
+        stats[10].ep_max = [63, 31, 31, 31];
+        stats[10].m4_pri_zero = 1;
+        stats[10].m4_sec_zero = 50;
+        stats[10].m4_rot_spread = 115 * 1000;
+        stats[10].m4_oth_spread = 70 * 1000;
+        stats[10].m4_spread_cnt = 1000;
+
+        // Code 20 has oth_spread >> rot_spread (must be sel = 1).
+        stats[20].count = 200_000;
+        stats[20].r0a_nz = 100_000;
+        stats[20].r1_nz = 160_000;
+        stats[20].pri_max_abs = 4;
+        stats[20].ep_max = [63, 31, 31, 31];
+        stats[20].m4_pri_zero = 5;
+        stats[20].m4_sec_zero = 20;
+        stats[20].m4_rot_spread = 65 * 1000;
+        stats[20].m4_oth_spread = 105 * 1000;
+        stats[20].m4_spread_cnt = 1000;
+
+        let arr: &[Bc7CodeStats; 512] = stats.as_slice().try_into().unwrap();
+        let (ctrl7, mapped) = solve_ctrl7(arr);
+        assert_eq!(mapped, 2);
+        assert_eq!(ctrl7[10], (1 << 6) | (1 << 3) | 4, "rot_spread > oth_spread must get sel = 0");
+        assert_eq!(ctrl7[20], (1 << 6) | (1 << 5) | (1 << 3) | 4, "oth_spread > rot_spread must get sel = 1");
+    }
+
+    /// Verifies that `Bc7DictAcc` recovers rotated Mode 4 endpoints (`rot != 0`) and solves
+    /// primary 4-bit dictionary indices across Mode 4 blocks using anchor MSB=0 + 4x4 smoothness.
+    #[test]
+    fn bc7_dict_recovers_rotated_mode4_endpoints_and_intra_block_indices() {
+        let mut ctrl7 = [0u16; 512];
+        // Code 1: Mode 4, rot = 1 (prec = [6, 5, 5, 5]), sel = 1.
+        ctrl7[1] = (1 << 6) | (1 << 5) | (1 << 3) | 4;
+        let true_r0: [u8; 8] = [128, 124, 144, 136, 96, 88, 240, 240];
+        let true_ix: [u8; 16] = [2, 4, 6, 8, 2, 4, 6, 8, 4, 6, 8, 10, 4, 6, 8, 10]; // even (3-bit top)
+
+        let enc_zz = |d: u16, bits: u32| -> u8 {
+            let m = 1u32 << bits;
+            let v = (u32::from(d) >> (16 - bits)) & (m - 1);
+            let s = if v >= m / 2 { v as i32 - m as i32 } else { v as i32 };
+            if s >= 0 { (s as u8) << 1 } else { (((-s - 1) as u8) << 1) | 1 }
+        };
+        let enc_nib4 = |v: i16| -> u8 {
+            let s = if v >= 8 { v - 16 } else if v < -8 { v + 16 } else { v };
+            if s >= 0 { (s as u8) << 1 } else { (((-s - 1) as u8) << 1) | 1 }
+        };
+        let pack_pair = |a: i16, b: i16, odd_first: bool| -> u8 {
+            let (even, odd) = if odd_first { (enc_nib4(b), enc_nib4(a)) } else { (enc_nib4(a), enc_nib4(b)) };
+            interleave(even, odd)
+        };
+        let enc_ref_pair = |er: u8, ir: u8| -> [u8; 4] {
+            let d_mod = er.wrapping_sub(ir);
+            let s = if d_mod >= 128 { d_mod as i32 - 256 } else { d_mod as i32 };
+            let dz = if s >= 0 { (s as u8) << 1 } else { (((-s - 1) as u8) << 1) | 1 };
+            let un_even = |x: u8| (x & 1) | ((x >> 1) & 2) | ((x >> 2) & 4) | ((x >> 3) & 8);
+            [un_even(dz), un_even(dz >> 1), un_even(ir), un_even(ir >> 1)]
+        };
+
+        let mut acc = Bc7DictAcc::new();
+        let prec = [6u32, 5, 5, 5];
+        for chunk in 0..8u8 {
+            let n = 32usize;
+            let mut recs = vec![0u8; n * 32];
+            let mut ep_h = vec![[0u16; 8]; n];
+            let mut ix_h = vec![[0u8; 16]; n];
+            for i in 0..n {
+                // Even blocks: rooted in dict slot 0; odd blocks: exact er=0 / ir=0 anchors.
+                let (er, ir): (usize, usize) = if i == 0 { (1, 1) } else if i % 2 == 0 { (2, 2) } else { (0, 0) };
+                let off = (chunk * 8 + ((i / 2) as u8) * 4) & 31;
+                let target_ep: [u16; 8] = [
+                    u16::from(true_r0[0].wrapping_add(off) & 0xfc) << 8,
+                    u16::from(true_r0[1].wrapping_add(off) & 0xfc) << 8,
+                    u16::from(true_r0[2].wrapping_add(off) & 0xf8) << 8,
+                    u16::from(true_r0[3].wrapping_add(off) & 0xf8) << 8,
+                    u16::from(true_r0[4].wrapping_add(off) & 0xf8) << 8,
+                    u16::from(true_r0[5].wrapping_add(off) & 0xf8) << 8,
+                    u16::from(true_r0[6] & 0xf8) << 8,
+                    u16::from(true_r0[7] & 0xf8) << 8,
+                ];
+                // Smooth 3-bit block with anchor pixel 0 in {0, 2, 4, 6} (MSB=0).
+                let base_pix = (((chunk as usize + i / 2) & 3) * 2) as u8;
+                let target_ix: [u8; 16] = std::array::from_fn(|p| {
+                    if p == 0 { base_pix } else { (base_pix + ((p & 3) as u8) * 2).min(14) }
+                });
+                let base_ep = if er == 0 {
+                    [0u16; 8]
+                } else if er <= i {
+                    ep_h[i - er]
+                } else {
+                    std::array::from_fn(|k| u16::from(true_r0[k]) << 8)
+                };
+                let base_ix = if ir == 0 {
+                    [0u8; 16]
+                } else if ir <= i {
+                    ix_h[i - ir]
+                } else {
+                    true_ix
+                };
+                ep_h[i] = target_ep;
+                ix_h[i] = target_ix;
+                let s = &mut recs[i * 32..(i + 1) * 32];
+                let rp = enc_ref_pair(er as u8, ir as u8);
+                s[0..4].copy_from_slice(&rp);
+                s[30] = 1;
+                s[31] = 0;
+                for col in 0..8 {
+                    let p = prec[col / 2];
+                    let mask = 0xffffu16 << (16 - p);
+                    let diff = target_ep[col].wrapping_sub(base_ep[col] & mask);
+                    s[4 + col] = enc_zz(diff, p);
+                }
+                for (ki, o) in [22usize, 24, 26, 28].into_iter().enumerate() {
+                    for bb in 0..2 {
+                        let p0 = 4 * ki + 2 * bb;
+                        let d0 = ((target_ix[p0].wrapping_sub(base_ix[p0]) & 0x0e) >> 1) as i16;
+                        let d1 = ((target_ix[p0 + 1].wrapping_sub(base_ix[p0 + 1]) & 0x0e) >> 1) as i16;
+                        let d0 = if d0 >= 4 { d0 - 8 } else { d0 };
+                        let d1 = if d1 >= 4 { d1 - 8 } else { d1 };
+                        s[o + bb] = pack_pair(d0, d1, ki < 3);
+                    }
+                }
+            }
+            acc.feed(&recs, &ctrl7);
+        }
+        let (solved, fitted) = acc.solve();
+        assert_eq!(fitted, 1);
+        let (_, rows, ix) = solved[0];
+        for col in 0..8 {
+            let got = (rows[0][col] >> 8) as u8;
+            assert!(
+                got.abs_diff(true_r0[col]) <= 8,
+                "rotated mode 4 col {col}: got {got}, expected ~{}",
+                true_r0[col]
+            );
+        }
+        // Top 3 bits of every primary index pixel must match `true_ix` cleanly!
+        for p in 0..16 {
+            let got_u = (ix[p] as u8) & 0x0e;
+            assert_eq!(got_u, true_ix[p] & 0x0e, "pixel {p} top 3 bits must match true_ix");
+        }
+    }
+
+    /// Verifies that `DictGraphAcc` keeps a strongly anchored near-zero slot (`x = 0`) pinned on
+    /// its exact anchor peak even when ~3% of intra-chain steps intentionally wrap across `0 <-> 255`.
+    #[test]
+    fn dict_graph_strong_anchor_resists_intentional_modular_wrap() {
+        let mut acc = DictGraphAcc::<1>::new([8], [0], &[]);
+        acc.uses[0] = 5000;
+        // Strong direct anchor peak right at 0 (400 votes at 0, small spread around 0..4).
+        acc.anchor[0][0][0] = 400;
+        acc.anchor[0][0][2] = 60;
+        acc.anchor[0][0][4] = 30;
+        // 3,000 smooth steps, of which 90 (~3%) intentionally step across 0 <-> 252..255.
+        for _ in 0..2910 {
+            acc.note_smooth_step(0, 0, 10, 14);
+        }
+        for _ in 0..90 {
+            acc.note_smooth_step(0, 0, 252, 4);
+        }
+        let (solved, fitted) = acc.solve();
+        assert_eq!(fitted, 1);
+        assert_eq!(solved[0][0], 0, "strongly anchored x=0 slot must not be pushed away by <=3% modular wraps");
+    }
+
+    /// Verifies that `Bc6DictAcc` recovers exact 4-bit primary indices using BC6H's offset anchor
+    /// invariant (`sum < 8` is a violation because `bcpack::bc6` adds `1 << (bits - 1)`).
+    #[test]
+    fn bc6_dict_recovers_primary_indices_with_offset_anchor_invariant() {
+        let true_ix: [i16; 16] = [-6, -5, -4, -3, -6, -5, -4, -3, -5, -4, -3, -2, -5, -4, -3, -2];
+        let enc_nib4 = |v: i16| -> u8 {
+            let s = if v >= 8 { v - 16 } else if v < -8 { v + 16 } else { v };
+            if s >= 0 { (s as u8) << 1 } else { (((-s - 1) as u8) << 1) | 1 }
+        };
+        let pack_pair = |a: i16, b: i16, odd_first: bool| -> u8 {
+            let (even, odd) = if odd_first { (enc_nib4(b), enc_nib4(a)) } else { (enc_nib4(a), enc_nib4(b)) };
+            interleave(even, odd)
+        };
+        let enc_ref_pair = |er: u8, ir: u8| -> [u8; 4] {
+            let d_mod = er.wrapping_sub(ir);
+            let s = if d_mod >= 128 { d_mod as i32 - 256 } else { d_mod as i32 };
+            let dz = if s >= 0 { (s as u8) << 1 } else { (((-s - 1) as u8) << 1) | 1 };
+            let un_even = |x: u8| (x & 1) | ((x >> 1) & 2) | ((x >> 2) & 4) | ((x >> 3) & 8);
+            [un_even(dz), un_even(dz >> 1), un_even(ir), un_even(ir >> 1)]
+        };
+
+        let mut acc = Bc6DictAcc::new();
+        for chunk in 0..8u8 {
+            let n = 32usize;
+            let mut recs = vec![0u8; n * 32];
+            let mut ix_h = vec![[0i16; 16]; n];
+            for i in 0..n {
+                let ir: usize = if i == 0 { 1 } else if i % 2 == 0 { 2 } else { 0 };
+                // Valid 4-bit BC6H signed indices with anchor pixel 0 in -8..=-1 (so v+8 in 0..8).
+                let anchor0 = -8i16 + i16::from((chunk + (i as u8 / 2)) & 7);
+                let target_ix: [i16; 16] = std::array::from_fn(|p| {
+                    if p == 0 { anchor0 } else { (anchor0 + (p & 3) as i16).min(7) }
+                });
+                let base_ix = if ir == 0 { [0i16; 16] } else if ir <= i { ix_h[i - ir] } else { true_ix };
+                ix_h[i] = target_ix;
+                let s = &mut recs[i * 32..(i + 1) * 32];
+                let rp = enc_ref_pair(0, ir as u8);
+                s[0..4].copy_from_slice(&rp);
+                s[30] = 10; // mode = 10 + 1 = 11 (1-subset 4-bit)
+                s[31] = 0;
+                for k in 0..8 {
+                    let p0 = 2 * k;
+                    let d0 = ((target_ix[p0] - base_ix[p0]) & 15) as i16;
+                    let d1 = ((target_ix[p0 + 1] - base_ix[p0 + 1]) & 15) as i16;
+                    let d0 = if d0 >= 8 { d0 - 16 } else { d0 };
+                    let d1 = if d1 >= 8 { d1 - 16 } else { d1 };
+                    s[22 + k] = pack_pair(d0, d1, k < 6);
+                }
+            }
+            acc.feed(&recs);
+        }
+        let (solved, _) = acc.solve();
+        assert_eq!(solved[0].1, true_ix, "BC6H index dict must recover exact 4-bit signed indices");
+    }
+
+    /// Verifies that `solve_pair_rank` breaks `x <-> 7 - x` reflection using 6-step (`a0 < a1`)
+    /// brightness order (`POS6`) even when constant `a0 == a1` blocks (`f_eq`) vote for `7` instead of `0`.
+    #[test]
+    fn pair_rank_prefers_6step_orientation_over_noisy_constant_votes() {
+        const POS6: [u8; 8] = [1, 2, 3, 4, 5, 0, 7, 6];
+        let perm: [u8; 64] = std::array::from_fn(|s| ((s * 13 + 7) & 63) as u8);
+        let mut inv = [0usize; 64];
+        for (s, &v) in perm.iter().enumerate() {
+            inv[usize::from(v)] = s;
+        }
+        let mut h = [[0u64; 64]; 64];
+        let mut v = [[0u64; 64]; 64];
+        let mut f0 = [0u64; 64];
+        let mut h6 = [[0u64; 64]; 64];
+        let mut v6 = [[0u64; 64]; 64];
+        let mut f6 = [0u64; 64];
+        let mut feq = [0u64; 64];
+        for u in 0..64usize {
+            let (u0, u1) = ((u & 7) as u8, (u >> 3) as u8);
+            let s1 = inv[u];
+            if u0.abs_diff(u1) <= 1 {
+                f0[s1] += if u0 == u1 { 400 } else { 100 };
+                for w in 0..64usize {
+                    let (w0, w1) = ((w & 7) as u8, (w >> 3) as u8);
+                    if w0.abs_diff(w1) > 1 { continue; }
+                    let s2 = inv[w];
+                    let dh = u1.abs_diff(w0);
+                    let dv = u0.abs_diff(w0) + u1.abs_diff(w1);
+                    if dh <= 1 { h[s1][s2] += 40 >> dh; }
+                    if dv <= 1 { v[s1][s2] += 40 >> dv; }
+                }
+            }
+            let (p0, p1) = (POS6[usize::from(u0)], POS6[usize::from(u1)]);
+            if p0.abs_diff(p1) <= 1 {
+                f6[s1] += if p0 == p1 { 100 } else { 30 };
+                for w in 0..64usize {
+                    let (q0, q1) = (POS6[w & 7], POS6[w >> 3]);
+                    if q0.abs_diff(q1) > 1 { continue; }
+                    let s2 = inv[w];
+                    let dh6 = p1.abs_diff(q0);
+                    let dv6 = p0.abs_diff(q0) + p1.abs_diff(q1);
+                    if dh6 <= 1 { h6[s1][s2] += 20 >> dh6; }
+                    if dv6 <= 1 { v6[s1][s2] += 20 >> dv6; }
+                }
+            }
+        }
+        // Misleading `f_eq` voting for `(7, 7)` (as happens on BC5 constant blocks).
+        feq[inv[63]] = 10_000;
+        let solved = solve_pair_rank(&h, &v, &f0, &feq, &h6, &v6, &f6);
+        assert_eq!(solved[inv[0]], 0x00, "6-step POS6 must lock (0,0) orientation over misleading f_eq");
+        assert_eq!(solved[inv[63]], 0x77, "6-step POS6 must lock (7,7) orientation over misleading f_eq");
     }
 
     /// Optional local benchmark/check when VICTORY_GAME is set: learns `stream.bcpack.bin` purely
