@@ -250,11 +250,43 @@ pub(crate) fn made(real: *mut c_void, layout: u32) {
 
 /// PC list `pc` starts recording: its record is new.
 pub(crate) fn begin(pc: *mut c_void) {
+    crate::depth_alias::begin_list(pc as usize);
     if !on() {
         return;
     }
     if let Some(m) = list_shard(pc as usize).lock().unwrap().as_mut() {
         m.remove(&(pc as usize));
+    }
+}
+
+/// Record an inline intra-list aliasing re-initialisation (`UNDEFINED -> after_layout` over all
+/// subresources) on PC list `pc` so subsequent barriers in `pc` see `after_layout` while
+/// preserving any earlier `first` expectation (or recording `UNDEF` if this is `real`'s first
+/// touch in `pc`, preventing submit-time `fixup` from emitting pre-list barriers on `real`).
+pub(crate) fn note_intra_reinit(pc: *mut c_void, real: *mut c_void, after_layout: u32) {
+    if !on() {
+        return;
+    }
+    this_device();
+    let shape = {
+        let mut g = SUBMITTED.lock().unwrap();
+        entry(g.get_or_insert_with(Default::default), real as usize, after_layout).0
+    };
+    let count = shape.count();
+    let mut g = list_shard(pc as usize).lock().unwrap();
+    let list = Arc::make_mut(g.get_or_insert_with(Default::default).entry(pc as usize).or_default());
+    let k = match list.iter().position(|t| t.0 == real as usize) {
+        Some(k) => k,
+        None => {
+            list.push((real as usize, vec![(None, None); count]));
+            list.len() - 1
+        }
+    };
+    for s in &mut list[k].1 {
+        if s.0.is_none() {
+            s.0 = Some(UNDEF);
+        }
+        s.1 = Some(after_layout);
     }
 }
 
@@ -615,14 +647,19 @@ static POOL: Mutex<Vec<(i32, ID3D12CommandAllocator, ID3D12GraphicsCommandList7,
 
 /// At submit, before PC list `pc` goes to a queue of type `ty` whose fence reaches
 /// `done` after this submission: a closed fix-up list moving the textures `pc` expects elsewhere,
-/// and the wait for the moves its type cannot make (`across`); the submitted layouts then become
-/// those `pc` leaves.
+/// and any cross-queue work (`across`) that `sched::run` executes on gfx's direct queue *after*
+/// flushing earlier lists in the current batch so `STAMPS` covers them; the submitted layouts then
+/// become those `pc` leaves.
 pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc: *mut c_void, done: (&ID3D12Fence, u64)) -> Option<Fix> {
     if !on() {
         return None;
     }
     this_device();
-    let rec = list_shard(pc as usize).lock().unwrap().as_ref().and_then(|m| m.get(&(pc as usize)).cloned())?;
+    let rec = list_shard(pc as usize).lock().unwrap().as_ref().and_then(|m| m.get(&(pc as usize)).cloned());
+    let alias_rec = crate::depth_alias::list_rec(pc as usize);
+    if rec.is_none() && alias_rec.is_none() {
+        return None;
+    }
     let qk = queue.as_raw() as usize;
     // `VICTORY_LAYOUT_FIXUPS=0`: the model still follows the layouts, but sends no fix-up and no
     // move (the game's own barriers alone, as before the model), for a card run to compare.
@@ -632,6 +669,9 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
     if held {
         HELD.hit();
     }
+    let mut stage1_here: Vec<(usize, bool, u32)> = Vec::new();
+    let mut stage1_across: Vec<(usize, bool, u32)> = Vec::new();
+    let mut evicted_reals: Vec<usize> = Vec::new();
     let mut moves: Vec<(usize, usize, u32, u32)> = Vec::new();
     let mut across: Vec<(usize, usize, u32, u32)> = Vec::new();
     // Subresources to mark not sure, and those a list in order makes sure again.
@@ -648,63 +688,178 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
         let mut ns_g = NOT_SURE.lock().unwrap();
         let mut q_g = QUEUES.lock().unwrap();
         let m = g.get_or_insert_with(Default::default);
-        for (real, subs) in rec.iter() {
-            if !m.contains_key(real) {
-                // Risk (lane S, round 3f): no creation path told the model of it.
-                NOT_MADE.hit();
-            }
-            let t = entry(m, *real, D3D12_BARRIER_LAYOUT_COMMON.0 as u32);
-            for (i, (first, last)) in subs.iter().enumerate() {
-                if first.is_none() && last.is_none() {
-                    continue;
+
+        // Submission-order depth-alias re-initialisation (`UNDEFINED + DISCARD` for depth parents,
+        // `UNDEFINED` for colour twins). Because `LayoutBefore = UNDEFINED` is valid from any
+        // layout, this runs unconditionally even when `held || other || doubt` is true.
+        let mut reinit_info: HashMap<usize, (bool, Vec<u32>)> = HashMap::new();
+        if let Some(arec) = alias_rec.as_ref() {
+            let plan = crate::depth_alias::resolve_at_submit(arec);
+            evicted_reals = plan.evicted;
+            for (real, is_depth, expected_layout) in plan.reinits {
+                let s1_layout = if is_depth {
+                    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32
+                } else {
+                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32
+                };
+                let t = entry(m, real, s1_layout);
+                let prev_layouts = t.1.clone();
+                let via_across = !legal(ty, s1_layout);
+                if via_across {
+                    stage1_across.push((real, is_depth, s1_layout));
+                } else {
+                    stage1_here.push((real, is_depth, s1_layout));
                 }
-                let Some(have) = t.1.get_mut(i) else { continue };
-                let other = out_of_order_in(&mut de_g, *real, i, qk, snap);
-                let doubt = ns_g.as_ref().is_some_and(|s| s.contains(&(*real, i)));
-                // Only this queue has touched it (and so no other queue's touch is pending and it
-                // is not in doubt): its place among this queue's lists is all the layer needs.
-                // A move this list's own type can make (none on gfx's move queue: another queue).
-                let alone = !off && one_queue_in(&mut q_g, *real, i, qk, subs.len()) && !other && !doubt;
-                if let Some(f) = *first {
-                    let here = *have == UNDEF || legal(ty, *have) && legal(ty, f) && crate::layout_access(*have).is_some();
-                    if f != UNDEF && f != *have && (held || other || doubt) && !(alone && here) {
-                        // The layer may hold another layout here than the model: none sent.
-                        if UNSURE.hit() <= 16 {
-                            host::log!("gfx layouts: no fix-up before PC list {} (type {}): texture {real:#x} ({}) subresource {i} expected in layout {f}, the model's {have}: {}", crate::object_name(pc), ty.0, about(*real), if held { "its queue waits for a fence not yet reached" } else if other { "another queue touched it behind such a wait" } else { "its layout is not sure" });
-                        }
-                    } else if f != UNDEF && f != *have {
-                        if *have == UNDEF || legal(ty, *have) && legal(ty, f) && crate::layout_access(*have).is_some() {
-                            if FIXED.get() + (moves.len() as u64) < 16 {
-                                host::log!("gfx layouts: fix-up before PC list {} (type {}): texture {real:#x} ({}) subresource {i} from layout {have} to {f}", crate::object_name(pc), ty.0, about(*real));
+                for (i, slot) in t.1.iter_mut().enumerate() {
+                    *slot = s1_layout;
+                    sure.push((real, i));
+                }
+                let in_rec = rec.as_ref().is_some_and(|r| r.iter().any(|x| x.0 == real));
+                if !in_rec {
+                    // Non-barrier touch (e.g. ClearDepthStencilView, OMSetRenderTargets,
+                    // CopyResource, CopyTextureRegion): move from Stage 1 into the expected layout.
+                    let copy_dest = D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32;
+                    let copy_src = D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32;
+                    let common = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+                    for (i, slot) in t.1.iter_mut().enumerate() {
+                        let prev = prev_layouts.get(i).copied().unwrap_or(UNDEF);
+                        let target = if expected_layout == copy_dest || expected_layout == copy_src {
+                            if prev == common || prev == expected_layout { prev } else { expected_layout }
+                        } else if expected_layout != UNDEF {
+                            expected_layout
+                        } else if prev != UNDEF {
+                            prev
+                        } else {
+                            s1_layout
+                        };
+                        if target != s1_layout && target != UNDEF {
+                            if !via_across && legal(ty, target) {
+                                moves.push((real, i, s1_layout, target));
+                                *slot = target;
+                            } else if legal(D3D12_COMMAND_LIST_TYPE_DIRECT, target) {
+                                if !via_across {
+                                    // Keep Stage 1 ahead of Stage 2 on DIRECT if `target` needs DIRECT.
+                                    if let Some(pos) = stage1_here.iter().position(|x| x.0 == real) {
+                                        let item = stage1_here.remove(pos);
+                                        stage1_across.push(item);
+                                    }
+                                }
+                                across.push((real, i, s1_layout, target));
+                                *slot = target;
                             }
-                            if held {
-                                ONE_QUEUE.hit();
-                            }
-                            moves.push((*real, i, *have, f));
-                        } else if legal(D3D12_COMMAND_LIST_TYPE_DIRECT, *have) && legal(D3D12_COMMAND_LIST_TYPE_DIRECT, f) && crate::layout_access(*have).is_some() {
-                            if CANNOT.hit() <= 16 {
-                                host::log!("gfx layouts: PC list {} (type {}) expects texture {real:#x} subresource {i} in layout {f}, held in {have}: its type cannot name that; moved on gfx's direct queue first", crate::object_name(pc), ty.0);
-                            }
-                            across.push((*real, i, *have, f));
-                        } else if UNMOVED.hit() <= 16 {
-                            host::log!("gfx layouts: PC list {} (type {}) expects texture {real:#x} subresource {i} in layout {f}, held in {have}: no queue moves it", crate::object_name(pc), ty.0);
                         }
                     }
+                } else {
+                    reinit_info.insert(real, (via_across, prev_layouts));
                 }
-                if let Some(l) = *last {
-                    *have = l;
-                    // Another queue's touch out of order not yet done: either may be the
-                    // layer's last. A list in order makes it sure again.
-                    if other {
-                        unsure.push((*real, i));
-                    } else {
+            }
+        }
+
+        if let Some(rec) = rec.as_ref() {
+            for (real, subs) in rec.iter() {
+                if !m.contains_key(real) {
+                    // Risk (lane S, round 3f): no creation path told the model of it.
+                    NOT_MADE.hit();
+                }
+                let t = entry(m, *real, D3D12_BARRIER_LAYOUT_COMMON.0 as u32);
+                let mut reinit_entry = reinit_info.get(real).map(|(va, pl)| (*va, pl.as_slice()));
+                for (i, (first, last)) in subs.iter().enumerate() {
+                    if first.is_none() && last.is_none() {
+                        if let Some((via_across, prev_layouts)) = reinit_entry {
+                            if let Some(have) = t.1.get_mut(i) {
+                                let prev = prev_layouts.get(i).copied().unwrap_or(UNDEF);
+                                if prev != UNDEF && prev != *have && crate::layout_access(*have).is_some() {
+                                    if !via_across && legal(ty, prev) {
+                                        moves.push((*real, i, *have, prev));
+                                        *have = prev;
+                                    } else if via_across && legal(D3D12_COMMAND_LIST_TYPE_DIRECT, prev) {
+                                        across.push((*real, i, *have, prev));
+                                        *have = prev;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(have) = t.1.get_mut(i) else { continue };
+                    let other = out_of_order_in(&mut de_g, *real, i, qk, snap);
+                    let doubt = ns_g.as_ref().is_some_and(|s| s.contains(&(*real, i)));
+                    let alone = !off && one_queue_in(&mut q_g, *real, i, qk, subs.len()) && !other && !doubt;
+                    if let Some((ref mut via_across, _)) = reinit_entry {
+                        // Stage 1 just initialised `real` out of `UNDEFINED` into `*have`, so its
+                        // layout before this list is certain regardless of `held || other || doubt`.
+                        if let Some(f) = *first {
+                            if f != UNDEF && f != *have {
+                                if !*via_across && legal(ty, *have) && legal(ty, f) && crate::layout_access(*have).is_some() {
+                                    moves.push((*real, i, *have, f));
+                                } else if legal(D3D12_COMMAND_LIST_TYPE_DIRECT, *have) && legal(D3D12_COMMAND_LIST_TYPE_DIRECT, f) && crate::layout_access(*have).is_some() {
+                                    if !*via_across {
+                                        if let Some(pos) = stage1_here.iter().position(|x| x.0 == *real) {
+                                            let item = stage1_here.remove(pos);
+                                            stage1_across.push(item);
+                                        }
+                                        // Move any prior local Stage 2 moves for `*real` onto across too.
+                                        let mut idx = 0;
+                                        while idx < moves.len() {
+                                            if moves[idx].0 == *real {
+                                                across.push(moves.remove(idx));
+                                            } else {
+                                                idx += 1;
+                                            }
+                                        }
+                                        *via_across = true;
+                                    }
+                                    across.push((*real, i, *have, f));
+                                }
+                            }
+                        }
+                        if let Some(l) = *last {
+                            *have = l;
+                        }
                         sure.push((*real, i));
+                        continue;
+                    }
+                    if let Some(f) = *first {
+                        let here = *have == UNDEF || legal(ty, *have) && legal(ty, f) && crate::layout_access(*have).is_some();
+                        if f != UNDEF && f != *have && (held || other || doubt) && !(alone && here) {
+                            // The layer may hold another layout here than the model: none sent.
+                            if UNSURE.hit() <= 16 {
+                                host::log!("gfx layouts: no fix-up before PC list {} (type {}): texture {real:#x} ({}) subresource {i} expected in layout {f}, the model's {have}: {}", crate::object_name(pc), ty.0, about(*real), if held { "its queue waits for a fence not yet reached" } else if other { "another queue touched it behind such a wait" } else { "its layout is not sure" });
+                            }
+                        } else if f != UNDEF && f != *have {
+                            if *have == UNDEF || legal(ty, *have) && legal(ty, f) && crate::layout_access(*have).is_some() {
+                                if FIXED.get() + (moves.len() as u64) < 16 {
+                                    host::log!("gfx layouts: fix-up before PC list {} (type {}): texture {real:#x} ({}) subresource {i} from layout {have} to {f}", crate::object_name(pc), ty.0, about(*real));
+                                }
+                                if held {
+                                    ONE_QUEUE.hit();
+                                }
+                                moves.push((*real, i, *have, f));
+                            } else if legal(D3D12_COMMAND_LIST_TYPE_DIRECT, *have) && legal(D3D12_COMMAND_LIST_TYPE_DIRECT, f) && crate::layout_access(*have).is_some() {
+                                if CANNOT.hit() <= 16 {
+                                    host::log!("gfx layouts: PC list {} (type {}) expects texture {real:#x} subresource {i} in layout {f}, held in {have}: its type cannot name that; moved on gfx's direct queue first", crate::object_name(pc), ty.0);
+                                }
+                                across.push((*real, i, *have, f));
+                            } else if UNMOVED.hit() <= 16 {
+                                host::log!("gfx layouts: PC list {} (type {}) expects texture {real:#x} subresource {i} in layout {f}, held in {have}: no queue moves it", crate::object_name(pc), ty.0);
+                            }
+                        }
+                    }
+                    if let Some(l) = *last {
+                        *have = l;
+                        // Another queue's touch out of order not yet done: either may be the
+                        // layer's last. A list in order makes it sure again.
+                        if other {
+                            unsure.push((*real, i));
+                        } else {
+                            sure.push((*real, i));
+                        }
                     }
                 }
             }
         }
         // A list behind a wait for moves counts as held (its touches out of order) too.
-        let held_now = held || !across.is_empty();
+        let held_now = held || !stage1_across.is_empty() || !across.is_empty();
         if !unsure.is_empty() || (!held_now && !sure.is_empty()) {
             let s = ns_g.get_or_insert_with(Default::default);
             s.extend(unsure);
@@ -713,36 +868,111 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
                     s.remove(&k);
                 }
             }
+        } else if !reinit_info.is_empty() {
+            // Stage 1 UNDEFINED re-init always clears doubt on its own resources even if held.
+            if let Some(s) = ns_g.as_mut() {
+                for (r, _) in &reinit_info {
+                    s.retain(|&(x, _)| x != *r);
+                }
+            }
         }
     }
-    let held = held || !across.is_empty();
-    let touched = Touched { rec, held };
-    let wait = if across.is_empty() { None } else { self::across(&across) };
-    if moves.is_empty() {
-        return Some(Fix { list: None, wait, touched });
+    let has_across = !stage1_across.is_empty() || !across.is_empty();
+    let alias_flush_here = !stage1_here.is_empty() || (!has_across && !evicted_reals.is_empty());
+    let alias_flush_across = !stage1_across.is_empty() || (has_across && !evicted_reals.is_empty());
+    // When `!has_across`, any evicted overlapping sibling last touched on a *different* command
+    // queue still requires a cross-queue `queue.Wait` before this queue flushes caches and
+    // activates the new sibling (e.g. DIRECT evicting an async-COMPUTE twin or vice versa).
+    let mut wait_fences: Vec<(ID3D12Fence, u64)> = Vec::new();
+    if !has_across && !evicted_reals.is_empty() {
+        let mut wait_keys: Vec<(FenceKey, u64)> = Vec::new();
+        if let Some(st) = STAMPS.lock().unwrap().as_ref() {
+            for &old in &evicted_reals {
+                if let Some(&(fk, sv)) = st.get(&old) {
+                    if fk.0 != qk {
+                        if let Some(existing) = wait_keys.iter_mut().find(|(k, _)| *k == fk) {
+                            existing.1 = existing.1.max(sv);
+                        } else {
+                            wait_keys.push((fk, sv));
+                        }
+                    }
+                }
+            }
+        }
+        if !wait_keys.is_empty() {
+            if let Some(qf) = QFENCES.lock().unwrap().as_ref() {
+                for (fk, sv) in wait_keys {
+                    if let Some((sf, _)) = qf.get(&fk) {
+                        if unsafe { sf.GetCompletedValue() } < sv {
+                            wait_fences.push((sf.clone(), sv));
+                        }
+                    }
+                }
+            }
+        }
     }
-    FIXED.add(moves.len() as u64);
+    let held = held || has_across || !wait_fences.is_empty();
+    let alias_reals = alias_rec.as_ref().map(|a| a.touched_reals.clone()).unwrap_or_default();
+    let touched = Touched { rec, alias_reals, held };
+    let across_work = if has_across {
+        let mut wait_reals: Vec<usize> = Vec::new();
+        for &(r, ..) in &stage1_across {
+            if !wait_reals.contains(&r) {
+                wait_reals.push(r);
+            }
+        }
+        for &(r, ..) in &across {
+            if !wait_reals.contains(&r) {
+                wait_reals.push(r);
+            }
+        }
+        for r in evicted_reals {
+            if !wait_reals.contains(&r) {
+                wait_reals.push(r);
+            }
+        }
+        Some(AcrossWork { stage1: stage1_across, stage2: across, wait_reals, alias_flush: alias_flush_across })
+    } else {
+        None
+    };
+    if !alias_flush_here && moves.is_empty() {
+        return Some(Fix { list: None, across: across_work, wait_fences, touched });
+    }
+    FIXED.add((stage1_here.len() + moves.len()) as u64);
     FIXUPS.hit();
     let list = recording(ty, done)?;
+    send_alias_reinit(&list, &stage1_here, alias_flush_here);
     send(&list, moves.iter().map(|&(real, i, have, f)| (real, i, have, f)));
     if let Err(e) = unsafe { list.Close() } {
         host::log!("gfx layouts: a fix-up list's close failed: {e}");
-        return Some(Fix { list: None, wait, touched });
+        return Some(Fix { list: None, across: across_work, wait_fences, touched });
     }
-    Some(Fix { list: Some(list.as_raw()), wait, touched })
+    Some(Fix { list: Some(list.as_raw()), across: across_work, wait_fences, touched })
 }
 
-/// What `sched::run` puts before a PC list: a fix-up list for its batch, and a fence value its
-/// queue waits for first (moves made on gfx's direct queue).
+/// Cross-queue moves and/or aliasing re-initialisations to run on gfx's direct queue after
+/// `sched::run` flushes any earlier lists already queued in the current batch.
+pub(crate) struct AcrossWork {
+    stage1: Vec<(usize, bool, u32)>,
+    stage2: Vec<(usize, usize, u32, u32)>,
+    wait_reals: Vec<usize>,
+    alias_flush: bool,
+}
+
+/// What `sched::run` puts before a PC list: a fix-up list for its batch, optional cross-queue
+/// work on gfx's direct queue, and optional peer-queue fence waits for evicted aliased siblings.
 pub(crate) struct Fix {
     pub(crate) list: Option<*mut c_void>,
-    pub(crate) wait: Option<(ID3D12Fence, u64)>,
+    pub(crate) across: Option<AcrossWork>,
+    pub(crate) wait_fences: Vec<(ID3D12Fence, u64)>,
     touched: Touched,
 }
 
-/// The subresources a list touched (shared `Arc<ListRec>`), and whether its queue was held.
+/// The subresources a list touched (shared `Arc<ListRec>` plus any aliased resources touched
+/// outside barriers), and whether its queue was held.
 struct Touched {
-    rec: Arc<ListRec>,
+    rec: Option<Arc<ListRec>>,
+    alias_reals: Vec<usize>,
     held: bool,
 }
 
@@ -751,6 +981,39 @@ impl Fix {
     pub(crate) fn joins(self, queue: &ID3D12CommandQueue) -> Option<*mut c_void> {
         PENDING.lock().unwrap().get_or_insert_with(Default::default).entry(queue.as_raw() as usize).or_default().push(self.touched);
         self.list
+    }
+}
+
+/// Whole-resource aliasing re-initialisation barriers (`GLOBAL_BARRIER` cache flush followed by
+/// `UNDEFINED -> DSW (DISCARD)` for depth parents, `UNDEFINED -> UA` for colour twins) emitted
+/// ahead of any Stage 2 layout moves.
+fn send_alias_reinit(list: &ID3D12GraphicsCommandList7, reinits: &[(usize, bool, u32)], global_flush: bool) {
+    if global_flush || !reinits.is_empty() {
+        crate::depth_alias::emit_global_flush(list);
+    }
+    if reinits.is_empty() {
+        return;
+    }
+    let es: Vec<D3D12_TEXTURE_BARRIER> = reinits
+        .iter()
+        .map(|&(real, is_depth, after)| {
+            let raw = real as *mut c_void;
+            D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                AccessAfter: crate::layout_access(after).unwrap_or(D3D12_BARRIER_ACCESS_COMMON),
+                LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+                LayoutAfter: D3D12_BARRIER_LAYOUT(after as i32),
+                pResource: std::mem::ManuallyDrop::new(unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned()),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: if is_depth { D3D12_TEXTURE_BARRIER_FLAG_DISCARD } else { D3D12_TEXTURE_BARRIER_FLAG_NONE },
+            }
+        })
+        .collect();
+    unsafe { list.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: es.len() as u32, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: es.as_ptr() } }]) };
+    for mut e in es {
+        unsafe { std::mem::ManuallyDrop::drop(&mut e.pResource) };
     }
 }
 
@@ -829,20 +1092,30 @@ pub(crate) fn executed(queue: &ID3D12CommandQueue, reused: Option<(&ID3D12Fence,
         let mut de = DEFERRED.lock().unwrap();
         let de = de.get_or_insert_with(Default::default);
         for t in touched {
-            for &(real, ref subs) in t.rec.iter() {
-                st.insert(real, (fk, val));
-                if t.held {
-                    for (i, (_, last)) in subs.iter().enumerate() {
-                        if last.is_some() {
-                            de.entry((real, i)).or_default().push((fk, val));
+            if let Some(rec) = &t.rec {
+                for &(real, ref subs) in rec.iter() {
+                    st.insert(real, (fk, val));
+                    if t.held {
+                        for (i, (_, last)) in subs.iter().enumerate() {
+                            if last.is_some() {
+                                de.entry((real, i)).or_default().push((fk, val));
+                            }
                         }
                     }
                 }
             }
+            for real in t.alias_reals {
+                st.insert(real, (fk, val));
+            }
         }
     } else {
         for t in touched {
-            for &(real, _) in t.rec.iter() {
+            if let Some(rec) = &t.rec {
+                for &(real, _) in rec.iter() {
+                    st.insert(real, (fk, val));
+                }
+            }
+            for real in t.alias_reals {
                 st.insert(real, (fk, val));
             }
         }
@@ -853,9 +1126,10 @@ pub(crate) fn executed(queue: &ID3D12CommandQueue, reused: Option<(&ID3D12Fence,
 #[allow(clippy::type_complexity)]
 static DIRECT: Mutex<Option<(ID3D12CommandQueue, ID3D12Fence, u64)>> = Mutex::new(None);
 
-/// The moves on gfx's direct queue, after the batches that last touched their textures: the
-/// fence value the list's queue waits for.
-fn across(moves: &[(usize, usize, u32, u32)]) -> Option<(ID3D12Fence, u64)> {
+/// Execute Stage 1 aliasing re-initialisations and/or Stage 2 layout moves on gfx's direct queue,
+/// waiting on the batches that last touched their textures and any evicted overlapping siblings:
+/// returns the fence value the list's queue waits for.
+pub(crate) fn run_across(work: AcrossWork) -> Option<(ID3D12Fence, u64)> {
     let mut g = DIRECT.lock().unwrap();
     if g.is_none() {
         let dev = crate::device()?;
@@ -869,8 +1143,8 @@ fn across(moves: &[(usize, usize, u32, u32)]) -> Option<(ID3D12Fence, u64)> {
     let (q, f, v) = g.as_mut().unwrap();
     let mut wait_keys: Vec<(FenceKey, u64)> = Vec::new();
     if let Some(st) = STAMPS.lock().unwrap().as_ref() {
-        for (real, ..) in moves {
-            if let Some(&(fk, sv)) = st.get(real) {
+        for &real in &work.wait_reals {
+            if let Some(&(fk, sv)) = st.get(&real) {
                 if !wait_keys.iter().any(|&(k, x)| k == fk && x >= sv) {
                     wait_keys.push((fk, sv));
                 }
@@ -888,10 +1162,13 @@ fn across(moves: &[(usize, usize, u32, u32)]) -> Option<(ID3D12Fence, u64)> {
         }
     }
     for (wf, wv) in &waits {
-        let _ = unsafe { q.Wait(wf, *wv) };
+        if unsafe { wf.GetCompletedValue() } < *wv {
+            let _ = unsafe { q.Wait(wf, *wv) };
+        }
     }
     let list = recording(D3D12_COMMAND_LIST_TYPE_DIRECT, (&*f, *v + 1))?;
-    send(&list, moves.iter().copied());
+    send_alias_reinit(&list, &work.stage1, work.alias_flush);
+    send(&list, work.stage2.iter().copied());
     if let Err(e) = unsafe { list.Close() } {
         host::log!("gfx layouts: a move list's close failed: {e}");
         return None;
@@ -950,6 +1227,7 @@ fn this_device_slow(now: usize) {
     *STAMPS.lock().unwrap() = None;
     *QFENCES.lock().unwrap() = None;
     *DIRECT.lock().unwrap() = None;
+    crate::depth_alias::reset_submit_state();
 }
 
 pub fn layout_order() -> std::sync::MutexGuard<'static, ()> {

@@ -143,6 +143,44 @@ fn an_allocation_while_the_fence_walks_does_not_take_the_piece() {
     unsafe { VirtualFree(p as _, 0, MEM_RELEASE).unwrap() };
 }
 
+/// Placing `< 4 GiB` placeholders in `[2 GiB, 4 GiB)` and carving `< min` relief pockets below
+/// `keep` inside `card::fence` prevents concurrent 16 MiB background allocations (e.g. shader
+/// compiler arenas or driver scratch) from stealing the freed `[keep, keep + len)` hole during
+/// `CreateHeap` while still guaranteeing a `len`-byte allocation lands at exactly `keep`.
+#[test]
+fn fence_relief_pockets_protect_freed_hole_from_concurrent_16mb_alloc() {
+    use windows::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
+    let _serial = crate::serial();
+    let len = 74usize << 20;
+    let hole = reserve(len, true, false, true);
+    assert!(hole >= 0x8000_0000 && hole + len <= 0x1_0000_0000, "below-4 GiB placeholder should land in [2 GiB, 4 GiB): got {hole:#x}");
+    let fenced = card::fence(len, hole, len);
+    unsafe { VirtualFree(hole as _, 0, MEM_RELEASE).unwrap() };
+
+    let mut bg = Vec::new();
+    for _ in 0..8 {
+        let p = unsafe { VirtualAlloc(None, 16 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0, "concurrent 16 MiB alloc should succeed from relief pockets");
+        assert!(
+            p + (16 << 20) <= hole || p >= hole + len,
+            "concurrent 16 MiB alloc at {p:#x} must NOT steal fenced hole {hole:#x}..{:#x}",
+            hole + len
+        );
+        bg.push(p);
+    }
+    let landed = unsafe { VirtualAlloc(None, len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    for f in fenced {
+        card::release(f);
+    }
+    for p in bg {
+        unsafe { let _ = VirtualFree(p as _, 0, MEM_RELEASE); }
+    }
+    if landed != 0 {
+        unsafe { let _ = VirtualFree(landed as _, 0, MEM_RELEASE); }
+    }
+    assert_eq!(landed, hole, "74 MiB allocation must still land at exact fenced hole");
+}
+
 #[test]
 fn page_numbers_fit_the_games_field() {
     let _serial = crate::serial();
@@ -1084,6 +1122,7 @@ fn pool_in_pc_takes_unordered_access_and_waits_for_nothing() {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
     card::set_in_pc();
+    let _gh_pc = resources::force_graphics_heap_on_card(false);
     let dev: ID3D12Device = unsafe {
         let mut dbg: Option<ID3D12Debug> = None;
         D3D12GetDebugInterface(&mut dbg).unwrap();
@@ -1116,7 +1155,7 @@ fn pool_in_pc_takes_unordered_access_and_waits_for_nothing() {
     unsafe { *((gh + 0x100) as *mut u64) = 0x6a6a };
     let uc = va(1 << 20, 0x20401000, 0x283, 0x42404);
     assert_ne!(uc, 0);
-    assert_eq!(resources::graphics_heap_refused(), 1, "the graphics heap's move was asked, and kept it in PC memory");
+    assert_eq!(resources::graphics_heap_refused(), 0, "VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0 keeps the graphics heap in PC memory without trying a move");
     assert_eq!(card::FENCES.get(), 0, "no address-space fence");
     assert!(resources::piece_ranges().is_empty(), "the graphics heap stays PC memory");
     let g = home((gh + 0x100) as u64).expect("the graphics heap opened for the card");
@@ -1285,10 +1324,10 @@ fn pool_page_bytes_matches_page_bytes_and_honors_card_pages() {
     let pn2 = pool_page_number(2).unwrap();
     let fake_card_va = 0x1234_0000usize;
     {
-        let mut c = CARD_PAGES.lock().unwrap();
+        let mut c = CARD_PAGES.write().unwrap();
         c.0.insert(fake_card_va, pn2);
         c.1.insert(pn2, fake_card_va);
-        CARD_PAGES_COUNT.store(c.1.len(), Ordering::Release);
+        sync_card_pages_meta(&c);
     }
     assert_eq!(pool_page_bytes(2), Some(fake_card_va as *mut u8), "CARD_PAGES overrides section view");
     assert_eq!(pool_page_bytes(1), pool_page_number(1).and_then(page_bytes), "other pages still read section view");
@@ -1383,11 +1422,32 @@ fn virtual_gpu_window_skips_vm_calls_and_veh_materializes_on_touch() {
     unsafe { std::ptr::write_volatile((gpu + PAGE + 40) as *mut u64, 0xDEAD_BEEF) };
     assert_eq!(unsafe { *(page_bytes(pg[1]).unwrap().add(40) as *const u64) }, 0xDEAD_BEEF);
 
-    // Unmapping both tiles: tile 1 was materialized (1 real UnmapViewOfFile2), tile 2 stayed virtual (skipped).
-    unmap_pages(gpu + PAGE, 2);
-    assert_eq!(pages::UNMAP_VIEW_CALLS.get(), unmaps0 + 1);
+    // Concurrent multi-threaded fault on tile 2: 4 threads read the same unmaterialized virtual
+    // tile simultaneously; one materializes it and any racing threads recover via `AlreadyReady`.
+    unsafe { *(page_bytes(pg[2]).unwrap().add(64) as *mut u64) = 0x1122_3344_5566_7788 };
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let addr = gpu + 2 * PAGE + 64;
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let b = barrier.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                unsafe { std::ptr::read_volatile(addr as *const u64) }
+            })
+        })
+        .collect();
+    for t in threads {
+        assert_eq!(t.join().unwrap(), 0x1122_3344_5566_7788, "concurrent GPU-window fault must recover cleanly");
+    }
+    assert_eq!(streaming::GPU_WIN_FAULT_MATERIALIZED.get(), fault0 + 2);
+
+    // Unmapping both tiles: both tile 1 and tile 2 were materialized (2 real UnmapViewOfFile2),
+    // while mapping a fresh tile 3 and unmapping it untouched stays virtual (1 skipped unmap).
+    assert!(map_pages(gpu + 3 * PAGE, &pg[3..4]));
+    unmap_pages(gpu + PAGE, 3);
+    assert_eq!(pages::UNMAP_VIEW_CALLS.get(), unmaps0 + 2);
     assert_eq!(pages::GPU_WIN_UNMAPS_SKIPPED.get(), skip_u0 + 1);
-    assert!(page_at(gpu + PAGE).is_none() && page_at(gpu + 2 * PAGE).is_none());
+    assert!(page_at(gpu + PAGE).is_none() && page_at(gpu + 2 * PAGE).is_none() && page_at(gpu + 3 * PAGE).is_none());
 
     freed(gpu, 4 * PAGE, MEM_RELEASE.0);
     freed(cpu, 4 * PAGE, MEM_RELEASE.0);
@@ -2459,6 +2519,7 @@ fn contiguous_pc_graphics_heap_uses_lock_free_fast_path_and_invalidates_on_overr
         d.unwrap()
     };
     card::set_in_pc();
+    let _gh_pc = resources::force_graphics_heap_on_card(false);
     attach_device(&dev);
 
     // Reserve a 4-page `graphics heap` placeholder and split it into two `Part` sub-regions.
@@ -2551,4 +2612,99 @@ fn contiguous_pc_graphics_heap_uses_lock_free_fast_path_and_invalidates_on_overr
         let _ = VirtualFree(gh_base as _, 0, MEM_RELEASE);
         let _ = VirtualFree((gh_base + 2 * PAGE) as _, 0, MEM_RELEASE);
     }
+}
+
+/// A card-homed `GPU_UPLOAD` graphics heap published via `publish_card_fast_gh` serves lock-free
+/// `home_covering_lent` (zero COM AddRef/Release), `gpu_at`, `home_for`, and `home_covering` with
+/// `pc == 0` (zero slow binds / PCIe reads), and immediately invalidates on overlapping `set_home`,
+/// `clear_home`, or `clear_home_at`.
+#[test]
+fn card_homed_fast_gh_serves_lock_free_zero_pc_and_invalidates_on_override_or_clear() {
+    let _serial = crate::serial();
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::Common::DXGI_SAMPLE_DESC, Dxgi::*};
+
+    let dev: ID3D12Device = unsafe {
+        let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        let mut d = None;
+        D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+        d.unwrap()
+    };
+    let mk_buf = |size: u64| -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut r = None;
+        unsafe {
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut r,
+            )
+            .unwrap();
+        }
+        r.unwrap()
+    };
+    let refs = |r: &ID3D12Resource| -> u32 {
+        let raw = windows::core::Interface::as_raw(r);
+        std::mem::forget(r.clone());
+        unsafe {
+            let vt = *(raw as *const *const [usize; 3]);
+            let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute((*vt)[2]);
+            release(raw)
+        }
+    };
+
+    let gh_base = 0x36d3_0000usize;
+    let gh_size = 4 * PAGE;
+    let gh_buf = mk_buf(gh_size as u64);
+    let gh_gpu = unsafe { gh_buf.GetGPUVirtualAddress() };
+
+    set_home(gh_base, gh_size, &gh_buf, 0);
+    homes::publish_card_fast_gh(gh_base, gh_size, &gh_buf);
+
+    let slow_before = host::counters().iter().find(|c| c.0 == "mem: card bound PC memory (slow form), every bind").map_or(0, |c| c.1);
+    assert_eq!(gpu_at((gh_base + 0x200) as u64, Access::Read, 256), Some((gh_gpu + 0x200, (gh_size - 0x200) as u64)));
+    let h = home_for((gh_base + PAGE + 0x100) as u64, Access::Read).expect("card FAST_GH home");
+    assert_eq!((h.offset, h.gpu, h.contiguous, h.pc), ((PAGE + 0x100) as u64, gh_gpu + (PAGE + 0x100) as u64, (gh_size - PAGE - 0x100) as u64, 0));
+
+    let held = refs(&gh_buf);
+    let lent = home_covering_lent((gh_base + 2 * PAGE) as u64, 512, Access::Read).expect("card FAST_GH lent");
+    assert_eq!(refs(&gh_buf), held, "card-homed FAST_GH lends with zero COM AddRef/Release");
+    assert_eq!(lent.resource(), windows::core::Interface::as_raw(&gh_buf));
+    assert_eq!((lent.offset, lent.gpu, lent.contiguous, lent.pc), ((2 * PAGE) as u64, gh_gpu + (2 * PAGE) as u64, (2 * PAGE) as u64, 0));
+    drop(lent);
+    assert_eq!(refs(&gh_buf), held);
+
+    let slow_after = host::counters().iter().find(|c| c.0 == "mem: card bound PC memory (slow form), every bind").map_or(0, |c| c.1);
+    assert_eq!(slow_after, slow_before, "card-homed FAST_GH must count zero slow binds");
+    assert!(home_covering_lent((gh_base + 3 * PAGE) as u64, (2 * PAGE) as u64, Access::Read).is_none());
+
+    // An overlapping inner home immediately invalidates card FAST_GH and wins.
+    let sub_buf = mk_buf(PAGE as u64);
+    let sub_gpu = unsafe { sub_buf.GetGPUVirtualAddress() };
+    set_home(gh_base + PAGE, PAGE, &sub_buf, 0);
+    assert_eq!(gpu_at((gh_base + PAGE + 64) as u64, Access::Read, 64), Some((sub_gpu + 64, (PAGE - 64) as u64)));
+    let held_sub = refs(&sub_buf);
+    let lent_sub = home_covering_lent((gh_base + PAGE + 64) as u64, 64, Access::Read).expect("sub home");
+    assert_eq!(refs(&sub_buf), held_sub + 1, "after invalidation, registered home lends with ref held");
+    drop(lent_sub);
+    clear_home(gh_base + PAGE, PAGE);
+
+    // Re-publish card FAST_GH and confirm `clear_home` invalidates it cleanly.
+    set_home(gh_base, gh_size, &gh_buf, 0);
+    homes::publish_card_fast_gh(gh_base, gh_size, &gh_buf);
+    assert_eq!(gpu_at(gh_base as u64, Access::Read, 64), Some((gh_gpu, gh_size as u64)));
+    clear_home(gh_base, gh_size);
+    assert!(gpu_at(gh_base as u64, Access::Read, 64).is_none(), "clear_home must invalidate card FAST_GH");
 }

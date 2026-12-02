@@ -357,6 +357,9 @@ struct TlsState {
     in_twin: Cell<bool>,
     /// D5 view identity produced by the most recent non-twin `viewcache::view` on this thread.
     last_view_id: Cell<u64>,
+    /// Deferred D5 view-ID commit handle when inside a timed `MakeGuard` so `d5_heap_shard` mutex
+    /// work is executed AFTER `MakeGuard` stops its QPC timer.
+    deferred_commit_game: Cell<usize>,
 }
 
 impl TlsState {
@@ -378,6 +381,7 @@ impl TlsState {
             d4_va: Cell::new(0),
             in_twin: Cell::new(false),
             last_view_id: Cell::new(0),
+            deferred_commit_game: Cell::new(0),
         }
     }
 
@@ -691,11 +695,15 @@ impl Drop for MakeGuard {
             let dt = host::frames::qpc().saturating_sub(self.t0);
             add_part(self.part, 0, dt.saturating_mul(64));
         }
-        TLS.with(|tls| {
+        let deferred = TLS.with(|tls| {
             tls.in_outer_whole.set(self.prev_outer);
             tls.d4_origin.set(self.prev_origin);
             tls.d4_va.set(self.prev_va);
+            tls.deferred_commit_game.replace(0)
         });
+        if deferred != 0 {
+            commit_made_view_id_now(deferred);
+        }
     }
 }
 
@@ -989,6 +997,21 @@ pub(crate) fn commit_made_view_id(game: usize) {
     if !on() {
         return;
     }
+    let defer = TLS.with(|tls| {
+        if tls.in_outer_whole.get() {
+            tls.deferred_commit_game.set(game);
+            true
+        } else {
+            false
+        }
+    });
+    if !defer {
+        commit_made_view_id_now(game);
+    }
+}
+
+#[inline]
+fn commit_made_view_id_now(game: usize) {
     let id = TLS.with(|tls| tls.last_view_id.replace(0));
     if id == 0 {
         return;

@@ -176,6 +176,18 @@ enum PageAccess {
     NotMapped,
 }
 
+/// Outcome of attempting to materialize a `virtual_only` GPU-window tile inside `gpu_window_fault`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaterializeOutcome {
+    /// Transitioned a `virtual_only` tile into a real `PAGE_READWRITE` Windows view.
+    Materialized,
+    /// A concurrent thread already materialized the tile before we acquired `mem::STATE`, and
+    /// `VirtualQuery` confirms the faulting page is now committed and accessible.
+    AlreadyReady,
+    /// Could not materialize; caller should continue searching exception handlers.
+    Unhandled(&'static str),
+}
+
 #[inline]
 fn query_page_access(fault_va: usize, is_write: bool) -> PageAccess {
     let mut m = MEMORY_BASIC_INFORMATION::default();
@@ -1427,10 +1439,19 @@ impl Pages {
 
     /// VEH fault-time safety net: if an unexpected processor access touches a `virtual_only`
     /// streaming GPU-window tile at `tile_va`, materialize its real Windows view on demand.
-    pub(crate) fn materialize_virtual_tile(&mut self, tile_va: usize) -> bool {
-        let Some((&b, &v)) = self.views.range(..=tile_va).next_back() else { return false };
-        if tile_va >= b + v.len || !v.virtual_only {
-            return false;
+    pub(crate) fn materialize_virtual_tile(&mut self, tile_va: usize, fault_va: usize, is_write: bool) -> MaterializeOutcome {
+        let Some((&b, &v)) = self.views.range(..=tile_va).next_back() else {
+            return MaterializeOutcome::Unhandled("no view covers address");
+        };
+        if tile_va >= b + v.len {
+            return MaterializeOutcome::Unhandled("address beyond nearest preceding view");
+        }
+        if !v.virtual_only {
+            return if query_page_access(fault_va, is_write) == PageAccess::Ready {
+                MaterializeOutcome::AlreadyReady
+            } else {
+                MaterializeOutcome::Unhandled("real view exists but page not accessible")
+            };
         }
         let off = v.offset + (tile_va - b) as u64;
         let end = tile_va + PAGE;
@@ -1444,7 +1465,13 @@ impl Pages {
         if end < b + v.len {
             let _ = self.map_run_virtual(end, b + v.len - end, v.section, v.offset + (end - b) as u64, &mut dummy);
         }
-        self.map_run(tile_va, PAGE, v.section, off, &mut dummy)
+        if self.map_run(tile_va, PAGE, v.section, off, &mut dummy) {
+            MaterializeOutcome::Materialized
+        } else {
+            // Restore the virtual_only record so logical view state stays consistent.
+            let _ = self.map_run_virtual(tile_va, PAGE, v.section, off, &mut dummy);
+            MaterializeOutcome::Unhandled("MapViewOfFile3 refused")
+        }
     }
 
     pub(crate) fn map_run(&mut self, va: usize, len: usize, sec: usize, off: u64, ev: &mut Vec<MapEvent>) -> bool {

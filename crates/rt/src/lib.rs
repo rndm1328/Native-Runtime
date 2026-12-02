@@ -95,9 +95,10 @@ pub fn mem_home(game: u64, bytes: u64) -> Option<u64> {
 
 static DEST_NOT_WRITABLE: host::Counter = host::Counter::new("rt: image destinations whose home is no buffer the card writes (unordered access, not a structure-only buffer) holding the whole image");
 
-/// The card address of `bytes` bytes at game destination `game` that a pass of ours writes (an
-/// image, `builder::images`): `mem`'s home holding them all as one buffer with unordered access.
-pub fn dest_home(game: u64, bytes: u64) -> Option<u64> {
+/// The card address and backing resource of `bytes` bytes at game destination `game` that a pass
+/// of ours writes (an image, `builder::images`): `mem`'s home holding them all as one buffer with
+/// unordered access.
+pub fn dest_home_res(game: u64, bytes: u64) -> Option<(u64, ID3D12Resource)> {
     let _stage = stage::enter(stage::RT_HOME);
     let h = mem::home_covering(game, bytes, mem::Access::Write)?;
     let f = unsafe { h.resource.GetDesc() }.Flags.0;
@@ -105,7 +106,13 @@ pub fn dest_home(game: u64, bytes: u64) -> Option<u64> {
     if !ok {
         DEST_NOT_WRITABLE.hit();
     }
-    ok.then_some(h.gpu)
+    ok.then_some((h.gpu, h.resource))
+}
+
+/// The card address of `bytes` bytes at game destination `game` that a pass of ours writes (an
+/// image, `builder::images`): `mem`'s home holding them all as one buffer with unordered access.
+pub fn dest_home(game: u64, bytes: u64) -> Option<u64> {
+    dest_home_res(game, bytes).map(|(gpu, _)| gpu)
 }
 
 /// The builder, if one was made (none: every structure reads empty, the run goes on).

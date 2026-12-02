@@ -56,7 +56,7 @@ mod watch;
 mod viewed;
 
 pub use budget::{prepare_ram_log, ram_error_line, set_streamed};
-pub use card::{attach_device, in_write_only_pool, supports_gpu_upload, write_combined, write_combined_range, write_only_heaps, WINDOW};
+pub use card::{attach_device, gpu_upload_heap, in_write_only_pool, internal_gpu_upload_on, supports_gpu_upload, write_combined, write_combined_range, write_only_heaps, WINDOW};
 
 /// Record a GPU write targeting `[va, va + len)` (`kind`: 0 UAV view, 1 root UAV, 2 copy dest,
 /// 3 query resolve, 4 `homes.rs` `Access::Write` slow-form lookup) for any enabled detector/guard.
@@ -66,7 +66,7 @@ pub fn note_gpu_write(va: u64, len: u64, kind: u8) {
     ownership::note_gpu_write(va, len, kind);
     o3::note_gpu_write(va, len);
 }
-pub use homes::{aligned_home, outer_filled, has_any_texture_home, has_texture_home, buffer_home, buffer_homes, card_reads, card_reads_lent, on_homes_changed, registered_covering, registered_home, clear_home, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_covering_lent, home_for, home_gen, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, HomeLent, Use};
+pub use homes::{aligned_home, outer_filled, has_any_texture_home, has_texture_home, buffer_home, buffer_homes, known_buffer_homes, known_covering, home_covering_for_dir, card_reads, card_reads_lent, on_homes_changed, registered_covering, registered_home, clear_home, clear_home_if, clear_outer_home, gpu_address, gpu_at, home, home_covering, home_covering_lent, home_for, home_gen, set_home, set_outer_home, set_outer_home_filled, set_outer_homes_filled, set_release_later, slow_line, Access, GpuHome, HomeLent, Use};
 pub use pages::{MapEvent, PAGE};
 pub use resources::{area_shared_fallback, area_shared_home, area_shared_placed, area_shared_twinned, buffer_made, live_resource_at, resource_made, resource_released, resource_spans, AreaFallback, ResourceHome, Span};
 pub use release::{drop_from_working_set, pool_page_in_window, pool_page_in_window_now, pool_page_wholly, pool_page_window_filled};
@@ -184,6 +184,19 @@ pub fn class_name(k: usize) -> &'static str {
 #[inline]
 pub fn class_index_at(va: usize) -> u8 {
     region_meta_at(va).map_or(CLASS_COUNT as u8, |(_, _, _, k, _)| k.min(CLASS_COUNT as u8))
+}
+
+/// Human-readable region class name at `va`, or `"none"` if `va` lies outside mem's regions.
+#[inline]
+pub fn region_what_at(va: usize) -> &'static str {
+    region_meta_at(va).map_or("none", |(_, _, _, k, _)| class_name(k as usize))
+}
+
+/// Whether `va` lies inside a CPU-cached `coherent pool` region (used to route tiny 48-byte
+/// ray-tracing transforms through `Unpack::plain` instead of pinning 2 MiB PC slabs).
+#[inline]
+pub fn is_coherent_pool(va: u64) -> bool {
+    region_what_at(va as usize) == "coherent pool"
 }
 
 /// Lock-free view-cache bypass class tags for `gfx::viewcache` (I2, fixed table from D4):
@@ -424,15 +437,29 @@ static SHOWN_ON_CARD: host::Counter = host::Counter::new("mem: pages mapped into
 static SHOWN_TWICE: host::Counter = host::Counter::new("mem: pages shown both on the card and in PC memory (two copies: writes to one are not seen in the other)");
 
 /// Pages shown in card ranges by copy: address -> page, and page -> address.
-static CARD_PAGES: Mutex<(std::collections::BTreeMap<usize, u64>, std::collections::BTreeMap<u64, usize>)> = Mutex::new((std::collections::BTreeMap::new(), std::collections::BTreeMap::new()));
+static CARD_PAGES: std::sync::RwLock<(std::collections::BTreeMap<usize, u64>, std::collections::BTreeMap<u64, usize>)> =
+    std::sync::RwLock::new((std::collections::BTreeMap::new(), std::collections::BTreeMap::new()));
 static CARD_PAGES_COUNT: AtomicUsize = AtomicUsize::new(0);
+static CARD_PAGES_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static CARD_PAGES_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn sync_card_pages_meta(c: &(std::collections::BTreeMap<usize, u64>, std::collections::BTreeMap<u64, usize>)) {
+    let min = c.1.keys().next().copied().unwrap_or(u64::MAX);
+    let max = c.1.keys().next_back().copied().unwrap_or(0);
+    CARD_PAGES_MIN.store(min, Ordering::Relaxed);
+    CARD_PAGES_MAX.store(max, Ordering::Relaxed);
+    CARD_PAGES_COUNT.store(c.1.len(), Ordering::Release);
+}
 
 #[inline]
 pub(crate) fn card_page_bytes(page: u64) -> Option<*mut u8> {
     if CARD_PAGES_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
-    CARD_PAGES.lock().unwrap().1.get(&page).map(|&at| at as *mut u8)
+    if page < CARD_PAGES_MIN.load(Ordering::Relaxed) || page > CARD_PAGES_MAX.load(Ordering::Relaxed) {
+        return None;
+    }
+    CARD_PAGES.read().unwrap().1.get(&page).map(|&at| at as *mut u8)
 }
 
 /// A map into a range on the card (a GPU upload heap mapped at the game's address): each page's
@@ -443,12 +470,12 @@ fn show_on_card(va: usize, pages: &[u64]) -> bool {
         let at = va + i * PAGE;
         let Some(src) = state().pages.page_bytes(pg) else { return false };
         unsafe { std::ptr::copy_nonoverlapping(src, at as *mut u8, PAGE) };
-        let mut c = CARD_PAGES.lock().unwrap();
+        let mut c = CARD_PAGES.write().unwrap();
         if let Some(old) = c.0.insert(at, pg) {
             c.1.remove(&old);
         }
         c.1.insert(pg, at);
-        CARD_PAGES_COUNT.store(c.1.len(), Ordering::Release);
+        sync_card_pages_meta(&c);
     }
     SHOWN_ON_CARD.add(pages.len() as u64);
     true
@@ -456,13 +483,13 @@ fn show_on_card(va: usize, pages: &[u64]) -> bool {
 
 /// An unmap in a card range: the bytes stay on the card; the pages are no longer shown there.
 fn card_pages_gone(va: usize, len: usize) {
-    let mut c = CARD_PAGES.lock().unwrap();
+    let mut c = CARD_PAGES.write().unwrap();
     let gone: Vec<(usize, u64)> = c.0.range(va..va + len).map(|(&a, &p)| (a, p)).collect();
     for (a, p) in gone {
         c.0.remove(&a);
         c.1.remove(&p);
     }
-    CARD_PAGES_COUNT.store(c.1.len(), Ordering::Release);
+    sync_card_pages_meta(&c);
 }
 
 /// Count pages mapped in PC memory that are also shown on the card.
@@ -470,7 +497,7 @@ fn shown_twice(_s: &State, va: usize, pages: &[u64]) {
     if CARD_PAGES_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let c = CARD_PAGES.lock().unwrap();
+    let c = CARD_PAGES.read().unwrap();
     for &pg in pages {
         if let Some(&at) = c.1.get(&pg) {
             if SHOWN_TWICE.hit() <= 8 {
@@ -651,6 +678,22 @@ static GPU_WINDOW_FALLBACK: host::Counter = host::Counter::new("mem: GPU-accessi
 fn reserve(size: usize, below_4g: bool, gpu_window: bool, placeholder: bool) -> usize {
     let (ty, prot) = if placeholder { (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS) } else { (MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
     if below_4g {
+        // Place `< 4 GiB` placeholders (such as the graphics heap, whose console-WC sub-range
+        // moves onto a fenced `GPU_UPLOAD` heap) in the upper half `[2 GiB, 4 GiB)` first so
+        // bottom-up `VirtualAlloc(NULL, ...)` allocations from background threads / drivers land
+        // in low relief pockets below it rather than racing for the freed placeholder window.
+        if placeholder && size <= 0x8000_0000 {
+            let mut req = MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: 0x8000_0000usize as _,
+                HighestEndingAddress: 0xFFFF_FFFFusize as _,
+                ..Default::default()
+            };
+            let mut p = [address_requirements(&mut req)];
+            let at = unsafe { VirtualAlloc2(None, None, size, ty, prot.0, Some(&mut p[..])) as usize };
+            if at != 0 {
+                return at;
+            }
+        }
         let mut req = MEM_ADDRESS_REQUIREMENTS { HighestEndingAddress: 0xFFFF_FFFFusize as _, ..Default::default() };
         let mut p = [address_requirements(&mut req)];
         return unsafe { VirtualAlloc2(None, None, size, ty, prot.0, Some(&mut p[..])) as usize };

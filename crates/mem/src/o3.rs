@@ -19,7 +19,11 @@
 //!   (>= 64 KiB, exact 4 KiB-page-exclusive or 4 KiB-aligned 0-gap gpu-only chains) -> `DEFAULT`
 //!   card heaps at world settle, respecting >= 256 MiB VRAM headroom. Auto-skipped when the whole
 //!   pool is already on card (`VICTORY_MEM_POOL_IN_PC=0`).
-//! - `VICTORY_OWNERSHIP_O3=1` (or comma list `b,c` / `all`): umbrella switch.
+//! - `VICTORY_OWNERSHIP_POOL_STATIC=1` (O3c static): opt-in extension of O3c that also promotes
+//!   settled (>= 5 s) observed-clean GPU-read-only (`!gpu_written`, 0 CPU reads/writes) buffers
+//!   >= 64 KiB in `write-only pool` onto `DEFAULT` card heaps using the same `PAGE_READONLY`
+//!   upload + `PAGE_NOACCESS` VEH write/read demotion safety net.
+//! - `VICTORY_OWNERSHIP_O3=1` (or comma list `b,c,static` / `all`): umbrella switch.
 //! - `VICTORY_OWNERSHIP_TEST_DEMOTE=1`: opt-in diagnostic self-test that triggers one real CPU
 //!   read fault on a live moved O3c/O3b buffer in world play to verify VEH demotion end-to-end.
 //!
@@ -56,6 +60,7 @@ static TEST_MAX_CHAINS_PER_PASS: AtomicUsize = AtomicUsize::new(0);
 
 const BIT_AREA_CARD: u8 = 1 << 0;
 const BIT_POOL_CARD: u8 = 1 << 1;
+const BIT_POOL_STATIC: u8 = 1 << 2;
 
 /// Cached switch bitmask: `0` = uninitialized, `0x80 | bits` = initialized.
 static FLAGS_CACHE: AtomicU8 = AtomicU8::new(0);
@@ -116,6 +121,8 @@ static AREA_SKIPPED_NONZERO: host::Counter =
     host::Counter::new("mem: o3b placeholder-area UAV buffers kept in PC memory (non-zero resident bytes at creation)");
 static POOL_CARD_PROMOTED: host::Counter =
     host::Counter::new("mem: o3c write-only pool GPU-only buffers promoted to card heap (VICTORY_OWNERSHIP_POOL_CARD=1)");
+static POOL_STATIC_PROMOTED: host::Counter =
+    host::Counter::new("mem: o3c write-only pool static read-only buffers promoted to card heap (VICTORY_OWNERSHIP_POOL_STATIC=1)");
 static POOL_CARD_BUDGET_SKIP: host::Counter =
     host::Counter::new("mem: o3c write-only pool promotions deferred (under 256 MiB VRAM headroom)");
 static PROMOTE_ABORTED_WRITE: host::Counter =
@@ -137,6 +144,7 @@ fn parse_umbrella(val: &str) -> u8 {
             "1" | "all" => bits |= BIT_AREA_CARD | BIT_POOL_CARD,
             "b" | "o3b" | "area" | "area-card" => bits |= BIT_AREA_CARD,
             "c" | "o3c" | "pool" | "pool-card" => bits |= BIT_POOL_CARD,
+            "static" | "pool-static" | "o3c-static" => bits |= BIT_POOL_CARD | BIT_POOL_STATIC,
             _ => {}
         }
     }
@@ -158,6 +166,9 @@ fn flags() -> u8 {
     }
     if std::env::var("VICTORY_OWNERSHIP_POOL_CARD").as_deref() == Ok("1") {
         bits |= BIT_POOL_CARD;
+    }
+    if std::env::var("VICTORY_OWNERSHIP_POOL_STATIC").as_deref() == Ok("1") {
+        bits |= BIT_POOL_CARD | BIT_POOL_STATIC;
     }
     FLAGS_CACHE.store(0x80 | bits, Ordering::Relaxed);
     bits
@@ -185,6 +196,13 @@ pub fn area_card_on() -> bool {
 #[inline]
 pub fn pool_card_on() -> bool {
     (flags() & BIT_POOL_CARD != 0) && crate::card::in_pc()
+}
+
+/// Opt-in static read-only O3c extension (`VICTORY_OWNERSHIP_POOL_STATIC=1`): also promotes
+/// settled (>= 5 s) observed-clean `!gpu_written` buffers >= 64 KiB in `write-only pool`.
+#[inline]
+pub fn pool_static_on() -> bool {
+    (flags() & BIT_POOL_STATIC != 0) && crate::card::in_pc()
 }
 
 /// Whether any O3 move switch (O3b or O3c) is enabled.
@@ -421,6 +439,9 @@ struct MovedBuf {
     kind: MoveKind,
     /// Multi-buffer 0-gap chain id (`0` for standalone 4K/64K-aligned buffers).
     chain_id: u64,
+    /// True when promoted as a settled GPU-read-only (`!gpu_written`) static pool buffer
+    /// (`VICTORY_OWNERSHIP_POOL_STATIC=1`).
+    is_static: bool,
 }
 
 struct PoolObsBuf {
@@ -611,7 +632,7 @@ pub fn arm_area_card(va: u64, width: u64, alloc_len: u64) {
             }
             s.moved.insert(
                 va,
-                MovedBuf { va, width, guard_lo, guard_hi, kind: MoveKind::AreaCard, chain_id: 0 },
+                MovedBuf { va, width, guard_lo, guard_hi, kind: MoveKind::AreaCard, chain_id: 0, is_static: false },
             );
             GUARDED_PAGES.store(s.pages.len(), Ordering::Release);
         }
@@ -1381,19 +1402,161 @@ pub(crate) fn exact_4k_chains(
     out
 }
 
-/// Snapshot eligible `write-only pool` O3c candidates and group them into exact 4 KiB-exclusive
-/// 0-gap chains. Runs outside `SUBMIT_GATE` and before any GPU queue drain.
-fn snapshot_pool_chains(now: Instant, ws: f64) -> Vec<Vec<(usize, usize, bool)>> {
+/// Diagnostic audit of live `write-only pool` O3c candidates and skip reasons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolAudit {
+    pub live_pool_count: usize,
+    pub live_pool_bytes: u64,
+    pub small_count: usize,
+    pub small_bytes: u64,
+    pub static_clean_count: usize,
+    pub static_clean_bytes: u64,
+    pub static_clean_4k_count: usize,
+    pub static_clean_4k_bytes: u64,
+    pub gpu_written_clean_count: usize,
+    pub gpu_written_clean_bytes: u64,
+    pub gpu_written_non4k_count: usize,
+    pub gpu_written_non4k_bytes: u64,
+    pub cpu_read_count: usize,
+    pub cpu_read_bytes: u64,
+    pub cpu_write_only_count: usize,
+    pub cpu_write_only_bytes: u64,
+    pub unarmed_count: usize,
+    pub unarmed_bytes: u64,
+}
+
+fn audit_pool_snapshot(
+    obs: &[(usize, usize, bool, bool, bool, u64, u64)],
+    live: &BTreeMap<usize, usize>,
+    bg_on: bool,
+) -> PoolAudit {
+    let mut a = PoolAudit::default();
+    for &w in live.values() {
+        a.live_pool_count += 1;
+        a.live_pool_bytes += w as u64;
+        if w < MIN_POOL_BYTES {
+            a.small_count += 1;
+            a.small_bytes += w as u64;
+        }
+    }
+    let mut static_cands: Vec<(usize, usize, bool)> = Vec::new();
+    let mut gpu_cands: Vec<(usize, usize, bool)> = Vec::new();
+    for &(va, width, uav, gpu_written, armed, reads, writes) in obs {
+        let (bg_r, bg_w, bg_watched) = if bg_on {
+            match crate::bufguard::observed_stats(va) {
+                Some((r, w)) => (r, w, true),
+                None => (0, 0, false),
+            }
+        } else {
+            (0, 0, false)
+        };
+        let watched = armed || bg_watched;
+        let total_r = reads.saturating_add(bg_r);
+        let total_w = writes.saturating_add(bg_w);
+        if total_r > 0 {
+            a.cpu_read_count += 1;
+            a.cpu_read_bytes += width as u64;
+        } else if total_w > 0 {
+            a.cpu_write_only_count += 1;
+            a.cpu_write_only_bytes += width as u64;
+        } else if !watched {
+            a.unarmed_count += 1;
+            a.unarmed_bytes += width as u64;
+        } else if gpu_written {
+            a.gpu_written_clean_count += 1;
+            a.gpu_written_clean_bytes += width as u64;
+            gpu_cands.push((va, width, uav));
+        } else {
+            a.static_clean_count += 1;
+            a.static_clean_bytes += width as u64;
+            static_cands.push((va, width, uav));
+        }
+    }
+    if !static_cands.is_empty() {
+        let chains = exact_4k_chains(&static_cands, live);
+        for c in &chains {
+            for &(_, w, _) in c {
+                a.static_clean_4k_count += 1;
+                a.static_clean_4k_bytes += w as u64;
+            }
+        }
+    }
+    if !gpu_cands.is_empty() {
+        let chains = exact_4k_chains(&gpu_cands, live);
+        let mut ok_cnt = 0usize;
+        let mut ok_bytes = 0u64;
+        for c in &chains {
+            for &(_, w, _) in c {
+                ok_cnt += 1;
+                ok_bytes += w as u64;
+            }
+        }
+        a.gpu_written_non4k_count = a.gpu_written_clean_count.saturating_sub(ok_cnt);
+        a.gpu_written_non4k_bytes = a.gpu_written_clean_bytes.saturating_sub(ok_bytes);
+    }
+    a
+}
+
+/// Take a lock-light snapshot of `O3State` and compute [`PoolAudit`] outside `O3` (so `O3` stays a
+/// strict leaf lock and never nests `bufguard` or logging).
+pub(crate) fn snapshot_pool_audit() -> Option<PoolAudit> {
     let bg_on = crate::bufguard::on();
-    let (pool_cands, live_snap): (Vec<(usize, usize, bool)>, BTreeMap<usize, usize>) = {
+    let (obs, live) = {
+        let g = O3.try_read().ok()?;
+        let s = g.as_ref()?;
+        let obs: Vec<(usize, usize, bool, bool, bool, u64, u64)> = s
+            .observing
+            .values()
+            .filter(|b| !s.demoted.contains(&b.va) && !s.moved.contains_key(&b.va))
+            .map(|b| (b.va, b.width, b.uav, b.gpu_written, b.armed, b.reads, b.writes))
+            .collect();
+        (obs, s.pool_live.clone())
+    };
+    Some(audit_pool_snapshot(&obs, &live, bg_on))
+}
+
+fn log_pool_audit(tag: &str, a: &PoolAudit) {
+    host::log!(
+        "mem o3c audit ({tag}): live pool {} ({} MB) | <64K {} ({} MB) | static-clean {} ({} MB, exact-4K {} / {} MB) | gpu-clean-rem {} ({} MB, non-4K {} / {} MB) | cpu-read {} ({} MB) | cpu-write-only {} ({} MB) | unarmed {} ({} MB)",
+        a.live_pool_count,
+        a.live_pool_bytes >> 20,
+        a.small_count,
+        a.small_bytes >> 20,
+        a.static_clean_count,
+        a.static_clean_bytes >> 20,
+        a.static_clean_4k_count,
+        a.static_clean_4k_bytes >> 20,
+        a.gpu_written_clean_count,
+        a.gpu_written_clean_bytes >> 20,
+        a.gpu_written_non4k_count,
+        a.gpu_written_non4k_bytes >> 20,
+        a.cpu_read_count,
+        a.cpu_read_bytes >> 20,
+        a.cpu_write_only_count,
+        a.cpu_write_only_bytes >> 20,
+        a.unarmed_count,
+        a.unarmed_bytes >> 20,
+    );
+}
+
+/// Snapshot eligible `write-only pool` O3c candidates and group them into exact 4 KiB-exclusive
+/// 0-gap chains. Also returns the set of candidate VAs that are static read-only (`!gpu_written`,
+/// eligible only when `VICTORY_OWNERSHIP_POOL_STATIC=1`). Runs outside `SUBMIT_GATE` and before
+/// any GPU queue drain.
+fn snapshot_pool_chains(now: Instant, ws: f64) -> (Vec<Vec<(usize, usize, bool)>>, HashSet<usize>) {
+    let bg_on = crate::bufguard::on();
+    let allow_static = pool_static_on();
+    let (pool_cands, static_vas, live_snap): (Vec<(usize, usize, bool)>, HashSet<usize>, BTreeMap<usize, usize>) = {
         let g = O3.read().unwrap_or_else(|e| e.into_inner());
-        let Some(s) = g.as_ref() else { return Vec::new() };
+        let Some(s) = g.as_ref() else { return (Vec::new(), HashSet::new()) };
         let mut c_cands = Vec::new();
+        let mut s_vas = HashSet::new();
         for b in s.observing.values() {
-            if s.demoted.contains(&b.va) || s.moved.contains_key(&b.va) {
+            if s.demoted.contains(&b.va) || s.moved.contains_key(&b.va) || b.view_pruned {
                 continue;
             }
-            if now.saturating_duration_since(b.created) < NEW_BUF_SETTLE
+            let age = now.saturating_duration_since(b.created);
+            if age < NEW_BUF_SETTLE
                 && ws < WORLD_PROMOTE_SETTLE_SECS + 1.0
                 && !b.armed
                 && !bg_on
@@ -1414,16 +1577,22 @@ fn snapshot_pool_chains(now: Instant, ws: f64) -> Vec<Vec<(usize, usize, bool)>>
             }
             let total_r = b.reads.saturating_add(bg_r);
             let total_w = b.writes.saturating_add(bg_w);
-            if b.gpu_written && total_r == 0 && total_w == 0 {
+            if total_r != 0 || total_w != 0 {
+                continue;
+            }
+            if b.gpu_written {
                 c_cands.push((b.va, b.width, b.uav));
+            } else if allow_static && age >= NEW_BUF_SETTLE {
+                c_cands.push((b.va, b.width, b.uav));
+                s_vas.insert(b.va);
             }
         }
-        (c_cands, s.pool_live.clone())
+        (c_cands, s_vas, s.pool_live.clone())
     };
     if pool_cands.is_empty() {
-        return Vec::new();
+        return (Vec::new(), HashSet::new());
     }
-    exact_4k_chains(&pool_cands, &live_snap)
+    (exact_4k_chains(&pool_cands, &live_snap), static_vas)
 }
 
 /// Whether at least one chain in `chains` fits within the current VRAM headroom reserve.
@@ -1446,7 +1615,7 @@ fn any_chain_fits_headroom(chains: &[Vec<(usize, usize, bool)>]) -> bool {
 /// `last_promote_poll` and prunes any newly-settled views right on the background thread without
 /// stalling `Present` or draining GPU queues.
 pub(crate) fn poll_periodic_promotion_work(now: Instant, ws: f64) -> bool {
-    let chains = snapshot_pool_chains(now, ws);
+    let (chains, _) = snapshot_pool_chains(now, ws);
     if any_chain_fits_headroom(&chains) {
         return true;
     }
@@ -1512,8 +1681,9 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
         return 0;
     }
 
-    let chains = snapshot_pool_chains(now, ws);
+    let (chains, static_vas) = snapshot_pool_chains(now, ws);
     let mut promoted_c = 0usize;
+    let mut promoted_static = 0usize;
     let mut promoted_chains = 0usize;
     let mut spent_vram = 0u64;
     let mut deferred_more = false;
@@ -1682,6 +1852,7 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
                                     guard_hi: p_hi,
                                     kind: MoveKind::PoolCard,
                                     chain_id,
+                                    is_static: static_vas.contains(&va),
                                 },
                             );
                             s.demoting.insert(va, (p_lo, p_hi, waiter.clone()));
@@ -1744,8 +1915,12 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
             waiter.finish();
 
             trim_64k_range(chain_lo, chain_hi);
-            for _ in chain {
+            for &(va, _, _) in chain {
                 POOL_CARD_PROMOTED.hit();
+                if static_vas.contains(&va) {
+                    POOL_STATIC_PROMOTED.hit();
+                    promoted_static += 1;
+                }
                 promoted_c += 1;
             }
             promoted_chains += 1;
@@ -1794,10 +1969,15 @@ pub(crate) fn run_due_promotions_inner(now: Instant, world_secs: Option<f64>) ->
         publish_gauges();
         let (a_cnt, a_b, c_cnt, c_b, dem) = live_totals();
         host::log!(
-            "mem o3: world promotion pass moved +{promoted_c} pool-card | live: o3b {a_cnt} ({} MB), o3c {c_cnt} ({} MB) | demotions {dem}",
+            "mem o3: world promotion pass moved +{promoted_c} pool-card (static +{promoted_static}) | live: o3b {a_cnt} ({} MB), o3c {c_cnt} ({} MB) | demotions {dem}",
             a_b >> 20,
             c_b >> 20,
         );
+    }
+    if first_world_done {
+        if let Some(audit) = snapshot_pool_audit() {
+            log_pool_audit("world-entry", &audit);
+        }
     }
     promoted_c
 }
@@ -1875,7 +2055,7 @@ fn write_exit_summary() {
     let Ok(g) = O3.try_read() else {
         return;
     };
-    let (mut ac, mut ab, mut cc, mut cb, mut dem_set) = (0usize, 0u64, 0usize, 0u64, 0usize);
+    let (mut ac, mut ab, mut cc, mut cb, mut sc, mut sb, mut dem_set) = (0usize, 0u64, 0usize, 0u64, 0usize, 0u64, 0usize);
     if let Some(s) = g.as_ref() {
         dem_set = s.demoted.len();
         for m in s.moved.values() {
@@ -1887,19 +2067,29 @@ fn write_exit_summary() {
                 MoveKind::PoolCard => {
                     cc += 1;
                     cb += m.width as u64;
+                    if m.is_static {
+                        sc += 1;
+                        sb += m.width as u64;
+                    }
                 }
             }
         }
     }
     drop(g);
     host::log!(
-        "mem o3 summary: live o3b-area-card {ac} ({} MB), o3c-pool-card {cc} ({} MB) | demotions {} ({dem_set} unique VAs) | trimmed {} 64K pages ({} MB)",
+        "mem o3 summary: live o3b-area-card {ac} ({} MB), o3c-pool-card {cc} ({} MB, static {sc} / {} MB) | demotions {} ({dem_set} unique VAs) | trimmed {} 64K pages ({} MB)",
         ab >> 20,
         cb >> 20,
+        sb >> 20,
         crate::ownership::demotions(),
         PAGES_TRIMMED.get(),
         (PAGES_TRIMMED.get() * PAGE as u64) >> 20,
     );
+    if pool_card_on() {
+        if let Some(audit) = snapshot_pool_audit() {
+            log_pool_audit("exit", &audit);
+        }
+    }
 }
 
 /// Start O3 exit reporting and the background observation/scheduling thread (`budget::start`).
@@ -1911,9 +2101,10 @@ pub(crate) fn start() {
     }
     REGISTER_EXIT.call_once(|| host::on_write(write_exit_summary));
     host::log!(
-        "mem o3 active: area_card={}, pool_card={} (pool_in_pc={}, test_demote={})",
+        "mem o3 active: area_card={}, pool_card={}, pool_static={} (pool_in_pc={}, test_demote={})",
         area_card_on(),
         pool_card_on(),
+        pool_static_on(),
         crate::card::in_pc(),
         test_demote_on(),
     );
@@ -2528,6 +2719,162 @@ mod tests {
 
         unsafe { let _ = VirtualFree(pool_ptr, 0, MEM_RELEASE); }
         reset_for_test();
+        restore_flags_for_test(prev);
+    }
+
+    #[test]
+    fn o3c_audit_classifies_static_clean_cpu_touched_non4k_and_small_buckets() {
+        let _s = crate::serial();
+        crate::card::set_in_pc();
+        reset_for_test();
+        let prev = set_flags_for_test(BIT_POOL_CARD);
+
+        let pool_len = 16 * PAGE;
+        let pool_ptr = unsafe { VirtualAlloc(None, pool_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!pool_ptr.is_null());
+        let base = pool_ptr as usize;
+        note_region_bounds("write-only pool", base, pool_len);
+
+        // 1) Small (< 64 KiB) buffer -> small bucket only.
+        pool_buffer_made(base, 0x400, false);
+        // 2) Unaligned GPU-written buffer sharing boundary 4K page with small buffer -> gpu_written_non4k.
+        pool_buffer_made(base + 0x400, PAGE, true);
+        // 3) Clean 4K-aligned static (!gpu_written) buffer -> static_clean + static_clean_4k.
+        pool_buffer_made(base + 3 * PAGE, 2 * PAGE, false);
+        // 4) CPU-read static buffer -> cpu_read.
+        let va_read = base + 6 * PAGE;
+        pool_buffer_made(va_read, PAGE, false);
+        // 5) CPU-write-only static buffer -> cpu_write_only.
+        let va_write = base + 8 * PAGE;
+        pool_buffer_made(va_write, PAGE, false);
+
+        arm_pool_observers(false);
+
+        // Trigger one read on va_read and one write on va_write via armed Observing guards.
+        let _ = unsafe { std::ptr::read_volatile(va_read as *const u64) };
+        unsafe { std::ptr::write_volatile(va_write as *mut u64, 0x55AA_1234) };
+
+        // 6) Newly added buffer not yet armed -> unarmed bucket.
+        pool_buffer_made(base + 10 * PAGE, PAGE, false);
+
+        let a = snapshot_pool_audit().expect("audit snapshot available");
+        assert_eq!(a.live_pool_count, 6);
+        assert_eq!(a.small_count, 1);
+        assert_eq!(a.small_bytes, 0x400);
+        assert_eq!(a.static_clean_count, 1);
+        assert_eq!(a.static_clean_bytes, (2 * PAGE) as u64);
+        assert_eq!(a.static_clean_4k_count, 1);
+        assert_eq!(a.static_clean_4k_bytes, (2 * PAGE) as u64);
+        assert_eq!(a.gpu_written_clean_count, 1);
+        assert_eq!(a.gpu_written_non4k_count, 1);
+        assert_eq!(a.gpu_written_non4k_bytes, PAGE as u64);
+        assert_eq!(a.cpu_read_count, 1);
+        assert_eq!(a.cpu_read_bytes, PAGE as u64);
+        assert_eq!(a.cpu_write_only_count, 1);
+        assert_eq!(a.cpu_write_only_bytes, PAGE as u64);
+        assert_eq!(a.unarmed_count, 1);
+        assert_eq!(a.unarmed_bytes, PAGE as u64);
+
+        unsafe { let _ = VirtualFree(pool_ptr, 0, MEM_RELEASE); }
+        reset_for_test();
+        restore_flags_for_test(prev);
+    }
+
+    #[test]
+    fn o3c_static_pool_promotion_promotes_settled_readonly_and_demotes_on_cpu_write() {
+        let _s = crate::serial();
+        crate::card::set_in_pc();
+        reset_for_test();
+        let prev = set_flags_for_test(BIT_POOL_CARD);
+        let prev_own = crate::ownership::reset_for_test();
+        MOCK_DEMOTE_CALLS.store(0, Ordering::SeqCst);
+        MOCK_STAGE_CALLS.store(0, Ordering::SeqCst);
+        MOCK_COMMIT_CALLS.store(0, Ordering::SeqCst);
+        MOCK_ABORT_CALLS.store(0, Ordering::SeqCst);
+        MOCK_WRITE_DURING_STAGE_VA.store(0, Ordering::SeqCst);
+
+        let pool_len = 8 * PAGE;
+        let pool_ptr = unsafe { VirtualAlloc(None, pool_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!pool_ptr.is_null());
+        let base = pool_ptr as usize;
+        note_region_bounds("write-only pool", base, pool_len);
+
+        register_callbacks(O3Callbacks {
+            stage_pool_card: mock_stage_card,
+            commit_pool_card: mock_commit_card,
+            abort_pool_card: mock_abort_card,
+            wait_submitted_queues: mock_wait_queues,
+            demote_to_pc: mock_demote,
+            prune_views: || {},
+        });
+
+        let va_static = base;
+        let va_static_dirty = base + 2 * PAGE;
+        unsafe {
+            std::ptr::write_volatile(va_static as *mut u64, 0x1111_2222_3333_4444);
+            std::ptr::write_volatile(va_static_dirty as *mut u64, 0x9999_8888_7777_6666);
+        }
+        // Both are !uav / !gpu_written static buffers.
+        pool_buffer_made(va_static, PAGE, false);
+        pool_buffer_made(va_static_dirty, PAGE, false);
+        arm_pool_observers(false);
+
+        // Touch va_static_dirty during observation so it is excluded even with BIT_POOL_STATIC.
+        unsafe { std::ptr::write_volatile(va_static_dirty as *mut u64, 0xDEAD_BEEF) };
+
+        let t0 = Instant::now();
+        // 1) Without BIT_POOL_STATIC: 0 static buffers promoted.
+        assert_eq!(run_due_promotions_inner(t0 + Duration::from_secs(6), Some(3.0)), 0);
+
+        // Reset world_promoted_once + view_pruned and enable BIT_POOL_STATIC.
+        {
+            let mut g = O3.write().unwrap();
+            let s = g.as_mut().unwrap();
+            s.world_promoted_once = false;
+            s.last_promote_poll = None;
+            for b in s.observing.values_mut() {
+                b.view_pruned = false;
+            }
+        }
+        WORLD_PROMOTED.store(false, Ordering::SeqCst);
+        let _ = set_flags_for_test(BIT_POOL_CARD | BIT_POOL_STATIC);
+
+        // 2) Before NEW_BUF_SETTLE (5 s): static buffers stay unpromoted even when armed.
+        assert_eq!(run_due_promotions_inner(t0 + Duration::from_secs(2), Some(3.0)), 0);
+        {
+            let mut g = O3.write().unwrap();
+            let s = g.as_mut().unwrap();
+            s.world_promoted_once = false;
+            s.last_promote_poll = None;
+        }
+        WORLD_PROMOTED.store(false, Ordering::SeqCst);
+
+        // 3) After NEW_BUF_SETTLE: observed-clean va_static promotes cleanly; dirty buffer excluded.
+        let static_before = POOL_STATIC_PROMOTED.get();
+        let promoted = run_due_promotions_inner(t0 + Duration::from_secs(6), Some(3.0));
+        assert_eq!(promoted, 1, "only settled observed-clean static buffer promoted");
+        assert_eq!(POOL_STATIC_PROMOTED.get(), static_before + 1);
+        assert_eq!(MOCK_COMMIT_CALLS.load(Ordering::SeqCst), 1);
+
+        // 4) Unexpected CPU write to promoted static buffer traps via VEH, demotes cleanly, and
+        //    preserves the newly written CPU bytes alongside GPU-restored bytes.
+        let mut gpu_bytes = vec![0x3Cu8; PAGE];
+        gpu_bytes[0..8].copy_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+        *MOCK_GPU_DATA.lock().unwrap() = Some(gpu_bytes);
+        unsafe { std::ptr::write_volatile((va_static + 16) as *mut u64, 0xCAFE_F00D_1234_5678) };
+        assert!(is_demoted(va_static), "CPU write demoted static O3c buffer back to PC memory");
+        assert_eq!(MOCK_DEMOTE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(unsafe { std::ptr::read_volatile(va_static as *const u64) }, 0x1111_2222_3333_4444);
+        assert_eq!(unsafe { std::ptr::read_volatile((va_static + 16) as *const u64) }, 0xCAFE_F00D_1234_5678);
+
+        // Verify parse_umbrella accepts `static` without turning it on in `1`/`all`.
+        assert_eq!(parse_umbrella("1") & BIT_POOL_STATIC, 0);
+        assert_eq!(parse_umbrella("all") & BIT_POOL_STATIC, 0);
+        assert_ne!(parse_umbrella("b,c,static") & BIT_POOL_STATIC, 0);
+
+        unsafe { let _ = VirtualFree(pool_ptr, 0, MEM_RELEASE); }
+        reset_for_test();
+        crate::ownership::restore_for_test(prev_own);
         restore_flags_for_test(prev);
     }
 }

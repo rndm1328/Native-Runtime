@@ -277,6 +277,21 @@ impl Runs {
 
     /// Read-only preview of `compact_candidates` without mutating `self.draining` (used by
     /// `D3dCard::plan_periodic_compact` to determine which scratch shells to pre-create off-lock).
+    /// Whether any chunk is currently marked `draining` and still holds live units (not yet empty).
+    pub fn has_active_draining(&self, live_by_chunk: &[u64]) -> bool {
+        self.has_active_draining_fn(|c| live_by_chunk.get(c).copied().unwrap_or(0))
+    }
+
+    /// Same as `has_active_draining`, querying live unit counts via a closure.
+    pub fn has_active_draining_fn(&self, mut live_of: impl FnMut(usize) -> u64) -> bool {
+        (0..self.sizes.len()).any(|c| {
+            let live = live_of(c);
+            self.sizes[c] > 0 && self.draining[c] && live > 0 && live < u64::MAX
+        })
+    }
+
+    /// Read-only preview of `compact_candidates` without mutating `self.draining` (used by
+    /// `D3dCard::plan_periodic_compact` to determine which scratch shells to pre-create off-lock).
     pub fn peek_compact_candidates(&self, live_by_chunk: &[u64], max_chunks: usize, max_used_quarters: u64, keep_free: u64) -> Vec<usize> {
         if max_chunks == 0 || max_used_quarters == 0 {
             return Vec::new();
@@ -295,46 +310,69 @@ impl Runs {
             })
             .map(|c| free_by[c])
             .sum();
-        let mut cands: Vec<(usize, u64)> = (0..self.sizes.len())
+        let mut chosen = Vec::new();
+        let mut needed = 0u64;
+        // 1. Resume already-draining chunks first so multi-slice evacuation finishes emptying
+        //    sticky-draining heaps without ever unmarking them between bounded micro-slices.
+        let mut draining_cands: Vec<(usize, u64)> = (0..self.sizes.len())
             .filter_map(|c| {
                 let sz = self.sizes[c];
                 let live = live_by_chunk.get(c).copied().unwrap_or(0);
-                (sz > 0 && !would_drain(c) && free_by[c] < sz && live > 0 && live.saturating_mul(4) <= sz.saturating_mul(max_used_quarters)).then_some((c, live))
+                (sz > 0 && self.draining[c] && free_by[c] < sz && live > 0 && live < u64::MAX).then_some((c, live))
             })
             .collect();
-        cands.sort_unstable_by_key(|&(c, live)| (live, std::cmp::Reverse(c)));
-        let mut chosen = Vec::new();
-        let mut needed = 0u64;
-        for (c, live) in cands {
+        draining_cands.sort_unstable_by_key(|&(c, live)| (live, std::cmp::Reverse(c)));
+        for (c, live) in draining_cands {
             if chosen.len() >= max_chunks {
                 break;
             }
-            let lose = free_by[c];
-            let next_avail = avail_free.saturating_sub(lose);
-            if needed.saturating_add(live).saturating_add(keep_free) <= next_avail {
-                avail_free = next_avail;
+            if avail_free > 0 && needed.saturating_add(live) <= avail_free {
                 needed += live;
                 chosen.push(c);
+            }
+        }
+        // 2. Pick additional sparse non-draining chunks up to `max_chunks`.
+        if chosen.len() < max_chunks {
+            let mut cands: Vec<(usize, u64)> = (0..self.sizes.len())
+                .filter_map(|c| {
+                    let sz = self.sizes[c];
+                    let live = live_by_chunk.get(c).copied().unwrap_or(0);
+                    (sz > 0 && !would_drain(c) && free_by[c] < sz && live > 0 && live < u64::MAX && live.saturating_mul(4) <= sz.saturating_mul(max_used_quarters)).then_some((c, live))
+                })
+                .collect();
+            cands.sort_unstable_by_key(|&(c, live)| (live, std::cmp::Reverse(c)));
+            for (c, live) in cands {
+                if chosen.len() >= max_chunks {
+                    break;
+                }
+                let lose = free_by[c];
+                let next_avail = avail_free.saturating_sub(lose);
+                if needed.saturating_add(live).saturating_add(keep_free) <= next_avail {
+                    avail_free = next_avail;
+                    needed += live;
+                    chosen.push(c);
+                }
             }
         }
         chosen
     }
 
-    /// Clears the `draining` flag on `chunk` when a bounded compaction pass evacuated only part
-    /// of it so subsequent passes can finish evacuating its remaining live tiles.
+    /// Clears the `draining` flag on `chunk` (only when destination space is completely
+    /// exhausted on the first item, never on bounded micro-slice pauses).
     pub fn unmark_draining(&mut self, chunk: usize) {
         if let Some(d) = self.draining.get_mut(chunk) {
             *d = false;
         }
     }
 
-    /// Pick up to `max_chunks` partly used, non-draining chunks with the fewest `live_by_chunk`
-    /// units (at most `max_used_quarters / 4` of each chunk's capacity) whose live units fit into
-    /// existing free space inside fuller partly used chunks while leaving at least `keep_free`
-    /// units of headroom (excluding wholly free and already-draining chunks, so compaction never
-    /// ping-pongs into an empty spare or starves incoming allocations). Marks chosen chunks (and
-    /// partly used chunks with 0 live units left, waiting only on retire) as `draining` so new
-    /// allocations stay out of them until they empty.
+    /// Pick up to `max_chunks` chunks to evacuate: first resumes any already-`draining` chunks
+    /// with live units remaining (sticky draining across bounded micro-slices), then picks the
+    /// emptiest non-draining partly-used chunks (at most `max_used_quarters / 4` of each chunk's
+    /// capacity) whose live units fit into existing free space inside fuller partly-used chunks
+    /// while leaving at least `keep_free` units of headroom (excluding wholly free and
+    /// already-draining chunks, so compaction never ping-pongs into an empty spare or starves
+    /// incoming allocations). Marks chosen chunks (and partly-used chunks with 0 live units left,
+    /// waiting only on retire) as `draining` so new allocations stay out of them until they empty.
     pub fn compact_candidates(&mut self, live_by_chunk: &[u64], max_chunks: usize, max_used_quarters: u64, keep_free: u64) -> Vec<usize> {
         let mut free_by = vec![0u64; self.sizes.len()];
         for &(c, _, l) in &self.free {
@@ -357,73 +395,114 @@ impl Runs {
             })
             .map(|c| free_by[c])
             .sum();
-        let mut cands: Vec<(usize, u64)> = (0..self.sizes.len())
+        let mut chosen = Vec::new();
+        let mut needed = 0u64;
+        // 1. Resume already-draining chunks first.
+        let mut draining_cands: Vec<(usize, u64)> = (0..self.sizes.len())
             .filter_map(|c| {
                 let sz = self.sizes[c];
                 let live = live_by_chunk.get(c).copied().unwrap_or(0);
-                (sz > 0 && !self.draining[c] && free_by[c] < sz && live > 0 && live.saturating_mul(4) <= sz.saturating_mul(max_used_quarters)).then_some((c, live))
+                (sz > 0 && self.draining[c] && free_by[c] < sz && live > 0 && live < u64::MAX).then_some((c, live))
             })
             .collect();
-        cands.sort_unstable_by_key(|&(c, live)| (live, std::cmp::Reverse(c)));
-        let mut chosen = Vec::new();
-        let mut needed = 0u64;
-        for (c, live) in cands {
+        draining_cands.sort_unstable_by_key(|&(c, live)| (live, std::cmp::Reverse(c)));
+        for (c, live) in draining_cands {
             if chosen.len() >= max_chunks {
                 break;
             }
-            let lose = free_by[c];
-            let next_avail = avail_free.saturating_sub(lose);
-            if needed.saturating_add(live).saturating_add(keep_free) <= next_avail {
-                avail_free = next_avail;
+            if avail_free > 0 && needed.saturating_add(live) <= avail_free {
                 needed += live;
-                self.draining[c] = true;
                 chosen.push(c);
+            }
+        }
+        // 2. Pick additional sparse non-draining chunks up to `max_chunks`.
+        if chosen.len() < max_chunks {
+            let mut cands: Vec<(usize, u64)> = (0..self.sizes.len())
+                .filter_map(|c| {
+                    let sz = self.sizes[c];
+                    let live = live_by_chunk.get(c).copied().unwrap_or(0);
+                    (sz > 0 && !self.draining[c] && free_by[c] < sz && live > 0 && live < u64::MAX && live.saturating_mul(4) <= sz.saturating_mul(max_used_quarters)).then_some((c, live))
+                })
+                .collect();
+            cands.sort_unstable_by_key(|&(c, live)| (live, std::cmp::Reverse(c)));
+            for (c, live) in cands {
+                if chosen.len() >= max_chunks {
+                    break;
+                }
+                let lose = free_by[c];
+                let next_avail = avail_free.saturating_sub(lose);
+                if needed.saturating_add(live).saturating_add(keep_free) <= next_avail {
+                    avail_free = next_avail;
+                    needed += live;
+                    self.draining[c] = true;
+                    chosen.push(c);
+                }
             }
         }
         chosen
     }
 
-    fn is_wholly_free(&self, c: usize) -> bool {
-        let sz = self.sizes.get(c).copied().unwrap_or(0);
-        sz > 0 && self.free.iter().any(|&(ch, s, l)| ch == c && s == 0 && l == sz)
-    }
-
-    /// Take one 1-unit run from a partly used chunk outside `exclude` and non-draining (for window
-    /// tile compaction).
+    /// Take one 1-unit run from the **fullest** partly-used non-draining chunk outside `exclude`
+    /// (smallest positive `free_by[c]`, ties broken by lowest index) so evacuated tiles top off
+    /// nearly-full heaps instead of scattering across sparse low-index heaps.
     pub fn take_one_for_compact(&mut self, exclude: &[usize]) -> Option<(usize, u64)> {
-        let k = self.free.iter().position(|&(c, _, l)| {
-            l >= 1 && !self.is_draining(c) && !exclude.contains(&c) && !self.is_wholly_free(c)
-        })?;
+        let mut free_by = vec![0u64; self.sizes.len()];
+        for &(c, _, l) in &self.free {
+            free_by[c] += l;
+        }
+        let target = (0..self.sizes.len())
+            .filter(|&c| {
+                let sz = self.sizes[c];
+                sz > 0 && free_by[c] > 0 && free_by[c] < sz && !self.is_draining(c) && !exclude.contains(&c)
+            })
+            .min_by_key(|&c| (free_by[c], c))?;
+        let k = self.free.iter().position(|&(c, _, l)| c == target && l >= 1)?;
         Some(self.take_at(k, 1, 1))
     }
 
-    /// Take `len` units in pieces from partly used chunks outside `exclude` and non-draining (for
-    /// texture subresource compaction). Returns `None` without mutating `self.free` if insufficient.
+    /// Take `len` units in pieces from the **fullest** partly-used non-draining chunks outside
+    /// `exclude` (ascending `free_by[c] > 0`, ties broken by lowest index) for texture subresource
+    /// compaction. Returns `None` without mutating `self.free` if insufficient.
     pub fn take_pieces_for_compact(&mut self, len: u64, exclude: &[usize]) -> Option<Vec<(usize, u64, u64)>> {
-        let ok_chunk = |s: &Self, c: usize| !s.is_draining(c) && !exclude.contains(&c) && !s.is_wholly_free(c);
-        let avail: u64 = self.free.iter().filter(|&&(c, _, _)| ok_chunk(self, c)).map(|r| r.2).sum();
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let mut free_by = vec![0u64; self.sizes.len()];
+        for &(c, _, l) in &self.free {
+            free_by[c] += l;
+        }
+        let mut chunks: Vec<(u64, usize)> = (0..self.sizes.len())
+            .filter_map(|c| {
+                let sz = self.sizes[c];
+                (sz > 0 && free_by[c] > 0 && free_by[c] < sz && !self.is_draining(c) && !exclude.contains(&c))
+                    .then_some((free_by[c], c))
+            })
+            .collect();
+        let avail: u64 = chunks.iter().map(|&(f, _)| f).sum();
         if avail < len {
             return None;
         }
-        // Snapshot wholly-free status before mutating so a chunk stays eligible across pieces of the same take.
-        let eligible: Vec<bool> = (0..self.sizes.len()).map(|c| ok_chunk(self, c)).collect();
-        let (mut out, mut left, mut i) = (Vec::new(), len, 0);
-        while left > 0 && i < self.free.len() {
-            let (c, s, l) = self.free[i];
-            if !eligible[c] {
-                i += 1;
-                continue;
+        chunks.sort_unstable();
+        let (mut out, mut left) = (Vec::new(), len);
+        for (_, target_c) in chunks {
+            if left == 0 {
+                break;
             }
-            let n = l.min(left);
-            if n == l {
-                self.free.remove(i);
-            } else {
-                self.free[i] = (c, s + n, l - n);
-                i += 1;
+            let Some(mut i) = self.free.iter().position(|&(c, _, _)| c == target_c) else { continue };
+            while left > 0 && i < self.free.len() && self.free[i].0 == target_c {
+                let (c, s, l) = self.free[i];
+                let n = l.min(left);
+                if n == l {
+                    self.free.remove(i);
+                } else {
+                    self.free[i] = (c, s + n, l - n);
+                    i += 1;
+                }
+                out.push((c, s, n));
+                left -= n;
             }
-            out.push((c, s, n));
-            left -= n;
         }
+        debug_assert_eq!(left, 0);
         Some(out)
     }
 
@@ -684,5 +763,46 @@ mod tests {
         // If c1 is marked draining, take_prefer respects draining and falls back cleanly.
         r.draining[c1] = true;
         assert_eq!(r.take_prefer(1, 1, Some(c1)), Some((c0, 99)));
+    }
+
+    /// Sticky draining: once a chunk is chosen by `compact_candidates`, subsequent passes resume
+    /// it first (both `peek_compact_candidates` and `compact_candidates`) without unmarking it
+    /// between micro-slices, AND destination takes (`take_one_for_compact` /
+    /// `take_pieces_for_compact`) pack into the **fullest** partly-used chunks first.
+    #[test]
+    fn sticky_draining_resumes_first_and_compact_packs_fullest_chunks_first() {
+        let mut r = Runs::new(100);
+        let (c0, c1, c2, c3) = (r.add(100), r.add(100), r.add(100), r.add(100));
+        // c0: 40 live (60 free), c1: 85 live (15 free, fullest!), c2: 20 live (80 free), c3: 10 live (90 free).
+        r.free.clear();
+        r.free.push((c0, 40, 60));
+        r.free.push((c1, 85, 15));
+        r.free.push((c2, 20, 80));
+        r.free.push((c3, 10, 90));
+        let mut live = [40u64, 85, 20, 10];
+
+        // First slice picks c3 (10 live, emptiest) and marks it draining.
+        let evac1 = r.compact_candidates(&live, 1, 2, 0);
+        assert_eq!(evac1, vec![c3]);
+        assert!(r.has_active_draining(&live));
+
+        // Simulate a partial micro-slice moving 6 of c3's 10 tiles: destination MUST pack into
+        // fullest chunk c1 (15 free) before touching sparser c0 (60 free) or c2 (80 free)!
+        let moved = r.take_pieces_for_compact(6, &evac1).unwrap();
+        assert_eq!(moved, vec![(c1, 85, 6)], "packed into fullest partly-used chunk c1");
+        live[c3] -= 6; // 4 live remaining in c3
+        live[c1] += 6; // c1 now 91 live (9 free)
+
+        // Even if c2 now had fewer live tiles than c3, sticky-draining c3 MUST resume first!
+        live[c2] = 2;
+        assert_eq!(r.peek_compact_candidates(&live, 1, 2, 0), vec![c3], "peek resumes sticky draining c3 first");
+        assert_eq!(r.compact_candidates(&live, 1, 2, 0), vec![c3], "compact resumes sticky draining c3 first");
+
+        // Window 1-tile compact also picks fullest chunk c1 (9 free) before c0 (60 free).
+        let one = r.take_one_for_compact(&[c3]).unwrap();
+        assert_eq!(one, (c1, 91), "take_one_for_compact picks fullest partly-used chunk c1");
+        // Taking 12 pieces spans c1's remaining 8 free first, then overflows into next-fullest c0!
+        let span = r.take_pieces_for_compact(12, &[c3]).unwrap();
+        assert_eq!(span, vec![(c1, 92, 8), (c0, 40, 4)], "tops off c1 completely before touching c0");
     }
 }

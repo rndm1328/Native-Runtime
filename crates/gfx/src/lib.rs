@@ -57,6 +57,7 @@ mod argcensus;
 mod texdump;
 mod textures;
 mod twin;
+mod depth_alias;
 mod uses;
 pub use textures::{castable_formats, on_processor_textures, on_texture_read_back, on_texture_write_back};
 pub fn set_texture_diag(f: fn(u64) -> Option<String>) {
@@ -66,7 +67,11 @@ pub use layouts::{layout_order, on as layouts_on, own_move, OwnMove};
 mod views;
 mod writers;
 mod subchain;
-pub use writers::last_write;
+pub use writers::{
+    is_window_part, last_write, last_writes, last_writes_with_sync, lock_window_part_gate,
+    note_list_window_write, note_list_write, note_window_part_sync, register_window_part,
+    unregister_window_part,
+};
 mod watch; // lane I2 (diag)
 mod rangewatch; // lane I2 (diag)
 mod worldpasses; // lane I2 (diag)
@@ -608,7 +613,9 @@ fn queues_report(prefix: &str) {
 pub(crate) fn debug_first() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
-        if cfg!(debug_assertions) && std::env::var("VICTORY_DEBUG_LAYER").as_deref() != Ok("0") {
+        let want_dred = (cfg!(debug_assertions) && std::env::var("VICTORY_DEBUG_LAYER").as_deref() != Ok("0"))
+            || std::env::var("VICTORY_DRED").as_deref() == Ok("1");
+        if want_dred {
             // The card's own record of what it was executing, read if the device is removed.
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok() {
@@ -618,8 +625,13 @@ pub(crate) fn debug_first() {
                     if let Ok(s1) = s.cast::<ID3D12DeviceRemovedExtendedDataSettings1>() {
                         s1.SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                     }
+                    if !cfg!(debug_assertions) {
+                        host::log!("gfx: device step: DRED auto-breadcrumbs + page faults enabled (VICTORY_DRED=1)");
+                    }
                 }
             }
+        }
+        if cfg!(debug_assertions) && std::env::var("VICTORY_DEBUG_LAYER").as_deref() != Ok("0") {
             let mut debug: Option<ID3D12Debug> = None;
             // VICTORY_D3D_DEBUG=1: force debug layer on; =0: force off.
             // Unset: off in release builds (normal play/benchmarks), on in diag and test builds.
@@ -1117,6 +1129,9 @@ pub(crate) struct ListPre {
     /// Lists: 1-entry lock-free read-state cache `(real_buf, read_bits)` (`-1` = untracked),
     /// invalidated by any write/transition/close/reset (`states.rs`).
     pub(crate) states_fast_read: (AtomicUsize, AtomicI32),
+    /// Lists: real `ID3D12Resource*` of the currently bound index buffer (0 = none/non-buffer),
+    /// fed into `states::read(..., INDEX_BUFFER)` at `DrawIndexedInstanced` and `ExecuteIndirect(DrawIndexed)`.
+    pub(crate) bound_ib: AtomicUsize,
     /// Lists in engine runs: the title's root arguments, kept for the draws (engine.rs).
     pub(crate) eng: Mutex<engine::ListState>,
     /// The same for compute.
@@ -1538,6 +1553,10 @@ pub fn restore_compute(game_list: *mut c_void) {
 /// card objects, then an action that gives their memory back (run after the objects go).
 struct Held {
     objs: Vec<windows::core::IUnknown>,
+    /// Shared-area / `depth_alias` real resource pointers unregistered on GPU completion *before*
+    /// `objs` releases their COM refs (eliminating ABA pointer reuse while still guaranteeing
+    /// retired `ID3D12Heap`s drop *after* `objs` drops the placed `ID3D12Resource`s).
+    alias_reals: Vec<usize>,
     then: Option<Box<dyn FnOnce() + Send>>,
 }
 // SAFETY: `objs` holds free-threaded D3D12 COM references and `then` is `Send`; neither field is
@@ -1555,8 +1574,14 @@ pub static MARKS_PASSED: host::Counter = host::Counter::new("gfx: card marks pas
 
 impl Drop for Held {
     fn drop(&mut self) {
+        let mut retired_heaps: Vec<ID3D12Heap> = Vec::new();
+        for real in self.alias_reals.drain(..) {
+            shared_area_remove(real);
+            retired_heaps.extend(depth_alias::on_resource_released(real));
+        }
         RELEASED.add(self.objs.len() as u64);
         self.objs.clear();
+        drop(retired_heaps);
         if let Some(f) = self.then.take() {
             f();
         }
@@ -1625,7 +1650,7 @@ pub static HELD: host::Counter = host::Counter::new("gfx: resources held for rel
 /// A resource the list's recording uses: held until the list's submission completes.
 pub(crate) fn hold_with_list(list: *mut c_void, r: ID3D12Resource) {
     HELD.hit();
-    pre_list(list).held.lock().unwrap().push(Arc::new(Held { objs: vec![r.into()], then: None }));
+    pre_list(list).held.lock().unwrap().push(Arc::new(Held { objs: vec![r.into()], alias_reals: Vec::new(), then: None }));
 }
 
 /// The one deferred release for card memory (rt's retired structures, stream's dropped
@@ -1739,8 +1764,12 @@ fn drop_held_batch(items: Vec<Arc<Held>>) {
 }
 
 fn release_later(objs: Vec<windows::core::IUnknown>, then: Option<Box<dyn FnOnce() + Send>>) {
+    release_later_with_alias(objs, Vec::new(), then);
+}
+
+fn release_later_with_alias(objs: Vec<windows::core::IUnknown>, alias_reals: Vec<usize>, then: Option<Box<dyn FnOnce() + Send>>) {
     HELD.add(objs.len() as u64);
-    let h = Arc::new(Held { objs, then });
+    let h = Arc::new(Held { objs, alias_reals, then });
     for &l in OPEN_LISTS.lock().unwrap().iter() {
         pre_list(l as *mut c_void).held.lock().unwrap().push(h.clone());
     }
@@ -1751,7 +1780,7 @@ fn release_later(objs: Vec<windows::core::IUnknown>, then: Option<Box<dyn FnOnce
             p.waiting.lock().unwrap().push((last, h.clone()));
         }
     }
-    if !h.objs.is_empty() {
+    if !h.objs.is_empty() || !h.alias_reals.is_empty() {
         held_dropper().push_one(h);
     }
 }
@@ -1791,7 +1820,7 @@ fn drain() {
 #[derive(Clone, Copy, Debug)]
 pub enum GpuUse {
     Buffer { va: u64, len: u64 },
-    Texture { va: u64, desc: D3D12_RESOURCE_DESC1 },
+    Texture { va: u64, desc: D3D12_RESOURCE_DESC1, min_mip: u32 },
 }
 static GPU_USE: OnceLock<(u64, u64, fn(GpuUse))> = OnceLock::new();
 
@@ -1921,7 +1950,7 @@ pub(crate) fn replay_o3_view(game: usize, saved: o3::SavedView) {
         return;
     }
     // Verify the descriptor handle still belongs to the live view table or a live CPU heap.
-    let live = views::get().is_some_and(|v| v.host_cpu(game).is_some()) || in_heaps(game).is_some();
+    let live = views::get().is_some_and(|v| v.game_slot(game).is_some()) || in_heaps(game).is_some();
     if !live {
         return;
     }
@@ -2292,6 +2321,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             // The real object (and a split resource's parts) outlive every list recorded so far:
             // the game's release says it is done with it, not that the card is.
             let mut objs: Vec<windows::core::IUnknown> = Vec::new();
+            let mut alias_reals: Vec<usize> = Vec::new();
             let real_raw = AtomicPtr::from_ptr(&raw mut (*o).real).swap(std::ptr::null_mut(), AcqRel);
             if !real_raw.is_null() {
                 if OBJECT_NAMES_LEN.load(Relaxed) != 0 {
@@ -2303,13 +2333,22 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 }
                 if k == Kind::Resource {
                     if let Some(t) = twin::remove(real_raw as usize) {
+                        for r in t.resources() {
+                            let tr = r.as_raw() as usize;
+                            if shared_area_home(tr) || depth_alias::is_tracked(tr) {
+                                alias_reals.push(tr);
+                            }
+                        }
                         objs.extend(t.resources().map(|r| r.clone().into()));
                     }
                     if pre_resource(this).at.load(Relaxed) != 0 {
                         if let Some(s) = GFX_HOMES.write().unwrap().as_mut() {
                             s.remove(&(real_raw as usize));
                         }
-                        shared_area_remove(real_raw as usize);
+                        let rr = real_raw as usize;
+                        if shared_area_home(rr) || depth_alias::is_tracked(rr) {
+                            alias_reals.push(rr);
+                        }
                     }
                 }
                 objs.push(windows::core::IUnknown::from_raw(real_raw));
@@ -2328,23 +2367,27 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 let hooked = r.hooked.load(Relaxed);
                 let own = r.own_home.load(Relaxed);
                 if own != 0 {
-                    mem::clear_home(at as usize, own as usize);
+                    mem::clear_home_if(at as usize, real_raw as usize);
                 }
                 if hooked != 0 {
                     mem::clear_home(at as usize, hooked as usize);
                     // The memory under it is given back after the resource, once the card is past.
                     let at = at as usize;
-                    release_after_recorded_then(objs, Box::new(move || {
-                        mem::xmem_free(at as *mut c_void, COMMITTED_ATTRS);
-                    }));
+                    release_later_with_alias(
+                        objs,
+                        alias_reals,
+                        Some(Box::new(move || {
+                            mem::xmem_free(at as *mut c_void, COMMITTED_ATTRS);
+                        })),
+                    );
                 } else {
-                    release_after_recorded(objs);
+                    release_later_with_alias(objs, alias_reals, None);
                     if at != 0 {
                         mem::resource_released(at);
                     }
                 }
             } else {
-                release_after_recorded(objs);
+                release_later_with_alias(objs, alias_reals, None);
             }
             let base = (o as *mut u8).sub(PRE);
             std::ptr::drop_in_place(base as *mut Pre);
@@ -2616,7 +2659,7 @@ unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_
         if start == 0 {
             host::stop!("gfx: no memory for a descriptor heap's game handles", return E_OUTOFMEMORY);
         }
-        push_heap(start, start + bytes, step, real, real_start);
+        push_heap(start, start + bytes, step, real, real_start, d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         let hr = unsafe { give(Kind::Heap, r.clone(), out, "a descriptor heap") };
         if hr.is_ok() {
             pre_heap(unsafe { *out }).shadow.store(start, Relaxed);
@@ -2746,6 +2789,8 @@ struct HeapEntry {
     end: usize,
     step: usize,
     real: usize,
+    /// Whether this heap holds CBV/SRV/UAV descriptors (eligible for COW shader-visible aliasing).
+    cbv_srv_uav: bool,
     /// One 64-byte seqlock record per descriptor slot in this heap (I1).
     flat: Box<[views::flat::FlatRecord]>,
     /// Diag-only flat owner table per slot: `(owner, dim + 1)` (`0` dim = unset).
@@ -2764,13 +2809,27 @@ static HEAP_ENTRIES: [AtomicPtr<HeapEntry>; MAX_HEAPS] =
 /// Rare overflow if more than `MAX_HEAPS` ordinary heaps are ever created (game creates ~15).
 static HEAP_OVERFLOW: std::sync::RwLock<Vec<&'static HeapEntry>> = std::sync::RwLock::new(Vec::new());
 
-thread_local! {
-    /// Per-thread MRU heap index for `heap_lookup`: each worker thread predominantly reads from
-    /// its own CPU-only descriptor heap, turning a 15-heap scan into 1 check.
-    static LAST_HEAP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+#[derive(Clone, Copy)]
+struct HeapTlsSlot {
+    start: usize,
+    end: usize,
+    step: usize,
+    entry: *const HeapEntry,
 }
 
-fn push_heap(start: usize, end: usize, step: usize, real: usize, real_start: usize) {
+thread_local! {
+    /// Per-thread 2-entry inline LRU cache of `(start, end, step, entry_ptr)` for `heap_lookup`:
+    /// avoids `HEAP_LEN`, `HEAP_BOUNDS`, `HEAP_ENTRIES`, and `HeapEntry` global reads on hot
+    /// `cpu_heap -> ring` copies and alternating two-heap descriptor copies.
+    static HEAP_TLS: std::cell::Cell<[HeapTlsSlot; 2]> = const {
+        std::cell::Cell::new([
+            HeapTlsSlot { start: 0, end: 0, step: 0, entry: std::ptr::null() },
+            HeapTlsSlot { start: 0, end: 0, step: 0, entry: std::ptr::null() },
+        ])
+    };
+}
+
+fn push_heap(start: usize, end: usize, step: usize, real: usize, real_start: usize, cbv_srv_uav: bool) {
     let count = end.saturating_sub(start) / step.max(1);
     let flat: Box<[views::flat::FlatRecord]> =
         (0..count).map(|_| views::flat::FlatRecord::new()).collect();
@@ -2783,6 +2842,7 @@ fn push_heap(start: usize, end: usize, step: usize, real: usize, real_start: usi
         end,
         step: step.max(1),
         real,
+        cbv_srv_uav,
         flat,
         #[cfg(debug_assertions)]
         owners,
@@ -2801,7 +2861,7 @@ fn push_heap(start: usize, end: usize, step: usize, real: usize, real_start: usi
 
 #[cfg(test)]
 pub(crate) fn test_register_heap(start: usize, count: usize, step: usize) {
-    push_heap(start, start + count * step, step, step, start + 0x1000_0000);
+    push_heap(start, start + count * step, step, step, start + 0x1000_0000, true);
 }
 
 #[inline(always)]
@@ -2815,29 +2875,33 @@ fn heap_slot_idx(off: usize, step: usize) -> usize {
 
 #[inline]
 fn heap_entry_and_slot(h: usize) -> Option<(&'static HeapEntry, usize)> {
+    let slots = HEAP_TLS.get();
+    if h >= slots[0].start && h < slots[0].end {
+        // SAFETY: `HeapEntry` is leaked for `'static` and never freed or moved.
+        return Some((unsafe { &*slots[0].entry }, heap_slot_idx(h - slots[0].start, slots[0].step)));
+    }
+    if h >= slots[1].start && h < slots[1].end {
+        HEAP_TLS.set([slots[1], slots[0]]);
+        return Some((unsafe { &*slots[1].entry }, heap_slot_idx(h - slots[1].start, slots[1].step)));
+    }
+    heap_entry_and_slot_slow(h, slots[0])
+}
+
+#[cold]
+fn heap_entry_and_slot_slow(h: usize, prev0: HeapTlsSlot) -> Option<(&'static HeapEntry, usize)> {
     let n = HEAP_LEN.load(Acquire);
     if n == 0 {
         return None;
     }
-    let last = LAST_HEAP.get();
-    if last < n {
-        let lo = HEAP_BOUNDS[last].0.load(Relaxed);
-        let hi = HEAP_BOUNDS[last].1.load(Relaxed);
-        if h >= lo && h < hi {
-            // SAFETY: entry pointer is leaked and published with Release before HEAP_LEN increment.
-            let e = unsafe { &*HEAP_ENTRIES[last].load(Relaxed) };
-            return Some((e, heap_slot_idx(h - e.start, e.step)));
-        }
-    }
     for i in 0..n {
-        if i == last {
-            continue;
-        }
         let lo = HEAP_BOUNDS[i].0.load(Relaxed);
         let hi = HEAP_BOUNDS[i].1.load(Relaxed);
         if h >= lo && h < hi {
-            LAST_HEAP.set(i);
-            let e = unsafe { &*HEAP_ENTRIES[i].load(Relaxed) };
+            // SAFETY: entry pointer is leaked and published with Release before HEAP_LEN increment.
+            let e_ptr = HEAP_ENTRIES[i].load(Relaxed);
+            let e = unsafe { &*e_ptr };
+            let hit = HeapTlsSlot { start: e.start, end: e.end, step: e.step, entry: e_ptr };
+            HEAP_TLS.set([hit, prev0]);
             return Some((e, heap_slot_idx(h - e.start, e.step)));
         }
     }
@@ -2845,6 +2909,8 @@ fn heap_entry_and_slot(h: usize) -> Option<(&'static HeapEntry, usize)> {
         let g = HEAP_OVERFLOW.read().unwrap_or_else(|e| e.into_inner());
         for &e in g.iter() {
             if h >= e.start && h < e.end {
+                let hit = HeapTlsSlot { start: e.start, end: e.end, step: e.step, entry: e as *const HeapEntry };
+                HEAP_TLS.set([hit, prev0]);
                 return Some((e, heap_slot_idx(h - e.start, e.step)));
             }
         }
@@ -2857,6 +2923,14 @@ fn heap_entry_and_slot(h: usize) -> Option<(&'static HeapEntry, usize)> {
 pub(crate) fn heap_lookup(h: usize) -> Option<(usize, &'static views::flat::FlatRecord)> {
     let (e, slot) = heap_entry_and_slot(h)?;
     Some((e.real_start + slot * e.real, &e.flat[slot]))
+}
+
+/// Lock-free lookup of a game handle in one of our ordinary heaps, also reporting whether the heap
+/// is a CBV/SRV/UAV heap (eligible for COW shader-visible slot allocation).
+#[inline]
+pub(crate) fn heap_lookup_typed(h: usize) -> Option<(usize, &'static views::flat::FlatRecord, bool)> {
+    let (e, slot) = heap_entry_and_slot(h)?;
+    Some((e.real_start + slot * e.real, &e.flat[slot], e.cbv_srv_uav))
 }
 
 /// Lock-free lookup of the diag-only flat owner slot for a handle in an ordinary heap.
@@ -3111,19 +3185,11 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     let game = h.ptr;
     texdump::clear(game);
     let fused = views::flat::mode() == views::flat::FlatMode::On;
-    if fused {
-        pending::forget(game);
-        let t_o3 = descdiag::forget_view_begin();
-        o3::forget_view(game);
-        descdiag::forget_view_end(t_o3);
-    } else {
+    if !fused {
         views::set_twin(game, None);
     }
-    let _shown = Shown(h.ptr);
-    let Some(h) = dest(h) else {
-        if fused {
-            let _ = views::write_view_meta_fused(game, 0, [0; views::FACT_WORDS], 0, 0);
-        }
+    let mut vw = views::ViewWrite::begin_for_write(game, fused);
+    let Some(h) = vw.dest() else {
         return;
     };
     let dev = unsafe { typed::<ID3D12Device>(this) };
@@ -3137,7 +3203,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
     };
     if addr == 0 {
-        if !views::write_view_meta_fused(game, 0, [0; views::FACT_WORDS], 0, 0) {
+        if !vw.set_meta(0, [0; views::FACT_WORDS], 0, 0) {
             views::set_address(game, 0);
             views::set_remainder(game, 0);
             views::set_facts(game, [0; views::FACT_WORDS]);
@@ -3152,7 +3218,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     // The home is used inside this call only: lent (no reference counted on the graphics heap's
     // one buffer, which every recording thread's constant buffers are over).
     let Some(home) = mem::home_covering_lent(addr, bytes as u64, mem::Access::Read).or_else(|| mem::buffer_home(addr, mem::Access::Read).map(mem::HomeLent::from)) else {
-        if !views::write_view_meta_fused(game, 0, [0; views::FACT_WORDS], addr, 0) {
+        if !vw.set_meta(0, [0; views::FACT_WORDS], addr, 0) {
             views::set_address(game, addr);
         }
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
@@ -3161,7 +3227,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     mem::card_reads_lent(&home, bytes as u64, mem::Use::View);
     if real_constants() {
         let facts = [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0];
-        if !views::write_view_meta_fused(game, 0, facts, addr, 0) {
+        if !vw.set_meta(0, facts, addr, 0) {
             views::set_address(game, addr);
             views::set_remainder(game, 0);
             views::set_facts(game, facts);
@@ -3180,7 +3246,7 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     }
     let rem = (home.offset % 16) as u32;
     if rem % 4 != 0 {
-        if !views::write_view_meta_fused(game, 0, [0; views::FACT_WORDS], addr, 0) {
+        if !vw.set_meta(0, [0; views::FACT_WORDS], addr, 0) {
             views::set_address(game, addr);
         }
         host::log!("gfx: constant buffer at {addr:#x}, home offset {:#x}", home.offset);
@@ -3188,20 +3254,20 @@ unsafe extern "system" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u
     }
     if rem != 0 {
         CBVS_OFF16.hit();
-        if in_heaps(game).is_some() {
+        if vw.is_cpu_heap() {
             OFF16_IN_HEAPS.hit();
         }
     }
     CBVS.hit();
     let span = (bytes as u64).min(home.contiguous) as u32;
     let facts = [3, 4, span.div_ceil(4), span, 0, 0x1688, 1, 0];
-    if !views::write_view_meta_fused(game, rem, facts, addr, 0) {
+    if !vw.set_meta(rem, facts, addr, 0) {
         views::set_address(game, addr);
         views::set_remainder(game, rem);
         views::set_facts(game, facts);
     }
     let d = raw((home.offset - rem as u64) / 4, (rem + span).div_ceil(4).max(1));
-    viewcache::srv_buf(&dev, home.resource(), &d, h, addr, true);
+    viewcache::srv_buf(&dev, home.resource(), &d, h, addr, true, home.is_buffer().then(|| home.offset.saturating_add(home.contiguous)));
 }
 
 /// A committed resource just made (`real`, a raw ID3D12Resource) counted against `owner` while it
@@ -3222,7 +3288,10 @@ fn still_home(o: *mut c_void, what: &str) {
     }
     let at = pre_resource(o).at.load(Relaxed);
     let home = mem::home(at);
-    if home.as_ref().is_some_and(|h| h.resource.as_raw() == real_of(o)) {
+    if home.as_ref().is_some_and(|h| {
+        h.resource.as_raw() == real_of(o)
+            || (depth_alias::is_aliased_depth(real_of(o) as usize) && shared_area_overlaps(real_of(o) as usize, h.resource.as_raw() as usize))
+    }) {
         return;
     }
     let now = home.map_or("none".to_string(), |h| format!("{:p} at offset {:#x}", h.resource.as_raw(), h.offset));
@@ -3253,25 +3322,49 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
         descdiag::set_make_va(pre_resource(res).at.load(Relaxed));
     }
     texdump::clear(game);
-    views::set_remainder(h.ptr, 0);
-    views::set_address(game, 0);
-    views::set_twin(game, None);
-    let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
-    views::set_facts(h.ptr, srv_facts(rd, unsafe { desc.as_ref() }));
+    let fused = views::flat::mode() == views::flat::FlatMode::On;
+    if !fused {
+        views::set_remainder(h.ptr, 0);
+        views::set_address(game, 0);
+        views::set_twin(game, None);
+    }
+    let rd = (kind_of(res) == Some(Kind::Resource)).then(|| {
+        if let Some(g) = pre_resource(res).game_desc().filter(|g| g.0.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            g.0
+        } else {
+            unsafe { typed::<ID3D12Resource>(res).GetDesc() }
+        }
+    });
+    let facts = srv_facts(rd, unsafe { desc.as_ref() });
+    if !fused {
+        views::set_facts(h.ptr, facts);
+    }
     views::set_owner(h.ptr, res as usize, view_dim(rd, unsafe { desc.as_ref() }.map(|d| d.ViewDimension.0)));
-    let _shown = Shown(h.ptr);
-    let Some(h) = dest(h) else { return };
+    let mut vw = views::ViewWrite::begin_for_write(game, fused);
+    let Some(h) = vw.dest() else {
+        return;
+    };
     unsafe {
         let dev = typed::<ID3D12Device>(this);
         if !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
-            return title_structure_view(dev, game, (*desc).Anonymous.RaytracingAccelerationStructure.Location, h);
+            let loc = (*desc).Anonymous.RaytracingAccelerationStructure.Location;
+            if fused && !vw.set_meta(0, facts, loc, 0) {
+                views::set_facts(game, facts);
+            }
+            return title_structure_view(dev, game, loc, h);
         }
         if !desc.is_null() && (*desc).ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
             if res.is_null() {
+                if fused && !vw.set_meta(0, facts, 0, 0) {
+                    views::set_facts(game, facts);
+                }
                 return viewcache::srv(dev, res, Some(&raw_srv(0, 0)), h);
             }
             if rd.is_some_and(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
                 BUFFER_VIEWS_OF_TEXTURES.hit();
+                if fused && !vw.set_meta(0, facts, 0, 0) {
+                    views::set_facts(game, facts);
+                }
                 return viewcache::srv(dev, std::ptr::null_mut(), Some(&raw_srv(0, 0)), h);
             }
             let b = (*desc).Anonymous.Buffer;
@@ -3279,7 +3372,6 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             let rp = pre_resource(res);
             let base_va = rp.at.load(Relaxed);
             let va = base_va + b.FirstElement * elem;
-            views::set_address(game, va);
             if base_va != 0 {
                 let buf_len = rp.game_desc().map_or_else(|| rd.map_or(0, |d| d.Width), |g| g.0.Width);
                 o3::record_srv(game, base_va, va, buf_len, *desc);
@@ -3287,19 +3379,47 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             // Engine runs: the title's own view (typed, structured or raw) where its start lies on
             // its element's line in the real buffer (or a 64 KiB phase alias of its heap).
-            if engine::on() && !structured_on_host_raw(buffer_format((*desc).Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
+            let bf = if engine::on() { buffer_format((*desc).Format, b.StructureByteStride) } else { (*desc).Format };
+            if engine::on() && !structured_on_host_raw(bf, b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
                 if let Some((_held, use_real, use_off, use_left, first, clamped_n)) = resolve_title_buffer(va, real, off, left, elem, b.NumElements, raw) {
-                    raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, false);
-                    let (f, stride) = title_buffer_form(buffer_format((*desc).Format, b.StructureByteStride), b.StructureByteStride);
+                    if fused {
+                        let tid = raw_twin_intern(use_real, use_off, use_left, clamped_n as u64 * elem, raw, false);
+                        if !vw.set_meta(0, facts, va, tid) {
+                            views::set_facts(game, facts);
+                            views::set_address(game, va);
+                            raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, false);
+                        }
+                    } else {
+                        views::set_address(game, va);
+                        raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, false);
+                    }
+                    let (f, stride) = title_buffer_form(bf, b.StructureByteStride);
                     let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: clamped_n, StructureByteStride: stride, ..b } }, ..*desc };
-                    return viewcache::srv(dev, use_real, Some(&d), h);
+                    let lim = if use_left == u64::MAX { rd.map(|d| d.Width) } else { Some(use_off.saturating_add(use_left)) };
+                    return viewcache::srv_buf(dev, use_real, &d, h, va, false, lim);
                 }
                 note_engine_raw_view("srv", off, left, elem, b.NumElements, (*desc).Format.0, b.StructureByteStride);
             }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, base_va + b.FirstElement * elem);
-            set_view_remainder(game, rem);
-            return viewcache::srv(dev, real, Some(&raw_srv(first, n)), h);
+            if fused {
+                if rem != 0 && vw.is_cpu_heap() {
+                    OFF16_IN_HEAPS.hit();
+                }
+                if !vw.set_meta(rem, facts, va, 0) {
+                    views::set_facts(game, facts);
+                    views::set_address(game, va);
+                    set_view_remainder(game, rem);
+                }
+            } else {
+                views::set_address(game, va);
+                set_view_remainder(game, rem);
+            }
+            let lim = if left == u64::MAX { rd.map(|d| d.Width) } else { Some(off.saturating_add(left)) };
+            return viewcache::srv_buf(dev, real, &raw_srv(first, n), h, va, false, lim);
+        }
+        if fused && !vw.set_meta(0, facts, 0, 0) {
+            views::set_facts(game, facts);
         }
         if let (Some(d), Some(t)) = (desc.as_ref(), (kind_of(res) == Some(Kind::Resource)).then(|| typed::<ID3D12Resource>(res))) {
             let rp = pre_resource(res);
@@ -3360,14 +3480,28 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
         descdiag::set_make_va(pre_resource(res).at.load(Relaxed));
     }
     texdump::clear(game);
-    views::set_remainder(h.ptr, 0);
-    views::set_address(game, 0);
-    views::set_twin(game, None);
-    let rd = (kind_of(res) == Some(Kind::Resource)).then(|| unsafe { typed::<ID3D12Resource>(res).GetDesc() });
-    views::set_facts(h.ptr, uav_facts(rd, unsafe { desc.as_ref() }));
+    let fused = views::flat::mode() == views::flat::FlatMode::On;
+    if !fused {
+        views::set_remainder(h.ptr, 0);
+        views::set_address(game, 0);
+        views::set_twin(game, None);
+    }
+    let rd = (kind_of(res) == Some(Kind::Resource)).then(|| {
+        if let Some(g) = pre_resource(res).game_desc().filter(|g| g.0.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            g.0
+        } else {
+            unsafe { typed::<ID3D12Resource>(res).GetDesc() }
+        }
+    });
+    let facts = uav_facts(rd, unsafe { desc.as_ref() });
+    if !fused {
+        views::set_facts(h.ptr, facts);
+    }
     views::set_owner(h.ptr, res as usize, view_dim(rd, unsafe { desc.as_ref() }.map(|d| d.ViewDimension.0)));
-    let _shown = Shown(h.ptr);
-    let Some(h) = dest(h) else { return };
+    let mut vw = views::ViewWrite::begin_for_write(game, fused);
+    let Some(h) = vw.dest() else {
+        return;
+    };
     unsafe {
         let dev = typed::<ID3D12Device>(this);
         let counter = if is_split(counter) {
@@ -3377,10 +3511,16 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
         };
         if !desc.is_null() && (*desc).ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
             if res.is_null() {
+                if fused && !vw.set_meta(0, facts, 0, 0) {
+                    views::set_facts(game, facts);
+                }
                 return viewcache::uav(dev, res, std::ptr::null_mut(), Some(&raw_uav(0, 0)), h);
             }
             if rd.is_some_and(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
                 BUFFER_VIEWS_OF_TEXTURES.hit();
+                if fused && !vw.set_meta(0, facts, 0, 0) {
+                    views::set_facts(game, facts);
+                }
                 return viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&raw_uav(0, 0)), h);
             }
             if !counter.is_null() {
@@ -3392,7 +3532,6 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let base_va = rp.at.load(Relaxed);
             let va = base_va + b.FirstElement * elem;
             let span = b.NumElements as u64 * elem;
-            views::set_address(game, va);
             if base_va != 0 {
                 let buf_len = rp.game_desc().map_or_else(|| rd.map_or(0, |d| d.Width), |g| g.0.Width);
                 o3::record_uav(game, base_va, va, buf_len, *desc);
@@ -3400,19 +3539,47 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             pool_uav(va, span);
             bufwrites::record(va, span, bufwrites::KIND_UAV_VIEW);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
-            if engine::on() && !structured_on_host_raw(buffer_format((*desc).Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
+            let bf = if engine::on() { buffer_format((*desc).Format, b.StructureByteStride) } else { (*desc).Format };
+            if engine::on() && !structured_on_host_raw(bf, b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
                 if let Some((_held, use_real, use_off, use_left, first, clamped_n)) = resolve_title_buffer(va, real, off, left, elem, b.NumElements, raw) {
-                    raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
-                    let (f, stride) = title_buffer_form(buffer_format((*desc).Format, b.StructureByteStride), b.StructureByteStride);
+                    if fused {
+                        let tid = raw_twin_intern(use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
+                        if !vw.set_meta(0, facts, va, tid) {
+                            views::set_facts(game, facts);
+                            views::set_address(game, va);
+                            raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
+                        }
+                    } else {
+                        views::set_address(game, va);
+                        raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
+                    }
+                    let (f, stride) = title_buffer_form(bf, b.StructureByteStride);
                     let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: clamped_n, StructureByteStride: stride, ..b } }, ..*desc };
-                    return viewcache::uav(dev, use_real, std::ptr::null_mut(), Some(&d), h);
+                    let lim = if use_left == u64::MAX { rd.map(|d| d.Width) } else { Some(use_off.saturating_add(use_left)) };
+                    return viewcache::uav_buf(dev, use_real, std::ptr::null_mut(), &d, h, va, lim);
                 }
                 note_engine_raw_view("uav", off, left, elem, b.NumElements, (*desc).Format.0, b.StructureByteStride);
             }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, base_va + b.FirstElement * elem);
-            set_view_remainder(game, rem);
-            return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&raw_uav(first, n)), h);
+            if fused {
+                if rem != 0 && vw.is_cpu_heap() {
+                    OFF16_IN_HEAPS.hit();
+                }
+                if !vw.set_meta(rem, facts, va, 0) {
+                    views::set_facts(game, facts);
+                    views::set_address(game, va);
+                    set_view_remainder(game, rem);
+                }
+            } else {
+                views::set_address(game, va);
+                set_view_remainder(game, rem);
+            }
+            let lim = if left == u64::MAX { rd.map(|d| d.Width) } else { Some(off.saturating_add(left)) };
+            return viewcache::uav_buf(dev, real, std::ptr::null_mut(), &raw_uav(first, n), h, va, lim);
+        }
+        if fused && !vw.set_meta(0, facts, 0, 0) {
+            views::set_facts(game, facts);
         }
         if let (Some(d), Some(t)) = (desc.as_ref(), (kind_of(res) == Some(Kind::Resource)).then(|| typed::<ID3D12Resource>(res))) {
             if !view_fits(t, d.ViewDimension.0, true, pre_resource(res).at.load(Relaxed)) {
@@ -3551,6 +3718,26 @@ fn check_targets(list: *mut c_void) {
     // The variant lives in the pipeline's Variants for the pipeline's life.
     lp.variant.store(if variant.is_some() { now } else { std::ptr::null_mut() }, Relaxed);
 }
+static DSV_ALIASED_LIVE: AtomicUsize = AtomicUsize::new(0);
+static DSV_ALIASED: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
+
+pub(crate) fn dsv_aliased_forget_res(real: usize) {
+    if DSV_ALIASED_LIVE.load(Acquire) == 0 {
+        return;
+    }
+    if let Some(m) = DSV_ALIASED.lock().unwrap().as_mut() {
+        m.retain(|_, &mut r| r != real);
+        DSV_ALIASED_LIVE.store(m.len(), Release);
+    }
+}
+
+fn dsv_aliased_lookup(h: usize) -> Option<usize> {
+    if DSV_ALIASED_LIVE.load(Acquire) == 0 {
+        return None;
+    }
+    DSV_ALIASED.lock().unwrap().as_ref().and_then(|m| m.get(&h).copied())
+}
+
 unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours_at(15, "dev_create_dsv");
     still_home(res, "a depth-stencil view");
@@ -3570,6 +3757,18 @@ unsafe extern "system" fn dev_create_dsv(this: *mut c_void, res: *mut c_void, de
             real = std::ptr::null_mut();
         }
         writers::view(h.ptr, real);
+        if depth_alias::is_aliased_depth(real as usize) {
+            let mut g = DSV_ALIASED.lock().unwrap();
+            let m = g.get_or_insert_with(Default::default);
+            m.insert(h.ptr, real as usize);
+            DSV_ALIASED_LIVE.store(m.len(), Release);
+        } else if DSV_ALIASED_LIVE.load(Acquire) != 0 {
+            if let Some(m) = DSV_ALIASED.lock().unwrap().as_mut() {
+                if m.remove(&h.ptr).is_some() {
+                    DSV_ALIASED_LIVE.store(m.len(), Release);
+                }
+            }
+        }
         if draw_facts_wanted() {
             let what = match ID3D12Resource::from_raw_borrowed(&real) {
                 Some(t) => {
@@ -3630,15 +3829,34 @@ unsafe extern "system" fn dev_copy_descriptors_simple(this: *mut c_void, n: u32,
     let incr = cached_desc_increment(dev, ty);
     let step = game_step(ty, incr);
     let (Some(d), Some(s)) = (dest(dst), dest(src)) else { return };
-    // Between the game's CPU-only CBV/SRV/UAV heaps: what gfx keeps beside each view goes with it
-    // (a later copy into the table carries it on). Sampler/RTV/DSV heaps carry no CBV/SRV/UAV
-    // buffer-view metadata.
+    // Between the game's CPU-only CBV/SRV/UAV heaps: try COW refcount-aliasing first (zero
+    // CopyDescriptorsSimple); fall back to D3D12 copy for any slot not backed by a COW host slot.
     if ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+        let mut all_aliased = true;
         for i in 0..n as usize {
-            views::copy_remainder(dst.ptr + i * step, src.ptr + i * step);
-            views::truth::copied(dst.ptr + i * step, src.ptr + i * step);
-            descdiag::d5_carry_only(dst.ptr + i * step, src.ptr + i * step);
+            let di = dst.ptr + i * step;
+            let si = src.ptr + i * step;
+            if views::copy_cpu_heap_cbv_srv_uav(di, si) {
+                continue;
+            }
+            all_aliased = false;
+            views::copy_remainder(di, si);
+            views::truth::copied(di, si);
+            descdiag::d5_carry_only(di, si);
+            if draw_facts_wanted() {
+                viewcache::live::copied(d.ptr + i * incr, s.ptr + i * incr);
+            }
+            unsafe {
+                dev.CopyDescriptorsSimple(
+                    1,
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d.ptr + i * incr },
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s.ptr + i * incr },
+                    ty,
+                );
+            }
         }
+        let _ = all_aliased;
+        return;
     }
     if draw_facts_wanted() {
         for i in 0..n as usize {
@@ -4545,7 +4763,9 @@ pub(crate) static STRUCTURE_VIEWS: host::Counter = host::Counter::new("gfx: acce
 /// slot gets a null raw view: a PC structure view at a title address names no PC memory.
 fn title_structure_view(dev: &ID3D12Device, game: usize, va: u64, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     STRUCTURE_VIEWS.hit();
-    views::set_address(game, va);
+    if views::flat::mode() != views::flat::FlatMode::On {
+        views::set_address(game, va);
+    }
     viewcache::srv(dev, std::ptr::null_mut(), Some(&raw_srv(0, 0)), h)
 }
 
@@ -4589,8 +4809,27 @@ fn zero_watch(game: usize, addr: u64, texture: bool) {
     }
 }
 
+/// Hard minimum mip level accessible through SRV `v` (`MostDetailedMip`).
+/// `ResourceMinLODClamp` only clamps `Sample*` and does not restrict `Load()`, so only
+/// `MostDetailedMip` is used as a hard accessibility floor.
+#[inline]
+fn srv_min_mip(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u32 {
+    unsafe {
+        match v.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D => v.Anonymous.Texture1D.MostDetailedMip,
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => v.Anonymous.Texture1DArray.MostDetailedMip,
+            D3D12_SRV_DIMENSION_TEXTURE2D => v.Anonymous.Texture2D.MostDetailedMip,
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => v.Anonymous.Texture2DArray.MostDetailedMip,
+            D3D12_SRV_DIMENSION_TEXTURE3D => v.Anonymous.Texture3D.MostDetailedMip,
+            D3D12_SRV_DIMENSION_TEXTURECUBE => v.Anonymous.TextureCube.MostDetailedMip,
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => v.Anonymous.TextureCubeArray.MostDetailedMip,
+            _ => 0,
+        }
+    }
+}
+
 static ACROSS_LOGGED: AtomicU32 = AtomicU32::new(0);
-fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
+fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access, min_mip: u32) -> AtHome {
     // (The count is read before it is added to: one shared word every thread's view wrote to.)
     if VIEWS_AT_LOGGED.load(Relaxed) < 16 && VIEWS_AT_LOGGED.fetch_add(1, Relaxed) < 16 {
         host::log!("gfx: view at {addr:#x}: resource dim {} {}x{}x{} format {} flags {:#x}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.Format.0, r.Flags.0);
@@ -4603,7 +4842,6 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
                 if h.contiguous < r.Width && ACROSS_LOGGED.fetch_add(1, Relaxed) < 32 {
                     host::log!("gfx: a buffer of {} bytes at {addr:#x} with no home over all of it: the home at its start holds {} (offset {:#x}, a {} resource); {}", r.Width, h.contiguous, h.offset, if h.is_buffer() { "buffer" } else { "texture" }, mem::describe(addr as usize));
                 }
-                mem::card_reads_lent(&h, r.Width, mem::Use::View);
                 AtHome::Buffer(h)
             }
             None => {
@@ -4644,12 +4882,12 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     if let Some(&(lo, hi, f)) = GPU_USE.get() {
         if (lo..hi).contains(&addr) {
             let _part = part(201, "part stream told of a use (lane E's wire lock)");
-            f(GpuUse::Texture { va: addr, desc: desc1 });
+            f(GpuUse::Texture { va: addr, desc: desc1, min_mip });
             told = true;
         } else if !existing_desc.is_some_and(|d| d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
             // Outside the streaming window too (a texture the processor writes, console tiled):
             // stream makes the card texture and its home (agreed with lane E).
-            f(GpuUse::Texture { va: addr, desc: desc1 });
+            f(GpuUse::Texture { va: addr, desc: desc1, min_mip: 0 });
             told = true;
         }
     }
@@ -4733,21 +4971,13 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     let game = h.ptr;
     texdump::clear(game);
     let fused = views::flat::mode() == views::flat::FlatMode::On;
-    if fused {
-        pending::forget(game);
-        let t_o3 = descdiag::forget_view_begin();
-        o3::forget_view(game);
-        descdiag::forget_view_end(t_o3);
-    } else {
+    if !fused {
         views::set_remainder(h.ptr, 0);
         views::set_address(game, 0);
         views::set_twin(game, None);
     }
-    let _shown = Shown(h.ptr);
-    let Some(h) = dest(h) else {
-        if fused {
-            let _ = views::write_view_meta_fused(game, 0, [0; views::FACT_WORDS], 0, 0);
-        }
+    let mut vw = views::ViewWrite::begin_for_write(game, fused);
+    let Some(h) = vw.dest() else {
         return;
     };
     let dev = unsafe { typed::<ID3D12Device>(this) };
@@ -4759,13 +4989,13 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
     if v.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
         let va = unsafe { v.Anonymous.RaytracingAccelerationStructure.Location };
         let use_va = if va != 0 { va } else { addr };
-        if !views::write_view_meta_fused(game, 0, facts, use_va, 0) {
+        if !vw.set_meta(0, facts, use_va, 0) {
             views::set_facts(game, facts);
         }
         return title_structure_view(dev, game, use_va, h);
     }
     zero_watch(game, addr, r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
-    let at = outside_class_at_remake(home_at(&r, addr, mem::Access::Read), v.Format, true);
+    let at = outside_class_at_remake(home_at(&r, addr, mem::Access::Read, srv_min_mip(&v)), v.Format, true);
     // A texture not there yet: the null view made below is kept, to be made again once one is
     // (pending.rs). Address 0 is no texture on the console either.
     if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -4777,14 +5007,18 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             let elem = srv_elem(&v);
             let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
             let va = addr + b.FirstElement * elem;
+            let span = b.NumElements as u64 * elem;
+            mem::card_reads_lent(&home, span.min(left), mem::Use::View);
             o3::record_srv(game, addr, va, r.Width, v);
-            mem::viewed(va, b.NumElements as u64 * elem);
-            if engine::on() && !structured_on_host_raw(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
+            mem::viewed(va, span);
+            let known_buf = home.is_buffer();
+            let bf = if engine::on() { buffer_format(v.Format, b.StructureByteStride) } else { v.Format };
+            if engine::on() && !structured_on_host_raw(bf, b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
                 if let Some((_held, use_real, use_off, use_left, first, clamped_n)) = resolve_title_buffer(va, home.resource(), off, left, elem, b.NumElements, raw) {
                     if fused {
                         let tid = raw_twin_intern(use_real, use_off, use_left, clamped_n as u64 * elem, raw, false);
-                        if !views::write_view_meta_fused(game, 0, facts, va, tid) {
+                        if !vw.set_meta(0, facts, va, tid) {
                             views::set_facts(game, facts);
                             views::set_address(game, va);
                             raw_twin(game, use_real, use_off, clamped_n as u64 * elem, raw, false);
@@ -4794,28 +5028,28 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
                         views::set_address(game, va);
                         raw_twin(game, use_real, use_off, clamped_n as u64 * elem, raw, false);
                     }
-                    let (f, stride) = title_buffer_form(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride);
+                    let (f, stride) = title_buffer_form(bf, b.StructureByteStride);
                     let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: clamped_n, StructureByteStride: stride, ..b } }, ..v };
-                    return viewcache::srv_buf(dev, use_real, &d, h, va, false);
+                    return viewcache::srv_buf(dev, use_real, &d, h, va, false, known_buf.then(|| use_off.saturating_add(use_left)));
                 }
                 note_engine_raw_view("srv_at", off, left, elem, b.NumElements, v.Format.0, b.StructureByteStride);
             }
-            if b.NumElements as u64 * elem > left {
-                cut_note(false, &r, addr + b.FirstElement * elem, b.NumElements as u64 * elem);
+            if span > left {
+                cut_note(false, &r, va, span);
             }
-            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, addr + b.FirstElement * elem);
-            if rem != 0 && in_heaps(game).is_some() {
+            let (first, n, rem) = raw_span(off, left, span, va);
+            if rem != 0 && vw.is_cpu_heap() {
                 OFF16_IN_HEAPS.hit();
             }
-            if !views::write_view_meta_fused(game, rem, facts, va, 0) {
+            if !vw.set_meta(rem, facts, va, 0) {
                 views::set_facts(game, facts);
                 views::set_address(game, va);
                 views::set_remainder(game, rem);
             }
-            viewcache::srv_buf(dev, home.resource(), &raw_srv(first, n), h, va, false)
+            viewcache::srv_buf(dev, home.resource(), &raw_srv(first, n), h, va, false, known_buf.then(|| home.offset.saturating_add(home.contiguous)))
         }
         AtHome::Texture(t, td) if view_fits_desc(&td, v.ViewDimension.0, false, addr) => {
-            if !views::write_view_meta_fused(game, 0, facts, 0, 0) {
+            if !vw.set_meta(0, facts, 0, 0) {
                 views::set_facts(game, facts);
             }
             // The chain from a most-detailed resident level m over the whole texture (stream
@@ -4832,7 +5066,7 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             pending::made_over(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, false);
         }
         _ => {
-            if !views::write_view_meta_fused(game, 0, facts, 0, 0) {
+            if !vw.set_meta(0, facts, 0, 0) {
                 views::set_facts(game, facts);
             }
             let ns = null_srv(&v);
@@ -4871,19 +5105,24 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
     UAVS_AT.hit();
     let game = h.ptr;
     texdump::clear(game);
-    views::set_remainder(h.ptr, 0);
-    views::set_address(game, 0);
-    views::set_twin(game, None);
-    let _shown = Shown(h.ptr);
-    let Some(h) = dest(h) else { return };
+    let fused = views::flat::mode() == views::flat::FlatMode::On;
+    if !fused {
+        views::set_remainder(h.ptr, 0);
+        views::set_address(game, 0);
+        views::set_twin(game, None);
+    }
+    let mut vw = views::ViewWrite::begin_for_write(game, fused);
+    let Some(h) = vw.dest() else {
+        return;
+    };
     let dev = unsafe { typed::<ID3D12Device>(this) };
     let (mut r, v) = unsafe { (*res, *view) };
     r.Flags.0 &= 0x5ff; // the console's 0x20000 (X-213) has no PC meaning
-    views::set_facts(game, uav_facts(Some(r), Some(&v)));
-    views::set_owner(game, OWNER_AT | unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) } as usize, v.ViewDimension.0 as u32);
+    let facts = uav_facts(Some(r), Some(&v));
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
     descdiag::set_make_va(addr);
-    let at = outside_class_at_remake(home_at(&r, addr, mem::Access::Write), v.Format, false);
+    views::set_owner(game, OWNER_AT | addr as usize, v.ViewDimension.0 as u32);
+    let at = outside_class_at_remake(home_at(&r, addr, mem::Access::Write, 0), v.Format, false);
     if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         pending::keep(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
     }
@@ -4897,35 +5136,69 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             let (off, left) = (home.offset + b.FirstElement * elem, home.contiguous.saturating_sub(b.FirstElement * elem));
             let va = addr + b.FirstElement * elem;
             let span = b.NumElements as u64 * elem;
-            views::set_address(game, va);
+            mem::card_reads_lent(&home, span.min(left), mem::Use::View);
             o3::record_uav(game, addr, va, r.Width, v);
             mem::viewed(va, span);
             bufwrites::record(va, span, bufwrites::KIND_UAV_VIEW);
-            if engine::on() && !structured_on_host_raw(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
+            let known_buf = home.is_buffer();
+            let bf = if engine::on() { buffer_format(v.Format, b.StructureByteStride) } else { v.Format };
+            if engine::on() && !structured_on_host_raw(bf, b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
                 if let Some((_held, use_real, use_off, use_left, first, clamped_n)) = resolve_title_buffer(va, home.resource(), off, left, elem, b.NumElements, raw) {
-                    raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
-                    let (f, stride) = title_buffer_form(buffer_format(v.Format, b.StructureByteStride), b.StructureByteStride);
+                    if fused {
+                        let tid = raw_twin_intern(use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
+                        if !vw.set_meta(0, facts, va, tid) {
+                            views::set_facts(game, facts);
+                            views::set_address(game, va);
+                            raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
+                        }
+                    } else {
+                        views::set_facts(game, facts);
+                        views::set_address(game, va);
+                        raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
+                    }
+                    let (f, stride) = title_buffer_form(bf, b.StructureByteStride);
                     let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: clamped_n, StructureByteStride: stride, ..b } }, ..v };
-                    return viewcache::uav(dev, use_real, std::ptr::null_mut(), Some(&d), h);
+                    return viewcache::uav_buf(dev, use_real, std::ptr::null_mut(), &d, h, va, known_buf.then(|| use_off.saturating_add(use_left)));
                 }
                 note_engine_raw_view("uav_at", off, left, elem, b.NumElements, v.Format.0, b.StructureByteStride);
             }
-            if b.NumElements as u64 * elem > left {
-                cut_note(true, &r, addr + b.FirstElement * elem, b.NumElements as u64 * elem);
+            if span > left {
+                cut_note(true, &r, va, span);
             }
-            let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, addr + b.FirstElement * elem);
-            set_view_remainder(game, rem);
-            viewcache::uav(dev, home.resource(), std::ptr::null_mut(), Some(&raw_uav(first, n)), h)
+            let (first, n, rem) = raw_span(off, left, span, va);
+            if fused {
+                if rem != 0 && vw.is_cpu_heap() {
+                    OFF16_IN_HEAPS.hit();
+                }
+                if !vw.set_meta(rem, facts, va, 0) {
+                    views::set_facts(game, facts);
+                    views::set_address(game, va);
+                    set_view_remainder(game, rem);
+                }
+            } else {
+                views::set_facts(game, facts);
+                views::set_address(game, va);
+                set_view_remainder(game, rem);
+            }
+            viewcache::uav_buf(dev, home.resource(), std::ptr::null_mut(), &raw_uav(first, n), h, va, known_buf.then(|| home.offset.saturating_add(home.contiguous)))
         }
         AtHome::Texture(t, td) if view_fits_desc(&td, v.ViewDimension.0, true, addr) => {
+            if !vw.set_meta(0, facts, 0, 0) {
+                views::set_facts(game, facts);
+            }
             match uav_on_dropped(t.as_raw(), Some(&v)) {
                 Some((r, v)) => viewcache::uav(dev, r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()), std::ptr::null_mut(), Some(&v), h),
                 None => viewcache::uav(dev, t.as_raw(), std::ptr::null_mut(), Some(&v), h),
             }
             pending::made_over(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
         }
-        _ => viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(&v)), h),
+        _ => {
+            if !vw.set_meta(0, facts, 0, 0) {
+                views::set_facts(game, facts);
+            }
+            viewcache::uav(dev, std::ptr::null_mut(), std::ptr::null_mut(), Some(&null_uav(&v)), h)
+        }
     }
 }
 
@@ -6046,6 +6319,7 @@ fn resolve_stamps(this: *mut c_void) {
         unsafe { (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, 0, s.outs.len() as u32, s.back.as_raw(), 0) };
         for (i, res, off) in &s.gpu {
             unsafe {
+                writers::touch(r, res.as_raw());
                 states::write(this, res.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0);
                 (v.ResolveQueryData)(r, s.heap.as_raw(), D3D12_QUERY_TYPE_TIMESTAMP, *i, 1, res.as_raw(), *off);
             }
@@ -6504,7 +6778,7 @@ fn shared_filter_slot(real: usize) -> usize {
     (real.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize & (SHARED_FILTER_LEN - 1)
 }
 
-fn shared_area_add(real: usize, heap_raw: usize, offset: u64, bytes: u64) {
+pub(crate) fn shared_area_add(real: usize, heap_raw: usize, offset: u64, bytes: u64) {
     let lo = (offset >> 16) as u32;
     let hi = offset.saturating_add(bytes).div_ceil(1 << 16) as u32;
     let mut g = SHARED_AREA_SPANS.write().unwrap();
@@ -6524,19 +6798,28 @@ pub(crate) fn shared_area_remove(real: usize) {
     let removed = {
         let mut g = SHARED_AREA_SPANS.write().unwrap();
         if let Some(m) = g.as_mut() {
-            let r = m.remove(&real).is_some();
-            if r {
+            let r = m.remove(&real);
+            if r.is_some() {
                 SHARED_AREA_FILTER[shared_filter_slot(real)].fetch_sub(1, Release);
                 SHARED_AREA_LIVE.store(m.len(), Release);
             }
             r
         } else {
-            false
+            None
         }
     };
-    if removed {
+    if let Some((heap_raw, lo, hi)) = removed {
         if let Some(st) = SHARED_AREA_OWNERS.lock().unwrap().as_mut() {
             st.active.remove(&real);
+            if let Some(pages) = st.heaps.get_mut(&heap_raw) {
+                let lo_u = (lo as usize).min(pages.len());
+                let hi_u = (hi as usize).min(pages.len());
+                for slot in &mut pages[lo_u..hi_u] {
+                    if *slot == real {
+                        *slot = 0;
+                    }
+                }
+            }
         }
     }
 }
@@ -6546,6 +6829,24 @@ fn shared_area_home(real: usize) -> bool {
         return false;
     }
     SHARED_AREA_SPANS.read().unwrap().as_ref().is_some_and(|m| m.contains_key(&real))
+}
+
+pub(crate) fn shared_area_overlaps(a: usize, b: usize) -> bool {
+    if a == b {
+        return true;
+    }
+    if SHARED_AREA_LIVE.load(Relaxed) == 0
+        || SHARED_AREA_FILTER[shared_filter_slot(a)].load(Acquire) == 0
+        || SHARED_AREA_FILTER[shared_filter_slot(b)].load(Acquire) == 0
+    {
+        return false;
+    }
+    let g = SHARED_AREA_SPANS.read().unwrap();
+    let Some(m) = g.as_ref() else { return false };
+    let (Some(&(ha, la, ha_end)), Some(&(hb, lb, hb_end))) = (m.get(&a), m.get(&b)) else {
+        return false;
+    };
+    ha == hb && la < hb_end && lb < ha_end
 }
 
 pub(crate) fn note_shared_area_barrier(real: usize) {
@@ -6586,6 +6887,112 @@ pub(crate) fn note_shared_area_barrier(real: usize) {
         layouts::uninitialise(old);
     }
 }
+
+/// Cached `ID3D12GraphicsCommandList7` raw pointer for `this` (game list), refreshed when
+/// `real_of(this)` changes.
+fn list7_raw_of(this: *mut c_void, real_this: *mut c_void) -> Option<*mut c_void> {
+    let lp = pre_list(this);
+    if lp.list7_for.load(Acquire) == real_this as usize {
+        let p = lp.list7_raw.load(Relaxed);
+        (!p.is_null()).then_some(p)
+    } else {
+        match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList7>() {
+            Ok(l7) => {
+                let raw = l7.as_raw();
+                *lp.list7_keep.lock().unwrap() = Some(l7);
+                lp.list7_raw.store(raw, Relaxed);
+                lp.list7_for.store(real_this as usize, Release);
+                Some(raw)
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+fn emit_inline_alias_reinit(l: &ID3D12GraphicsCommandList7, real: usize, is_depth: bool, follow_layout: Option<u32>) {
+    depth_alias::emit_global_flush(l);
+    let raw = real as *mut c_void;
+    let whole = D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() };
+    let (s1_layout, s1_acc, s1_flags) = if is_depth {
+        (D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_TEXTURE_BARRIER_FLAG_DISCARD)
+    } else {
+        (D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_TEXTURE_BARRIER_FLAG_NONE)
+    };
+    let mut b1 = D3D12_TEXTURE_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+        AccessAfter: s1_acc,
+        LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+        LayoutAfter: s1_layout,
+        pResource: std::mem::ManuallyDrop::new(unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned()),
+        Subresources: whole,
+        Flags: s1_flags,
+    };
+    unsafe {
+        l.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &b1 },
+        }]);
+        std::mem::ManuallyDrop::drop(&mut b1.pResource);
+    }
+    if let Some(after) = follow_layout.filter(|&a| a != u32::MAX && a != s1_layout.0 as u32) {
+        let mut b2 = D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: s1_acc,
+            AccessAfter: layout_access(after).unwrap_or(D3D12_BARRIER_ACCESS_COMMON),
+            LayoutBefore: s1_layout,
+            LayoutAfter: D3D12_BARRIER_LAYOUT(after as i32),
+            pResource: std::mem::ManuallyDrop::new(unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned()),
+            Subresources: whole,
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        unsafe {
+            l.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &b2 },
+            }]);
+            std::mem::ManuallyDrop::drop(&mut b2.pResource);
+        }
+    }
+}
+
+/// Record a non-barrier command (`ClearDepthStencilView`, `OMSetRenderTargets`, `Copy*`,
+/// `ResolveSubresource`, legacy `ALIASING`/`UAV`) touching an aliased depth parent or twin on
+/// `this`. If an overlapping sibling already ran earlier in `this`, emits an inline
+/// `UNDEFINED (+ DISCARD)` re-initialisation immediately before the command.
+pub(crate) fn note_list_alias_command(this: *mut c_void, real: usize, expected_layout: u32) {
+    if !depth_alias::any_live() || real == 0 {
+        return;
+    }
+    let real_this = real_of(this);
+    let Some((span, intra)) = depth_alias::record_touch(real_this as usize, real, expected_layout, false) else {
+        return;
+    };
+    if !intra {
+        return;
+    }
+    let Some(l7_raw) = list7_raw_of(this, real_this) else { return };
+    let Some(l) = (unsafe { ID3D12GraphicsCommandList7::from_raw_borrowed(&l7_raw) }) else { return };
+    if span.is_depth {
+        if unsafe { l.GetType() } != D3D12_COMMAND_LIST_TYPE_DIRECT {
+            depth_alias::COMPUTE_INTRA_SKIP.hit();
+            return;
+        }
+        let dsw = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
+        let follow = if expected_layout == u32::MAX || expected_layout == dsw { None } else { Some(expected_layout) };
+        emit_inline_alias_reinit(l, real, true, follow);
+        layouts::note_intra_reinit(real_this, real as *mut c_void, follow.unwrap_or(dsw));
+    } else {
+        let ua = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32;
+        let follow = if expected_layout == u32::MAX || expected_layout == ua { None } else { Some(expected_layout) };
+        emit_inline_alias_reinit(l, real, false, follow);
+        layouts::note_intra_reinit(real_this, real as *mut c_void, follow.unwrap_or(ua));
+    }
+}
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
 /// Whether stream's texture `t` at an address is the game's resource `d` made there: the same
@@ -6618,7 +7025,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     if let Some(&(lo, hi, f)) = GPU_USE.get() {
         if (lo..hi).contains(&va) {
             // The game's own description (console layout and flags: stream places the levels by them).
-            f(if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { GpuUse::Buffer { va, len: d.Width } } else { GpuUse::Texture { va, desc: unsafe { *desc } } });
+            f(if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { GpuUse::Buffer { va, len: d.Width } } else { GpuUse::Texture { va, desc: unsafe { *desc }, min_mip: 0 } });
         }
     }
     let mut real = std::ptr::null_mut();
@@ -6652,15 +7059,16 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     let cpu_fed = d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && d.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0;
     let layout = if cpu_fed { D3D12_BARRIER_LAYOUT_COMMON } else { layout };
     // A depth texture the console also lets shaders write (its unordered flag went in `pc_desc1`):
-    // a colour twin the shaders write (twin.rs).
-    let twin = twin::wanted(unsafe { (*desc).Flags.0 }, &d).then(|| twin::make(&dev, &d)).flatten();
-    if twin.is_some() && first(&TWIN_LINES, 400) {
-        host::log!("gfx: a depth twin for {va:#x}: {}x{}x{} format {} ({} levels), game layout {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels, layout.0);
-    }
+    // a colour twin the shaders write (twin.rs). When `VICTORY_DEPTH_ALIAS=1`, eligible depth
+    // parents and their single-plane colour twins are placed together on paired tier-2 aliasing
+    // heaps; otherwise the twin is made as a committed resource below.
+    let twin_wanted = twin::wanted(unsafe { (*desc).Flags.0 }, &d);
+    let mut twin: Option<twin::Twin> = None;
+    let orig_layout = layout;
     // It cannot start in the unordered or target layouts on a PC (error 524; the game traps on the
     // failure): with a twin it rests in the common one (the twin is live), else depth-write.
     let layout = if d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0 && twin::is_twin_layout(layout.0 as u32) {
-        if twin.is_some() {
+        if twin_wanted {
             D3D12_BARRIER_LAYOUT_COMMON
         } else {
             DEPTH_WRITTEN.hit();
@@ -6690,10 +7098,16 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
         Some(t) => {
             STREAMED.hit();
             real = t.into_raw();
+            if twin_wanted {
+                twin = twin::make(&dev, &d);
+            }
             S_OK
         }
         None => match if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { mem::buffer_made(va, d.Width, d.Flags) } else { mem::resource_made(va, len, d.Flags) } {
         mem::ResourceHome::Card if let Some((heap, offset, run_bytes)) = mem::area_shared_home(va) => {
+            if twin_wanted {
+                twin = twin::make(&dev, &d);
+            }
             if d.SampleDesc.Count > 1 {
                 mem::area_shared_fallback(va, mem::AreaFallback::Multisampled);
                 own(&mut real)
@@ -6753,20 +7167,43 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             }
         }
         mem::ResourceHome::Card => {
-            let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, init_layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
-            if hr.is_ok() {
-                card_owned("the game's resources", real);
-                mem::set_home(va as usize, home_len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
-                GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
-                if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-                    && mem::o3::area_card_on()
-                    && mem::region_at(va as usize).is_some_and(|r| r.what == "write-only placeholder area")
-                {
-                    o3b_arm_alloc = Some(len);
+            if twin_wanted && depth_alias::wants_pair(va, &d) {
+                if let Ok(Some((depth_raw, tw))) = depth_alias::try_create_pair(&dev, va, len, &d, init_layout, clear, &cast) {
+                    real = depth_raw;
+                    twin = Some(tw);
+                    mem::set_home(va as usize, home_len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                    GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
+                    S_OK
+                } else {
+                    twin = twin::make(&dev, &d);
+                    let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                    let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, init_layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
+                    if hr.is_ok() {
+                        card_owned("the game's resources", real);
+                        mem::set_home(va as usize, home_len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                        GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
+                    }
+                    hr
                 }
+            } else {
+                if twin_wanted {
+                    twin = twin::make(&dev, &d);
+                }
+                let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, init_layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
+                if hr.is_ok() {
+                    card_owned("the game's resources", real);
+                    mem::set_home(va as usize, home_len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                    GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
+                    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                        && mem::o3::area_card_on()
+                        && mem::region_at(va as usize).is_some_and(|r| r.what == "write-only placeholder area")
+                    {
+                        o3b_arm_alloc = Some(len);
+                    }
+                }
+                hr
             }
-            hr
         }
         // A buffer in a piece mem moved onto the card: the piece's own buffer from the offset (a
         // placed buffer would need Direct3D 12's 64 KiB line, which game addresses do not keep).
@@ -6776,6 +7213,9 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             S_OK
         }
         mem::ResourceHome::Upload { heap, offset, .. } => {
+            if twin_wanted {
+                twin = twin::make(&dev, &d);
+            }
             if offset % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64 != 0 {
                 host::log!("gfx: texture at {va:#x} ({}x{}, format {}) at offset {offset:#x} of its piece", d.Width, d.Height, d.Format.0);
                 host::stop!("gfx: a texture in a piece on the card off Direct3D 12's 64 KiB placement line (a card texture of its own)", own(&mut real))
@@ -6797,15 +7237,40 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
             // game makes there): a card texture of ours as the address's home, gone at release.
             None if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && mem::home(va).is_some() => {
                 IN_PLACE_TEXTURES.hit();
-                let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
-                if hr.is_ok() {
-                    card_owned("the game's textures made in place", real);
-                    mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
-                GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
-                    own_home = len;
+                if twin_wanted && depth_alias::wants_pair(va, &d) {
+                    if let Ok(Some((depth_raw, tw))) = depth_alias::try_create_pair(&dev, va, len, &d, layout, clear, &cast) {
+                        real = depth_raw;
+                        twin = Some(tw);
+                        mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                        GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
+                        own_home = len;
+                        S_OK
+                    } else {
+                        twin = twin::make(&dev, &d);
+                        let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                        let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
+                        if hr.is_ok() {
+                            card_owned("the game's textures made in place", real);
+                            mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                            GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
+                            own_home = len;
+                        }
+                        hr
+                    }
+                } else {
+                    if twin_wanted {
+                        twin = twin::make(&dev, &d);
+                    }
+                    let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                    let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
+                    if hr.is_ok() {
+                        card_owned("the game's textures made in place", real);
+                        mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                        GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
+                        own_home = len;
+                    }
+                    hr
                 }
-                hr
             }
             None => match mem::home(va) {
             // A buffer inside one home: that home's buffer from the address's offset.
@@ -6830,6 +7295,9 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                 S_OK
             }
             h => {
+                if twin_wanted {
+                    twin = twin::make(&dev, &d);
+                }
                 host::log!("gfx: resource at {va:#x}, {len} bytes, dim {} flags {:#x}: home {:?}", d.Dimension.0, d.Flags.0, h.map(|h| (h.offset, h.contiguous)));
                 host::stop!("gfx: a resource at a game address with no home of its own (not in the placeholder area, not a whole home; a card resource of its own)", own(&mut real))
             }
@@ -6840,6 +7308,20 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     if hr.is_err() {
         host::log!("gfx: resource at {va:#x} failed {hr:?}: dim {} {}x{}x{} format {} flags {:#x} layout {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Flags.0, layout.0);
         return hr;
+    }
+    if let Some(t) = &twin {
+        if first(&TWIN_LINES, 400) {
+            host::log!(
+                "gfx: a depth twin for {va:#x}: {}x{}x{} format {} ({} levels), game layout {}{}",
+                d.Width,
+                d.Height,
+                d.DepthOrArraySize,
+                d.Format.0,
+                d.MipLevels,
+                orig_layout.0,
+                if t.aliased { " (aliased)" } else { "" }
+            );
+        }
     }
     if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && unsafe { (*desc).Flags.0 } & 0x20000 != 0 {
         RING_HINTS.lock().unwrap().push(va);
@@ -7054,11 +7536,15 @@ fn submit(this: usize, game: &[usize]) -> (u64, u64, u64, u64, u64) {
             host::log!("gfx: submit on {} (signal {}, done {}): lists {names:?}, waits {waits:?}", object_name(real_of(this)), q.signalled.load(Relaxed) + 1, fence.GetCompletedValue());
         }
         let mut waited = Vec::new(); // lane I2 (diag): named on the idle before these lists
+        let mut max_sync_wait = 0u64;
         for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
             if passes::times_on() {
                 waited.push(worldpasses::wait_label(f.as_raw(), value));
             }
             if let Some(kind) = host::frames::copy_fence_kind(f.as_raw() as usize) {
+                if kind == host::frames::COPY_QUEUE_SYNC {
+                    max_sync_wait = max_sync_wait.max(value);
+                }
                 if f.GetCompletedValue() < value {
                     let t_wait = host::frames::qpc();
                     let (frame, _) = host::frames::copy_wait_observed(kind, value, t_wait);
@@ -7076,6 +7562,12 @@ fn submit(this: usize, game: &[usize]) -> (u64, u64, u64, u64, u64) {
         ring_ticks = host::frames::qpc().saturating_sub(tr0);
         // A PC list runs once at a time (Direct3D's rule; the console runs it again at once).
         sched::ran_before(&parts);
+        let part_lists: Vec<*mut c_void> = parts.iter().map(|p| p.list).collect();
+        let touched_win = writers::window_parts_touched(&part_lists);
+        static WIN_PART_GAME_WRITES: host::Counter = host::Counter::new("gfx: game submissions that wrote a streaming window part");
+        if !touched_win.is_empty() {
+            WIN_PART_GAME_WRITES.hit();
+        }
         // Diag: `VICTORY_SUBMITS_UPTO=<n>` executes the lists of the first n submissions only (the
         // signals still follow): a card hang bisected by submission.
         let upto = submits_upto();
@@ -7085,6 +7577,15 @@ fn submit(this: usize, game: &[usize]) -> (u64, u64, u64, u64, u64) {
         let run = EXECUTED.fetch_add(1, Relaxed) < upto;
         if !run && first(&EXECUTED_NOT, 8) {
             host::log!("gfx: a submission's lists left out (VICTORY_SUBMITS_UPTO={upto})");
+        }
+        let _win_gate = (!touched_win.is_empty()).then(writers::lock_window_part_gate);
+        if !touched_win.is_empty() {
+            for (sf, sv) in writers::pending_window_part_syncs(&touched_win) {
+                let hr = (v.Wait)(r, sf.as_raw(), sv);
+                if hr.is_err() {
+                    host::log!("gfx: window-part sync wait before submit failed {hr:?}");
+                }
+            }
         }
         // With the layout model off, the layouts these lists' whole-texture barriers left reach
         // their textures here, under the order lock stream's read-backs take: a read-back's
@@ -7110,9 +7611,10 @@ fn submit(this: usize, game: &[usize]) -> (u64, u64, u64, u64, u64) {
             host::log!("gfx: signal of a queue's own fence failed {hr:?}");
         }
         q.signalled.store(value, Release);
+        writers::ran(&part_lists, fence, value, max_sync_wait);
+        drop(_win_gate);
         frames::submitted(fence, value);
         sched::ran(&parts, fence, value);
-        writers::ran(&parts.iter().map(|p| p.list).collect::<Vec<_>>(), fence, value);
         for &l in game {
             let outs = std::mem::take(&mut *pre_list(l).copy_outs.lock().unwrap());
             if !outs.is_empty() {
@@ -7878,6 +8380,7 @@ unsafe extern "system" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipe
     p.variant.store(std::ptr::null_mut(), Relaxed);
     p.fade_on.store(false, Relaxed);
     p.forced_z.store(false, Relaxed);
+    p.bound_ib.store(0, Relaxed);
     // Pages of a recording that was not submitted: not on the card, back to the pool.
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
         s.put();
@@ -7938,6 +8441,11 @@ pub(crate) const OWNER_AT: usize = 1 << 63;
 fn views_log_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cfg!(debug_assertions) && std::env::var("VICTORY_VIEWS_LOG").as_deref() == Ok("1"))
+}
+
+#[inline]
+pub(crate) fn views_facts_needed() -> bool {
+    tables_tracked()
 }
 
 #[inline]
@@ -8143,6 +8651,9 @@ fn engine_apply(list: *mut c_void, compute: bool) {
             srv(r, i, va);
         }
         for (vi, &(_, i, kind, addr, gpu, _)) in st.views_buf.iter().enumerate() {
+            if kind == 2 && addr != 0 {
+                writers::note_list_window_write(r, addr);
+            }
             if vi < 64 && (a.views_dirty >> vi) & 1 == 0 {
                 continue;
             }
@@ -8205,17 +8716,44 @@ pub(crate) fn card_range(addr: u64, bytes: u64) -> (u64, u64) {
     }
 }
 
+/// Like `card_range`, and also returns the backing real `ID3D12Resource*` when the home is a
+/// buffer so `list_index_buffer` can record `bound_ib` for draw-time `states::read(..., INDEX_BUFFER)`.
+/// Note: D3D12 does NOT access or promote a buffer at `IASetIndexBuffer` alone — only when an
+/// indexed draw (`DrawIndexedInstanced` / `ExecuteIndirect(DrawIndexed)`) executes.
+fn card_range_with_resource(addr: u64, bytes: u64) -> (u64, u64, *mut c_void) {
+    if addr == 0 {
+        let (a, n) = card_range(0, bytes);
+        return (a, n, std::ptr::null_mut());
+    }
+    let home = mem::home_covering_lent(addr, bytes.max(1), mem::Access::Read)
+        .or_else(|| mem::home_covering_lent(addr, 1, mem::Access::Read));
+    if let Some(h) = home {
+        if h.is_buffer() {
+            mem::card_reads_lent(&h, bytes, mem::Use::Bind);
+            return (h.gpu, bytes, h.resource());
+        }
+    }
+    let (a, n) = card_range(addr, bytes);
+    (a, n, std::ptr::null_mut())
+}
+
 // exe: C-01#17 (list slots 47, 48 = Direct3D 12's 43, 44)
 /// Slot 47, IASetIndexBuffer: the index buffer at its home (input assembly stays real: a
 /// DrawIndexed program's vertex index is the raw index).
 unsafe extern "system" fn list_index_buffer(this: *mut c_void, v: *const D3D12_INDEX_BUFFER_VIEW) {
     let _ours = crate::ours_sampled(59, "list_index_buffer");
+    let mut ib_res = std::ptr::null_mut();
     let real = (!v.is_null()).then(|| {
         let mut d = unsafe { *v };
-        (d.BufferLocation, d.SizeInBytes) = { let (a, n) = card_range(d.BufferLocation, d.SizeInBytes as u64); (a, n as u32) };
+        (d.BufferLocation, d.SizeInBytes) = {
+            let (a, n, res) = card_range_with_resource(d.BufferLocation, d.SizeInBytes as u64);
+            ib_res = res;
+            (a, n as u32)
+        };
         d.Format = pcrange::format(d.Format, "an index buffer");
         d
     });
+    pre_list(this).bound_ib.store(ib_res as usize, Relaxed);
     unsafe {
         let (vt, r) = pc::<List>(this);
         (vt.IASetIndexBuffer)(r, real.as_ref().map_or(std::ptr::null(), |d| d as *const _))
@@ -8242,7 +8780,10 @@ unsafe extern "system" fn list_vertex_buffers(this: *mut c_void, start: u32, n: 
         }
     }
     for v in vs.iter_mut() {
-        (v.BufferLocation, v.SizeInBytes) = { let (a, n) = card_range(v.BufferLocation, v.SizeInBytes as u64); (a, n as u32) };
+        (v.BufferLocation, v.SizeInBytes) = {
+            let (a, n) = card_range(v.BufferLocation, v.SizeInBytes as u64);
+            (a, n as u32)
+        };
     }
     unsafe {
         let (vt, r) = pc::<List>(this);
@@ -8317,6 +8858,14 @@ unsafe extern "system" fn list_draw_indexed(this: *mut c_void, idx: u32, insts: 
     rect_draw(this, 0, true);
     bound_views(this);
     label(this, false);
+    // An indexed draw accesses the currently bound index buffer (promoting from COMMON or
+    // requiring a transition out of COPY_DEST when the index buffer lives in a shared single-
+    // resource pool). Fed here rather than at IASetIndexBuffer so unbound/undrawn sets never
+    // fabricate a promotion and writes between bind and draw still transition cleanly.
+    let ib = pre_list(this).bound_ib.load(Relaxed) as *mut c_void;
+    if !ib.is_null() {
+        states::read(this, ib, D3D12_RESOURCE_STATE_INDEX_BUFFER.0);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
         let _part = part(205, "part the driver's draw");
@@ -8844,6 +9393,7 @@ unsafe extern "system" fn list_copy_memory(this: *mut c_void, dst: u64, src: u64
     bufwrites::record(dst, bytes, bufwrites::KIND_BUFFER_COPY);
     unsafe {
         let (v, r) = pc::<List>(this);
+        writers::touch(r, d.resource.as_raw());
         (v.CopyBufferRegion)(r, d.resource.as_raw(), d.offset, s.resource.as_raw(), s.offset, bytes)
     }
 }
@@ -8873,9 +9423,16 @@ unsafe extern "system" fn list_allocate(this: *mut c_void, bytes: u32, align: u3
         None => {
             let len = (size + align).max(UPLOAD_CHUNK).next_multiple_of(1 << 16);
             let Some(dev) = device() else { return std::ptr::null_mut() };
-            let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+            let (props, init_state, gpu_upload) = mem::gpu_upload_heap(&dev);
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: if gpu_upload { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+                ..Default::default()
+            };
             let mut r: Option<ID3D12Resource> = None;
-            let made = unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r) };
+            let made = unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, init_state, None, &mut r) };
             let Some(r) = made.ok().and(r) else {
                 host::log!("gfx: list slot 148: an upload buffer of {len} bytes refused");
                 return std::ptr::null_mut();
@@ -8954,6 +9511,7 @@ unsafe extern "system" fn list_resolve_query(this: *mut c_void, heap: *mut c_voi
     unsafe {
         let (v, r) = pc::<List>(this);
         let Some(ty) = pcrange::query_type(ty) else { return };
+        writers::touch(r, d);
         states::write(this, d, D3D12_RESOURCE_STATE_COPY_DEST.0);
         (v.ResolveQueryData)(r, real_of(heap), ty, start, n, d, doff);
     }
@@ -9142,8 +9700,67 @@ unsafe extern "system" fn list_copy_buffer_region(this: *mut c_void, dst: *mut c
             // The game copies its indirect records into the pool and executes from it with no
             // barrier, as the console allows (gate5i to gate6w2: errors 538 and 527): the states
             // the debug layer holds, from the one model.
+            if s == d {
+                // D3D12 forbids CopyBufferRegion with pDstBuffer == pSrcBuffer because the same
+                // resource cannot be simultaneously COPY_SOURCE and COPY_DEST (error 538). Bounce
+                // through a temporary DEFAULT buffer held alive until this list's submission ends.
+                static SAME_RES_COPIES: host::Counter = host::Counter::new("gfx: CopyBufferRegion calls where src and dst share one real buffer (bounced through scratch)");
+                SAME_RES_COPIES.hit();
+                if let Some(dev) = device() {
+                    let desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: k.max(4),
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    };
+                    let mut tmp: Option<ID3D12Resource> = None;
+                    if dev.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut tmp,
+                    ).is_ok() {
+                        if let Some(tmp) = tmp {
+                            let traw = tmp.as_raw();
+                            states::read(this, s, D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+                            (v.CopyBufferRegion)(r, traw, 0, s, soff, k);
+                            let mut bar = D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(Some(tmp.clone())),
+                                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    }),
+                                },
+                            };
+                            (v.ResourceBarrier)(r, 1, &bar);
+                            std::mem::ManuallyDrop::drop(&mut bar.Anonymous.Transition);
+                            states::write(this, d, D3D12_RESOURCE_STATE_COPY_DEST.0);
+                            writers::touch(r, d);
+                            if !is_split(dst) {
+                                note_shared_area_barrier(d as usize);
+                            }
+                            (v.CopyBufferRegion)(r, d, doff, traw, 0, k);
+                            pre_list(this).held.lock().unwrap().push(Arc::new(Held { objs: vec![tmp.into()], alias_reals: Vec::new(), then: None }));
+                            done += k;
+                            n -= k;
+                            continue;
+                        }
+                    }
+                }
+            }
             states::read(this, s, D3D12_RESOURCE_STATE_COPY_SOURCE.0);
             states::write(this, d, D3D12_RESOURCE_STATE_COPY_DEST.0);
+            writers::touch(r, d);
             if !is_split(dst) {
                 note_shared_area_barrier(d as usize);
             }
@@ -9224,9 +9841,15 @@ unsafe extern "system" fn list_copy_texture_region(this: *mut c_void, dst: *cons
         note_placed_footprint_copy(dst);
         let (v, r) = pc::<List>(this);
         let raw = |l: &D3D12_TEXTURE_COPY_LOCATION| l.pResource.as_ref().map_or(std::ptr::null_mut(), |p| p.as_raw());
-        states::read(this, raw(&s), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
-        states::write(this, raw(&d), D3D12_RESOURCE_STATE_COPY_DEST.0);
-        writers::touch(r, raw(&d));
+        let (dr, sr) = (raw(&d), raw(&s));
+        states::read(this, sr, D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        states::write(this, dr, D3D12_RESOURCE_STATE_COPY_DEST.0);
+        writers::touch(r, dr);
+        note_list_alias_command(this, sr as usize, D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32);
+        note_list_alias_command(this, dr as usize, D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32);
+        if !depth_alias::is_tracked(dr as usize) {
+            note_shared_area_barrier(dr as usize);
+        }
         (v.CopyTextureRegion)(r, &d, x, y, z, &s, bx);
     }
 }
@@ -9245,11 +9868,16 @@ unsafe extern "system" fn list_copy_resource(this: *mut c_void, dst: *mut c_void
         }
         note_whole_buffer_copy(dst);
         let (v, r) = pc::<List>(this);
-        states::read(this, real_of(src), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
-        states::write(this, real_of(dst), D3D12_RESOURCE_STATE_COPY_DEST.0);
-        writers::touch(r, real_of(dst));
-        note_shared_area_barrier(real_of(dst) as usize);
-        (v.CopyResource)(r, real_of(dst), real_of(src));
+        let (dr, sr) = (real_of(dst), real_of(src));
+        states::read(this, sr, D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        states::write(this, dr, D3D12_RESOURCE_STATE_COPY_DEST.0);
+        writers::touch(r, dr);
+        note_list_alias_command(this, sr as usize, D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32);
+        note_list_alias_command(this, dr as usize, D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32);
+        if !depth_alias::is_tracked(dr as usize) {
+            note_shared_area_barrier(dr as usize);
+        }
+        (v.CopyResource)(r, dr, sr);
     }
 }
 // exe: X-699 (list slot 19, +0x98)
@@ -9272,6 +9900,8 @@ unsafe extern "system" fn list_resolve(this: *mut c_void, dst: *mut c_void, dsub
     unsafe {
         let (v, r) = pc::<List>(this);
         writers::touch(r, rd);
+        note_list_alias_command(this, rs as usize, D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE.0 as u32);
+        note_list_alias_command(this, rd as usize, D3D12_BARRIER_LAYOUT_RESOLVE_DEST.0 as u32);
         (v.ResolveSubresource)(r, rd, dsub, rs, ssub, f)
     }
 }
@@ -9476,8 +10106,21 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
         if !aliasing && kind_of(w[1] as *mut c_void) == Some(Kind::Resource) {
             if let Some(parts) = pre_resource(w[1] as *mut c_void).parts_arc() {
                 let uav = w[0] as u32 == D3D12_RESOURCE_BARRIER_TYPE_UAV.0 as u32;
+                let win_write = uav
+                    || ((((w[2] >> 32) as u32) | (w[3] as u32))
+                        & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0
+                            | D3D12_RESOURCE_STATE_COPY_DEST.0
+                            | D3D12_RESOURCE_STATE_STREAM_OUT.0) as u32
+                        != 0);
                 // (A part on an upload heap keeps GENERIC_READ for life: no transition there.)
-                for p in parts.iter().filter(|p| p.card || uav || states::holds(this, p.res.as_raw())) {
+                for p in parts.iter() {
+                    let is_win = writers::is_window_part_raw(p.res.as_raw() as usize);
+                    if p.card || (is_win && win_write) {
+                        writers::touch(real_of(this), p.res.as_raw());
+                    }
+                    if !(p.card || uav || states::holds(this, p.res.as_raw())) {
+                        continue;
+                    }
                     w[1] = p.res.as_raw() as usize;
                     if !uav {
                         let Some(b) = states::game_transition(this, w[1] as *mut c_void, (w[2] >> 32) as u32 as i32, w[3] as u32 as i32) else { continue };
@@ -9503,7 +10146,13 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
             }
             LEGACY_TEXTURE.hit();
             // The states the texture's flags allow (as slot 26 does for the others), then their layouts.
-            let fl = unsafe { ID3D12Resource::from_raw_borrowed(&real_of(o)) }.map_or(0, |r| unsafe { r.GetDesc() }.Flags.0);
+            // Preserve ALLOW_UNORDERED_ACCESS for twinned depth textures so `list_enhanced_barriers`
+            // routes transitions into/out of UAV through `twin::rewrite`.
+            let real_tex = real_of(o);
+            let mut fl = unsafe { ID3D12Resource::from_raw_borrowed(&real_tex) }.map_or(0, |r| unsafe { r.GetDesc() }.Flags.0);
+            if twin::ANY.load(Relaxed) && twin::of(real_tex as usize).is_some() {
+                fl |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+            }
             // Risk (lane S, round 3f): a simultaneous-access texture decays to COMMON at an
             // ExecuteCommandLists' end under legacy transitions, and does not as an enhanced one.
             if fl & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 != 0 {
@@ -9533,7 +10182,11 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
             if on_shared(w[1]) && on_shared(w[2]) && (w[1] != 0 || w[2] != 0) {
                 SHARED_AREA_ALIASING.hit();
                 if w[2] != 0 {
-                    note_shared_area_barrier(w[2]);
+                    if depth_alias::is_tracked(w[2]) {
+                        note_list_alias_command(this, w[2], u32::MAX);
+                    } else {
+                        note_shared_area_barrier(w[2]);
+                    }
                 }
             } else {
                 // Most of ours are committed resources, which the PC refuses in an aliasing barrier
@@ -9549,6 +10202,9 @@ unsafe extern "system" fn list_barrier(this: *mut c_void, n: u32, b: *const D3D1
                 // A depth texture's shader writes are its twin's; another without the flag
                 // takes none (the barrier for every resource).
                 w[1] = twin::of(w[1]).filter(|t| t.resources().count() == 1).and_then(|t| t.resources().next().map(|r| r.as_raw() as usize)).unwrap_or(0);
+                if w[1] != 0 && depth_alias::is_tracked(w[1]) {
+                    note_list_alias_command(this, w[1], D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32);
+                }
             } else if !uav {
                 let before = pcrange::legal_for((w[2] >> 32) as u32 as i32, d.Flags.0, false);
                 let after = pcrange::legal_for(w[3] as u32 as i32, d.Flags.0, false);
@@ -9852,10 +10508,44 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
     // Entries copied as words: globals 2, textures 8 (resource word 3), buffers 5 (resource word 2, then
     // offset and size); a group is {u32 type, u32 count, pointer}.
     let groups = unsafe { std::slice::from_raw_parts(groups, n as usize) };
+    // Never batch two overlapping `depth_alias` resources into a single `Barrier()` call (which
+    // would execute simultaneously and interleave `leave_batch` / `sc.out` / `enter_batch`).
+    if depth_alias::any_live() {
+        let mut tex_reals: Vec<usize> = Vec::new();
+        for g in groups {
+            if g[0] as u32 == 1 {
+                let count = (g[0] >> 32) as usize;
+                let src = unsafe { std::slice::from_raw_parts(g[1] as *const u64, 8 * count) };
+                for raw_e in src.chunks(8) {
+                    let r = real_of(raw_e[3] as *mut c_void) as usize;
+                    if r != 0 {
+                        tex_reals.push(r);
+                    }
+                }
+            }
+        }
+        if depth_alias::has_overlapping_pair(&tex_reals) {
+            for g in groups {
+                let (ty, count, at) = (g[0] as u32, (g[0] >> 32) as u32, g[1]);
+                if ty == 1 && count > 1 {
+                    for i in 0..count as usize {
+                        let single = [1u64 | (1u64 << 32), at + (i * 64) as u64];
+                        unsafe { list_enhanced_barriers(this, 1, &single) };
+                    }
+                } else {
+                    unsafe { list_enhanced_barriers(this, 1, g) };
+                }
+            }
+            return;
+        }
+    }
     let mut scratch = BarrierScratchGuard::take();
     let sc = &mut *scratch.0;
     // Depth twins' copies (twin.rs): before the batch, after it.
-    let mut twin_ops: Vec<(twin::Op, ID3D12Resource, Arc<twin::Twin>, [u64; 3], Vec<([u64; 3], u32)>)> = Vec::new();
+    let mut twin_ops: Vec<(twin::Op, ID3D12Resource, Arc<twin::Twin>, [u64; 3], Vec<([u64; 3], u32)>, bool)> = Vec::new();
+    // Intra-list `depth_alias` re-initialisations emitted immediately before `sc.out`.
+    let mut intra_pre: Vec<(usize, bool)> = Vec::new();
+    let mut intra_flush = false;
     let layouts_active = layouts::on();
     let track_own = cfg!(debug_assertions) || !layouts_active;
     let draw_facts_on = draw_facts_wanted();
@@ -9923,6 +10613,14 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                     let mut sent_overflow: Vec<usize> = Vec::new();
                     for p in parts.iter().filter(|p| p.card) {
                         let pr = p.res.as_raw() as usize;
+                        if !touched_stack[..touched_len].contains(&pr) && !touched_overflow.contains(&pr) {
+                            if touched_len < touched_stack.len() {
+                                touched_stack[touched_len] = pr;
+                                touched_len += 1;
+                            } else {
+                                touched_overflow.push(pr);
+                            }
+                        }
                         if sent_stack[..sent_len].contains(&pr) || sent_overflow.contains(&pr) {
                             continue;
                         }
@@ -9938,6 +10636,25 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                         sc.words.extend_from_slice(&buf);
                     }
                     if parts.iter().any(|p| !p.card) {
+                        let win_write = ((raw_e[1] as u32) | ((raw_e[1] >> 32) as u32))
+                            & (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                                | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                                | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
+                                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0) as u32
+                            != 0;
+                        if win_write {
+                            for p in parts.iter().filter(|p| !p.card) {
+                                let pr = p.res.as_raw() as usize;
+                                if writers::is_window_part_raw(pr) && !touched_stack[..touched_len].contains(&pr) && !touched_overflow.contains(&pr) {
+                                    if touched_len < touched_stack.len() {
+                                        touched_stack[touched_len] = pr;
+                                        touched_len += 1;
+                                    } else {
+                                        touched_overflow.push(pr);
+                                    }
+                                }
+                            }
+                        }
                         BUFFER_BARRIERS_PC.hit();
                         // A side with sync NONE takes SYNC_ALL, its access as given (as a buffer's
                         // below): the home was accessed earlier in the submission through other windows.
@@ -9995,7 +10712,7 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                         if op == twin::Op::Leave {
                             leave_idx = Some(twin_ops.len());
                         }
-                        twin_ops.push((op, unsafe { typed::<ID3D12Resource>(o) }.clone(), t, sub, Vec::new()));
+                        twin_ops.push((op, unsafe { typed::<ID3D12Resource>(o) }.clone(), t, sub, Vec::new(), false));
                     }
                 } else if is_twin_side {
                     // A target or unordered layout on a texture whose flag for it went in
@@ -10117,17 +10834,58 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
                 SYNC_NONE.hit();
             }
             let mut discard_added = false;
-            if ty == 1 && undefined_discard() {
-                note_shared_area_barrier(e[3] as usize);
+            if ty == 1 {
+                let real_u = e[3] as usize;
                 let (lb, la) = (e[2] as u32, (e[2] >> 32) as u32);
-                let target = la == D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32 || la == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
-                if lb == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32 && target && e[1] as u32 == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 && e[7] as u32 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32 == 0 {
-                    if !discard_first_only() || layouts::first_discard(e[3] as *mut c_void, [e[4], e[5], e[6]]) {
-                        e[7] |= D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32 as u64;
-                        discard_added = true;
-                        UNDEFINED_DISCARDS.hit();
+                if let Some(span) = depth_alias::span_of(real_u) {
+                    let dsw = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
+                    let ua = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32;
+                    let undef = D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32;
+                    let common = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+                    let discard_flag = D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32;
+                    if let Some(idx) = leave_idx {
+                        // `Op::Leave` runs `twin::leave_batch` right before `sc.out`. Record the
+                        // depth touch *before* `layouts::note_with_shape` so an intra-list eviction
+                        // sets `first = UNDEF` / `last = COMMON` and prevents `layouts::fixup` from
+                        // touching this evicted depth ahead of the list.
+                        let depth_intra = depth_alias::record_touch(real_this as usize, real_u, common, false).is_some_and(|(_, intra)| intra);
+                        twin_ops[idx].5 = depth_intra;
+                        if depth_intra && layouts_active {
+                            layouts::note_intra_reinit(real_this, real_u as *mut c_void, common);
+                        }
                     } else {
-                        UNDEFINED_KEPT.hit();
+                        if lb == undef && span.is_depth && la == dsw && (e[7] as u32 & discard_flag) == 0 {
+                            e[7] |= discard_flag as u64;
+                            discard_added = true;
+                        }
+                        let whole_sub = e[4] as u32 == u32::MAX && (e[4] >> 32) as u32 == 0;
+                        let already_reinit = lb == undef && whole_sub && (!span.is_depth || (la == dsw && (e[7] as u32 & discard_flag) != 0));
+                        let intra = depth_alias::record_touch(real_this as usize, real_u, lb, already_reinit).is_some_and(|(_, intra)| intra);
+                        if intra {
+                            if !already_reinit {
+                                intra_pre.push((real_u, span.is_depth));
+                                if layouts_active {
+                                    layouts::note_intra_reinit(real_this, real_u as *mut c_void, if span.is_depth { dsw } else { ua });
+                                }
+                            } else {
+                                intra_flush = true;
+                                if layouts_active {
+                                    layouts::note_intra_reinit(real_this, real_u as *mut c_void, undef);
+                                }
+                            }
+                        }
+                    }
+                } else if undefined_discard() {
+                    note_shared_area_barrier(real_u);
+                    let target = la == D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32 || la == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
+                    if lb == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32 && target && e[1] as u32 == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 && e[7] as u32 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32 == 0 {
+                        if !discard_first_only() || layouts::first_discard(e[3] as *mut c_void, [e[4], e[5], e[6]]) {
+                            e[7] |= D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32 as u64;
+                            discard_added = true;
+                            UNDEFINED_DISCARDS.hit();
+                        } else {
+                            UNDEFINED_KEPT.hit();
+                        }
                     }
                 }
             }
@@ -10138,7 +10896,8 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
             if ty == 1 && layouts_active {
                 // The layout model (lane S, round 3): sent from the layout this list left each
                 // subresource in, where it touched it before; else the game's, checked at submit.
-                let rp = try_pre_resource(o);
+                let same_res = e[3] == real_o as u64;
+                let rp = same_res.then(|| try_pre_resource(o)).flatten();
                 let made = match rp.map_or(0, |r| r.layout.load(Relaxed)) {
                     0 => D3D12_BARRIER_LAYOUT_COMMON.0 as u32,
                     l => l - 1,
@@ -10215,47 +10974,51 @@ unsafe extern "system" fn list_enhanced_barriers(this: *mut c_void, n: u32, grou
     if sc.out.is_empty() {
         return;
     }
-    let lp = pre_list(this);
-    let l7_raw = if lp.list7_for.load(Acquire) == real_this as usize {
-        let p = lp.list7_raw.load(Relaxed);
-        (!p.is_null()).then_some(p)
-    } else {
-        match unsafe { typed::<List>(this) }.cast::<ID3D12GraphicsCommandList7>() {
-            Ok(l7) => {
-                let raw = l7.as_raw();
-                *lp.list7_keep.lock().unwrap() = Some(l7);
-                lp.list7_raw.store(raw, Relaxed);
-                lp.list7_for.store(real_this as usize, Release);
-                Some(raw)
-            }
-            Err(_) => None,
-        }
-    };
+    let l7_raw = list7_raw_of(this, real_this);
     if let Some(raw) = l7_raw {
         if let Some(l) = unsafe { ID3D12GraphicsCommandList7::from_raw_borrowed(&raw) } {
             if !twin_ops.is_empty() {
-                let leaves: Vec<(&ID3D12Resource, &twin::Twin, [u64; 3], &[([u64; 3], u32)])> = twin_ops
+                let leaves: Vec<(&ID3D12Resource, &twin::Twin, [u64; 3], &[([u64; 3], u32)], bool)> = twin_ops
                     .iter()
                     .filter(|(op, ..)| *op == twin::Op::Leave)
-                    .map(|(_, d, t, sub, leave_subs)| (d, t.as_ref(), *sub, leave_subs.as_slice()))
+                    .map(|(_, d, t, sub, leave_subs, depth_intra)| (d, t.as_ref(), *sub, leave_subs.as_slice(), *depth_intra))
                     .collect();
                 if !leaves.is_empty() {
-                    twin::leave_batch(l, &leaves);
+                    twin::leave_batch(real_this, l, &leaves);
                 }
+            }
+            if !intra_pre.is_empty() {
+                let is_direct = unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT;
+                let mut flushed = false;
+                for &(real_u, is_depth) in &intra_pre {
+                    if is_depth && !is_direct {
+                        depth_alias::COMPUTE_INTRA_SKIP.hit();
+                    } else {
+                        emit_inline_alias_reinit(l, real_u, is_depth, None);
+                        flushed = true;
+                    }
+                }
+                if !flushed {
+                    depth_alias::emit_global_flush(l);
+                }
+            } else if intra_flush {
+                depth_alias::emit_global_flush(l);
             }
             unsafe { (Interface::vtable(l).Barrier)(raw, sc.out.len() as u32, sc.out.as_ptr() as *const D3D12_BARRIER_GROUP) };
             if !twin_ops.is_empty() {
                 let enters: Vec<(&ID3D12Resource, &twin::Twin, [u64; 3])> = twin_ops
                     .iter()
                     .filter(|(op, ..)| *op == twin::Op::Enter)
-                    .map(|(_, d, t, sub, _)| (d, t.as_ref(), *sub))
+                    .map(|(_, d, t, sub, ..)| (d, t.as_ref(), *sub))
                     .collect();
                 if !enters.is_empty() {
-                    twin::enter_batch(l, &enters);
+                    twin::enter_batch(real_this, l, &enters);
                 }
-                for (op, _, t, _, _) in &twin_ops {
-                    if *op == twin::Op::Inside {
-                        twin::inside(l, t);
+                for (op, _, t, ..) in &twin_ops {
+                    match *op {
+                        twin::Op::Inside => twin::inside(real_this, l, t),
+                        twin::Op::ActivateTwin => twin::activate_twin(real_this, l, t),
+                        _ => {}
                     }
                 }
             }
@@ -10485,6 +11248,9 @@ unsafe extern "system" fn list_compute_root_uav(this: *mut c_void, root: u32, ad
     }
     unsafe {
         let (v, r) = pc::<List>(this);
+        if addr != 0 {
+            writers::note_list_window_write(r, addr);
+        }
         (v.SetComputeRootUnorderedAccessView)(r, root, gpu)
     }
 }
@@ -10500,6 +11266,9 @@ unsafe extern "system" fn list_graphics_root_uav(this: *mut c_void, root: u32, a
     }
     unsafe {
         let (v, r) = pc::<List>(this);
+        if addr != 0 {
+            writers::note_list_window_write(r, addr);
+        }
         (v.SetGraphicsRootUnorderedAccessView)(r, root, gpu)
     }
 }
@@ -10555,6 +11324,9 @@ unsafe extern "system" fn list_clear_depth(this: *mut c_void, h: D3D12_CPU_DESCR
         let Some(h) = dest(h) else { return };
         LAST_DS_CLEAR.set((h.ptr, flags.0, stencil, n));
         writers::through(r, &[h.ptr]);
+        if let Some(real) = dsv_aliased_lookup(h.ptr) {
+            note_list_alias_command(this, real, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32);
+        }
         for (k, at) in clear_rects(n, rects) {
             (v.ClearDepthStencilView)(r, h, D3D12_CLEAR_FLAGS(flags.0 & 3), depth, stencil, k, at)
         }
@@ -10622,6 +11394,9 @@ unsafe extern "system" fn list_render_targets(this: *mut c_void, n: u32, rts: *c
         present::note_bound_rtvs(&hs);
         if let Some(d) = d {
             writers::through(real_of(this), &[d.ptr]);
+            if let Some(real) = dsv_aliased_lookup(d.ptr) {
+                note_list_alias_command(this, real, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32);
+            }
         }
         let m = RTV_FORMATS.lock().unwrap();
         let mut f = [0u32; 8];

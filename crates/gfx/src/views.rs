@@ -82,6 +82,12 @@ pub(crate) struct Views {
     next: AtomicU32,
     /// The ring's game slots [lo, hi), once known.
     ring: OnceLock<(usize, usize)>,
+    /// Fast lock-free ring slot bounds (`ring_hi == 0` until `set_view_ring` runs).
+    ring_lo: std::sync::atomic::AtomicUsize,
+    ring_hi: std::sync::atomic::AtomicUsize,
+    /// When the ring is unfolded (`host_ring == b - a` and `chunks` is `None`), equals
+    /// `(host_slots() - host_ring) + 1` (`0` = not yet set or folded ring).
+    ring_unfolded_base_plus1: AtomicU32,
     /// The host ring's slots (a whole number of the game's chunks; the game ring's size where
     /// it fits): game ring slot i is host ring slot i mod this.
     host_ring: OnceLock<usize>,
@@ -91,8 +97,9 @@ pub(crate) struct Views {
     /// (lane I2) A folded ring's host chunks, given per game chunk at its first use (ring.rs).
     chunks: OnceLock<ring::Chunks>,
     /// The slot table (t2 in REMAINDER_SPACE, agreed with lane D): one u32 per game slot, the host
-    /// slot behind it (u32::MAX: none yet), for programs that index the view heap directly.
-    slot_table: ID3D12Resource,
+    /// slot behind it (u32::MAX: none yet), for legacy lifter programs that index the view heap directly.
+    /// Omitted in engine runs (outside unit tests) where `engine::SLOT_TABLE[REMAP]` owns remapping.
+    slot_table: Option<ID3D12Resource>,
     slot_ptr: usize,
     /// Host slots gfx has put a view in (a bit each): a copy from one it never wrote hands the
     /// card a stale or never-made descriptor.
@@ -112,17 +119,13 @@ pub(crate) struct Views {
     /// exact `tid` last materialized into `mirror_cpu[th]` (0 when released). Lazily allocated
     /// only in `Shadow` mode so `Off`/`On` pay zero memory.
     twin_shadow_tid: OnceLock<Box<[AtomicU32]>>,
-    /// Per game slot: `(twin_id, pending_id)` co-located in one 8-byte pair (two independent
-    /// `AtomicU32`s in the same cacheline: plain non-locked stores, zero `LOCK CMPXCHG`, half
-    /// the cacheline touches on `copy_record`).
-    slot_meta: Box<[(AtomicU32, AtomicU32)]>,
-    /// Per game slot, one byte: `KEPT_NONE` iff `slot_meta[s].1 == 0`, else `KEPT_CLEAN` (the
+    /// Per game slot, one byte: `KEPT_NONE` iff `engine::SlotShadow::pending_id == 0`, else `KEPT_CLEAN` (the
     /// kept view needed no remake when it was stored) or `KEPT_DUE` (it did: a null view, or one
     /// whose texture's home changed). A byte each, so a store is a plain store: the inlined copy
     /// makes no locked instruction between its stores to write-combined memory when a slot's
-    /// kind changes. Lets `engine::fill_holes` skip `slot_meta` loads on all buffer slots.
+    /// kind changes. Lets `engine::fill_holes` skip `SlotShadow` loads on all buffer slots.
     /// `KEPT_DUE` may be set where the slot's view is not due (a store raced a check): the slot
-    /// is then looked at one by one, which reads `slot_meta` and decides. It is never clear
+    /// is then looked at one by one, which reads `SlotShadow::pending_id` and decides. It is never clear
     /// where a block's stamp (`slot_kept_blocks`) says the block was checked.
     slot_kept: Box<[std::sync::atomic::AtomicU8]>,
     /// Per 64 game slots: `(invalidations << 32) | stamp`. `stamp` is the low half of
@@ -141,6 +144,15 @@ pub(crate) struct Views {
     /// when no list in flight can still read it (X-715: the game reuses a ring chunk once the
     /// fence of its last submission has passed, about two frames).
     spare: std::sync::Mutex<std::collections::VecDeque<(u32, u64)>>,
+    /// Dedicated quarantine queue for retired immutable COW host slots (`VICTORY_DESC_ALIAS`),
+    /// kept separate from `spare` to eliminate lock contention with `gfx-twin-gc` and preserve
+    /// deterministic legacy twin-spare recycling.
+    cow_spare: std::sync::Mutex<std::collections::VecDeque<(u32, u64)>>,
+    /// Strong reference count per immutable COW host slot below `ring_base` (`0` = not a live COW
+    /// slot / in quarantine; `>= 1` = owned by that many persistent table or CPU-only heap slots;
+    /// ring slots alias via `SLOT_TABLE[REMAP]` without bumping `slot_refs` and rely on the
+    /// `SPARE_AFTER`-present quarantine when the last strong owner releases the slot).
+    slot_refs: Box<[AtomicU32]>,
 }
 
 /// `Views::slot_kept`: the slot keeps no view; one that needed no remake when stored; one that is due.
@@ -182,17 +194,22 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
     let host: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&d) }?;
     mem::ledger::descriptors("gfx: the view table's heap", &host);
     let mirror: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, ..d }) }?;
-    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-    let tdesc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: slots as u64 * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
-        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+    let (slot_table, slot_ptr) = if !crate::engine::on() || cfg!(test) {
+        let (props, init_state, _) = mem::gpu_upload_heap(dev);
+        let tdesc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: slots as u64 * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut table: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &tdesc, init_state, None, &mut table) }?;
+        let slot_table = table.unwrap();
+        let mut slot_ptr = std::ptr::null_mut();
+        unsafe { slot_table.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut slot_ptr)) }?;
+        unsafe { std::ptr::write_bytes(slot_ptr as *mut u8, 0xff, slots * 4) };
+        (Some(slot_table), slot_ptr as usize)
+    } else {
+        (None, 0)
     };
-    let mut table: Option<ID3D12Resource> = None;
-    unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &tdesc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut table) }?;
-    let slot_table = table.unwrap();
-    let mut slot_ptr = std::ptr::null_mut();
-    unsafe { slot_table.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut slot_ptr)) }?;
-    unsafe { std::ptr::write_bytes(slot_ptr as *mut u8, 0xff, slots * 4) };
     let v = Views {
         base,
         slots,
@@ -206,22 +223,26 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         map: (0..slots).map(|_| AtomicU32::new(0)).collect(),
         next: AtomicU32::new(0),
         ring: OnceLock::new(),
+        ring_lo: std::sync::atomic::AtomicUsize::new(0),
+        ring_hi: std::sync::atomic::AtomicUsize::new(0),
+        ring_unfolded_base_plus1: AtomicU32::new(0),
         host_ring: OnceLock::new(),
         chunk_owner: OnceLock::new(),
         chunks: OnceLock::new(),
         slot_table,
-        slot_ptr: slot_ptr as usize,
+        slot_ptr,
         written: (0..host_slots().div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         by_when: (0..host_slots()).map(|_| (AtomicU32::new(0), AtomicU32::new(0))).collect(),
         twins: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         twin_mirror_state: (0..host_slots()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         twin_shadow_tid: OnceLock::new(),
-        slot_meta: (0..slots).map(|_| (AtomicU32::new(0), AtomicU32::new(0))).collect(),
         slot_kept: (0..slots).map(|_| std::sync::atomic::AtomicU8::new(KEPT_NONE)).collect(),
         slot_kept_blocks: (0..slots.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         #[cfg(debug_assertions)]
         slot_owners: (0..slots).map(|_| (std::sync::atomic::AtomicUsize::new(0), AtomicU32::new(0))).collect(),
         spare: Default::default(),
+        cow_spare: Default::default(),
+        slot_refs: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
     };
     if VIEWS.set(v).is_err() {
         host::stop!("gfx: a second placed view heap (the first kept: the second's handles reach no view)", ());
@@ -337,12 +358,18 @@ pub fn set_view_ring(lo: usize, bytes: usize) {
     let _ = v.chunk_owner.set((0..r.div_ceil(chunk)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect());
     // (lane I2) A folded ring: host chunks given per game chunk as it is used (its slot-table
     // entries then); the fixed fold with VICTORY_RING_FOLD=1.
-    if r < n && std::env::var("VICTORY_RING_FOLD").as_deref() != Ok("1") {
+    let folded = r < n && std::env::var("VICTORY_RING_FOLD").as_deref() != Ok("1");
+    if folded {
         // As many host chunks as the game has, the heap's room permitting (`GameTokens::room`).
         let _ = v.chunks.set(ring::Chunks::new(n / chunk, (n / chunk).min(host_slots() as usize / chunk)));
         RING_FOLDED.store(true, Release);
         host::log!("gfx: view ring host chunks given per game chunk at its first use, taken back once no list in flight bound them");
-    } else {
+    } else if r == n {
+        v.ring_unfolded_base_plus1.store((host_slots() - r as u32) + 1, Relaxed);
+    }
+    v.ring_lo.store(a, Relaxed);
+    v.ring_hi.store(b, Release);
+    if !folded && v.slot_ptr != 0 {
         for s in a..b {
             unsafe { *(v.slot_ptr as *mut u32).add(s) = v.in_ring(s).unwrap() };
         }
@@ -426,13 +453,310 @@ pub(crate) fn test_twin_copy_counters() -> (u64, u64, u64, u64) {
     (TWIN_COPIED.get(), TWIN_COPY_SHADOW_CHECKED.get(), TWIN_COPY_SHADOW_MISMATCHES.get(), TWIN_COPY_RACES.get())
 }
 
+/// Switch mode for shared immutable raw-twin host slots owned by `flat::TWIN_INTERN`
+/// (`VICTORY_SHARED_TWIN=0|shadow|1`, default `1` on): deduplicates raw buffer twins across all
+/// `cpu_heap -> ring`, `persistent -> ring`, and `ring -> ring` copies by pointing
+/// `SLOT_TABLE[TWIN + ds]` at the single immutable host slot owned by `TwinSlot`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SharedTwinMode {
+    Off = 0,
+    Shadow = 1,
+    On = 2,
+}
+
+static SHARED_TWIN_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static SHARED_TWINS_MADE: host::Counter = host::Counter::new("gfx: shared immutable raw-twin host slots created once per unique TwinKey (VICTORY_SHARED_TWIN=1)");
+static SHARED_TWIN_HITS: host::Counter = host::Counter::new("gfx: raw-twin publications served from an existing shared immutable host slot (zero CreateSRV/CopyDescriptorsSimple)");
+static SHARED_TWIN_FALLBACKS: host::Counter = host::Counter::new("gfx: shared raw-twin allocations that fell back to per-slot materialize_twin (host-slot headroom guard)");
+static SHARED_TWIN_SHADOW_CHECKED: host::Counter = host::Counter::new("gfx: VICTORY_SHARED_TWIN=shadow shared raw-twin publications validated");
+static SHARED_TWIN_SHADOW_MISMATCHES: host::Counter = host::Counter::new("gfx: VICTORY_SHARED_TWIN=shadow mismatches (must be 0)");
+static SHARED_TWINS_RETURNED: host::Counter = host::Counter::new("gfx: shared immutable raw-twin host slots recycled after GC grace");
+
+#[inline]
+fn shared_twin_mode() -> SharedTwinMode {
+    let v = SHARED_TWIN_MODE.load(Relaxed);
+    if v != 0 {
+        return match v {
+            2 => SharedTwinMode::Shadow,
+            3 => SharedTwinMode::On,
+            _ => SharedTwinMode::Off,
+        };
+    }
+    let m = match std::env::var("VICTORY_SHARED_TWIN").ok().as_deref() {
+        Some("0") | Some("off") | Some("false") => SharedTwinMode::Off,
+        Some("shadow") => SharedTwinMode::Shadow,
+        _ => SharedTwinMode::On,
+    };
+    let enc = match m {
+        SharedTwinMode::Off => 1,
+        SharedTwinMode::Shadow => 2,
+        SharedTwinMode::On => 3,
+    };
+    SHARED_TWIN_MODE.store(enc, Relaxed);
+    m
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_shared_twin_mode(m: SharedTwinMode) -> SharedTwinMode {
+    let prev = shared_twin_mode();
+    let enc = match m {
+        SharedTwinMode::Off => 1,
+        SharedTwinMode::Shadow => 2,
+        SharedTwinMode::On => 3,
+    };
+    SHARED_TWIN_MODE.store(enc, SeqCst);
+    prev
+}
+
+#[cfg(test)]
+pub(crate) fn test_shared_twin_counters() -> (u64, u64, u64, u64, u64) {
+    (
+        SHARED_TWINS_MADE.get(),
+        SHARED_TWIN_HITS.get(),
+        SHARED_TWIN_SHADOW_CHECKED.get(),
+        SHARED_TWIN_SHADOW_MISMATCHES.get(),
+        SHARED_TWINS_RETURNED.get(),
+    )
+}
+
+/// Whether free host slots below the ring are running low enough to accelerate `gfx-twin-gc`.
+#[inline]
+pub(super) fn shared_twin_pressure() -> bool {
+    get().is_some_and(|v| v.ring_base().saturating_sub(v.next.load(Relaxed)) < 131_072)
+}
+
+/// Return expired shared raw-twin host slots to `Views::spare` (already past GC's 4-present
+/// `deferred_drop` grace window, so immediately reusable without starving persistent slots).
+pub(super) fn give_back_shared_twin_slots(slots: &[u32]) {
+    let Some(v) = get() else { return };
+    let ready_at = presents_now().saturating_sub(SPARE_AFTER);
+    let mut sp = v.spare.lock().unwrap_or_else(|e| e.into_inner());
+    for &th in slots {
+        if let Some(st) = v.twin_shadow_tid.get() {
+            st[th as usize].store(0, Release);
+        }
+        crate::descdiag::d5_clear_twin(th);
+        sp.push_back((th, ready_at));
+        SHARED_TWINS_RETURNED.hit();
+    }
+}
+
+/// Switch mode for COW `SLOT_TABLE[REMAP]` descriptor aliasing (`VICTORY_DESC_ALIAS=off|shadow|on`,
+/// default `on`):
+/// - Persistent view-table and CPU-only CBV/SRV/UAV heap writes materialize directly into fresh
+///   refcounted immutable shader-visible host slots (`slot_refs[hs] >= 1`), retiring overwritten
+///   slots through `Views::spare` with `SPARE_AFTER`-present quarantine once `slot_refs` drops to 0.
+/// - `{persistent, cpu_heap} -> ring` copies point `SLOT_TABLE[REMAP + ds]` at `shs` with zero
+///   `CopyDescriptorsSimple(1)` and zero `REMAINDERS` writes.
+/// - `{persistent, cpu_heap} -> {persistent, cpu_heap}` copies retain `slot_refs[shs]` and share
+///   `shs` with zero `CopyDescriptorsSimple(1)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DescAliasMode {
+    Off = 0,
+    Shadow = 1,
+    On = 2,
+}
+
+static DESC_ALIAS_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static DESC_ALIAS_PERSISTENT_HITS: host::Counter = host::Counter::new("gfx: persistent->ring descriptor copies aliased via SLOT_TABLE[REMAP] (zero CopyDescriptorsSimple)");
+static DESC_ALIAS_HEAP_HITS: host::Counter = host::Counter::new("gfx: cpu_heap->ring descriptor copies aliased via SLOT_TABLE[REMAP] (zero CopyDescriptorsSimple)");
+static DESC_ALIAS_RETAIN_HITS: host::Counter = host::Counter::new("gfx: persistent/cpu_heap descriptor copies refcount-aliased (zero CopyDescriptorsSimple)");
+static DESC_ALIAS_COW_ALLOCS: host::Counter = host::Counter::new("gfx: immutable COW shader-visible host slots allocated (VICTORY_DESC_ALIAS=on)");
+static DESC_ALIAS_COW_RETIRED: host::Counter = host::Counter::new("gfx: immutable COW shader-visible host slots retired after refcount reached 0");
+static DESC_ALIAS_FALLBACKS: host::Counter = host::Counter::new("gfx: COW descriptor alias fallbacks to CopyDescriptorsSimple (headroom guard, pre-table view, or unwritten source)");
+static DESC_ALIAS_SHADOW_CHECKED: host::Counter = host::Counter::new("gfx: VICTORY_DESC_ALIAS=shadow aliased descriptor sources validated");
+static DESC_ALIAS_SHADOW_MISMATCHES: host::Counter = host::Counter::new("gfx: VICTORY_DESC_ALIAS=shadow mismatches (must be 0)");
+
+#[inline]
+pub(crate) fn desc_alias_mode() -> DescAliasMode {
+    let v = DESC_ALIAS_MODE.load(Relaxed);
+    if v != 0 {
+        return match v {
+            2 => DescAliasMode::Shadow,
+            3 => DescAliasMode::On,
+            _ => DescAliasMode::Off,
+        };
+    }
+    let m = match std::env::var("VICTORY_DESC_ALIAS").ok().as_deref() {
+        Some("0") | Some("off") | Some("false") => DescAliasMode::Off,
+        Some("shadow") => DescAliasMode::Shadow,
+        _ => DescAliasMode::On,
+    };
+    let enc = match m {
+        DescAliasMode::Off => 1,
+        DescAliasMode::Shadow => 2,
+        DescAliasMode::On => 3,
+    };
+    DESC_ALIAS_MODE.store(enc, Relaxed);
+    m
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_desc_alias_mode(m: DescAliasMode) -> DescAliasMode {
+    let prev = desc_alias_mode();
+    let enc = match m {
+        DescAliasMode::Off => 1,
+        DescAliasMode::Shadow => 2,
+        DescAliasMode::On => 3,
+    };
+    DESC_ALIAS_MODE.store(enc, SeqCst);
+    prev
+}
+
+#[cfg(test)]
+pub(crate) fn test_desc_alias_counters() -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+    (
+        DESC_ALIAS_PERSISTENT_HITS.get(),
+        DESC_ALIAS_HEAP_HITS.get(),
+        DESC_ALIAS_RETAIN_HITS.get(),
+        DESC_ALIAS_COW_ALLOCS.get(),
+        DESC_ALIAS_COW_RETIRED.get(),
+        DESC_ALIAS_FALLBACKS.get(),
+        DESC_ALIAS_SHADOW_CHECKED.get(),
+        DESC_ALIAS_SHADOW_MISMATCHES.get(),
+    )
+}
+
+#[inline]
+fn cow_active() -> bool {
+    desc_alias_mode() != DescAliasMode::Off
+        && flat::mode() == flat::FlatMode::On
+        && crate::engine::on()
+        && !crate::draw_facts_wanted()
+}
+
+#[inline]
+fn alias_on() -> bool {
+    desc_alias_mode() == DescAliasMode::On
+        && flat::mode() == flat::FlatMode::On
+        && crate::engine::on()
+        && !crate::draw_facts_wanted()
+}
+
+/// Per-thread contiguous 256-slot COW slab + batched retire/release cache: restores 64-byte WC
+/// write-combining across `host_cpu` and `REMAINDERS` while amortizing `Views::cow_spare` locks
+/// and clustering `slot_refs` decrements; unit tests keep single-slot deterministic behavior.
+#[cfg(not(test))]
+const COW_BATCH: usize = 256;
+#[cfg(test)]
+const COW_BATCH: usize = 1;
+const COW_RELEASE_BATCH: usize = 64;
+
+struct CowTls {
+    /// Active ascending contiguous slab `[slab_cur, slab_end)` taken from `Views::next`.
+    slab_cur: u32,
+    slab_end: u32,
+    /// Recycled ready slots sorted descending so `pop()` yields ascending WC-friendly addresses.
+    free: Vec<u32>,
+    retire_at: u64,
+    retire: Vec<u32>,
+    /// Deferred `release_cow_slot` queue flushed in sorted batches of 64 for cacheline locality.
+    pending_release: Vec<u32>,
+}
+
+impl CowTls {
+    fn new() -> Self {
+        Self {
+            slab_cur: 0,
+            slab_end: 0,
+            free: Vec::new(),
+            retire_at: 0,
+            retire: Vec::new(),
+            pending_release: Vec::new(),
+        }
+    }
+}
+
+impl Drop for CowTls {
+    fn drop(&mut self) {
+        let Some(v) = VIEWS.get() else { return };
+        let now = presents_now();
+        if !self.pending_release.is_empty() {
+            let mut released = Vec::new();
+            for hs in self.pending_release.drain(..) {
+                if v.dec_cow_slot_ref(hs) {
+                    released.push(hs);
+                }
+            }
+            if !released.is_empty() {
+                let mut sp = v.cow_spare.lock().unwrap_or_else(|e| e.into_inner());
+                for hs in released {
+                    sp.push_back((hs, now));
+                }
+            }
+        }
+        if self.slab_cur == self.slab_end && self.free.is_empty() && self.retire.is_empty() {
+            return;
+        }
+        let ready_at = now.saturating_sub(SPARE_AFTER);
+        let mut sp = v.cow_spare.lock().unwrap_or_else(|e| e.into_inner());
+        for hs in self.slab_cur..self.slab_end {
+            sp.push_back((hs, ready_at));
+        }
+        self.slab_cur = 0;
+        self.slab_end = 0;
+        for hs in self.free.drain(..) {
+            sp.push_back((hs, ready_at));
+        }
+        let at = self.retire_at;
+        for hs in self.retire.drain(..) {
+            sp.push_back((hs, at));
+        }
+    }
+}
+
+#[cfg(not(test))]
+const SHARED_TWIN_BATCH: usize = 32;
+#[cfg(test)]
+const SHARED_TWIN_BATCH: usize = 1;
+
+struct SharedTwinTls {
+    free: Vec<u32>,
+}
+
+impl Drop for SharedTwinTls {
+    fn drop(&mut self) {
+        if self.free.is_empty() {
+            return;
+        }
+        let Some(v) = VIEWS.get() else { return };
+        let ready_at = presents_now().saturating_sub(SPARE_AFTER);
+        let mut sp = v.spare.lock().unwrap_or_else(|e| e.into_inner());
+        for th in self.free.drain(..) {
+            sp.push_back((th, ready_at));
+        }
+    }
+}
+
+thread_local! {
+    static COW_TLS: std::cell::RefCell<CowTls> = std::cell::RefCell::new(CowTls::new());
+    static SHARED_TWIN_TLS: std::cell::RefCell<SharedTwinTls> = const { std::cell::RefCell::new(SharedTwinTls { free: Vec::new() }) };
+}
+
 impl Views {
+    #[inline]
     fn slot_of(&self, game: usize) -> Option<usize> {
         (game >= self.base && game < self.base + self.slots * RECORD).then(|| (game - self.base) / RECORD)
     }
+    #[inline]
     fn in_ring(&self, s: usize) -> Option<u32> {
+        let hi = self.ring_hi.load(Acquire);
+        if hi == 0 {
+            return None;
+        }
+        let lo = self.ring_lo.load(Relaxed);
+        if s < lo || s >= hi {
+            return None;
+        }
+        let base_p1 = self.ring_unfolded_base_plus1.load(Relaxed);
+        if base_p1 != 0 {
+            return Some((base_p1 - 1) + (s - lo) as u32);
+        }
+        self.in_ring_folded(s, lo)
+    }
+    #[cold]
+    fn in_ring_folded(&self, s: usize, a: usize) -> Option<u32> {
         let r = *self.host_ring.get()?;
-        let &(a, _) = self.ring.get().filter(|(a, b)| (*a..*b).contains(&s))?;
         let i = s - a;
         match self.chunks.get() {
             None => Some((host_slots() as usize - r + i % r) as u32),
@@ -444,15 +768,26 @@ impl Views {
     fn host_chunk(&self, c: &ring::Chunks, g: usize) -> usize {
         let a = self.ring.get().unwrap().0;
         c.host_of(g, &GameTokens, &|g, h| {
-            let first = chunk_start(h);
-            for i in 0..chunk() {
-                unsafe { *(self.slot_ptr as *mut u32).add(a + g * chunk() + i) = (first + i) as u32 };
+            if self.slot_ptr != 0 {
+                let first = chunk_start(h);
+                for i in 0..chunk() {
+                    unsafe { *(self.slot_ptr as *mut u32).add(a + g * chunk() + i) = (first + i) as u32 };
+                }
             }
         })
     }
     /// The first host slot of the ring (the persistent slots and gfx's own end below it). With
     /// host chunks given per game chunk, the ring is as many chunks as it has now (ring.rs).
+    #[inline]
     fn ring_base(&self) -> u32 {
+        let base_p1 = self.ring_unfolded_base_plus1.load(Relaxed);
+        if base_p1 != 0 {
+            return base_p1 - 1;
+        }
+        self.ring_base_slow()
+    }
+    #[cold]
+    fn ring_base_slow(&self) -> u32 {
         match self.chunks.get() {
             Some(c) => (host_slots() as usize - c.count() * chunk()) as u32,
             None => host_slots() - self.host_ring.get().copied().unwrap_or(0) as u32,
@@ -460,7 +795,11 @@ impl Views {
     }
     /// A write into ring slot `s`: its game chunk takes its host chunk; one taken from another
     /// game chunk within two presents may still be read by a list in flight (counted, logged).
+    #[inline]
     fn chunk_written(&self, s: usize) {
+        if !RING_FOLDED.load(Relaxed) {
+            return;
+        }
         let (Some(&(a, b)), Some(&r), Some(owners)) = (self.ring.get(), self.host_ring.get(), self.chunk_owner.get()) else { return };
         if r == b - a || !(a..b).contains(&s) {
             return;
@@ -496,7 +835,8 @@ impl Views {
     }
     #[inline]
     fn is_ring_slot(&self, s: usize) -> bool {
-        self.ring.get().is_some_and(|&(a, b)| s >= a && s < b)
+        let hi = self.ring_hi.load(Acquire);
+        hi != 0 && s >= self.ring_lo.load(Relaxed) && s < hi
     }
     /// Lazily allocated shadow ground-truth table (`VICTORY_DESC_TWIN_COPY=shadow` only).
     fn shadow_twin_tid(&self) -> &[AtomicU32] {
@@ -509,6 +849,232 @@ impl Views {
         }
         crate::descdiag::d5_clear_twin(h);
         self.spare.lock().unwrap_or_else(|e| e.into_inner()).push_back((h, presents_now()));
+    }
+    /// Allocate a fresh immutable COW host slot below `ring_base` with `slot_refs[hs] = 1`,
+    /// preserving `32,768` slots of headroom for legacy persistent / internal views. Uses a
+    /// per-thread contiguous 256-slot slab + sorted recycled batch in non-test builds so writes
+    /// into `host_cpu` and `REMAINDERS` stream sequentially across 64-byte WC lines.
+    fn take_slot_for_cow(&self) -> Option<u32> {
+        let got = if COW_BATCH == 1 {
+            let now = presents_now();
+            let from_spare = {
+                let mut s = self.cow_spare.lock().unwrap_or_else(|e| e.into_inner());
+                if s.front().is_some_and(|&(_, at)| at + SPARE_AFTER <= now) {
+                    SPARES_TAKEN.hit();
+                    s.pop_front().map(|x| x.0)
+                } else {
+                    None
+                }
+            };
+            match from_spare {
+                Some(h) => Some(h),
+                None => {
+                    let limit = self.ring_base().saturating_sub(32_768);
+                    if self.next.load(Relaxed) >= limit {
+                        let mut s = self.spare.lock().unwrap_or_else(|e| e.into_inner());
+                        if s.front().is_some_and(|&(_, at)| at + SPARE_AFTER <= now) {
+                            SPARES_TAKEN.hit();
+                            s.pop_front().map(|x| x.0)
+                        } else {
+                            None
+                        }
+                    } else {
+                        let n = self.next.fetch_add(1, SeqCst);
+                        (n < self.ring_base()).then_some(n)
+                    }
+                }
+            }
+        } else {
+            COW_TLS.with(|cell| {
+                let mut tls = cell.borrow_mut();
+                if tls.slab_cur < tls.slab_end {
+                    let h = tls.slab_cur;
+                    tls.slab_cur = h + 1;
+                    return Some(h);
+                }
+                if let Some(h) = tls.free.pop() {
+                    return Some(h);
+                }
+                let now = presents_now();
+                {
+                    let mut sp = self.cow_spare.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut popped = 0u64;
+                    while tls.free.len() < COW_BATCH && sp.front().is_some_and(|&(_, at)| at + SPARE_AFTER <= now) {
+                        if let Some((h, _)) = sp.pop_front() {
+                            tls.free.push(h);
+                            popped += 1;
+                        }
+                    }
+                    if popped != 0 {
+                        SPARES_TAKEN.add(popped);
+                        // Sort descending so `pop()` yields ascending WC-friendly host slots.
+                        tls.free.sort_unstable_by(|a, b| b.cmp(a));
+                    }
+                }
+                if let Some(h) = tls.free.pop() {
+                    return Some(h);
+                }
+                let rb = self.ring_base();
+                let limit = rb.saturating_sub(32_768);
+                let cur = self.next.load(Relaxed);
+                if cur + COW_BATCH as u32 <= limit {
+                    let base = self.next.fetch_add(COW_BATCH as u32, SeqCst);
+                    let end = base.saturating_add(COW_BATCH as u32).min(rb);
+                    if base < end {
+                        tls.slab_cur = base + 1;
+                        tls.slab_end = end;
+                        return Some(base);
+                    }
+                } else if cur < limit {
+                    let n = self.next.fetch_add(1, SeqCst);
+                    if n < rb {
+                        return Some(n);
+                    }
+                } else {
+                    let mut sp = self.spare.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut popped = 0u64;
+                    while tls.free.len() < COW_BATCH && sp.front().is_some_and(|&(_, at)| at + SPARE_AFTER <= now) {
+                        if let Some((h, _)) = sp.pop_front() {
+                            tls.free.push(h);
+                            popped += 1;
+                        }
+                    }
+                    if popped != 0 {
+                        SPARES_TAKEN.add(popped);
+                        tls.free.sort_unstable_by(|a, b| b.cmp(a));
+                    }
+                }
+                tls.free.pop()
+            })
+        };
+        let hs = got?;
+        debug_assert_eq!(self.slot_refs[hs as usize].load(Relaxed), 0);
+        self.slot_refs[hs as usize].store(1, Release);
+        DESC_ALIAS_COW_ALLOCS.hit();
+        Some(hs)
+    }
+    /// Lock-free strong retain of an existing immutable COW host slot (`inc_if_nonzero`).
+    /// Returns `false` if the slot is not a live COW slot or just transitioned to `0`.
+    #[inline]
+    fn try_retain_slot(&self, hs: u32) -> bool {
+        let r = &self.slot_refs[hs as usize];
+        let mut cur = r.load(Acquire);
+        while cur != 0 {
+            match r.compare_exchange_weak(cur, cur + 1, AcqRel, Acquire) {
+                Ok(_) => return true,
+                Err(now) => cur = now,
+            }
+        }
+        false
+    }
+    /// Decrement `slot_refs[hs]` by 1 and perform slot-level cleanup when it transitions `1 -> 0`.
+    /// Returns `true` iff `hs` must be pushed into the `cow_spare` quarantine queue.
+    #[inline]
+    fn dec_cow_slot_ref(&self, hs: u32) -> bool {
+        let r = &self.slot_refs[hs as usize];
+        let mut cur = r.load(Acquire);
+        while cur != 0 {
+            match r.compare_exchange_weak(cur, cur - 1, AcqRel, Acquire) {
+                Ok(_) => {
+                    if cur == 1 {
+                        if shared_twin_mode() != SharedTwinMode::On && self.twins[hs as usize].load(Relaxed) != 0 {
+                            self.release_twin_slot(hs, false);
+                        }
+                        if let Some(st) = self.twin_shadow_tid.get() {
+                            st[hs as usize].store(0, Release);
+                        }
+                        if crate::descdiag::on() {
+                            crate::descdiag::d5_clear_twin(hs);
+                        }
+                        DESC_ALIAS_COW_RETIRED.hit();
+                        return true;
+                    }
+                    return false;
+                }
+                Err(now) => cur = now,
+            }
+        }
+        false
+    }
+    /// Release one strong reference on a COW host slot; retires it into quarantine when the count
+    /// reaches `0`. Safe no-op if `slot_refs[hs]` is already `0` (e.g., a legacy non-COW slot).
+    /// In non-test builds, batches up to 64 releases in TLS and sorts them before decrementing
+    /// `slot_refs` for cacheline locality.
+    #[inline]
+    fn release_cow_slot(&self, hs: u32) {
+        if COW_BATCH == 1 {
+            if self.dec_cow_slot_ref(hs) {
+                self.cow_spare.lock().unwrap_or_else(|e| e.into_inner()).push_back((hs, presents_now()));
+            }
+            return;
+        }
+        COW_TLS.with(|cell| {
+            let mut tls = cell.borrow_mut();
+            tls.pending_release.push(hs);
+            if tls.pending_release.len() < COW_RELEASE_BATCH {
+                return;
+            }
+            self.flush_cow_releases(&mut tls);
+        });
+    }
+    #[cold]
+    fn flush_cow_releases(&self, tls: &mut CowTls) {
+        tls.pending_release.sort_unstable();
+        let now = presents_now();
+        if !tls.retire.is_empty() && tls.retire_at != now {
+            let at = tls.retire_at;
+            let mut sp = self.cow_spare.lock().unwrap_or_else(|e| e.into_inner());
+            for old in tls.retire.drain(..) {
+                sp.push_back((old, at));
+            }
+        }
+        if tls.retire.is_empty() {
+            tls.retire_at = now;
+        }
+        for i in 0..tls.pending_release.len() {
+            let hs = tls.pending_release[i];
+            if self.dec_cow_slot_ref(hs) {
+                tls.retire.push(hs);
+            }
+        }
+        tls.pending_release.clear();
+        if tls.retire.len() >= COW_BATCH {
+            let at = tls.retire_at;
+            let mut sp = self.cow_spare.lock().unwrap_or_else(|e| e.into_inner());
+            for old in tls.retire.drain(..) {
+                sp.push_back((old, at));
+            }
+        }
+    }
+    /// The host slot currently backing game slot `s` for shader reads (`SLOT_TABLE[REMAP]` for
+    /// aliased ring slots, else `in_ring(s)` or `map[s]`). Never allocates.
+    #[inline]
+    fn effective_host_slot(&self, s: usize) -> Option<u32> {
+        if self.is_ring_slot(s) {
+            if alias_on() {
+                if let Some(remapped) = crate::engine::slot_remap_of(s) {
+                    return Some(remapped);
+                }
+            }
+            return self.in_ring(s);
+        }
+        self.map[s].load(Acquire).checked_sub(1)
+    }
+    /// Fast path to resolve a shared immutable raw-twin host slot without touching `self.twins`.
+    #[inline]
+    fn resolve_shared_twin_fast(&self, dev: &ID3D12Device, tid: u32, va: u64) -> Option<u32> {
+        if !crate::engine::raw_twins() || tid == 0 {
+            return None;
+        }
+        if let Some((th, hit)) = flat::get_or_init_twin_host_slot(tid, |td| {
+            self.materialize_shared_twin(dev, td, Some(va))
+        }) {
+            if hit {
+                SHARED_TWIN_HITS.hit();
+            }
+            return Some(th);
+        }
+        None
     }
     /// The host slot of a game slot, given at its first use.
     fn host_slot(&self, s: usize) -> u32 {
@@ -532,7 +1098,9 @@ impl Views {
                 // X-506..508 watch: slots the game hands out itself from a ring gfx does not
                 // know would show here as a steady rise per frame.
                 host::meter::count("gfx: game view slots outside the known ring given a host slot", 1, false);
-                unsafe { *(self.slot_ptr as *mut u32).add(s) = n };
+                if self.slot_ptr != 0 {
+                    unsafe { *(self.slot_ptr as *mut u32).add(s) = n };
+                }
                 n
             }
             Err(other) => other - 1,
@@ -588,18 +1156,14 @@ impl Views {
         }
     }
     #[inline]
-    pub(crate) fn slot_meta_slice(&self) -> &[(AtomicU32, AtomicU32)] {
-        &self.slot_meta
-    }
-    #[inline]
     fn slot_twin_id(&self, s: usize) -> u32 {
-        self.slot_meta[s].0.load(Acquire)
+        crate::engine::slot_twin_id(s)
     }
     #[inline]
     fn slot_pending_id(&self, s: usize) -> u32 {
-        self.slot_meta[s].1.load(Acquire)
+        crate::engine::slot_pending_id(s)
     }
-    /// After `slot_meta[s].1` took `pid`: the slot's byte, and for a view that is due the
+    /// After `SlotShadow::pending_id` took `pid`: the slot's byte, and for a view that is due the
     /// block's stamp. The byte is stored before `needs_check` is read: a home change that
     /// marks `pid` after that read moves `pending::due_epoch()` after its mark, so the next
     /// check of the block finds this byte and reads the mark.
@@ -628,21 +1192,12 @@ impl Views {
     }
     #[inline]
     fn set_slot_pending_id(&self, s: usize, pid: u32) {
-        let slot = &self.slot_meta[s].1;
-        if slot.load(Relaxed) != pid {
-            slot.store(pid, Release);
+        if crate::engine::set_slot_pending_id(s, pid) {
             self.set_slot_kept(s, pid);
         }
     }
     fn was_written(&self, h: u32) -> bool {
         self.written[h as usize / 64].load(Relaxed) & (1 << (h % 64)) != 0
-    }
-    /// After a write into the mirror at a game address: show it to the card.
-    pub(crate) fn publish(&self, dev: &ID3D12Device, game: usize) {
-        if let Some(s) = self.slot_of(game) {
-            let hs = self.host_slot(s);
-            let _ = self.publish_resolved_inner(dev, game, s, hs, None, None, None, None);
-        }
     }
     /// Publish using `self.dev` if `game` lies in the view table (returns `true` if handled).
     #[inline]
@@ -714,7 +1269,8 @@ impl Views {
         let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h };
         let from = direct_src.unwrap_or(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
         unsafe { dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-        truth::published(game, hs, twin);
+        let truth_twin = (shared_twin_mode() != SharedTwinMode::On).then_some(twin).flatten();
+        truth::published(game, hs, truth_twin);
         if let (Some(p0), Some(tw0), Some(tw1)) = (t_pub0, t_tw0, t_tw1) {
             let p1 = host::frames::qpc();
             let twin_dt = tw1.saturating_sub(tw0);
@@ -900,6 +1456,101 @@ impl Views {
         TWIN_COPIED.hit();
         Some(th)
     }
+    /// Allocate a host slot for a shared immutable `TwinSlot`, reusing ready spares first and
+    /// preserving `65,536` free slots below `ring_base` so persistent slots are never starved.
+    /// Uses a per-thread 32-slot batch cache in non-test builds to amortize `self.spare` locks.
+    fn take_slot_for_shared_twin(&self) -> Option<u32> {
+        if SHARED_TWIN_BATCH == 1 {
+            let now = presents_now();
+            {
+                let mut s = self.spare.lock().unwrap_or_else(|e| e.into_inner());
+                if s.front().is_some_and(|&(_, at)| at + SPARE_AFTER <= now) {
+                    SPARES_TAKEN.hit();
+                    return s.pop_front().map(|x| x.0);
+                }
+            }
+            let limit = self.ring_base().saturating_sub(65_536);
+            if self.next.load(Relaxed) >= limit {
+                return None;
+            }
+            let n = self.next.fetch_add(1, SeqCst);
+            return (n < self.ring_base()).then_some(n);
+        }
+        SHARED_TWIN_TLS.with(|cell| {
+            let mut tls = cell.borrow_mut();
+            if let Some(h) = tls.free.pop() {
+                return Some(h);
+            }
+            let now = presents_now();
+            {
+                let mut sp = self.spare.lock().unwrap_or_else(|e| e.into_inner());
+                let mut popped = 0u64;
+                while tls.free.len() < SHARED_TWIN_BATCH && sp.front().is_some_and(|&(_, at)| at + SPARE_AFTER <= now) {
+                    if let Some((h, _)) = sp.pop_front() {
+                        tls.free.push(h);
+                        popped += 1;
+                    }
+                }
+                if popped != 0 {
+                    SPARES_TAKEN.add(popped);
+                }
+            }
+            if tls.free.is_empty() {
+                let rb = self.ring_base();
+                let limit = rb.saturating_sub(65_536);
+                let cur = self.next.load(Relaxed);
+                if cur + SHARED_TWIN_BATCH as u32 <= limit {
+                    let base = self.next.fetch_add(SHARED_TWIN_BATCH as u32, SeqCst);
+                    let end = base.saturating_add(SHARED_TWIN_BATCH as u32).min(rb);
+                    for h in (base..end).rev() {
+                        tls.free.push(h);
+                    }
+                } else if cur < limit {
+                    let n = self.next.fetch_add(1, SeqCst);
+                    if n < rb {
+                        tls.free.push(n);
+                    }
+                }
+            }
+            tls.free.pop()
+        })
+    }
+    /// Materialize a shared immutable raw-twin descriptor ONCE directly in `host_cpu[th]` (called
+    /// single-flight by `flat::get_or_init_twin_host_slot`).
+    fn materialize_shared_twin(&self, dev: &ID3D12Device, td: flat::TwinData, known_va: Option<u64>) -> Option<u32> {
+        let Some(th) = self.take_slot_for_shared_twin() else {
+            SHARED_TWIN_FALLBACKS.hit();
+            return None;
+        };
+        TWIN_SLOTS.hit();
+        let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + th as usize * self.incr };
+        let res_raw = td.res_raw as *mut std::ffi::c_void;
+        let va = known_va.unwrap_or(0);
+        let _twin_scope = if crate::descdiag::on() {
+            crate::descdiag::d5_note_twin(th, td.res_raw, td.first, td.n, td.rem, td.uav);
+            Some(crate::descdiag::enter_twin_scope(va))
+        } else {
+            None
+        };
+        if td.uav {
+            crate::viewcache::raw_buf_uav(dev, res_raw, td.first, td.n, to, va);
+        } else {
+            crate::viewcache::raw_buf_srv(dev, res_raw, td.first, td.n, to, va);
+        }
+        drop(_twin_scope);
+        self.mark(th);
+        if self.by_when[th as usize].0.load(Relaxed) != 0 {
+            self.by_when[th as usize].0.store(0, Relaxed);
+        }
+        if let Some(r) = REMAINDERS.get() {
+            r.write_rem(th as usize, td.rem);
+            r.write_facts(th as usize, td.facts());
+        }
+        truth::shared_twin_made(th);
+        TWINS_MADE.hit();
+        SHARED_TWINS_MADE.hit();
+        Some(th)
+    }
     /// The raw twin of the view just written at game handle `game` (host slot `hs`, game slot `s`):
     /// for a buffer view that is not raw, a raw view of the same bytes in the twin host slot of
     /// `hs`, with its remainder and facts there (the program reads both by the host slot it reads).
@@ -920,9 +1571,47 @@ impl Views {
         match flat::mode() {
             flat::FlatMode::On => {
                 let tid = known_twin_id.unwrap_or_else(|| self.slot_twin_id(s));
+                let st_mode = shared_twin_mode();
                 if tid == 0 {
-                    self.release_twin_slot(hs, is_ring);
+                    if st_mode != SharedTwinMode::On || self.twins[hs as usize].load(Relaxed) != 0 {
+                        self.release_twin_slot(hs, is_ring);
+                    }
                     return None;
+                }
+                match st_mode {
+                    SharedTwinMode::On => {
+                        if let Some((th, hit)) = flat::get_or_init_twin_host_slot(tid, |td| {
+                            self.materialize_shared_twin(dev, td, known_va)
+                        }) {
+                            if hit {
+                                SHARED_TWIN_HITS.hit();
+                            }
+                            return Some(th);
+                        }
+                    }
+                    SharedTwinMode::Shadow => {
+                        let Some(td) = flat::get_twin(tid) else {
+                            self.release_twin_slot(hs, is_ring);
+                            return None;
+                        };
+                        let out = self.materialize_twin(dev, hs, s, tid, td, known_va);
+                        if let Some((sh_th, _)) = flat::get_or_init_twin_host_slot(tid, |td_s| {
+                            self.materialize_shared_twin(dev, td_s, known_va)
+                        }) {
+                            SHARED_TWIN_SHADOW_CHECKED.hit();
+                            let ok = self.was_written(sh_th)
+                                && REMAINDERS.get().is_none_or(|r| r.read_rem(sh_th as usize) == td.rem)
+                                && flat::get_twin(tid) == Some(td);
+                            if !ok && SHARED_TWIN_SHADOW_MISMATCHES.hit() <= 16 {
+                                host::log!(
+                                    "gfx: VICTORY_SHARED_TWIN=shadow MISMATCH slot={s} tid={tid:#x} sh_th={sh_th} written={}",
+                                    self.was_written(sh_th)
+                                );
+                            }
+                        }
+                        return out;
+                    }
+                    SharedTwinMode::Off => {}
                 }
                 let Some(td) = flat::get_twin(tid) else {
                     self.release_twin_slot(hs, is_ring);
@@ -1021,6 +1710,19 @@ impl Views {
     /// reads the slot's own view).
     fn twin_facts(&self, game: usize) -> Option<[u32; FACT_WORDS]> {
         let s = self.slot_of(game)?;
+        if flat::mode() == flat::FlatMode::On {
+            let tid = self.slot_twin_id(s);
+            if tid == 0 {
+                return None;
+            }
+            if let Some(th) = flat::twin_host_slot(tid) {
+                return REMAINDERS
+                    .get()
+                    .filter(|r| r.has_facts_shadow())
+                    .map(|r| r.read_facts(th as usize))
+                    .or_else(|| flat::get_twin(tid).map(|td| td.facts()));
+            }
+        }
         let h = self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1))?;
         let th = self.twins[h as usize].load(Acquire).checked_sub(1)?;
         // A twin is the slot's only while the slot's view has one.
@@ -1219,8 +1921,7 @@ pub(crate) fn flat_get_pending_id(game: usize) -> Option<u32> {
 fn flat_get_state(game: usize) -> Option<(u32, u32)> {
     if let Some(v) = get() {
         if let Some(s) = v.slot_of(game) {
-            let m = &v.slot_meta[s];
-            return Some((m.0.load(Acquire), m.1.load(Acquire)));
+            return Some(crate::engine::slot_meta_pair(s));
         }
     }
     crate::heap_flat_record(game).map(|rec| (rec.read_twin_id(), rec.read_pending_id()))
@@ -1237,14 +1938,36 @@ fn flat_get_twin_id(game: usize) -> Option<u32> {
 }
 
 #[inline]
+pub(crate) fn flat_get_o3_tracked(game: usize) -> Option<bool> {
+    if let Some(v) = get() {
+        if let Some(s) = v.slot_of(game) {
+            return Some(crate::engine::slot_o3_tracked(s));
+        }
+    }
+    crate::heap_flat_record(game).map(|rec| rec.o3_tracked())
+}
+
+#[inline]
+pub(crate) fn flat_set_o3_tracked(game: usize, tracked: bool) -> bool {
+    if let Some(v) = get() {
+        if let Some(s) = v.slot_of(game) {
+            crate::engine::set_slot_o3_tracked(s, tracked);
+            return true;
+        }
+    }
+    if let Some(rec) = crate::heap_flat_record(game) {
+        rec.set_o3_tracked(tracked);
+        return true;
+    }
+    false
+}
+
+#[inline]
 fn flat_set_twin_id(game: usize, tid: u32) -> bool {
     let tid = tid & flat::TWIN_ID_MASK;
     if let Some(v) = get() {
         if let Some(s) = v.slot_of(game) {
-            let slot = &v.slot_meta[s].0;
-            if slot.load(Relaxed) != tid {
-                slot.store(tid, Release);
-            }
+            crate::engine::set_slot_twin_id(s, tid);
             return true;
         }
     }
@@ -1409,51 +2132,6 @@ pub(crate) fn set_twin_borrowed(game: usize, res: &ID3D12Resource, first: u64, n
         }
     }
     set_twin(game, Some(TwinSrc { res: res.clone(), first, n, rem, uav }));
-}
-
-/// Fused view-metadata write for `dev_view_at` / `dev_create_cbv` in `FlatMode::On`: resolves
-/// `game` once (view table or CPU-only heap) and writes `(rem, facts, va, twin_id)` in a single
-/// `FlatRecord::write_copy` (1 seqlock CAS instead of 4-7) while preserving `pending` and `o3`.
-#[inline]
-pub(crate) fn write_view_meta_fused(
-    game: usize,
-    rem: u32,
-    facts: [u32; FACT_WORDS],
-    va: u64,
-    twin_id: u32,
-) -> bool {
-    if flat::mode() != flat::FlatMode::On {
-        return false;
-    }
-    let eng = crate::engine::on();
-    if let Some(v) = get() {
-        if let Some(s) = v.slot_of(game) {
-            let hs = v.host_slot(s);
-            if let Some(r) = REMAINDERS.get() {
-                r.write_rem(hs as usize, rem);
-                crate::engine::slot_facts(s, &facts);
-                r.write_facts(hs as usize, facts);
-            } else {
-                crate::engine::slot_facts(s, &facts);
-            }
-            if eng {
-                crate::engine::slot_address(s, va);
-            }
-            if crate::engine::raw_twins() {
-                let slot = &v.slot_meta[s].0;
-                let tid = twin_id & flat::TWIN_ID_MASK;
-                if slot.load(Relaxed) != tid {
-                    slot.store(tid, Release);
-                }
-            }
-            return true;
-        }
-    }
-    if let Some(rec) = crate::heap_flat_record(game) {
-        rec.write_copy(rem, facts, if eng { va } else { 0 }, twin_id);
-        return true;
-    }
-    false
 }
 
 /// A descriptor copy from game handle `src` to `dst` carries the twin's source with it.
@@ -1870,6 +2548,14 @@ pub(crate) fn twin_facts(game: usize) -> Option<[u32; FACT_WORDS]> {
 pub(crate) fn twin_remainder(game: usize) -> Option<u32> {
     let v = get()?;
     let s = v.slot_of(game)?;
+    if flat::mode() == flat::FlatMode::On {
+        let tid = v.slot_twin_id(s);
+        if tid != 0 {
+            if let Some(th) = flat::twin_host_slot(tid) {
+                return REMAINDERS.get().map(|r| r.read_rem(th as usize));
+            }
+        }
+    }
     let h = v.in_ring(s).or_else(|| v.map[s].load(Acquire).checked_sub(1))?;
     let th = v.twins[h as usize].load(Acquire).checked_sub(1)?;
     REMAINDERS.get().map(|r| r.read_rem(th as usize))
@@ -1924,12 +2610,12 @@ impl Views {
     /// slice-level `fill_holes` scans without per-slot `OnceLock` reads.
     #[inline]
     pub(crate) fn unfolded_ring_geom(&self) -> Option<(usize, usize, u32)> {
-        if self.chunks.get().is_some() {
+        let hi = self.ring_hi.load(Acquire);
+        if hi == 0 {
             return None;
         }
-        let &(a, b) = self.ring.get()?;
-        let &r = self.host_ring.get()?;
-        (r == b - a).then(|| (a, b, host_slots() - r as u32))
+        let base_p1 = self.ring_unfolded_base_plus1.load(Relaxed);
+        (base_p1 != 0).then(|| (self.ring_lo.load(Relaxed), hi, base_p1 - 1))
     }
     /// Fast per-slot `(pending_id, holds_own)` check for `engine::fill_holes` given pre-resolved
     /// game slot `s` and optional `unfolded_ring_geom()`.
@@ -2007,7 +2693,7 @@ impl Views {
             let due = match self.slot_kept[j].load(Acquire) {
                 KEPT_NONE => false,
                 KEPT_CLEAN => {
-                    let due = crate::pending::needs_check(self.slot_meta[j].1.load(Acquire));
+                    let due = crate::pending::needs_check(crate::engine::slot_pending_id(j));
                     if due {
                         self.slot_kept[j].store(KEPT_DUE, Release);
                     }
@@ -2030,11 +2716,11 @@ impl Views {
     pub(crate) fn test_kept(&self, s: usize) -> (u8, u64) {
         (self.slot_kept[s].load(Acquire), self.slot_kept_blocks[s >> 6].load(Acquire) & KEPT_STAMP)
     }
-    /// Tests: what `ring_range_clean` must answer, slot by slot from `slot_meta` and the written
+    /// Tests: what `ring_range_clean` must answer, slot by slot from `SlotShadow::pending_id` and the written
     /// bits alone (no byte, no stamp).
     #[cfg(test)]
     pub(crate) fn test_range_clean_by_slot(&self, s_start: usize, count: usize, a: usize, host_base: u32) -> bool {
-        (s_start..s_start + count).all(|s| !crate::pending::needs_check(self.slot_meta[s].1.load(Acquire)) && self.was_written(host_base + (s - a) as u32))
+        (s_start..s_start + count).all(|s| !crate::pending::needs_check(crate::engine::slot_pending_id(s)) && self.was_written(host_base + (s - a) as u32))
     }
     /// Number of game slots in the view table.
     #[inline]
@@ -2045,8 +2731,342 @@ impl Views {
     /// the table). Gives no slot a host slot.
     pub(crate) fn holds_own(&self, game: usize) -> Option<bool> {
         let s = self.slot_of(game)?;
-        let h = self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1));
-        Some(h.is_some_and(|h| self.was_written(h) && self.by_when[h as usize].0.load(Relaxed) == s as u32 + 1))
+        if let Some(h) = self.in_ring(s) {
+            if !cfg!(debug_assertions) && !RING_FOLDED.load(Relaxed) {
+                return Some(self.was_written(h));
+            }
+            return Some(self.was_written(h) && self.by_when[h as usize].0.load(Relaxed) == s as u32 + 1);
+        }
+        // Persistent slots never fold with other game slots and may share an immutable COW host
+        // slot via refcounting (`VICTORY_DESC_ALIAS`), so `map[s]` + `written` is authoritative.
+        Some(self.map[s].load(Acquire).checked_sub(1).is_some_and(|h| self.was_written(h)))
+    }
+}
+
+/// Deferred flat view metadata recorded by a CBV/SRV/UAV view maker before [`ViewWrite::Drop`]
+/// publishes the descriptor atomically.
+#[derive(Clone, Copy)]
+struct PendingMeta {
+    rem: u32,
+    facts: [u32; FACT_WORDS],
+    va: u64,
+    twin_id: u32,
+}
+
+enum WriteTarget {
+    Ring { v: &'static Views, s: usize, dhs: u32 },
+    PersistentCow { v: &'static Views, s: usize, new_hs: u32 },
+    PersistentShadow { v: &'static Views, s: usize, new_hs: u32 },
+    PersistentPlain { v: &'static Views, s: usize, hs: u32 },
+    CpuHeapCow { v: &'static Views, rec: &'static flat::FlatRecord, new_hs: u32 },
+    CpuHeapShadow { v: &'static Views, real_cpu: usize, rec: &'static flat::FlatRecord, new_hs: u32 },
+    CpuHeapPlain { real_cpu: usize, rec: &'static flat::FlatRecord },
+    Outside,
+}
+
+/// Unified destination acquisition and atomic COW publish guard for the five CBV/SRV/UAV view
+/// makers (`dev_create_cbv/srv/uav`, `dev_view_at`, `dev_uav_at`).
+pub(crate) struct ViewWrite {
+    game: usize,
+    target: WriteTarget,
+    meta: Option<PendingMeta>,
+}
+
+impl ViewWrite {
+    /// Acquire the destination CPU descriptor handle for CBV/SRV/UAV creation at game handle `game`.
+    /// When `forget_prior` is true (`FlatMode::On`), fuses `pending::forget(game)` and
+    /// `o3::forget_view(game)` into the same single `slot_of` / `heap_lookup` + `SlotShadow` /
+    /// `FlatRecord` cacheline touch (zero redundant handle lookups and zero bloom-filter probes).
+    /// When `VICTORY_DESC_ALIAS=on`, persistent table slots and CPU-only CBV/SRV/UAV heap slots
+    /// allocate a fresh immutable shader-visible host slot so the view maker writes straight into
+    /// `Views::host` with zero subsequent `CopyDescriptorsSimple` on alias copies.
+    #[inline]
+    pub(crate) fn begin_for_write(game: usize, forget_prior: bool) -> Self {
+        let cow = cow_active();
+        let mode = if cow { desc_alias_mode() } else { DescAliasMode::Off };
+        if let Some(v) = get() {
+            if let Some(s) = v.slot_of(game) {
+                if forget_prior {
+                    let (pid_cleared, was_o3) = crate::engine::clear_slot_for_write(s);
+                    if pid_cleared {
+                        v.set_slot_kept(s, 0);
+                    }
+                    if was_o3 {
+                        let t_o3 = crate::descdiag::forget_view_begin();
+                        crate::o3::forget_view_known(game, true);
+                        crate::descdiag::forget_view_end(t_o3);
+                    }
+                }
+                if let Some(dhs) = v.in_ring(s) {
+                    return Self { game, target: WriteTarget::Ring { v, s, dhs }, meta: None };
+                }
+                if cow {
+                    if let Some(new_hs) = v.take_slot_for_cow() {
+                        let target = if mode == DescAliasMode::On {
+                            WriteTarget::PersistentCow { v, s, new_hs }
+                        } else {
+                            WriteTarget::PersistentShadow { v, s, new_hs }
+                        };
+                        return Self { game, target, meta: None };
+                    }
+                    DESC_ALIAS_FALLBACKS.hit();
+                }
+                let hs = v.host_slot(s);
+                return Self { game, target: WriteTarget::PersistentPlain { v, s, hs }, meta: None };
+            }
+        }
+        if let Some((real_cpu, rec, is_cbv_srv_uav)) = crate::heap_lookup_typed(game) {
+            if forget_prior {
+                rec.set_pending_id(0);
+                if rec.o3_tracked() {
+                    let t_o3 = crate::descdiag::forget_view_begin();
+                    crate::o3::forget_view_known(game, true);
+                    crate::descdiag::forget_view_end(t_o3);
+                }
+            }
+            if cow && is_cbv_srv_uav {
+                if let Some(v) = get() {
+                    if let Some(new_hs) = v.take_slot_for_cow() {
+                        let target = if mode == DescAliasMode::On {
+                            WriteTarget::CpuHeapCow { v, rec, new_hs }
+                        } else {
+                            WriteTarget::CpuHeapShadow { v, real_cpu, rec, new_hs }
+                        };
+                        return Self { game, target, meta: None };
+                    }
+                    DESC_ALIAS_FALLBACKS.hit();
+                }
+            }
+            return Self { game, target: WriteTarget::CpuHeapPlain { real_cpu, rec }, meta: None };
+        }
+        if forget_prior {
+            crate::pending::forget(game);
+            let t_o3 = crate::descdiag::forget_view_begin();
+            crate::o3::forget_view(game);
+            crate::descdiag::forget_view_end(t_o3);
+        }
+        if host::go_on("gfx: a descriptor handle outside our heaps and the game's view table (the view or its use left out)") {
+            host::log!("gfx: descriptor handle {game:#x} is in none of our heaps");
+        }
+        Self { game, target: WriteTarget::Outside, meta: None }
+    }
+
+    /// Destination `D3D12_CPU_DESCRIPTOR_HANDLE` to pass to `viewcache::*`.
+    #[inline]
+    pub(crate) fn dest(&self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let ptr = match self.target {
+            WriteTarget::Ring { v, dhs, .. } => v.mirror_cpu + dhs as usize * v.incr,
+            WriteTarget::PersistentCow { v, new_hs, .. } | WriteTarget::CpuHeapCow { v, new_hs, .. } => {
+                v.host_cpu + new_hs as usize * v.incr
+            }
+            WriteTarget::PersistentShadow { v, new_hs, .. } => v.mirror_cpu + new_hs as usize * v.incr,
+            WriteTarget::PersistentPlain { v, hs, .. } => v.mirror_cpu + hs as usize * v.incr,
+            WriteTarget::CpuHeapShadow { real_cpu, .. } | WriteTarget::CpuHeapPlain { real_cpu, .. } => real_cpu,
+            WriteTarget::Outside => return None,
+        };
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr })
+    }
+
+    /// Whether `game` resides in one of the game's ordinary CPU-only heaps (no re-lookup needed).
+    #[inline]
+    pub(crate) fn is_cpu_heap(&self) -> bool {
+        matches!(
+            self.target,
+            WriteTarget::CpuHeapCow { .. } | WriteTarget::CpuHeapShadow { .. } | WriteTarget::CpuHeapPlain { .. }
+        )
+    }
+
+    /// Record fused flat metadata to be published atomically when this guard drops. Returns
+    /// `false` in `FlatMode::Off`/`Shadow` or for `Outside` handles so callers can run legacy setters.
+    #[inline]
+    pub(crate) fn set_meta(&mut self, rem: u32, facts: [u32; FACT_WORDS], va: u64, twin_id: u32) -> bool {
+        if flat::mode() != flat::FlatMode::On || matches!(self.target, WriteTarget::Outside) {
+            return false;
+        }
+        self.meta = Some(PendingMeta { rem, facts, va, twin_id });
+        true
+    }
+}
+
+impl Drop for ViewWrite {
+    fn drop(&mut self) {
+        let eng = crate::engine::on();
+        let rems = REMAINDERS.get();
+        let keep_facts = rems.is_none_or(Remainders::has_facts_shadow);
+        match self.target {
+            WriteTarget::PersistentCow { v, s, new_hs } | WriteTarget::PersistentShadow { v, s, new_hs } => {
+                let m = self.meta.unwrap_or(PendingMeta { rem: 0, facts: [0; FACT_WORDS], va: 0, twin_id: 0 });
+                let is_shadow = matches!(self.target, WriteTarget::PersistentShadow { .. });
+                if is_shadow {
+                    let h = new_hs as usize * v.incr;
+                    let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.host_cpu + h };
+                    let from = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + h };
+                    unsafe { v.dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+                }
+                if let Some(r) = rems {
+                    r.write_rem(new_hs as usize, m.rem);
+                    if keep_facts {
+                        r.write_facts(new_hs as usize, m.facts);
+                    }
+                }
+                v.mark(new_hs);
+                let bw = &v.by_when[new_hs as usize];
+                bw.0.store(s as u32 + 1, Relaxed);
+                bw.1.store(host::meter::presents() as u32 + 1, Relaxed);
+                let tid = m.twin_id & flat::TWIN_ID_MASK;
+                let st_on = shared_twin_mode() == SharedTwinMode::On;
+                let twin = if st_on {
+                    v.resolve_shared_twin_fast(&v.dev, tid, m.va).or_else(|| {
+                        if tid != 0 {
+                            v.twin(&v.dev, self.game, new_hs, s, Some(tid), Some(m.va), None)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    if crate::engine::raw_twins() {
+                        crate::engine::set_slot_twin_id(s, tid);
+                    }
+                    v.twin(&v.dev, self.game, new_hs, s, Some(tid), Some(m.va), None)
+                };
+                let stride = crate::engine::encode_stride_word(&m.facts);
+                let store_tid = if crate::engine::raw_twins() { tid } else { 0 };
+                let cached_tw = if st_on && store_tid != 0 { twin.map_or(0, |t| t + 1) } else { 0 };
+                let _ = crate::engine::write_persistent_slot_fused(
+                    s,
+                    new_hs,
+                    twin,
+                    stride,
+                    if eng { m.va } else { 0 },
+                    store_tid,
+                    cached_tw,
+                    None,
+                );
+                if truth::on() {
+                    truth::made_with(self.game, m.va, m.facts);
+                    let pub_twin = (!st_on).then_some(twin).flatten();
+                    truth::published(self.game, new_hs, pub_twin);
+                }
+                if v.slot_ptr != 0 {
+                    unsafe { *(v.slot_ptr as *mut u32).add(s) = new_hs };
+                }
+                let prev = v.map[s].swap(new_hs + 1, AcqRel);
+                if prev == 0 {
+                    PERSISTENT.hit();
+                    host::meter::count("gfx: game view slots outside the known ring given a host slot", 1, false);
+                } else {
+                    v.release_cow_slot(prev - 1);
+                }
+                crate::descdiag::commit_made_view_id(self.game);
+            }
+            WriteTarget::CpuHeapCow { v, rec, new_hs } => {
+                let m = self.meta.unwrap_or(PendingMeta { rem: 0, facts: [0; FACT_WORDS], va: 0, twin_id: 0 });
+                if let Some(r) = rems {
+                    r.write_rem(new_hs as usize, m.rem);
+                    if keep_facts {
+                        r.write_facts(new_hs as usize, m.facts);
+                    }
+                }
+                v.mark(new_hs);
+                if truth::on() {
+                    truth::made_with(self.game, m.va, m.facts);
+                    truth::published(self.game, new_hs, None);
+                }
+                let va = if eng { m.va } else { 0 };
+                let prev = if keep_facts {
+                    rec.write_copy_with_host(m.rem, m.facts, va, m.twin_id, new_hs + 1, 0)
+                } else {
+                    let stride = crate::engine::encode_stride_word(&m.facts);
+                    rec.write_copy_with_host_compact(m.rem, stride, va, m.twin_id, new_hs + 1, 0)
+                };
+                if prev != 0 {
+                    v.release_cow_slot(prev - 1);
+                }
+                crate::descdiag::commit_made_view_id(self.game);
+            }
+            WriteTarget::CpuHeapShadow { v, real_cpu, rec, new_hs } => {
+                let m = self.meta.unwrap_or(PendingMeta { rem: 0, facts: [0; FACT_WORDS], va: 0, twin_id: 0 });
+                let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.host_cpu + new_hs as usize * v.incr };
+                let from = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: real_cpu };
+                unsafe { v.dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+                if let Some(r) = rems {
+                    r.write_rem(new_hs as usize, m.rem);
+                    if keep_facts {
+                        r.write_facts(new_hs as usize, m.facts);
+                    }
+                }
+                v.mark(new_hs);
+                let bw = &v.by_when[new_hs as usize];
+                bw.0.store(0, Relaxed);
+                bw.1.store(host::meter::presents() as u32 + 1, Relaxed);
+                if truth::on() {
+                    truth::copy_host_view(new_hs, self.game);
+                    truth::made_with(self.game, m.va, m.facts);
+                    truth::published(self.game, new_hs, None);
+                }
+                let va = if eng { m.va } else { 0 };
+                let prev = if keep_facts {
+                    rec.write_copy_with_host(m.rem, m.facts, va, m.twin_id, new_hs + 1, 0)
+                } else {
+                    let stride = crate::engine::encode_stride_word(&m.facts);
+                    rec.write_copy_with_host_compact(m.rem, stride, va, m.twin_id, new_hs + 1, 0)
+                };
+                if prev != 0 {
+                    v.release_cow_slot(prev - 1);
+                }
+                crate::descdiag::commit_made_view_id(self.game);
+            }
+            WriteTarget::Ring { v, s, dhs } | WriteTarget::PersistentPlain { v, s, hs: dhs } => {
+                if let Some(m) = self.meta {
+                    if let Some(r) = rems {
+                        r.write_rem(dhs as usize, m.rem);
+                        crate::engine::slot_facts(s, &m.facts);
+                        r.write_facts(dhs as usize, m.facts);
+                    } else {
+                        crate::engine::slot_facts(s, &m.facts);
+                    }
+                    if eng {
+                        crate::engine::slot_address(s, m.va);
+                    }
+                    let tid = m.twin_id & flat::TWIN_ID_MASK;
+                    if crate::engine::raw_twins() {
+                        crate::engine::set_slot_twin_id(s, tid);
+                    }
+                    crate::descdiag::commit_made_view_id(self.game);
+                    truth::made_with(self.game, m.va, m.facts);
+                    let _ = v.publish_resolved_with_twin(&v.dev, self.game, s, dhs, tid, m.va, None, None);
+                } else {
+                    crate::descdiag::commit_made_view_id(self.game);
+                    truth::made(self.game);
+                    v.publish_resolved(&v.dev, self.game, s, dhs);
+                }
+            }
+            WriteTarget::CpuHeapPlain { rec, .. } => {
+                if let Some(m) = self.meta {
+                    let va = if eng { m.va } else { 0 };
+                    let prev = if keep_facts {
+                        rec.write_copy_with_host(m.rem, m.facts, va, m.twin_id, 0, 0)
+                    } else {
+                        let stride = crate::engine::encode_stride_word(&m.facts);
+                        rec.write_copy_with_host_compact(m.rem, stride, va, m.twin_id, 0, 0)
+                    };
+                    if prev != 0 {
+                        if let Some(v) = get() {
+                            v.release_cow_slot(prev - 1);
+                        }
+                    }
+                    crate::descdiag::commit_made_view_id(self.game);
+                    truth::made_with(self.game, m.va, m.facts);
+                } else {
+                    crate::descdiag::commit_made_view_id(self.game);
+                    truth::made(self.game);
+                }
+            }
+            WriteTarget::Outside => {
+                crate::descdiag::commit_made_view_id(self.game);
+                truth::made(self.game);
+            }
+        }
     }
 }
 
@@ -2083,10 +3103,8 @@ pub(crate) static NULLS_FILLED: host::Counter = host::Counter::new("gfx: table e
 pub(crate) fn fill_null(dev: &ID3D12Device, game: usize, uav: bool, dim: u32) {
     use windows::Win32::Graphics::Dxgi::Common::*;
     let Some(v) = get() else { return };
-    let Some(h) = v.host_cpu(game) else { return };
-    NULLS_FILLED.hit();
-    set_twin(game, None);
-    unsafe {
+    let Some(s) = v.slot_of(game) else { return };
+    let write_null = |h: D3D12_CPU_DESCRIPTOR_HANDLE| unsafe {
         if uav {
             let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_UAV_DIMENSION_BUFFER, ..Default::default() };
             if (2..=10).contains(&dim) {
@@ -2110,13 +3128,64 @@ pub(crate) fn fill_null(dev: &ID3D12Device, game: usize, uav: bool, dim: u32) {
             }
             dev.CreateShaderResourceView(None, Some(&d), h);
         }
+    };
+    NULLS_FILLED.hit();
+    set_twin(game, None);
+    if !v.is_ring_slot(s) && cow_active() {
+        if let Some(new_hs) = v.take_slot_for_cow() {
+            let off = new_hs as usize * v.incr;
+            if desc_alias_mode() == DescAliasMode::On {
+                write_null(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.host_cpu + off });
+            } else {
+                let mir = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + off };
+                write_null(mir);
+                unsafe {
+                    dev.CopyDescriptorsSimple(
+                        1,
+                        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.host_cpu + off },
+                        mir,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+            if let Some(r) = REMAINDERS.get() {
+                r.write_rem(new_hs as usize, 0);
+                if r.has_facts_shadow() {
+                    r.write_facts(new_hs as usize, [0; FACT_WORDS]);
+                }
+            }
+            v.mark(new_hs);
+            v.by_when[new_hs as usize].0.store(s as u32 + 1, Relaxed);
+            v.by_when[new_hs as usize].1.store(host::meter::presents() as u32 + 1, Relaxed);
+            crate::engine::slot_facts(s, &[0; FACT_WORDS]);
+            crate::engine::slot_address(s, 0);
+            truth::own(new_hs);
+            if v.slot_ptr != 0 {
+                unsafe { *(v.slot_ptr as *mut u32).add(s) = new_hs };
+            }
+            let prev = v.map[s].swap(new_hs + 1, AcqRel);
+            crate::engine::slot_mapped(s, new_hs, None);
+            if prev == 0 {
+                PERSISTENT.hit();
+                host::meter::count("gfx: game view slots outside the known ring given a host slot", 1, false);
+            } else {
+                v.release_cow_slot(prev - 1);
+            }
+            set_owner(game, 0, dim);
+            crate::texdump::clear(game);
+            return;
+        }
+        DESC_ALIAS_FALLBACKS.hit();
     }
-    v.publish(dev, game);
-    if let Some(hs) = v.slot_at(game) {
-        truth::own(hs);
+    let hs = v.host_slot(s);
+    write_null(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + hs as usize * v.incr });
+    v.publish_resolved(dev, game, s, hs);
+    truth::own(hs);
+    if let Some(r) = REMAINDERS.get() {
+        r.write_rem(hs as usize, 0);
+        r.write_facts(hs as usize, [0; FACT_WORDS]);
     }
-    set_remainder(game, 0);
-    set_facts(game, [0; FACT_WORDS]);
+    crate::engine::slot_facts(s, &[0; FACT_WORDS]);
     set_address(game, 0);
     set_owner(game, 0, dim);
     crate::texdump::clear(game);
@@ -2124,7 +3193,7 @@ pub(crate) fn fill_null(dev: &ID3D12Device, game: usize, uav: bool, dim: u32) {
 
 /// The slot table's GPU address, for the root SRV at t2.
 pub(crate) fn slot_table_va() -> Option<u64> {
-    get().map(|v| unsafe { v.slot_table.GetGPUVirtualAddress() })
+    get()?.slot_table.as_ref().map(|t| unsafe { t.GetGPUVirtualAddress() })
 }
 
 /// The host slot behind a game slot, for the converted shaders' remap (lane D).
@@ -2152,15 +3221,175 @@ pub(crate) fn copy_descriptor_fused(dst: usize, src: usize) {
     copy_descriptor_with_guard(dst, src, desc_outer);
 }
 
+/// Handle a `cpu_heap -> cpu_heap` CBV/SRV/UAV copy in `dev_copy_descriptors_simple`.
+/// Returns `true` when COW refcount-aliasing handled the copy without `CopyDescriptorsSimple`;
+/// returns `false` when the caller should execute `CopyDescriptorsSimple` (clearing any stale
+/// `host_slot` on `dst` first).
+pub(crate) fn copy_cpu_heap_cbv_srv_uav(dst: usize, src: usize) -> bool {
+    if !cow_active() {
+        return false;
+    }
+    let Some(v) = get() else { return false };
+    let (Some((_, dst_rec)), Some((_, src_rec))) = (crate::heap_lookup(dst), crate::heap_lookup(src)) else {
+        return false;
+    };
+    let keep_facts = REMAINDERS.get().is_none_or(Remainders::has_facts_shadow);
+    if alias_on() {
+        for _ in 0..4 {
+            let snap = src_rec.read();
+            let Some(shs) = snap.host_slot.checked_sub(1).filter(|&h| v.was_written(h)) else {
+                break;
+            };
+            if v.try_retain_slot(shs) {
+                let src_o3 = src_rec.o3_tracked();
+                let dst_o3 = dst_rec.o3_tracked();
+                dst_rec.set_pending_id(snap.pending_id);
+                if snap.twin_id != 0 {
+                    flat::touch_twin(snap.twin_id);
+                }
+                let prev = if keep_facts {
+                    dst_rec.write_copy_with_host(snap.rem, snap.facts, snap.va, snap.twin_id, shs + 1, snap.twin_hs)
+                } else {
+                    dst_rec.write_copy_with_host_compact(snap.rem, snap.facts[0], snap.va, snap.twin_id, shs + 1, snap.twin_hs)
+                };
+                if prev != 0 {
+                    v.release_cow_slot(prev - 1);
+                }
+                crate::o3::carry_view_known(dst, src, src_o3, dst_o3);
+                truth::copied_tag_only(dst, src);
+                carry_owner(dst, src);
+                crate::texdump::copied(dst, src);
+                crate::descdiag::d5_carry_only(dst, src);
+                DESC_ALIAS_RETAIN_HITS.hit();
+                return true;
+            }
+        }
+    }
+    let prev = dst_rec.swap_host_slot(0);
+    if prev != 0 {
+        v.release_cow_slot(prev - 1);
+    }
+    false
+}
+
+/// Helper: publish an aliased `{persistent, cpu_heap} -> ring` copy into ring slot `ds` with zero
+/// `CopyDescriptorsSimple(1)`, zero `REMAINDERS` writes, and one 32-byte `SlotShadow` touch.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn alias_copy_to_ring(
+    v: &Views,
+    dev: &ID3D12Device,
+    dst: usize,
+    src: usize,
+    ds: usize,
+    dhs: u32,
+    shs: u32,
+    src_tid: u32,
+    src_cached_tw: u32,
+    src_pid: u32,
+    src_va: u64,
+    src_stride: u32,
+    src_facts: [u32; FACT_WORDS],
+    src_o3: bool,
+    keep_facts: bool,
+    src_persistent: Option<(usize, u32)>,
+    src_rec: Option<&flat::FlatRecord>,
+) {
+    let diag = crate::descdiag::on();
+    let sample = diag && crate::descdiag::sampling_copy_parts();
+    if diag {
+        crate::descdiag::count_part_call(crate::descdiag::Part::PublishNoTwin);
+        crate::descdiag::count_part_call(crate::descdiag::Part::ViewsTwin);
+    }
+    let t_pub0 = sample.then(host::frames::qpc);
+    v.chunk_written(ds);
+    v.mark(dhs);
+    if cfg!(debug_assertions) || RING_FOLDED.load(Relaxed) {
+        let bw = &v.by_when[dhs as usize];
+        let want_by = ds as u32 + 1;
+        if bw.0.load(Relaxed) != want_by {
+            bw.0.store(want_by, Relaxed);
+        }
+        let want_when = host::meter::presents() as u32 + 1;
+        if bw.1.load(Relaxed) != want_when {
+            bw.1.store(want_when, Relaxed);
+        }
+    }
+    let t_tw0 = sample.then(host::frames::qpc);
+    let twin = if shared_twin_mode() == SharedTwinMode::On {
+        if src_tid == 0 {
+            None
+        } else if src_cached_tw != 0 {
+            SHARED_TWIN_HITS.hit();
+            Some(src_cached_tw - 1)
+        } else {
+            match v.resolve_shared_twin_fast(dev, src_tid, src_va) {
+                Some(th) => {
+                    if let Some(rec) = src_rec {
+                        rec.try_cache_twin_hs(src_tid, th);
+                    } else if let Some((ss, _)) = src_persistent {
+                        crate::engine::cache_slot_twin_hs(ss, src_tid, th);
+                    }
+                    Some(th)
+                }
+                None => v.twin(dev, dst, dhs, ds, Some(src_tid), Some(src_va), src_persistent),
+            }
+        }
+    } else {
+        v.twin(dev, dst, dhs, ds, Some(src_tid), Some(src_va), src_persistent)
+    };
+    let t_tw1 = sample.then(host::frames::qpc);
+    let stride_w = if keep_facts { crate::engine::encode_stride_word(&src_facts) } else { src_stride };
+                let (pid_changed, dst_o3) = crate::engine::write_ring_slot_fused(ds, shs, twin, stride_w, src_va, src_tid, src_pid);
+    if pid_changed {
+        v.set_slot_kept(ds, src_pid);
+    }
+    if (src_o3 | dst_o3) && !mem::o3::skip_ring_views() {
+        let t_o3 = crate::descdiag::copy_sub_begin(crate::descdiag::Part::O3CarryView);
+        crate::o3::carry_view_known(dst, src, src_o3, dst_o3);
+        crate::descdiag::copy_sub_end(crate::descdiag::Part::O3CarryView, t_o3);
+    }
+    truth::copied_tag_only(dst, src);
+    if let (Some(p0), Some(tw0), Some(tw1)) = (t_pub0, t_tw0, t_tw1) {
+        let p1 = host::frames::qpc();
+        let twin_dt = tw1.saturating_sub(tw0);
+        let pub_dt = tw0.saturating_sub(p0).saturating_add(p1.saturating_sub(tw1));
+        crate::descdiag::record_sampled_ticks(crate::descdiag::Part::ViewsTwin, twin_dt);
+        crate::descdiag::record_sampled_ticks(crate::descdiag::Part::PublishNoTwin, pub_dt);
+    }
+    carry_owner(dst, src);
+    crate::texdump::copied(dst, src);
+}
+
+#[inline]
+fn finish_copy_diag(
+    v: &Views,
+    dst: usize,
+    src: usize,
+    dst_res: Option<(usize, u32)>,
+    src_res: Option<(usize, u32)>,
+    desc_outer: crate::descdiag::CopyOuterGuard,
+) {
+    // Stop CopyWhole timer BEFORE post-copy D2/D5 bookkeeping so D5 never inflates D1.
+    desc_outer.finish();
+    if crate::descdiag::on() {
+        let kind = |res: Option<(usize, u32)>| match res {
+            Some((s, _)) if v.is_ring_slot(s) => crate::descdiag::EndpointKind::Ring,
+            Some(_) => crate::descdiag::EndpointKind::Persistent,
+            None => crate::descdiag::EndpointKind::CpuHeap,
+        };
+        crate::descdiag::count_copy_endpoints(kind(src_res), kind(dst_res));
+        crate::descdiag::d5_note_copy(dst, dst_res.map(|(_, h)| h), src, src_res.map(|(_, h)| h));
+    }
+}
+
 #[inline]
 fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdiag::CopyOuterGuard) {
     let Some(v) = get() else { return host::stop!("gfx: a descriptor copy before the view table exists (left out)", ()) };
     let dev = &v.dev;
-    // Resolve table slots once (pure range check, no lock) and only fall back to lock-free
-    // `heap_lookup` for handles in CPU-only heaps outside the game's view table.
-    let dst_res = v.slot_of(dst).map(|s| (s, v.host_slot(s)));
-    let src_res = v.slot_of(src).map(|s| (s, v.host_slot(s)));
-    let dst_heap = if dst_res.is_none() {
+    let dst_slot = v.slot_of(dst);
+    let src_slot = v.slot_of(src);
+    let dst_heap = if dst_slot.is_none() {
         let t0 = crate::descdiag::in_heaps_begin();
         let h = crate::heap_lookup(dst);
         crate::descdiag::in_heaps_end(t0);
@@ -2168,7 +3397,7 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
     } else {
         None
     };
-    let src_heap = if src_res.is_none() {
+    let src_heap = if src_slot.is_none() {
         let t0 = crate::descdiag::in_heaps_begin();
         let h = crate::heap_lookup(src);
         crate::descdiag::in_heaps_end(t0);
@@ -2176,13 +3405,218 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
     } else {
         None
     };
+    if (dst_slot.is_none() && dst_heap.is_none()) || (src_slot.is_none() && src_heap.is_none()) {
+        host::log!("gfx: descriptor copy {src:#x} -> {dst:#x} outside the view table");
+        return host::stop!("gfx: a descriptor copy outside the view table (left out)", ());
+    }
+
+    let rems = REMAINDERS.get();
+    let eng = crate::engine::on();
+    let flat_on = flat::mode() == flat::FlatMode::On;
+    let keep_facts = rems.is_none_or(Remainders::has_facts_shadow);
+
+    // Phase 2C (`VICTORY_DESC_ALIAS=on`): zero-`CopyDescriptorsSimple` COW slot aliasing across
+    // all `{persistent, cpu_heap} -> {ring, persistent, cpu_heap}` copy paths.
+    if alias_on() {
+        let dst_ring_hs = dst_slot.and_then(|ds| v.in_ring(ds).map(|dhs| (ds, dhs)));
+        let src_is_ring = src_slot.is_some_and(|ss| v.is_ring_slot(ss));
+
+        if let (Some((ds, dhs)), false) = (dst_ring_hs, src_is_ring) {
+            match (src_slot, src_heap) {
+                (Some(ss), _) => {
+                    if let Some(shs) = v.map[ss].load(Acquire).checked_sub(1).filter(|&h| v.was_written(h)) {
+                        let (src_stride, src_va, src_tid, src_pid, src_cached_tw, src_o3) = crate::engine::read_slot_copy_meta(ss);
+                        let src_facts = if keep_facts {
+                            rems.map_or([0; FACT_WORDS], |r| r.read_facts(shs as usize))
+                        } else {
+                            [0; FACT_WORDS]
+                        };
+                        alias_copy_to_ring(
+                            v, dev, dst, src, ds, dhs, shs, src_tid, src_cached_tw, src_pid, src_va, src_stride, src_facts,
+                            src_o3, keep_facts, Some((ss, shs)), None,
+                        );
+                        DESC_ALIAS_PERSISTENT_HITS.hit();
+                        finish_copy_diag(v, dst, src, Some((ds, dhs)), Some((ss, shs)), desc_outer);
+                        return;
+                    }
+                }
+                (None, Some((_, src_rec))) => {
+                    let t_sr = crate::descdiag::copy_sub_begin(crate::descdiag::Part::SideRead);
+                    if !keep_facts {
+                        let (hs_enc, src_cached_tw, src_va, src_tid, src_pid, src_stride, src_o3) = src_rec.read_alias_compact();
+                        crate::descdiag::copy_sub_end(crate::descdiag::Part::SideRead, t_sr);
+                        if let Some(shs) = hs_enc.checked_sub(1).filter(|&h| v.was_written(h)) {
+                            alias_copy_to_ring(
+                                v, dev, dst, src, ds, dhs, shs, src_tid, src_cached_tw, src_pid, src_va, src_stride,
+                                [0; FACT_WORDS], src_o3, false, None, Some(src_rec),
+                            );
+                            DESC_ALIAS_HEAP_HITS.hit();
+                            finish_copy_diag(v, dst, src, Some((ds, dhs)), None, desc_outer);
+                            return;
+                        }
+                    } else {
+                        let snap = src_rec.read();
+                        let src_o3 = src_rec.o3_tracked();
+                        crate::descdiag::copy_sub_end(crate::descdiag::Part::SideRead, t_sr);
+                        if let Some(shs) = snap.host_slot.checked_sub(1).filter(|&h| v.was_written(h)) {
+                            alias_copy_to_ring(
+                                v, dev, dst, src, ds, dhs, shs, snap.twin_id, snap.twin_hs, snap.pending_id, snap.va, 0,
+                                snap.facts, src_o3, true, None, Some(src_rec),
+                            );
+                            DESC_ALIAS_HEAP_HITS.hit();
+                            finish_copy_diag(v, dst, src, Some((ds, dhs)), None, desc_outer);
+                            return;
+                        }
+                    }
+                    DESC_ALIAS_FALLBACKS.hit();
+                }
+                (None, None) => unreachable!(),
+            }
+        } else if !src_is_ring {
+            // `{persistent, cpu_heap} -> {persistent, cpu_heap}`: refcount-alias `shs` without
+            // copying descriptors (`slot_refs[shs] += 1`).
+            match (dst_slot, dst_heap) {
+                (Some(ds), _) => {
+                    for _ in 0..4 {
+                        let (shs_opt, src_facts, src_stride, src_va, src_tid, src_pid, src_cached_tw, src_o3) = match (src_slot, src_heap) {
+                            (Some(ss), _) => {
+                                let shs_opt = v.map[ss].load(Acquire).checked_sub(1).filter(|&h| v.was_written(h));
+                                let (stride, va, tid, pid, cached_tw, o3) = crate::engine::read_slot_copy_meta(ss);
+                                let facts = if keep_facts {
+                                    shs_opt.and_then(|shs| rems.map(|r| r.read_facts(shs as usize))).unwrap_or([0; FACT_WORDS])
+                                } else {
+                                    [0; FACT_WORDS]
+                                };
+                                (shs_opt, facts, stride, va, tid, pid, cached_tw, o3)
+                            }
+                            (None, Some((_, src_rec))) => {
+                                let snap = src_rec.read();
+                                let shs_opt = snap.host_slot.checked_sub(1).filter(|&h| v.was_written(h));
+                                let stride = if keep_facts { 0 } else { snap.facts[0] };
+                                (shs_opt, snap.facts, stride, snap.va, snap.twin_id, snap.pending_id, snap.twin_hs, src_rec.o3_tracked())
+                            }
+                            (None, None) => unreachable!(),
+                        };
+                        let Some(shs) = shs_opt else { break };
+                        if src_tid != 0 && shared_twin_mode() != SharedTwinMode::On {
+                            break;
+                        }
+                        if v.try_retain_slot(shs) {
+                            let twin = if src_tid == 0 {
+                                None
+                            } else if src_cached_tw != 0 {
+                                SHARED_TWIN_HITS.hit();
+                                Some(src_cached_tw - 1)
+                            } else {
+                                match v.resolve_shared_twin_fast(dev, src_tid, src_va) {
+                                    Some(th) => Some(th),
+                                    None => {
+                                        v.release_cow_slot(shs);
+                                        break;
+                                    }
+                                }
+                            };
+                            let stride_w = if keep_facts { crate::engine::encode_stride_word(&src_facts) } else { src_stride };
+                            let dst_cached_tw = twin.map_or(0, |t| t + 1);
+                            let (pid_changed, dst_o3) = crate::engine::write_persistent_slot_fused(ds, shs, twin, stride_w, src_va, src_tid, dst_cached_tw, Some(src_pid));
+                            if pid_changed {
+                                v.set_slot_kept(ds, src_pid);
+                            }
+                            crate::o3::carry_view_known(dst, src, src_o3, dst_o3);
+                            truth::copied_tag_only(dst, src);
+                            if v.slot_ptr != 0 {
+                                unsafe { *(v.slot_ptr as *mut u32).add(ds) = shs };
+                            }
+                            let prev = v.map[ds].swap(shs + 1, AcqRel);
+                            if prev == 0 {
+                                PERSISTENT.hit();
+                                host::meter::count("gfx: game view slots outside the known ring given a host slot", 1, false);
+                            } else {
+                                v.release_cow_slot(prev - 1);
+                            }
+                            carry_owner(dst, src);
+                            crate::texdump::copied(dst, src);
+                            DESC_ALIAS_RETAIN_HITS.hit();
+                            finish_copy_diag(v, dst, src, Some((ds, shs)), src_slot.map(|ss| (ss, shs)), desc_outer);
+                            return;
+                        }
+                    }
+                }
+                (None, Some((_, dst_rec))) => {
+                    for _ in 0..4 {
+                        let (shs_opt, src_rem, src_facts, src_stride, src_va, src_tid, src_pid, src_cached_tw, src_o3) = match (src_slot, src_heap) {
+                            (Some(ss), _) => {
+                                let shs_opt = v.map[ss].load(Acquire).checked_sub(1).filter(|&h| v.was_written(h));
+                                let (stride, va, tid, pid, cached_tw, o3) = crate::engine::read_slot_copy_meta(ss);
+                                let rem = shs_opt.and_then(|shs| rems.map(|r| r.read_rem(shs as usize))).unwrap_or(0);
+                                let facts = if keep_facts {
+                                    shs_opt.and_then(|shs| rems.map(|r| r.read_facts(shs as usize))).unwrap_or([0; FACT_WORDS])
+                                } else {
+                                    [0; FACT_WORDS]
+                                };
+                                (shs_opt, rem, facts, stride, va, tid, pid, cached_tw, o3)
+                            }
+                            (None, Some((_, src_rec))) => {
+                                let snap = src_rec.read();
+                                let shs_opt = snap.host_slot.checked_sub(1).filter(|&h| v.was_written(h));
+                                let stride = if keep_facts { 0 } else { snap.facts[0] };
+                                (shs_opt, snap.rem, snap.facts, stride, snap.va, snap.twin_id, snap.pending_id, snap.twin_hs, src_rec.o3_tracked())
+                            }
+                            (None, None) => unreachable!(),
+                        };
+                        let Some(shs) = shs_opt else { break };
+                        if v.try_retain_slot(shs) {
+                            let dst_o3 = dst_rec.o3_tracked();
+                            dst_rec.set_pending_id(src_pid);
+                            if src_tid != 0 {
+                                flat::touch_twin(src_tid);
+                            }
+                            let prev = if keep_facts {
+                                dst_rec.write_copy_with_host(src_rem, src_facts, src_va, src_tid, shs + 1, src_cached_tw)
+                            } else {
+                                dst_rec.write_copy_with_host_compact(src_rem, src_stride, src_va, src_tid, shs + 1, src_cached_tw)
+                            };
+                            if prev != 0 {
+                                v.release_cow_slot(prev - 1);
+                            }
+                            crate::o3::carry_view_known(dst, src, src_o3, dst_o3);
+                            truth::copied_tag_only(dst, src);
+                            carry_owner(dst, src);
+                            crate::texdump::copied(dst, src);
+                            DESC_ALIAS_RETAIN_HITS.hit();
+                            finish_copy_diag(v, dst, src, None, src_slot.map(|ss| (ss, shs)), desc_outer);
+                            return;
+                        }
+                    }
+                }
+                (None, None) => unreachable!(),
+            }
+        }
+    }
+
+    // Standard / Shadow / fallback path. If COW is active and `dst` is a persistent table slot,
+    // allocate a fresh COW host slot instead of mutating a published slot in place.
+    let mut dst_cow_swap: Option<(usize, u32)> = None;
+    let dst_res = dst_slot.map(|ds| {
+        if let Some(dhs) = v.in_ring(ds) {
+            (ds, dhs)
+        } else if cow_active() {
+            if let Some(new_dhs) = v.take_slot_for_cow() {
+                dst_cow_swap = Some((ds, new_dhs));
+                (ds, new_dhs)
+            } else {
+                DESC_ALIAS_FALLBACKS.hit();
+                (ds, v.host_slot(ds))
+            }
+        } else {
+            (ds, v.host_slot(ds))
+        }
+    });
+    let src_res = src_slot.map(|ss| (ss, v.host_slot(ss)));
     let d = match (dst_res, dst_heap) {
         (Some((_, hs)), _) => D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + hs as usize * v.incr },
         (None, Some((ptr, _))) => D3D12_CPU_DESCRIPTOR_HANDLE { ptr },
-        (None, None) => {
-            host::log!("gfx: descriptor copy {src:#x} -> {dst:#x} outside the view table");
-            return host::stop!("gfx: a descriptor copy outside the view table (left out)", ());
-        }
+        (None, None) => unreachable!(),
     };
     let s = match (src_res, src_heap) {
         (Some((_, hs)), _) => {
@@ -2198,14 +3632,10 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
             D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + hs as usize * v.incr }
         }
         (None, Some((ptr, _))) => D3D12_CPU_DESCRIPTOR_HANDLE { ptr },
-        (None, None) => {
-            host::log!("gfx: descriptor copy {src:#x} -> {dst:#x} outside the view table");
-            return host::stop!("gfx: a descriptor copy outside the view table (left out)", ());
-        }
+        (None, None) => unreachable!(),
     };
     let dst_is_ring = dst_res.is_some_and(|(ds, _)| v.is_ring_slot(ds));
     let src_is_ring = src_res.is_some_and(|(ss, _)| v.is_ring_slot(ss));
-    let flat_on = flat::mode() == flat::FlatMode::On;
     // Direct ring copy: transient ring slots are never read back as descriptor copy sources (0 of
     // 139M live copies), so copy `s -> host_cpu[dhs]` in a single `CopyDescriptorsSimple` inside
     // `publish_resolved_inner` instead of copying `s -> mirror_cpu[dhs] -> host_cpu[dhs]`.
@@ -2222,43 +3652,69 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
         RING_DIRECT_COPIES.hit();
     }
 
-    let rems = REMAINDERS.get();
-    let eng = crate::engine::on();
     if flat_on {
         // I1 fused single-pass flat copy: zero SIDE locks, zero TWIN_SRC locks, co-located
-        // `(twin_id, pending_id)` pair in `slot_meta`, zero COM AddRef, zero LOCK CMPXCHG,
+        // metadata in `SlotShadow`, zero COM AddRef, zero LOCK CMPXCHG,
         // and publishes before writing WC upload-heap tables so publish_no_twin never stalls on
         // write-combining fill buffers.
-        let (src_rem, src_facts, src_va, src_tid, src_pid) = match (src_res, src_heap) {
+        let (src_rem, src_facts, src_stride, src_va, src_tid, src_pid, shadow_shs) = match (src_res, src_heap) {
             (Some((ss, shs)), _) => {
-                let sm = &v.slot_meta[ss];
+                let (stride, va, tid, pid, _, _) = crate::engine::read_slot_copy_meta(ss);
+                let facts = if keep_facts {
+                    rems.map_or([0; FACT_WORDS], |r| r.read_facts(shs as usize))
+                } else {
+                    [0; FACT_WORDS]
+                };
                 (
                     rems.map_or(0, |r| r.read_rem(shs as usize)),
-                    rems.map_or([0; FACT_WORDS], |r| r.read_facts(shs as usize)),
-                    if eng { crate::engine::slot_address_of(ss) } else { 0 },
-                    sm.0.load(Acquire),
-                    sm.1.load(Acquire),
+                    facts,
+                    stride,
+                    if eng { va } else { 0 },
+                    tid,
+                    pid,
+                    (!src_is_ring && v.was_written(shs)).then_some(shs),
                 )
             }
             (None, Some((_, src_rec))) => {
                 let t_sr = crate::descdiag::copy_sub_begin(crate::descdiag::Part::SideRead);
                 let snap = src_rec.read();
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::SideRead, t_sr);
-                (snap.rem, snap.facts, snap.va, snap.twin_id, snap.pending_id)
+                let stride = if keep_facts { 0 } else { snap.facts[0] };
+                (
+                    snap.rem,
+                    snap.facts,
+                    stride,
+                    snap.va,
+                    snap.twin_id,
+                    snap.pending_id,
+                    snap.host_slot.checked_sub(1),
+                )
             }
             (None, None) => unreachable!(),
         };
+        // `VICTORY_DESC_ALIAS=shadow`: validate that the immutable COW host slot behind `src`
+        // matches the non-aliased copy's metadata and live refcount.
+        if desc_alias_mode() == DescAliasMode::Shadow && eng && !crate::draw_facts_wanted() && dst_is_ring && !src_is_ring {
+            if let Some(shs) = shadow_shs {
+                DESC_ALIAS_SHADOW_CHECKED.hit();
+                let written = v.was_written(shs);
+                let refs = v.slot_refs[shs as usize].load(Acquire);
+                let rem_ok = rems.is_none_or(|r| r.read_rem(shs as usize) == src_rem);
+                let facts_ok = !keep_facts || rems.is_none_or(|r| r.read_facts(shs as usize) == src_facts);
+                if (!written || refs == 0 || !rem_ok || !facts_ok) && DESC_ALIAS_SHADOW_MISMATCHES.hit() <= 16 {
+                    host::log!(
+                        "gfx: VICTORY_DESC_ALIAS=shadow MISMATCH src={src:#x} dst={dst:#x} shs={shs} written={written} refs={refs} rem_ok={rem_ok} facts_ok={facts_ok}"
+                    );
+                }
+            }
+        }
         match (dst_res, dst_heap) {
             (Some((ds, dhs)), _) => {
                 let t_pend = crate::descdiag::copy_sub_begin(crate::descdiag::Part::PendingCarry);
-                let dm = &v.slot_meta[ds];
-                if dm.1.load(Relaxed) != src_pid {
-                    dm.1.store(src_pid, Release);
+                if crate::engine::set_slot_pending_id(ds, src_pid) {
                     v.set_slot_kept(ds, src_pid);
                 }
-                if dm.0.load(Relaxed) != src_tid {
-                    dm.0.store(src_tid, Release);
-                }
+                crate::engine::set_slot_twin_id(ds, src_tid);
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
                 if !dst_is_ring || !mem::o3::skip_ring_views() {
@@ -2267,23 +3723,60 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
                     crate::descdiag::copy_sub_end(crate::descdiag::Part::O3CarryView, t_o3);
                 }
 
+                // Write REMAINDERS/facts into `dhs` BEFORE publishing `dst_cow_swap` so any
+                // concurrent reader of `v.map[ds]` observes complete metadata.
+                if dst_cow_swap.is_some() {
+                    match rems {
+                        Some(r) => {
+                            r.write_rem(dhs as usize, src_rem);
+                            if keep_facts {
+                                r.write_facts(dhs as usize, src_facts);
+                                crate::engine::slot_facts(ds, &src_facts);
+                            } else {
+                                crate::engine::slot_stride(ds, src_stride);
+                            }
+                        }
+                        None => crate::engine::slot_stride(ds, 0),
+                    }
+                    if eng {
+                        crate::engine::slot_address(ds, src_va);
+                    }
+                }
+
                 truth::copied(dst, src);
                 let src_persistent = src_res.filter(|&(ss, _)| !v.is_ring_slot(ss));
                 let direct_src = direct_ring.then_some(s);
                 let by_unchanged = v.publish_resolved_with_twin(dev, dst, ds, dhs, src_tid, src_va, src_persistent, direct_src);
 
-                match rems {
-                    Some(r) => {
-                        r.write_rem(dhs as usize, src_rem);
-                        let facts_changed = r.write_facts(dhs as usize, src_facts);
-                        if !by_unchanged || facts_changed {
-                            crate::engine::slot_facts(ds, &src_facts);
-                        }
+                if let Some((swap_ds, new_dhs)) = dst_cow_swap {
+                    if v.slot_ptr != 0 {
+                        unsafe { *(v.slot_ptr as *mut u32).add(swap_ds) = new_dhs };
                     }
-                    None => crate::engine::slot_facts(ds, &[0; FACT_WORDS]),
-                }
-                if eng {
-                    crate::engine::slot_address(ds, src_va);
+                    let prev = v.map[swap_ds].swap(new_dhs + 1, AcqRel);
+                    if prev == 0 {
+                        PERSISTENT.hit();
+                        host::meter::count("gfx: game view slots outside the known ring given a host slot", 1, false);
+                    } else {
+                        v.release_cow_slot(prev - 1);
+                    }
+                } else {
+                    match rems {
+                        Some(r) => {
+                            r.write_rem(dhs as usize, src_rem);
+                            if keep_facts {
+                                let facts_changed = r.write_facts(dhs as usize, src_facts);
+                                if !by_unchanged || facts_changed {
+                                    crate::engine::slot_facts(ds, &src_facts);
+                                }
+                            } else {
+                                crate::engine::slot_stride(ds, src_stride);
+                            }
+                        }
+                        None => crate::engine::slot_stride(ds, 0),
+                    }
+                    if eng {
+                        crate::engine::slot_address(ds, src_va);
+                    }
                 }
             }
             (None, Some((_, dst_rec))) => {
@@ -2292,7 +3785,20 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
                 if src_tid != 0 {
                     flat::touch_twin(src_tid);
                 }
-                dst_rec.write_copy(src_rem, src_facts, src_va, src_tid);
+                if cow_active() {
+                    let prev = if keep_facts {
+                        dst_rec.write_copy_with_host(src_rem, src_facts, src_va, src_tid, 0, 0)
+                    } else {
+                        dst_rec.write_copy_with_host_compact(src_rem, src_stride, src_va, src_tid, 0, 0)
+                    };
+                    if prev != 0 {
+                        v.release_cow_slot(prev - 1);
+                    }
+                } else if keep_facts {
+                    dst_rec.write_copy(src_rem, src_facts, src_va, src_tid);
+                } else {
+                    dst_rec.write_copy_compact(src_rem, src_stride, src_va, src_tid);
+                }
                 crate::descdiag::copy_sub_end(crate::descdiag::Part::PendingCarry, t_pend);
 
                 let t_o3 = crate::descdiag::copy_sub_begin(crate::descdiag::Part::O3CarryView);
@@ -2361,17 +3867,7 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
     }
     carry_owner(dst, src);
     crate::texdump::copied(dst, src);
-    // Stop CopyWhole timer BEFORE post-copy D2/D5 bookkeeping so D5 never inflates D1.
-    desc_outer.finish();
-    if crate::descdiag::on() {
-        let kind = |res: Option<(usize, u32)>| match res {
-            Some((s, _)) if v.is_ring_slot(s) => crate::descdiag::EndpointKind::Ring,
-            Some(_) => crate::descdiag::EndpointKind::Persistent,
-            None => crate::descdiag::EndpointKind::CpuHeap,
-        };
-        crate::descdiag::count_copy_endpoints(kind(src_res), kind(dst_res));
-        crate::descdiag::d5_note_copy(dst, dst_res.map(|(_, h)| h), src, src_res.map(|(_, h)| h));
-    }
+    finish_copy_diag(v, dst, src, dst_res, src_res, desc_outer);
 }
 
 // --- Constant-buffer remainders (agreed with lane D) -------------------------------------------
@@ -2385,17 +3881,23 @@ struct Remainders {
     _buf: ID3D12Resource,
     buf_va: u64,
     ptr: usize,
-    /// Cached CPU shadow of `_buf` (UPLOAD heap is write-combined; never read from `ptr`).
+    /// Cached CPU shadow of `_buf` (GPU_UPLOAD/UPLOAD heap is write-combined; never read from `ptr`).
     rem_shadow: Box<[AtomicU32]>,
-    /// The view facts (t1 in REMAINDER_SPACE): FACT_WORDS u32s per host slot.
-    _facts: ID3D12Resource,
+    /// The view facts GPU buffer (t1 in REMAINDER_SPACE): only allocated for legacy lifter runs
+    /// (`!engine::on()`); `xlate` engine shaders never bind or read `_facts`.
+    _facts: Option<ID3D12Resource>,
     facts_va: u64,
     facts_ptr: usize,
-    /// Cached CPU shadow of `_facts` (UPLOAD heap is write-combined; never read from `facts_ptr`).
-    facts_shadow: Box<[[AtomicU32; FACT_WORDS]]>,
+    /// Cached CPU shadow of `_facts`: allocated when `!engine::on()`, under `cfg!(test)`, or when
+    /// contract/diagnostic consumers (`VICTORY_CONTRACT`, `VICTORY_DRAW_FACTS`, `texdump`, etc.) read facts.
+    facts_shadow: Option<Box<[[AtomicU32; FACT_WORDS]]>>,
 }
 
 impl Remainders {
+    #[inline]
+    fn has_facts_shadow(&self) -> bool {
+        self.facts_shadow.is_some()
+    }
     #[inline]
     fn write_rem(&self, h: usize, rem: u32) {
         let s = &self.rem_shadow[h];
@@ -2411,9 +3913,12 @@ impl Remainders {
     }
     #[inline]
     fn write_facts(&self, h: usize, f: [u32; FACT_WORDS]) -> bool {
+        let Some(shadow) = self.facts_shadow.as_deref() else {
+            return false;
+        };
         // Facts hold a view's shape, not its address: a slot that takes a view of the shape it
         // held (the same pass's table, frame after frame) makes no store to the write-combined table.
-        let s = &self.facts_shadow[h];
+        let s = &shadow[h];
         let mut same = true;
         for i in 0..FACT_WORDS {
             if s[i].load(Relaxed) != f[i] {
@@ -2424,12 +3929,17 @@ impl Remainders {
         if same {
             return false;
         }
-        unsafe { *(self.facts_ptr as *mut [u32; FACT_WORDS]).add(h) = f };
+        if self.facts_ptr != 0 {
+            unsafe { *(self.facts_ptr as *mut [u32; FACT_WORDS]).add(h) = f };
+        }
         true
     }
     #[inline]
     fn read_facts(&self, h: usize) -> [u32; FACT_WORDS] {
-        let s = &self.facts_shadow[h];
+        let Some(shadow) = self.facts_shadow.as_deref() else {
+            return [0; FACT_WORDS];
+        };
+        let s = &shadow[h];
         std::array::from_fn(|i| s[i].load(Relaxed))
     }
 }
@@ -2446,39 +3956,55 @@ unsafe impl Send for Remainders {}
 unsafe impl Sync for Remainders {}
 static REMAINDERS: OnceLock<Remainders> = OnceLock::new();
 
-/// Make the remainder table (one u32 per host slot, in processor-written card memory).
+/// Make the remainder table (one u32 per host slot, in ReBAR GPU upload memory when supported).
 pub(crate) fn make_remainders(dev: &ID3D12Device) -> windows::core::Result<()> {
     host_slots_on(Some(dev));
     let n = host_slots() as usize;
-    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let (props, init_state, vram) = mem::gpu_upload_heap(dev);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: n as u64 * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
         SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
     };
     let mut buf: Option<ID3D12Resource> = None;
-    unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buf) }?;
+    unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, init_state, None, &mut buf) }?;
     let buf = buf.unwrap();
+    mem::ledger::resource("gfx: the remainder table", &buf);
     let mut ptr = std::ptr::null_mut();
     unsafe { buf.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr)) }?;
     unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, n * 4) };
-    let fdesc = D3D12_RESOURCE_DESC { Width: n as u64 * FACT_WORDS as u64 * 4, ..desc };
-    let mut facts: Option<ID3D12Resource> = None;
-    unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &fdesc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut facts) }?;
-    let facts = facts.unwrap();
-    let mut fptr = std::ptr::null_mut();
-    unsafe { facts.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut fptr)) }?;
-    unsafe { std::ptr::write_bytes(fptr as *mut u8, 0, n * FACT_WORDS * 4) };
+    let need_facts_gpu = !crate::engine::on();
+    let need_facts_shadow = cfg!(test) || need_facts_gpu || crate::engine::contract::on() || crate::views_facts_needed();
+    let (facts, facts_va, facts_ptr) = if need_facts_gpu {
+        let fdesc = D3D12_RESOURCE_DESC { Width: n as u64 * FACT_WORDS as u64 * 4, ..desc };
+        let mut f: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &fdesc, init_state, None, &mut f) }?;
+        let f = f.unwrap();
+        mem::ledger::resource("gfx: the view facts table", &f);
+        let mut fptr = std::ptr::null_mut();
+        unsafe { f.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut fptr)) }?;
+        unsafe { std::ptr::write_bytes(fptr as *mut u8, 0, n * FACT_WORDS * 4) };
+        let va = unsafe { f.GetGPUVirtualAddress() };
+        (Some(f), va, fptr as usize)
+    } else {
+        (None, 0, 0)
+    };
     let rem_shadow: Box<[AtomicU32]> = (0..n).map(|_| AtomicU32::new(0)).collect();
-    let facts_shadow: Box<[[AtomicU32; FACT_WORDS]]> = (0..n).map(|_| std::array::from_fn(|_| AtomicU32::new(0))).collect();
+    let facts_shadow = need_facts_shadow.then(|| (0..n).map(|_| std::array::from_fn(|_| AtomicU32::new(0))).collect());
     let buf_va = unsafe { buf.GetGPUVirtualAddress() };
-    let facts_va = unsafe { facts.GetGPUVirtualAddress() };
-    let _ = REMAINDERS.set(Remainders { _buf: buf, buf_va, ptr: ptr as usize, rem_shadow, _facts: facts, facts_va, facts_ptr: fptr as usize, facts_shadow });
+    host::log!(
+        "gfx: the remainder table: {} MiB ({}); view facts GPU={} shadow={}",
+        (n * 4) >> 20,
+        if vram { "GPU upload VRAM" } else { "upload RAM" },
+        need_facts_gpu,
+        need_facts_shadow
+    );
+    let _ = REMAINDERS.set(Remainders { _buf: buf, buf_va, ptr: ptr as usize, rem_shadow, _facts: facts, facts_va, facts_ptr, facts_shadow });
     Ok(())
 }
 
-/// The view facts table's GPU address, for the root SRV at t1.
+/// The view facts table's GPU address, for the root SRV at t1 (None in engine mode).
 pub(crate) fn facts_va() -> Option<u64> {
-    REMAINDERS.get().map(|r| r.facts_va)
+    REMAINDERS.get().filter(|r| r.facts_va != 0).map(|r| r.facts_va)
 }
 
 /// What gfx keeps beside a view at a handle outside the view table (the game's CPU-only heaps):
@@ -2584,9 +4110,16 @@ fn side_write_va(game: usize, va: u64) {
 
 #[inline]
 fn side_write_facts(game: usize, f: [u32; FACT_WORDS]) {
+    let keep = REMAINDERS.get().is_none_or(Remainders::has_facts_shadow);
     match flat::mode() {
         flat::FlatMode::On => match crate::heap_flat_record(game) {
-            Some(rec) => rec.write_facts(f),
+            Some(rec) => {
+                if keep {
+                    rec.write_facts(f);
+                } else {
+                    rec.write_stride(crate::engine::encode_stride_word(&f));
+                }
+            }
             None => {
                 flat::FLAT_FALLBACKS.hit();
                 side_write(game, |s| s.facts = f);
@@ -2669,8 +4202,8 @@ pub(crate) fn set_facts(game: usize, f: [u32; FACT_WORDS]) {
 }
 pub(crate) fn facts(game: usize) -> [u32; FACT_WORDS] {
     match (get(), REMAINDERS.get()) {
-        (Some(v), Some(r)) => match v.slot_at(game) {
-            Some(h) => r.read_facts(h as usize),
+        (Some(v), Some(r)) => match v.slot_of(game) {
+            Some(s) => v.effective_host_slot(s).map_or([0; FACT_WORDS], |h| r.read_facts(h as usize)),
             None => side_read(game).facts,
         },
         _ => [0; FACT_WORDS],
@@ -2693,8 +4226,8 @@ pub(crate) fn set_remainder(game: usize, rem: u32) {
 }
 pub(crate) fn remainder(game: usize) -> u32 {
     match (get(), REMAINDERS.get()) {
-        (Some(v), Some(r)) => match v.slot_at(game) {
-            Some(h) => r.read_rem(h as usize),
+        (Some(v), Some(r)) => match v.slot_of(game) {
+            Some(s) => v.effective_host_slot(s).map_or(0, |h| r.read_rem(h as usize)),
             None => side_read(game).rem,
         },
         _ => 0,
@@ -2855,7 +4388,7 @@ pub(crate) fn owner(game: usize) -> usize {
 #[cfg(test)]
 /// A slot-table entry, for the tests.
 pub(crate) fn slot_table_entry(s: usize) -> u32 {
-    get().map_or(u32::MAX, |v| unsafe { *(v.slot_ptr as *const u32).add(s) })
+    get().filter(|v| v.slot_ptr != 0).map_or(u32::MAX, |v| unsafe { *(v.slot_ptr as *const u32).add(s) })
 }
 
 #[cfg(test)]

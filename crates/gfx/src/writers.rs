@@ -12,7 +12,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, ID3D12Resource};
 use windows::core::Interface;
@@ -25,10 +26,194 @@ struct ListShard(Mutex<Option<HashMap<usize, Vec<usize>>>>);
 /// Real resources each real list wrote or moved, since its reset (sharded by list pointer so
 /// concurrent render threads never contend on a single mutex during `list_enhanced_barriers`).
 static LISTS: [ListShard; LIST_SHARDS] = [const { ListShard(Mutex::new(None)) }; LIST_SHARDS];
-/// Each real resource's last such submission: (its queue's fence, the value after it).
-static LAST: Mutex<Option<HashMap<usize, (ID3D12Fence, u64)>>> = Mutex::new(None);
+/// Each real resource's latest writing submission per queue fence:
+/// `(fence_raw, fence, value, sync_wait_val)`, where `sync_wait_val` is the highest primary
+/// copy-queue fence value that submission waited on before executing.
+#[allow(clippy::type_complexity)]
+static LAST: Mutex<Option<HashMap<usize, Vec<(usize, ID3D12Fence, u64, u64)>>>> = Mutex::new(None);
+static LAST_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Real resources behind real target and depth view handles.
 static VIEWS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+/// Registered streaming window buffer parts: `(va_lo, va_hi, res_raw)`.
+static WINDOW_PARTS: RwLock<Vec<(u64, u64, usize)>> = RwLock::new(Vec::new());
+static WIN_VA_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+static WIN_VA_MAX: AtomicU64 = AtomicU64::new(0);
+static WIN_RES_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Serializes cross-queue window-part submissions between `gfx::queue_execute` (only for
+/// submissions whose lists actually write a window part) and `stream::submit` (only for ops
+/// targeting a window part), so `q_sync`'s `UpdateTileMappings`/`CopyBufferRegion` fence
+/// publications are strictly ordered before subsequent game-queue writes without ever adding
+/// a reverse `q_sync -> game queue` dependency.
+static WINDOW_PART_GATE: Mutex<()> = Mutex::new(());
+/// Latest copy-queue fence `(fence_raw, fence, value)` signalled after a `UpdateTileMappings` or
+/// `CopyBufferRegion` on each window part, so a subsequent game-queue write inserts a GPU-side
+/// `Queue::Wait` without CPU blocking.
+#[allow(clippy::type_complexity)]
+static WIN_SYNC: Mutex<Option<HashMap<usize, Vec<(usize, ID3D12Fence, u64)>>>> = Mutex::new(None);
+static WIN_SYNC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Register a streaming window reserved buffer part covering game VA `[va, va + len)`.
+pub fn register_window_part(va: u64, len: u64, res: &ID3D12Resource) {
+    let raw = res.as_raw() as usize;
+    let hi = va.saturating_add(len);
+    let mut g = WINDOW_PARTS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = g.iter_mut().find(|(_, _, r)| *r == raw) {
+        *existing = (va, hi, raw);
+    } else {
+        g.push((va, hi, raw));
+    }
+    WIN_VA_MIN.fetch_min(va, Release);
+    WIN_VA_MAX.fetch_max(hi, Release);
+    WIN_RES_COUNT.store(g.len(), Release);
+}
+
+/// Remove a streaming window reserved buffer part (and any pending sync fence entries for it).
+pub fn unregister_window_part(res: &ID3D12Resource) {
+    let raw = res.as_raw() as usize;
+    {
+        let mut g = WINDOW_PARTS.write().unwrap_or_else(|e| e.into_inner());
+        g.retain(|&(_, _, r)| r != raw);
+        let (mut lo, mut hi) = (u64::MAX, 0u64);
+        for &(a, b, _) in g.iter() {
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+        WIN_VA_MIN.store(lo, Release);
+        WIN_VA_MAX.store(hi, Release);
+        WIN_RES_COUNT.store(g.len(), Release);
+    }
+    let mut sg = WIN_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = sg.as_mut() {
+        m.remove(&raw);
+        WIN_SYNC_COUNT.store(m.len(), Release);
+    }
+}
+
+/// Fast check whether real resource `raw` is a registered streaming window part.
+#[inline]
+pub(crate) fn is_window_part_raw(raw: usize) -> bool {
+    if WIN_RES_COUNT.load(Acquire) == 0 {
+        return false;
+    }
+    let g = WINDOW_PARTS.read().unwrap_or_else(|e| e.into_inner());
+    g.iter().any(|(_, _, r)| *r == raw)
+}
+
+/// Fast check whether `res` is a registered streaming window part.
+#[inline]
+pub fn is_window_part(res: &ID3D12Resource) -> bool {
+    is_window_part_raw(res.as_raw() as usize)
+}
+
+/// Lock the cross-queue window-part ordering gate.
+#[inline]
+pub fn lock_window_part_gate() -> MutexGuard<'static, ()> {
+    WINDOW_PART_GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// External crates (`rt`) record that real command list `list` writes real resource `res`.
+#[inline]
+pub fn note_list_write(list: *mut c_void, res: *mut c_void) {
+    touch(list, res);
+}
+
+/// Fast 1-ns VA range check: if `game_va` lies inside the registered streaming window, record
+/// every window part covering `game_va` as written by real command list `list`.
+#[inline]
+pub fn note_list_window_write(list: *mut c_void, game_va: u64) {
+    if list.is_null() || game_va == 0 {
+        return;
+    }
+    let lo = WIN_VA_MIN.load(Relaxed);
+    let hi = WIN_VA_MAX.load(Relaxed);
+    if game_va < lo || game_va >= hi {
+        return;
+    }
+    let mut hits = [0usize; 4];
+    let mut n = 0usize;
+    {
+        let g = WINDOW_PARTS.read().unwrap_or_else(|e| e.into_inner());
+        for &(a, b, r) in g.iter() {
+            if game_va >= a && game_va < b && n < hits.len() {
+                hits[n] = r;
+                n += 1;
+            }
+        }
+    }
+    if n > 0 {
+        touch_batch(list, &hits[..n]);
+    }
+}
+
+/// Record (under `WINDOW_PART_GATE`) that a copy-queue op (`UpdateTileMappings` or
+/// `CopyBufferRegion`) touched window part `res` and signalled `(fence, value)`.
+pub fn note_window_part_sync(res: &ID3D12Resource, fence: &ID3D12Fence, value: u64) {
+    let r = res.as_raw() as usize;
+    let fkey = fence.as_raw() as usize;
+    let mut g = WIN_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    let entry = m.entry(r).or_default();
+    if let Some(pos) = entry.iter().position(|(k, ..)| *k == fkey) {
+        if entry[pos].2 < value {
+            entry[pos].2 = value;
+        }
+    } else {
+        entry.push((fkey, fence.clone(), value));
+    }
+    WIN_SYNC_COUNT.store(m.len(), Release);
+}
+
+/// Collect any registered window-part raw pointers written by any list in `lists`.
+pub(crate) fn window_parts_touched(lists: &[*mut c_void]) -> Vec<usize> {
+    if WIN_RES_COUNT.load(Acquire) == 0 || lists.is_empty() {
+        return Vec::new();
+    }
+    let win_raws: Vec<usize> = {
+        let g = WINDOW_PARTS.read().unwrap_or_else(|e| e.into_inner());
+        if g.is_empty() {
+            return Vec::new();
+        }
+        g.iter().map(|&(_, _, r)| r).collect()
+    };
+    let mut out = Vec::new();
+    for &l in lists {
+        let key = l as usize;
+        let g = LISTS[shard_idx(key)].0.lock().unwrap();
+        if let Some(v) = g.as_ref().and_then(|m| m.get(&key)) {
+            for &r in v {
+                if win_raws.contains(&r) && !out.contains(&r) {
+                    out.push(r);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Return any still-in-flight copy-queue fences (`GetCompletedValue() < value`) covering `parts`.
+pub(crate) fn pending_window_part_syncs(parts: &[usize]) -> Vec<(ID3D12Fence, u64)> {
+    if WIN_SYNC_COUNT.load(Acquire) == 0 || parts.is_empty() {
+        return Vec::new();
+    }
+    let g = WIN_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = g.as_ref() else { return Vec::new() };
+    let mut out: Vec<(usize, ID3D12Fence, u64)> = Vec::new();
+    for &r in parts {
+        let Some(entries) = m.get(&r) else { continue };
+        for (fk, f, v) in entries {
+            let done = unsafe { f.GetCompletedValue() };
+            if done < *v && done != u64::MAX {
+                if let Some(e) = out.iter_mut().find(|(k, ..)| k == fk) {
+                    e.2 = e.2.max(*v);
+                } else {
+                    out.push((*fk, f.clone(), *v));
+                }
+            }
+        }
+    }
+    out.into_iter().map(|(_, f, v)| (f, v)).collect()
+}
 
 #[inline]
 fn shard_idx(list: usize) -> usize {
@@ -100,7 +285,9 @@ pub(crate) fn reset(lists: &[*mut c_void]) {
 }
 
 /// After a submission's own signal: what its lists noted was last written there.
-pub(crate) fn ran(lists: &[*mut c_void], fence: &ID3D12Fence, value: u64) {
+/// `sync_wait_val` is the highest primary copy-queue fence value this submission waited on
+/// before executing (0 if none).
+pub(crate) fn ran(lists: &[*mut c_void], fence: &ID3D12Fence, value: u64, sync_wait_val: u64) {
     let mut res: Vec<usize> = Vec::new();
     for &l in lists {
         let key = l as usize;
@@ -112,17 +299,66 @@ pub(crate) fn ran(lists: &[*mut c_void], fence: &ID3D12Fence, value: u64) {
     if res.is_empty() {
         return;
     }
+    let fkey = fence.as_raw() as usize;
     let mut g = LAST.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
     for r in res {
-        m.insert(r, (fence.clone(), value));
+        let entry = m.entry(r).or_default();
+        if let Some(pos) = entry.iter().position(|(k, ..)| *k == fkey) {
+            if entry[pos].2 < value {
+                entry[pos].2 = value;
+                entry[pos].3 = sync_wait_val;
+            }
+            // Keep the most recently written queue last so `last_write` returns it.
+            let last_idx = entry.len() - 1;
+            if pos != last_idx {
+                entry.swap(pos, last_idx);
+            }
+        } else {
+            entry.push((fkey, fence.clone(), value, sync_wait_val));
+        }
     }
+    LAST_COUNT.store(m.len(), Release);
 }
 
 /// The last submission that wrote or moved `res` (the real resource): its queue's fence and the
 /// value that fence reaches after it. None: no submission gfx saw did.
 pub fn last_write(res: &ID3D12Resource) -> Option<(ID3D12Fence, u64)> {
-    LAST.lock().unwrap().as_ref()?.get(&(res.as_raw() as usize)).cloned()
+    if LAST_COUNT.load(Acquire) == 0 {
+        return None;
+    }
+    LAST.lock()
+        .unwrap()
+        .as_ref()?
+        .get(&(res.as_raw() as usize))?
+        .last()
+        .map(|(_, f, v, _)| (f.clone(), *v))
+}
+
+/// Every still-in-flight writing submission on `res` across all game queues (`GetCompletedValue()
+/// < value` and device not removed), together with each submission's `sync_wait_val`.
+pub fn last_writes_with_sync(res: &ID3D12Resource) -> Vec<(ID3D12Fence, u64, u64)> {
+    if LAST_COUNT.load(Acquire) == 0 {
+        return Vec::new();
+    }
+    let g = LAST.lock().unwrap();
+    let Some(entries) = g.as_ref().and_then(|m| m.get(&(res.as_raw() as usize))) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (_, f, v, sw) in entries {
+        let done = unsafe { f.GetCompletedValue() };
+        if done < *v && done != u64::MAX {
+            out.push((f.clone(), *v, *sw));
+        }
+    }
+    out
+}
+
+/// Every still-in-flight writing submission on `res` across all game queues (`GetCompletedValue()
+/// < value` and device not removed). Empty when no game queue has pending writes on `res`.
+pub fn last_writes(res: &ID3D12Resource) -> Vec<(ID3D12Fence, u64)> {
+    last_writes_with_sync(res).into_iter().map(|(f, v, _)| (f, v)).collect()
 }
 
 // ponytail: entries stay after a resource's release; one made later at the same address waits at
@@ -151,18 +387,85 @@ mod tests {
         };
         let (a, b, tex, other) = (0x1000usize as *mut c_void, 0x2000usize as *mut c_void, 0x9000usize as *mut c_void, 0x9100usize as *mut c_void);
         touch(a, tex);
-        ran(&[a], &f, 5);
-        let got = LAST.lock().unwrap().as_ref().unwrap().get(&(tex as usize)).map(|(_, v)| *v);
+        ran(&[a], &f, 5, 0);
+        let got = LAST.lock().unwrap().as_ref().unwrap().get(&(tex as usize)).and_then(|v| v.last()).map(|(_, _, v, _)| *v);
         assert_eq!(got, Some(5));
         touch(b, other);
-        ran(&[b], &f, 6);
-        assert_eq!(LAST.lock().unwrap().as_ref().unwrap().get(&(tex as usize)).map(|(_, v)| *v), Some(5), "a later submission that did not touch it");
+        ran(&[b], &f, 6, 0);
+        assert_eq!(LAST.lock().unwrap().as_ref().unwrap().get(&(tex as usize)).and_then(|v| v.last()).map(|(_, _, v, _)| *v), Some(5), "a later submission that did not touch it");
         reset(&[a]);
-        ran(&[a], &f, 7);
-        assert_eq!(LAST.lock().unwrap().as_ref().unwrap().get(&(tex as usize)).map(|(_, v)| *v), Some(5), "a reset list's notes go");
+        ran(&[a], &f, 7, 0);
+        assert_eq!(LAST.lock().unwrap().as_ref().unwrap().get(&(tex as usize)).and_then(|v| v.last()).map(|(_, _, v, _)| *v), Some(5), "a reset list's notes go");
         view(0x77, tex);
         through(a, &[0x77]);
-        ran(&[a], &f, 8);
-        assert_eq!(LAST.lock().unwrap().as_ref().unwrap().get(&(tex as usize)).map(|(_, v)| *v), Some(8), "a write through its view");
+        ran(&[a], &f, 8, 42);
+        let rec = LAST.lock().unwrap().as_ref().unwrap().get(&(tex as usize)).and_then(|v| v.last()).map(|(_, _, v, sw)| (*v, *sw));
+        assert_eq!(rec, Some((8, 42)), "a write through its view records fence value and sync wait value");
+    }
+
+    /// Registered streaming window parts track both directions of cross-queue ordering:
+    /// `note_list_window_write` -> `window_parts_touched` -> `last_writes_with_sync`, and
+    /// `note_window_part_sync` -> `pending_window_part_syncs` clearing once the copy fence passes.
+    #[test]
+    fn window_part_bidirectional_sync_tracking() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        crate::debug_first();
+        let (dev, f_game, f_copy): (ID3D12Device, ID3D12Fence, ID3D12Fence) = unsafe {
+            let x: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let a: IDXGIAdapter = x.EnumWarpAdapter().unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            let dev = d.unwrap();
+            let f1 = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let f2 = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            (dev, f1, f2)
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 65_536,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut part: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut part) }.unwrap();
+        let part = part.unwrap();
+
+        let va_base = 0x79_0000_0000u64;
+        register_window_part(va_base, 65_536, &part);
+        assert!(is_window_part(&part));
+
+        let list = 0x3333_0000usize as *mut c_void;
+        // Outside window range: ignored.
+        note_list_window_write(list, 0x1000);
+        assert!(window_parts_touched(&[list]).is_empty());
+
+        // Inside window range: touches `part`.
+        note_list_window_write(list, va_base + 0x120);
+        let touched = window_parts_touched(&[list]);
+        assert_eq!(touched, vec![part.as_raw() as usize]);
+
+        // Direction 1: game queue submits write with sync_wait_val = 7.
+        ran(&[list], &f_game, 3, 7);
+        let ws = last_writes_with_sync(&part);
+        assert_eq!(ws.len(), 1);
+        assert_eq!((ws[0].1, ws[0].2), (3, 7));
+        unsafe { f_game.Signal(3) }.unwrap();
+        assert!(last_writes_with_sync(&part).is_empty());
+
+        // Direction 2: copy queue signals utm/copy fence on `part`.
+        note_window_part_sync(&part, &f_copy, 9);
+        let syncs = pending_window_part_syncs(&touched);
+        assert_eq!(syncs.len(), 1);
+        assert_eq!(syncs[0].1, 9);
+        unsafe { f_copy.Signal(9) }.unwrap();
+        assert!(pending_window_part_syncs(&touched).is_empty());
+        reset(&[list]);
     }
 }

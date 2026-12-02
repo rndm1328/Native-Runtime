@@ -20,7 +20,7 @@ pub(crate) mod contract;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use crate::places::{self, Slot, DWORDS};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -138,8 +138,21 @@ pub(crate) fn raw_twins() -> bool {
 }
 
 /// The slot table has the twin run (port 5's constant buffers, or the raw twins).
+#[inline]
 fn twin_run() -> bool {
-    port_cbv() || raw_twins()
+    #[cfg(test)]
+    return port_cbv() || raw_twins();
+    #[cfg(not(test))]
+    {
+        static TR: AtomicU8 = AtomicU8::new(0);
+        let v = TR.load(Relaxed);
+        if v != 0 {
+            return v == 2;
+        }
+        let r = port_cbv() || raw_twins();
+        TR.store(if r { 2 } else { 1 }, Relaxed);
+        r
+    }
 }
 
 /// One user-data dword: its place, and the root parameter (and dword in it) that fills it.
@@ -2981,6 +2994,7 @@ fn bytes() -> usize {
 }
 
 static TABLE: OnceLock<Option<(ID3D12Resource, usize, u64)>> = OnceLock::new();
+static TABLE_PTR: AtomicUsize = AtomicUsize::new(0);
 
 fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
     if !on() {
@@ -2989,14 +3003,15 @@ fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
     TABLE.get_or_init(|| {
         let dev = crate::device()?;
         let views = crate::views::get()?;
-        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let (props, init_state, vram) = mem::gpu_upload_heap(&dev);
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes() as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
             SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
         };
         let mut r: Option<ID3D12Resource> = None;
-        unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r) }.ok()?;
+        unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, init_state, None, &mut r) }.ok()?;
         let r = r?;
+        mem::ledger::resource("gfx: the engine slot table", &r);
         let mut p = std::ptr::null_mut();
         unsafe { r.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)) }.ok()?;
         let null = views.null_slot(&dev, false);
@@ -3007,19 +3022,385 @@ fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
                 std::slice::from_raw_parts_mut((p as usize + TWIN) as *mut u32, ENTRIES).fill(views.null_slot(&dev, true));
             }
         }
-        host::log!("gfx: the engine slot table: {} MiB, null view at host slot {null}, port 5 {}", bytes() >> 20, port_cbv());
+        host::log!(
+            "gfx: the engine slot table: {} MiB ({}), null view at host slot {null}, port 5 {}",
+            bytes() >> 20,
+            if vram { "GPU upload VRAM" } else { "upload RAM" },
+            port_cbv()
+        );
         let va = unsafe { r.GetGPUVirtualAddress() };
+        TABLE_PTR.store(p as usize, Release);
         Some((r, p as usize, va))
     })
     .as_ref()
 }
 
-/// The title address of each game slot's buffer view (0: none), for UserKind::ViewAddress; the
-/// slot table's address column holds the same for programs that pick a view by index.
-static ADDRESSES: OnceLock<Box<[std::sync::atomic::AtomicU64]>> = OnceLock::new();
+/// Fast lock-free mapped base pointer of `SLOT_TABLE` (0 if engine mode is off or table not made).
+#[inline]
+fn table_ptr() -> Option<usize> {
+    #[cfg(test)]
+    if !on() {
+        return None;
+    }
+    let p = TABLE_PTR.load(Acquire);
+    if p != 0 {
+        return Some(p);
+    }
+    slot_table().map(|t| t.1)
+}
 
-fn addresses() -> &'static [std::sync::atomic::AtomicU64] {
-    ADDRESSES.get_or_init(|| (0..ENTRIES).map(|_| std::sync::atomic::AtomicU64::new(0)).collect())
+/// Fused 32-byte (half-cacheline) per-game-slot CPU shadow of `SLOT_TABLE` (`remap`, `twin`,
+/// `stride`, `va`) plus descriptor metadata (`twin_id`, `pending_id`, `cached_twin`). Collapses
+/// five separate arrays (5 cachelines + 4 `OnceLock` checks) into one 32-byte AoS record.
+///
+/// Bits 0..30 of `twin_id` hold the interned `TwinSrc` id (`flat::TWIN_ID_MASK`); bit 31 is
+/// reserved for the `O3_TRACKED` flag.
+#[repr(C, align(32))]
+pub(crate) struct SlotShadow {
+    /// `SLOT_TABLE[REMAP + game]` + 1 (`0` = unset).
+    pub(crate) remap: AtomicU32,
+    /// `SLOT_TABLE[TWIN + game]` + 1 (`0` = unset).
+    pub(crate) twin: AtomicU32,
+    /// `SLOT_TABLE[STRIDES + game]` + 1 (`0` = unset).
+    pub(crate) stride: AtomicU32,
+    /// Bits 0..30: interned `twin_id` (`0` = none). Bit 31: `O3_TRACKED`.
+    pub(crate) twin_id: AtomicU32,
+    /// Interned `pending_id` (`0` = none).
+    pub(crate) pending_id: AtomicU32,
+    /// Cached shared immutable raw-twin host slot + 1 (`0` = uncached/none), valid iff
+    /// `(twin_id & TWIN_ID_MASK) != 0` and `VICTORY_SHARED_TWIN=1`.
+    pub(crate) cached_twin: AtomicU32,
+    /// `SLOT_TABLE[ADDRESSES + game]` (title buffer VA, `0` = not a buffer view).
+    pub(crate) va: AtomicU64,
+}
+
+const _: () = assert!(std::mem::size_of::<SlotShadow>() == 32);
+
+struct ShadowStorage(*mut SlotShadow);
+unsafe impl Send for ShadowStorage {}
+unsafe impl Sync for ShadowStorage {}
+
+static SHADOW_PTR: AtomicPtr<SlotShadow> = AtomicPtr::new(std::ptr::null_mut());
+static SHADOW_OWNER: OnceLock<ShadowStorage> = OnceLock::new();
+
+#[cold]
+fn shadows_init() -> &'static [SlotShadow] {
+    let storage = SHADOW_OWNER.get_or_init(|| {
+        let layout = std::alloc::Layout::array::<SlotShadow>(ENTRIES).expect("SlotShadow layout");
+        // SAFETY: `SlotShadow` is `#[repr(C, align(32))]` composed strictly of atomic integers
+        // whose all-zero bit pattern is valid (`0`), and OS zeroed virtual pages are demand-paged.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut SlotShadow };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        ShadowStorage(ptr)
+    });
+    SHADOW_PTR.store(storage.0, Release);
+    unsafe { std::slice::from_raw_parts(storage.0, ENTRIES) }
+}
+
+#[inline]
+fn shadows() -> &'static [SlotShadow] {
+    let p = SHADOW_PTR.load(Acquire);
+    if !p.is_null() {
+        // SAFETY: `SHADOW_PTR` is published with Release only after `ENTRIES` zeroed elements exist for `'static`.
+        return unsafe { std::slice::from_raw_parts(p, ENTRIES) };
+    }
+    shadows_init()
+}
+
+#[inline]
+fn shadows_if_init() -> Option<&'static [SlotShadow]> {
+    let p = SHADOW_PTR.load(Acquire);
+    (!p.is_null()).then(|| unsafe { std::slice::from_raw_parts(p, ENTRIES) })
+}
+
+#[inline]
+fn u32_shadow_changed(s: &AtomicU32, v: u32) -> bool {
+    let enc = v.wrapping_add(1);
+    if enc != 0 && s.load(Relaxed) == enc {
+        return false;
+    }
+    s.store(enc, Relaxed);
+    true
+}
+
+/// Update `sh.twin_id` low 30 bits (preserving bit 31 `O3_TRACKED`) and update `sh.cached_twin`
+/// (`new_cached_tw`: `th + 1` or `0` to clear). Returns whether `O3_TRACKED` was set on this slot.
+#[inline]
+fn store_twin_id_and_cache(sh: &SlotShadow, tid: u32, new_cached_tw: u32) -> bool {
+    let tid = tid & crate::views::flat::TWIN_ID_MASK;
+    let cur = sh.twin_id.load(Relaxed);
+    let tracked = (cur & crate::views::flat::O3_TRACKED_BIT) != 0;
+    if (cur & crate::views::flat::TWIN_ID_MASK) != tid {
+        // Clear any old cached_twin before publishing the new twin_id so a concurrent reader can
+        // never observe (new_tid, old_cached_twin).
+        if sh.cached_twin.load(Relaxed) != 0 {
+            sh.cached_twin.store(0, Release);
+        }
+        if !tracked {
+            // Fast path (99.9%): bit 31 is 0 and `o3::prune_views` only clears 1->0, so a plain
+            // Release store cannot lose any concurrent flag update.
+            sh.twin_id.store(tid, Release);
+        } else {
+            // Rare tracked slot: update bits 0..30 atomically so a concurrent `o3::prune_views`
+            // clearing bit 31 is never clobbered.
+            let _ = sh.twin_id.fetch_update(Release, Relaxed, |v| {
+                Some((v & !crate::views::flat::TWIN_ID_MASK) | tid)
+            });
+        }
+        if new_cached_tw != 0 {
+            sh.cached_twin.store(new_cached_tw, Release);
+        }
+    } else if new_cached_tw != 0 && sh.cached_twin.load(Relaxed) != new_cached_tw {
+        sh.cached_twin.store(new_cached_tw, Release);
+    }
+    tracked
+}
+
+/// Exact 1-bit `O3_TRACKED` flag on game slot `game`.
+#[inline]
+pub(crate) fn slot_o3_tracked(game: usize) -> bool {
+    if game >= ENTRIES {
+        return false;
+    }
+    let Some(s) = shadows_if_init() else { return false };
+    (s[game].twin_id.load(Acquire) & crate::views::flat::O3_TRACKED_BIT) != 0
+}
+
+/// Set or clear bit 31 (`O3_TRACKED`) on game slot `game` atomically.
+#[inline]
+pub(crate) fn set_slot_o3_tracked(game: usize, tracked: bool) {
+    if game >= ENTRIES {
+        return;
+    }
+    let sh = &shadows()[game].twin_id;
+    let cur = sh.load(Relaxed);
+    if ((cur & crate::views::flat::O3_TRACKED_BIT) != 0) == tracked {
+        return;
+    }
+    if tracked {
+        sh.fetch_or(crate::views::flat::O3_TRACKED_BIT, Release);
+    } else {
+        sh.fetch_and(!crate::views::flat::O3_TRACKED_BIT, Release);
+    }
+}
+
+/// Single-cacheline preparation for `ViewWrite::begin`: clears `pending_id` to 0 iff non-zero
+/// and reads `O3_TRACKED` in one `SlotShadow` touch. Returns `(pid_cleared, was_o3_tracked)`.
+#[inline]
+pub(crate) fn clear_slot_for_write(game: usize) -> (bool, bool) {
+    if game >= ENTRIES {
+        return (false, false);
+    }
+    let Some(s) = shadows_if_init() else { return (false, false) };
+    let sh = &s[game];
+    let pid_cleared = if sh.pending_id.load(Relaxed) != 0 {
+        sh.pending_id.store(0, Release);
+        true
+    } else {
+        false
+    };
+    let o3_tracked = (sh.twin_id.load(Acquire) & crate::views::flat::O3_TRACKED_BIT) != 0;
+    (pid_cleared, o3_tracked)
+}
+
+/// Read a game slot's interned `twin_id` (`0` = none).
+#[inline]
+pub(crate) fn slot_twin_id(game: usize) -> u32 {
+    if game >= ENTRIES {
+        return 0;
+    }
+    let Some(s) = shadows_if_init() else { return 0 };
+    s[game].twin_id.load(Acquire) & crate::views::flat::TWIN_ID_MASK
+}
+
+/// Read a game slot's interned `pending_id` (`0` = none).
+#[inline]
+pub(crate) fn slot_pending_id(game: usize) -> u32 {
+    if game >= ENTRIES {
+        return 0;
+    }
+    let Some(s) = shadows_if_init() else { return 0 };
+    s[game].pending_id.load(Acquire)
+}
+
+/// Read a game slot's `(twin_id, pending_id)` pair from one cacheline.
+#[inline]
+pub(crate) fn slot_meta_pair(game: usize) -> (u32, u32) {
+    if game >= ENTRIES {
+        return (0, 0);
+    }
+    let Some(s) = shadows_if_init() else { return (0, 0) };
+    let sh = &s[game];
+    (sh.twin_id.load(Acquire) & crate::views::flat::TWIN_ID_MASK, sh.pending_id.load(Acquire))
+}
+
+/// Set a game slot's interned `twin_id`, clearing any stale `cached_twin` when `tid` changes.
+#[inline]
+pub(crate) fn set_slot_twin_id(game: usize, tid: u32) {
+    if game >= ENTRIES {
+        return;
+    }
+    store_twin_id_and_cache(&shadows()[game], tid, 0);
+}
+
+/// Set a game slot's interned `pending_id`; returns `true` iff the stored value changed.
+#[inline]
+pub(crate) fn set_slot_pending_id(game: usize, pid: u32) -> bool {
+    if game >= ENTRIES {
+        return false;
+    }
+    let slot = &shadows()[game].pending_id;
+    if slot.load(Relaxed) != pid {
+        slot.store(pid, Release);
+        return true;
+    }
+    false
+}
+
+/// Fused single-cacheline read of all source metadata for a persistent-table copy:
+/// returns `(stride, va, twin_id, pending_id, cached_twin_plus1, o3_tracked)`.
+#[inline]
+pub(crate) fn read_slot_copy_meta(game: usize) -> (u32, u64, u32, u32, u32, bool) {
+    if game >= ENTRIES {
+        return (0, 0, 0, 0, 0, false);
+    }
+    let Some(s) = shadows_if_init() else { return (0, 0, 0, 0, 0, false) };
+    let sh = &s[game];
+    let stride_enc = sh.stride.load(Relaxed);
+    let stride = if stride_enc == 0 { 0 } else { stride_enc.wrapping_sub(1) };
+    let va = sh.va.load(Relaxed);
+    let tid_raw = sh.twin_id.load(Acquire);
+    let tid = tid_raw & crate::views::flat::TWIN_ID_MASK;
+    let o3_tracked = (tid_raw & crate::views::flat::O3_TRACKED_BIT) != 0;
+    let pid = sh.pending_id.load(Acquire);
+    let cached_tw = sh.cached_twin.load(Acquire);
+    (stride, va, tid, pid, cached_tw, o3_tracked)
+}
+
+/// Lazily cache `th + 1` on a persistent game slot's `SlotShadow` iff its `twin_id` still matches.
+#[inline]
+pub(crate) fn cache_slot_twin_hs(game: usize, expected_tid: u32, th: u32) {
+    if game >= ENTRIES {
+        return;
+    }
+    let expected = expected_tid & crate::views::flat::TWIN_ID_MASK;
+    if expected == 0 {
+        return;
+    }
+    let sh = &shadows()[game];
+    if (sh.twin_id.load(Acquire) & crate::views::flat::TWIN_ID_MASK) == expected {
+        sh.cached_twin.store(th + 1, Release);
+    }
+}
+
+/// Fused single-cacheline update for an aliased ring destination (`alias_copy_to_ring`): updates
+/// `pending_id`, `twin_id`, `remap`, `twin`, `stride`, and `va` in one `SlotShadow` line and
+/// performs conditional WC stores into `SLOT_TABLE`. Returns `(pid_changed, dst_o3_tracked)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_ring_slot_fused(
+    game: usize,
+    host: u32,
+    twin: Option<u32>,
+    stride: u32,
+    va: u64,
+    tid: u32,
+    pid: u32,
+) -> (bool, bool) {
+    if game >= ENTRIES {
+        return (false, false);
+    }
+    let sh = &shadows()[game];
+    let pid_changed = if sh.pending_id.load(Relaxed) != pid {
+        sh.pending_id.store(pid, Release);
+        true
+    } else {
+        false
+    };
+    let dst_o3 = store_twin_id_and_cache(sh, tid, 0);
+    if let Some(base) = table_ptr() {
+        if u32_shadow_changed(&sh.remap, host) {
+            unsafe { *((base + REMAP) as *mut u32).add(game) = host };
+        }
+        if twin_run() {
+            let tw = twin.unwrap_or(host);
+            if u32_shadow_changed(&sh.twin, tw) {
+                unsafe { *((base + TWIN) as *mut u32).add(game) = tw };
+            }
+        }
+        if u32_shadow_changed(&sh.stride, stride) {
+            unsafe { *((base + STRIDES) as *mut u32).add(game) = stride };
+        }
+        if sh.va.load(Relaxed) != va {
+            sh.va.store(va, Relaxed);
+            unsafe { *((base + ENTRIES * 4) as *mut u64).add(game) = va };
+        }
+    }
+    (pid_changed, dst_o3)
+}
+
+/// Fused single-cacheline update for a persistent game slot publish or copy: updates `stride`,
+/// `va`, `twin_id`, `cached_twin`, optional `pending_id`, `remap`, and `twin` in one `SlotShadow`
+/// line and performs conditional WC stores into `SLOT_TABLE`. Returns `(pid_changed, dst_o3_tracked)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_persistent_slot_fused(
+    game: usize,
+    host: u32,
+    twin: Option<u32>,
+    stride: u32,
+    va: u64,
+    tid: u32,
+    cached_tw: u32,
+    pid: Option<u32>,
+) -> (bool, bool) {
+    if game >= ENTRIES {
+        return (false, false);
+    }
+    let sh = &shadows()[game];
+    let pid_changed = if let Some(p) = pid {
+        if sh.pending_id.load(Relaxed) != p {
+            sh.pending_id.store(p, Release);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let dst_o3 = store_twin_id_and_cache(sh, tid, cached_tw);
+    if let Some(base) = table_ptr() {
+        if u32_shadow_changed(&sh.stride, stride) {
+            unsafe { *((base + STRIDES) as *mut u32).add(game) = stride };
+        }
+        if sh.va.load(Relaxed) != va {
+            sh.va.store(va, Relaxed);
+            unsafe { *((base + ENTRIES * 4) as *mut u64).add(game) = va };
+        }
+        if u32_shadow_changed(&sh.remap, host) {
+            unsafe { *((base + REMAP) as *mut u32).add(game) = host };
+        }
+        if twin_run() {
+            let tw = twin.unwrap_or(host);
+            if u32_shadow_changed(&sh.twin, tw) {
+                unsafe { *((base + TWIN) as *mut u32).add(game) = tw };
+            }
+        }
+    }
+    (pid_changed, dst_o3)
+}
+
+/// Scan every live game slot's `twin_id` for the background `gfx-twin-gc` mark pass.
+pub(crate) fn visit_slot_twin_ids(limit: usize, mut f: impl FnMut(u32)) {
+    let Some(s) = shadows_if_init() else { return };
+    for sh in &s[..limit.min(ENTRIES)] {
+        let tid = sh.twin_id.load(Relaxed) & crate::views::flat::TWIN_ID_MASK;
+        if tid != 0 {
+            f(tid);
+        }
+    }
 }
 
 /// A game slot's buffer view now starts at title address `va` (0: not a buffer view).
@@ -3028,69 +3409,42 @@ pub(crate) fn slot_address(game: usize, va: u64) {
     if game >= ENTRIES || !on() {
         return;
     }
-    let slot = &addresses()[game];
-    if slot.load(std::sync::atomic::Ordering::Relaxed) == va {
+    let slot = &shadows()[game].va;
+    if slot.load(Relaxed) == va {
         return;
     }
-    slot.store(va, std::sync::atomic::Ordering::Relaxed);
-    if let Some(t) = slot_table() {
-        unsafe { *((t.1 + ENTRIES * 4) as *mut u64).add(game) = va };
+    slot.store(va, Relaxed);
+    if let Some(base) = table_ptr() {
+        unsafe { *((base + ENTRIES * 4) as *mut u64).add(game) = va };
     }
 }
 
+#[inline]
 pub(crate) fn slot_address_of(game: usize) -> u64 {
     if game >= ENTRIES || !on() {
         return 0;
     }
-    addresses()[game].load(std::sync::atomic::Ordering::Relaxed)
+    let Some(s) = shadows_if_init() else { return 0 };
+    s[game].va.load(Relaxed)
 }
 
 /// A game slot got host slot `host` (views.rs, at every write and copy), and `twin` the raw twin
 /// of a buffer view that is not raw (None: the twin is the slot's own view, raw where a twin is
 /// read: constant-buffer views made raw, the title's raw buffer views).
+#[inline]
 pub(crate) fn slot_mapped(game: usize, host: u32, twin: Option<u32>) {
-    if let Some(t) = slot_table().filter(|_| game < ENTRIES) {
-        if slot_changed(SHADOW_REMAP, game, host) {
-            unsafe { *((t.1 + REMAP) as *mut u32).add(game) = host };
+    if let Some(base) = table_ptr().filter(|_| game < ENTRIES) {
+        let sh = &shadows()[game];
+        if u32_shadow_changed(&sh.remap, host) {
+            unsafe { *((base + REMAP) as *mut u32).add(game) = host };
         }
         if twin_run() {
             let tw = twin.unwrap_or(host);
-            if slot_changed(SHADOW_TWIN, game, tw) {
-                unsafe { *((t.1 + TWIN) as *mut u32).add(game) = tw };
+            if u32_shadow_changed(&sh.twin, tw) {
+                unsafe { *((base + TWIN) as *mut u32).add(game) = tw };
             }
         }
     }
-}
-
-const SHADOW_REMAP: usize = 0;
-const SHADOW_TWIN: usize = 1;
-const SHADOW_STRIDES: usize = 2;
-/// Processor-side shadows of the slot table's REMAP, TWIN and STRIDES runs, one u32 a game slot
-/// each (the value + 1; 0: nothing stored yet). The table is upload memory (write-combined: a read
-/// is slow, and each store to another line takes a fill buffer), and most copies and views leave
-/// these entries as they are: a game slot's host slot and twin slot rarely change. A store is made
-/// only when the shadow does not hold the value. Zeroed pages, taken as they are first touched.
-static SLOT_SHADOWS: OnceLock<[Box<[std::sync::atomic::AtomicU32]>; 3]> = OnceLock::new();
-
-/// Whether run `k`'s entry for game slot `game` must be stored: its shadow did not hold `v`
-/// (remembered now). Two threads storing other values to one game slot at once are the game's
-/// own race, as for the remainders.
-#[inline]
-fn slot_changed(k: usize, game: usize, v: u32) -> bool {
-    let shadows = SLOT_SHADOWS.get_or_init(|| {
-        std::array::from_fn(|_| {
-            let zeroed: Box<[u32]> = vec![0u32; ENTRIES].into_boxed_slice();
-            // SAFETY: AtomicU32 has u32's size, alignment and bit validity.
-            unsafe { Box::from_raw(Box::into_raw(zeroed) as *mut [std::sync::atomic::AtomicU32]) }
-        })
-    });
-    let s = &shadows[k][game];
-    let enc = v.wrapping_add(1);
-    if enc != 0 && s.load(std::sync::atomic::Ordering::Relaxed) == enc {
-        return false;
-    }
-    s.store(enc, std::sync::atomic::Ordering::Relaxed);
-    true
 }
 
 /// The slot table's two runs for game slot `game`: (its host slot, its twin's): for tests and the
@@ -3101,18 +3455,78 @@ pub(crate) fn slot_entries(game: usize) -> Option<(u32, u32)> {
     Some(unsafe { (*((t.1 + REMAP) as *const u32).add(game), *((t.1 + TWIN) as *const u32).add(game)) })
 }
 
-/// A game slot's view facts (views.rs): its buffer stride and integer-ness for the slot table.
-pub(crate) fn slot_facts(game: usize, f: &[u32]) {
-    let Some(t) = slot_table().filter(|_| game < ENTRIES) else { return };
-    let w = if f[0] & 0xff == 1 {
-        let (int, signed) = format_kind(f[4]);
-        (f[1] & ((1 << 30) - 1)) | (int as u32) << 31 | (signed as u32) << 30
+/// CPU-cached read of `SLOT_TABLE[REMAP + game]` (`None` if unset or outside range): avoids
+/// reading write-combined `GPU_UPLOAD` memory.
+#[inline]
+pub(crate) fn slot_remap_of(game: usize) -> Option<u32> {
+    if game >= ENTRIES || !on() {
+        return None;
+    }
+    let s = shadows_if_init()?;
+    let enc = s[game].remap.load(Acquire);
+    (enc != 0).then(|| enc.wrapping_sub(1))
+}
+
+/// Pre-encode a buffer view's `(elem_bytes, dxgi_format)` into the single `u32` stride/format
+/// word stored in `SLOT_TABLE[STRIDES + game]`.
+#[inline]
+pub(crate) fn encode_stride_parts(elem: u32, fmt: u32) -> u32 {
+    let (int, signed) = format_kind(fmt);
+    (elem & ((1 << 30) - 1)) | (int as u32) << 31 | (signed as u32) << 30
+}
+
+/// Pre-encode a view's `FACT_WORDS` into the single `u32` stride/format word stored in
+/// `SLOT_TABLE[STRIDES + game]`.
+#[inline]
+pub(crate) fn encode_stride_word(f: &[u32]) -> u32 {
+    if f[0] & 0xff == 1 {
+        encode_stride_parts(f[1], f[4])
+    } else {
+        0
+    }
+}
+
+/// Synthesize a minimal `FACT_WORDS` whose `encode_stride_word` round-trips to `w`, for rare
+/// `persistent -> cpu_heap` copies when `facts_shadow` is retired in engine mode.
+#[inline]
+pub(crate) fn decode_stride_word_to_facts(w: u32) -> [u32; crate::views::FACT_WORDS] {
+    if w == 0 {
+        return [0; crate::views::FACT_WORDS];
+    }
+    let elem = w & ((1 << 30) - 1);
+    let int = (w >> 31) != 0;
+    let signed = ((w >> 30) & 1) != 0;
+    let fmt = if int {
+        if signed { 43 } else { 42 } // DXGI_FORMAT_R32_SINT / DXGI_FORMAT_R32_UINT
     } else {
         0
     };
-    if slot_changed(SHADOW_STRIDES, game, w) {
-        unsafe { *((t.1 + STRIDES) as *mut u32).add(game) = w };
+    [1, elem, 0, 0, fmt, 0, 0, 0]
+}
+
+/// Read the cached stride/format word for game slot `game` (0 if unset).
+#[inline]
+pub(crate) fn slot_stride_of(game: usize) -> u32 {
+    if game >= ENTRIES || !on() {
+        return 0;
     }
+    let Some(s) = shadows_if_init() else { return 0 };
+    let enc = s[game].stride.load(Relaxed);
+    if enc == 0 { 0 } else { enc.wrapping_sub(1) }
+}
+
+/// Store a pre-encoded stride/format word directly into `SLOT_TABLE[STRIDES + game]`.
+#[inline]
+pub(crate) fn slot_stride(game: usize, w: u32) {
+    let Some(base) = table_ptr().filter(|_| game < ENTRIES) else { return };
+    if u32_shadow_changed(&shadows()[game].stride, w) {
+        unsafe { *((base + STRIDES) as *mut u32).add(game) = w };
+    }
+}
+
+/// A game slot's view facts (views.rs): its buffer stride and integer-ness for the slot table.
+pub(crate) fn slot_facts(game: usize, f: &[u32]) {
+    slot_stride(game, encode_stride_word(f));
 }
 
 /// Whether a DXGI format is an integer one, and signed (the slot table's bits 31 and 30).
@@ -3306,5 +3720,16 @@ mod list_state_tests {
         assert!(e1 > e0);
         // Unknown id 0 never needs a fill_holes remake check.
         assert!(!crate::pending::needs_check(0));
+    }
+
+    #[test]
+    fn stride_word_round_trips_through_synthesized_facts() {
+        for elem in [0u32, 4, 12, 16, 64, 256] {
+            for flags in [0u32, 1 << 31, (1 << 31) | (1 << 30)] {
+                let w = elem | flags;
+                let f = super::decode_stride_word_to_facts(w);
+                assert_eq!(super::encode_stride_word(&f), w, "round-trip failed for w={w:#x}");
+            }
+        }
     }
 }

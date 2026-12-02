@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 
-use windows::core::{s, HRESULT};
+use windows::core::{s, Interface, HRESULT};
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -29,6 +29,7 @@ static IMAGE_NODES: host::Counter = host::Counter::new("rt: image vertex passes 
 static IMAGE_NO_HOME: host::Counter = host::Counter::new("rt: images not written: the destination has no card buffer with unordered access holding all of it (the structure reads empty)");
 static IMAGE_NO_ROOM: host::Counter = host::Counter::new("rt: rehydrate images not written: larger than the stored blob leaves at the destination (the structure reads empty)");
 static SIDE_IMAGES: host::Counter = host::Counter::new("rt: bottom-level images placed in side pool (rehydrate blob or destination lacked room)");
+static SIDE_IMAGES_WIN: host::Counter = host::Counter::new("rt: bottom-level images routed to side pool to avoid writing into streaming window parts");
 static POOL_REUSED: host::Counter = host::Counter::new("rt: structure pool allocations served from fence-recycled in-chunk free list");
 static IMAGE_COPIES: host::Counter = host::Counter::new("rt: images copied with a compaction or clone");
 static NO_VIEW: host::Counter = host::Counter::new("rt: top levels left out of the registry: gfx made no view of our structure (its rays find nothing)");
@@ -64,6 +65,8 @@ static EVICTED_UNMAPPED: host::Counter = host::Counter::new("rt: structures evic
 static TOP_SAMPLED: host::Counter = host::Counter::new("rt: top levels of 64 instances or more built");
 static EVICTED_PLANNED: host::Counter = host::Counter::new("rt: builds not recorded: a later description of the same batch was placed over their destination");
 static GROWTH: host::Counter = host::Counter::new("rt: buffer growth");
+static SCRATCH_TRIMMED: host::Counter = host::Counter::new("rt: idle scratch buffers trimmed (VRAM reclaimed)");
+static SCRATCH_TRIMMED_KB: host::Counter = host::Counter::new("rt: idle scratch KiB trimmed (VRAM reclaimed)");
 static UPLOAD_GROWTH: host::Counter = host::Counter::new("rt: upload pool slab allocations (misses)");
 static READBACK_GROWTH: host::Counter = host::Counter::new("rt: readback pool buffer allocations (misses)");
 static POOL_CHUNKS: host::Counter = host::Counter::new("rt: structure pool chunks made");
@@ -182,6 +185,9 @@ struct Structure {
 struct ImagePlan {
     /// The image's card address (the destination's home).
     dest: u64,
+    /// Backing D3D12 resource when written in place into a game buffer home (e.g. a streaming
+    /// window part), so `gfx::writers` tracks the writing submission across queues.
+    dest_res: Option<ID3D12Resource>,
     /// What is written from the image's start on a new shape: a bottom level's root and prefix
     /// table, made on the processor once; a top level's header and tree, made once per instance
     /// count and kept on the card ([`Builder::headers`]).
@@ -265,32 +271,81 @@ struct SendBuf {
 }
 unsafe impl Send for SendBuf {}
 
+struct ScratchEntry {
+    buf: SendBuf,
+    returned_present: u64,
+}
+
+struct ScratchPoolState {
+    free: Vec<ScratchEntry>,
+    bytes: u64,
+    first_active_present: Option<u64>,
+    last_trim_present: u64,
+}
+
 /// Pool of fence-retired default-heap UAV buffers (per-call build scratch, per-call top-level
 /// instance descriptions, per-call postbuild UAVs, and per-instance tables). Giving every
 /// `build_spans` call its own buffers eliminates cross-queue scratch overwrites and D3D12
 /// simultaneous multi-queue write conflicts (error 1047) while keeping steady-state allocations
-/// at zero.
+/// at zero. Excess burst capacity above [`Self::DECAY_FLOOR_BYTES`] decays after
+/// [`Self::DECAY_IDLE_PRESENTS`] idle presents (default on; opt out with
+/// `VICTORY_RT_SCRATCH_DECAY=0`).
 struct ScratchPool {
-    free: std::sync::Mutex<(Vec<SendBuf>, u64)>,
+    free: std::sync::Mutex<ScratchPoolState>,
+    bytes_hint: std::sync::atomic::AtomicU64,
+    last_trim_hint: std::sync::atomic::AtomicU64,
 }
 
 impl ScratchPool {
     const MAX_BYTES: u64 = 160 << 20;
     const MAX_BUFS: usize = 512;
+    const DECAY_FLOOR_BYTES: u64 = 32 << 20;
+    const DECAY_IDLE_PRESENTS: u64 = 180;
+    const DECAY_SCAN_INTERVAL: u64 = 30;
+
+    fn decay_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_RT_SCRATCH_DECAY").as_deref() != Ok("0"))
+    }
 
     fn new() -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { free: std::sync::Mutex::new((Vec::new(), 0)) })
+        std::sync::Arc::new(Self {
+            free: std::sync::Mutex::new(ScratchPoolState {
+                free: Vec::new(),
+                bytes: 0,
+                first_active_present: None,
+                last_trim_present: 0,
+            }),
+            bytes_hint: std::sync::atomic::AtomicU64::new(0),
+            last_trim_hint: std::sync::atomic::AtomicU64::new(0),
+        })
     }
 
     unsafe fn take(&self, dev: &ID3D12Device5, need: u64) -> Option<(ID3D12Resource, u64)> {
+        self.take_at(dev, need, host::meter::presents())
+    }
+
+    unsafe fn take_at(&self, dev: &ID3D12Device5, need: u64, now: u64) -> Option<(ID3D12Resource, u64)> {
         let need = align(need).max(256);
         let ceiling = need.saturating_mul(4).max(1 << 20);
         {
             let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((idx, _)) = g.0.iter().enumerate().filter(|(_, b)| b.size >= need && b.size <= ceiling).min_by_key(|(_, b)| b.size) {
-                let b = g.0.swap_remove(idx);
-                g.1 -= b.size;
-                return Some((b.buf, b.size));
+            if g.first_active_present.is_none() {
+                g.first_active_present = Some(now);
+            }
+            // Prefer smallest fitting buffer, breaking ties by MRU (`Reverse(returned_present)`)
+            // so the steady-state working set stays hot while excess burst buffers age out.
+            if let Some((idx, _)) = g
+                .free
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.buf.size >= need && e.buf.size <= ceiling)
+                .min_by_key(|(_, e)| (e.buf.size, std::cmp::Reverse(e.returned_present)))
+            {
+                let e = g.free.swap_remove(idx);
+                g.bytes -= e.buf.size;
+                self.bytes_hint.store(g.bytes, std::sync::atomic::Ordering::Relaxed);
+                return Some((e.buf.buf, e.buf.size));
             }
         }
         let alloc = if need <= 4 << 20 { need.next_power_of_two().max(64 << 10) } else { need.next_multiple_of(4 << 20) };
@@ -300,13 +355,109 @@ impl ScratchPool {
     }
 
     fn give_back(&self, bufs: Vec<SendBuf>) {
-        let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        for b in bufs {
-            if g.0.len() < Self::MAX_BUFS && g.1.saturating_add(b.size) <= Self::MAX_BYTES {
-                g.1 += b.size;
-                g.0.push(b);
+        self.give_back_at(bufs, host::meter::presents(), Self::decay_on());
+    }
+
+    fn give_back_at(&self, bufs: Vec<SendBuf>, now: u64, decay: bool) {
+        let mut evicted = Vec::new();
+        {
+            let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            for b in bufs {
+                if g.free.len() < Self::MAX_BUFS && g.bytes.saturating_add(b.size) <= Self::MAX_BYTES {
+                    g.bytes += b.size;
+                    g.free.push(ScratchEntry { buf: b, returned_present: now });
+                } else {
+                    evicted.push(b);
+                }
             }
+            if decay && g.bytes > Self::DECAY_FLOOR_BYTES && now.saturating_sub(g.last_trim_present) >= Self::DECAY_SCAN_INTERVAL {
+                Self::trim_locked(&mut g, now, Self::DECAY_FLOOR_BYTES, Self::DECAY_IDLE_PRESENTS, &mut evicted);
+                self.last_trim_hint.store(g.last_trim_present, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.bytes_hint.store(g.bytes, std::sync::atomic::Ordering::Relaxed);
         }
+        // Drop evicted GPU-idle COM buffers outside the mutex lock.
+        drop(evicted);
+    }
+
+    fn maybe_trim_idle(&self) {
+        if !Self::decay_on() {
+            return;
+        }
+        let now = host::meter::presents();
+        if self.bytes_hint.load(std::sync::atomic::Ordering::Relaxed) <= Self::DECAY_FLOOR_BYTES
+            || now.saturating_sub(self.last_trim_hint.load(std::sync::atomic::Ordering::Relaxed)) < Self::DECAY_SCAN_INTERVAL
+        {
+            return;
+        }
+        self.trim_idle_at(now, Self::DECAY_FLOOR_BYTES, Self::DECAY_IDLE_PRESENTS);
+    }
+
+    fn trim_idle_at(&self, now: u64, floor_bytes: u64, idle_presents: u64) {
+        let mut evicted = Vec::new();
+        {
+            let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            Self::trim_locked(&mut g, now, floor_bytes, idle_presents, &mut evicted);
+            self.last_trim_hint.store(g.last_trim_present, std::sync::atomic::Ordering::Relaxed);
+            self.bytes_hint.store(g.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(evicted);
+    }
+
+    fn trim_locked(g: &mut ScratchPoolState, now: u64, floor_bytes: u64, idle_presents: u64, evicted: &mut Vec<SendBuf>) {
+        let Some(active_since) = g.first_active_present else {
+            return;
+        };
+        g.last_trim_present = now;
+        if g.bytes <= floor_bytes {
+            return;
+        }
+        // Collect indices of buffers idle for >= `idle_presents` since both their return and the
+        // pool's first active RT use (so pre-warmed buffers never decay before world entry).
+        let mut cands: Vec<(usize, u64, u64)> = g
+            .free
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let effective = e.returned_present.max(active_since);
+                (now.saturating_sub(effective) >= idle_presents).then_some((i, effective, e.buf.size))
+            })
+            .collect();
+        if cands.is_empty() {
+            return;
+        }
+        // Evict oldest idle buffers first, largest-first on equal age, stopping once at/below floor.
+        cands.sort_unstable_by_key(|&(_, eff, sz)| (eff, std::cmp::Reverse(sz)));
+        let mut drop_flags = vec![false; g.free.len()];
+        let mut remaining = g.bytes;
+        let mut trimmed_count = 0u64;
+        let mut trimmed_bytes = 0u64;
+        for (idx, _, sz) in cands {
+            if remaining <= floor_bytes {
+                break;
+            }
+            drop_flags[idx] = true;
+            remaining -= sz;
+            trimmed_count += 1;
+            trimmed_bytes += sz;
+        }
+        if trimmed_count == 0 {
+            return;
+        }
+        let mut i = 0usize;
+        let old = std::mem::take(&mut g.free);
+        g.free.reserve(old.len() - trimmed_count as usize);
+        for e in old {
+            if drop_flags[i] {
+                evicted.push(e.buf);
+            } else {
+                g.free.push(e);
+            }
+            i += 1;
+        }
+        g.bytes = remaining;
+        SCRATCH_TRIMMED.add(trimmed_count);
+        SCRATCH_TRIMMED_KB.add(trimmed_bytes >> 10);
     }
 }
 
@@ -351,7 +502,8 @@ impl UploadPool {
         }
         let alloc = if need <= 4 << 20 { need.next_power_of_two().max(256 << 10) } else { need.next_multiple_of(4 << 20) };
         let _stage = stage::enter(stage::RT_ALLOC);
-        let buf = buffer_unzeroed(dev, &heap(D3D12_HEAP_TYPE_UPLOAD), alloc, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let (hp, st) = upload_heap(dev);
+        let buf = buffer_unzeroed(dev, &hp, alloc, false, st)?;
         UPLOAD_GROWTH.hit();
         let mut ptr = std::ptr::null_mut();
         if buf.Map(0, None, Some(&mut ptr)).is_err() || ptr.is_null() {
@@ -718,6 +870,7 @@ unsafe fn buffer_with(
     // Diag: a name the debug layer's messages carry (which buffer of ours a message is about).
     if cfg!(debug_assertions) {
         let kind = match hp.Type {
+            D3D12_HEAP_TYPE_GPU_UPLOAD => "gpu-upload",
             D3D12_HEAP_TYPE_UPLOAD => "upload",
             D3D12_HEAP_TYPE_READBACK => "read-back",
             _ => "card",
@@ -725,6 +878,16 @@ unsafe fn buffer_with(
         let _ = r.SetName(&windows::core::HSTRING::from(format!("rt: {kind} buffer of {size} bytes{}", if uav { ", written by the card" } else { "" })));
     }
     Some(r)
+}
+
+/// CPU-written, GPU-read heap for RT upload slabs, geometry headers, and the RT registry:
+/// ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM when supported and enabled, else L0 `UPLOAD`.
+fn upload_heap(dev: &ID3D12Device5) -> (D3D12_HEAP_PROPERTIES, D3D12_RESOURCE_STATES) {
+    let Ok(d0) = windows::core::Interface::cast::<ID3D12Device>(dev) else {
+        return (heap(D3D12_HEAP_TYPE_UPLOAD), D3D12_RESOURCE_STATE_GENERIC_READ);
+    };
+    let (hp, st, _) = mem::gpu_upload_heap(&d0);
+    (hp, st)
 }
 
 unsafe fn mapped(dev: &ID3D12Device5, hp: &D3D12_HEAP_PROPERTIES, size: u64, uav: bool, state: D3D12_RESOURCE_STATES) -> Option<Mapped> {
@@ -1582,7 +1745,15 @@ unsafe fn translate(g: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], home: Home, nan: u
                 ib_ours.or_else(|| at(t.IndexBuffer, t.IndexCount as u64 * index_bytes(t.IndexFormat)))
             };
             let (vb, ib) = if past && index_guard() { (None, None) } else { (vb, ib) };
-            let tr = if t.Transform3x4 == 0 { Some(0) } else { at(t.Transform3x4, 48) };
+            let tr = if t.Transform3x4 == 0 {
+                Some(0)
+            } else if mem::is_coherent_pool(t.Transform3x4) {
+                // Coherent pool is CPU-cached RAM; copy 48-byte transforms into GPU_UPLOAD unpack
+                // storage instead of opening 2 MiB PC slabs for 48 bytes.
+                unpack.plain(t.Transform3x4, 48).or_else(|| home(t.Transform3x4, 48))
+            } else {
+                at(t.Transform3x4, 48)
+            };
             match (vb, ib, tr) {
                 _ if !formed => valid::emptied(d, nan),
                 _ if refused => {
@@ -1632,8 +1803,23 @@ struct Planned {
     scratch: u64,
     /// Top level: (game instance descriptions' home, count, our per-instance table VA).
     patch: Option<(u64, u32, u64)>,
+    /// Game VAs of postbuild/emit destinations written by this build, so `gfx::writers` tracks
+    /// writes that land inside a streaming window part.
+    post_game_vas: Vec<u64>,
     key: u64,
     image: Option<ImagePlan>,
+}
+
+/// Whether an RT image may be written in-place into `res`: bottom-level images never write into
+/// streaming window parts (which are owned by `stream`'s copy queue for `UpdateTileMappings` and
+/// `CopyBufferRegion`), routing instead to `side_images` to eliminate cross-queue write hazards.
+#[inline]
+fn allow_in_place_image(tlas: bool, res: &ID3D12Resource) -> bool {
+    if !tlas && gfx::is_window_part(res) {
+        SIDE_IMAGES_WIN.hit();
+        return false;
+    }
+    true
 }
 
 impl Builder {
@@ -1699,7 +1885,8 @@ impl Builder {
             let [a, b, c] = [s!("copy"), s!("vertices"), s!("compacted")].map(|e| pso_of(compile(image, e)));
             let image_pso = [a?, b?, c?];
             let empty = build_empty_sync(&dev, &root, [&pso, &image_pso[0], &image_pso[1], &image_pso[2]])?;
-            let zeros = mapped(&dev, &heap(D3D12_HEAP_TYPE_UPLOAD), 256, false, D3D12_RESOURCE_STATE_GENERIC_READ)?.buf;
+            let (uhp, ust) = upload_heap(&dev);
+            let zeros = mapped(&dev, &uhp, 256, false, ust)?.buf;
             let upload_pool = UploadPool::new();
             let mut upload_arena = UploadArena::new(4 << 20);
             let mut retired_uploads = Vec::new();
@@ -1708,7 +1895,7 @@ impl Builder {
                 geo,
                 zeros,
                 nan: {
-                    let m = mapped(&dev, &heap(D3D12_HEAP_TYPE_UPLOAD), 256, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+                    let m = mapped(&dev, &uhp, 256, false, ust)?;
                     std::slice::from_raw_parts_mut(m.ptr as *mut f32, 64).fill(f32::NAN);
                     m
                 },
@@ -1789,11 +1976,12 @@ impl Builder {
                     sp.give_back(vec![SendBuf { buf, size: sz }]);
                 }
             }
+            let (uhp, ust) = upload_heap(&dev_c);
             for &sz in &[16 << 20, 4 << 20, 4 << 20, 4 << 20, 4 << 20, 256 << 10, 256 << 10] {
                 if weak_upload.strong_count() == 0 {
                     return;
                 }
-                let Some(buf) = buffer_with(&dev_c, &heap(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, sz, false, D3D12_RESOURCE_STATE_GENERIC_READ, false) else {
+                let Some(buf) = buffer_with(&dev_c, &uhp, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, sz, false, ust, false) else {
                     break;
                 };
                 let mut ptr = std::ptr::null_mut();
@@ -1950,6 +2138,7 @@ impl Builder {
     /// subranges to their coalescing free lists, and clears emptied side-image homes strictly
     /// after every list and queue referencing them has finished.
     pub fn drain_for_release(&mut self) -> (Vec<ID3D12Resource>, Option<Box<dyn FnOnce() + Send>>) {
+        self.scratch_pool.maybe_trim_idle();
         let retired = std::mem::take(&mut self.retired);
         let uavs = std::mem::take(&mut self.retired_uav);
         let uploads = std::mem::take(&mut self.retired_uploads);
@@ -2226,6 +2415,7 @@ impl Builder {
         }
         let mut post = Vec::new();
         let mut emit = None;
+        let mut post_game_vas = Vec::new();
         let mut want_compact = false;
         for pb in slice(d.postbuild, d.num_postbuild) {
             let t = pb.InfoType;
@@ -2237,6 +2427,7 @@ impl Builder {
                 let bytes = if t == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION { 16 } else { 8 };
                 match home(pb.DestBuffer, bytes) {
                     Some(va) => {
+                        post_game_vas.push(pb.DestBuffer);
                         let pd = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC { DestBuffer: va, InfoType: t };
                         if t == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE { emit = Some(pd) } else { post.push(pd) }
                     }
@@ -2400,6 +2591,7 @@ impl Builder {
             ours: want_compact,
             scratch,
             patch,
+            post_game_vas,
             key,
             image,
         })
@@ -2430,14 +2622,18 @@ impl Builder {
             None
         };
         let fits_in_place = room.map_or(true, |r| r >= bytes);
-        let in_place = if fits_in_place { crate::dest_home(key, bytes) } else { None };
-        let (dest, side) = match in_place {
-            Some(va) => {
+        let in_place = if fits_in_place {
+            crate::dest_home_res(key, bytes).filter(|(_, res)| allow_in_place_image(tlas, res))
+        } else {
+            None
+        };
+        let (dest, dest_res, side) = match in_place {
+            Some((va, res)) => {
                 if let Some(a) = old_side {
                     self.side_images.free(a.chunk, a.off, a.size, &mut self.retired);
                     self.keys_changed();
                 }
-                (va, None)
+                (va, Some(res), None)
             }
             None if !tlas => {
                 let need = align(bytes);
@@ -2456,7 +2652,7 @@ impl Builder {
                         SideAlloc { chunk, off, card_va, title_va, size: need }
                     }
                 };
-                (alloc.card_va, Some(alloc))
+                (alloc.card_va, None, Some(alloc))
             }
             None => {
                 if let Some(r) = room.filter(|&r| r < bytes) {
@@ -2539,7 +2735,7 @@ impl Builder {
             }
         }
         let records = (tlas && n != 0).then(|| dest + img::instance_offset(n, 0));
-        Some(ImagePlan { dest, fixed, verts, records, bytes })
+        Some(ImagePlan { dest, dest_res, fixed, verts, records, bytes })
     }
 
     /// The key snapshot no longer matches: the next instance pass makes a new one.
@@ -2693,6 +2889,11 @@ impl Builder {
                 list.SetPipelineState(&self.pso);
                 let e = self.empty.GetGPUVirtualAddress();
                 let rec = p.image.as_ref().and_then(|i| i.records);
+                if rec.is_some() {
+                    if let Some(res) = p.image.as_ref().and_then(|i| i.dest_res.as_ref()) {
+                        gfx::note_list_write(list.as_raw(), res.as_raw());
+                    }
+                }
                 let k = [n, entries, e as u32, (e >> 32) as u32, u32::from(rec.is_some()), 0, 0, 0, 0, 0, 0, 0];
                 list.SetComputeRoot32BitConstants(0, 12, k.as_ptr() as *const c_void, 0);
                 list.SetComputeRootShaderResourceView(1, src);
@@ -2736,6 +2937,9 @@ impl Builder {
                 self.lost.insert(p.key, "its build broke a Direct3D 12 rule");
                 self.drop_key(p.key);
                 continue;
+            }
+            for &gva in &p.post_game_vas {
+                gfx::note_list_window_write(list.as_raw(), gva);
             }
             build_note(list, &p.desc, p.scratch);
             list.BuildRaytracingAccelerationStructure(&p.desc, if p.post.is_empty() { None } else { Some(&p.post) });
@@ -2815,6 +3019,11 @@ impl Builder {
                     Some((va, f.len() as u64))
                 }
             };
+            if src.is_some() || !im.verts.is_empty() {
+                if let Some(res) = im.dest_res.as_ref() {
+                    gfx::note_list_write(list.as_raw(), res.as_raw());
+                }
+            }
             if let Some((va, len)) = src {
                 self.pass(list, 0, [(len / 16) as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [va; 3], im.dest, len / 16);
             }
@@ -2913,14 +3122,14 @@ impl Builder {
         let Some((sig, bytes, src_side)) = image else { return false };
         let from = src_side.map(|a| a.card_va).or_else(|| crate::dest_home(src, bytes));
         let old_dest_side = self.map[&dest].image.and_then(|(_, _, side)| side);
-        let to_in_place = crate::dest_home(dest, bytes);
-        let (from, to, dst_side) = match (from, to_in_place) {
-            (Some(f), Some(t)) => {
+        let to_in_place = crate::dest_home_res(dest, bytes).filter(|(_, res)| allow_in_place_image(tlas, res));
+        let (from, to, to_res, dst_side) = match (from, to_in_place) {
+            (Some(f), Some((t, res))) => {
                 if let Some(a) = old_dest_side {
                     self.side_images.free(a.chunk, a.off, a.size, &mut self.retired);
                     self.keys_changed();
                 }
-                (f, t, None)
+                (f, t, Some(res), None)
             }
             (Some(f), None) if !tlas => {
                 let need = align(bytes);
@@ -2943,7 +3152,7 @@ impl Builder {
                         SideAlloc { chunk, off, card_va, title_va, size: need }
                     }
                 };
-                (f, alloc.card_va, Some(alloc))
+                (f, alloc.card_va, None, Some(alloc))
             }
             _ => {
                 IMAGE_NO_HOME.hit();
@@ -2964,6 +3173,9 @@ impl Builder {
         }
         if tlas {
             self.register(dest, sig as u32);
+        }
+        if let Some(res) = to_res.as_ref() {
+            gfx::note_list_write(list.as_raw(), res.as_raw());
         }
         uav_barrier(list);
         list.SetComputeRootSignature(&self.root);
@@ -3109,7 +3321,8 @@ unsafe fn first_uses(
         FIRST_USES.hit();
     }
     // One instance of the empty structure: an identity transform, mask 0xff.
-    let instance = mapped(dev, &heap(D3D12_HEAP_TYPE_UPLOAD), 256, false, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    let (uhp, ust) = upload_heap(dev);
+    let instance = mapped(dev, &uhp, 256, false, ust)?;
     let mut words = [0u32; 16];
     (words[0], words[5], words[10]) = (1f32.to_bits(), 1f32.to_bits(), 1f32.to_bits());
     words[12] = 0xff << 24;
@@ -3614,6 +3827,133 @@ mod index_tests {
             let (ref live_cell, ref live_weak, _) = b.map[&0x6000_0000].compacted.as_ref().unwrap();
             assert!(live_weak.upgrade().is_none(), "Weak ref dropped once fence callback recycled block");
             assert_eq!(live_cell.load(Ordering::Acquire), 0x4200, "Structure retains exact compacted size");
+        }
+    }
+
+    #[test]
+    fn scratch_pool_decays_idle_burst_buffers_to_floor_with_mru_protection() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12CreateDevice, ID3D12Device5, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
+        };
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+        let dev: ID3D12Device5 = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory1().expect("CreateDXGIFactory1");
+            let adapter: IDXGIAdapter1 = f.EnumWarpAdapter().expect("EnumWarpAdapter");
+            let mut d: Option<ID3D12Device5> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d).expect("D3D12CreateDevice WARP");
+            d.unwrap()
+        };
+        let pool = super::ScratchPool::new();
+        let floor = 128 << 10; // 128 KiB test floor
+        let idle_win = 180u64;
+        let trimmed0 = super::SCRATCH_TRIMMED.get();
+        let kb0 = super::SCRATCH_TRIMMED_KB.get();
+
+        unsafe {
+            // 1. Simulate background prewarm at present 0: 4 x 64 KiB = 256 KiB.
+            let mut pre = Vec::new();
+            for _ in 0..4 {
+                let b = super::buffer_unzeroed(&dev, &super::heap(D3D12_HEAP_TYPE_DEFAULT), 64 << 10, true, D3D12_RESOURCE_STATE_COMMON).unwrap();
+                pre.push(super::SendBuf { buf: b, size: 64 << 10 });
+            }
+            pool.give_back_at(pre, 0, true);
+            // Before any active RT use (`first_active_present == None`), menu presents must never decay prewarmed buffers.
+            pool.trim_idle_at(700, floor, idle_win);
+            assert_eq!(pool.free.lock().unwrap().bytes, 256 << 10, "prewarmed buffers survive idle menu");
+
+            // 2. World entry burst at present 708: take 1 buffer (sets `first_active_present = 708`) and add 2 burst 64 KiB buffers.
+            let (hot_buf, hot_sz) = pool.take_at(&dev, 64 << 10, 708).unwrap();
+            let hot_raw = hot_buf.as_raw();
+            let b1 = super::buffer_unzeroed(&dev, &super::heap(D3D12_HEAP_TYPE_DEFAULT), 64 << 10, true, D3D12_RESOURCE_STATE_COMMON).unwrap();
+            let b2 = super::buffer_unzeroed(&dev, &super::heap(D3D12_HEAP_TYPE_DEFAULT), 64 << 10, true, D3D12_RESOURCE_STATE_COMMON).unwrap();
+            pool.give_back_at(
+                vec![
+                    super::SendBuf { buf: hot_buf, size: hot_sz },
+                    super::SendBuf { buf: b1, size: 64 << 10 },
+                    super::SendBuf { buf: b2, size: 64 << 10 },
+                ],
+                708,
+                false,
+            );
+            assert_eq!(pool.free.lock().unwrap().bytes, 384 << 10, "burst retained 6 x 64 KiB = 384 KiB");
+
+            // 3. Steady state: repeatedly take and return ONE 64 KiB buffer at presents 750, 800, 850.
+            //    MRU selection must keep reusing the same hot buffer so the other 5 age out cleanly.
+            for p in [750u64, 800, 850] {
+                let (b, sz) = pool.take_at(&dev, 64 << 10, p).unwrap();
+                if p > 750 {
+                    assert_eq!(b.as_raw(), hot_raw, "MRU must keep reusing the hot buffer");
+                }
+                pool.give_back_at(vec![super::SendBuf { buf: b, size: sz }], p, false);
+            }
+            // At present 850 (142 presents after 708 < 180): nothing decays yet.
+            pool.trim_idle_at(850, floor, idle_win);
+            assert_eq!(pool.free.lock().unwrap().bytes, 384 << 10, "buffers younger than idle window stay warm");
+
+            // 4. At present 890 (182 presents after 708 >= 180): the 5 idle buffers are eligible,
+            //    so trimming drops 4 of them down to the 128 KiB floor (keeping hot_buf + 1 warm buffer).
+            pool.trim_idle_at(890, floor, idle_win);
+            {
+                let g = pool.free.lock().unwrap();
+                assert_eq!(g.bytes, floor, "excess burst trimmed exactly down to floor");
+                assert_eq!(g.free.len(), 2, "2 x 64 KiB buffers remain (floor)");
+                assert!(g.free.iter().any(|e| e.buf.buf.as_raw() == hot_raw), "hot MRU buffer preserved");
+            }
+            assert_eq!(super::SCRATCH_TRIMMED.get(), trimmed0 + 4);
+            assert_eq!(super::SCRATCH_TRIMMED_KB.get(), kb0 + 256);
+
+            // 5. Further idle time never trims below the warm floor.
+            pool.trim_idle_at(2000, floor, idle_win);
+            assert_eq!(pool.free.lock().unwrap().bytes, floor, "pool never trims below steady-state floor");
+        }
+    }
+
+    #[test]
+    fn bottom_level_images_avoid_streaming_window_parts() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+            let mut dev: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut dev).unwrap();
+            let dev = dev.unwrap();
+
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 65_536,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut win_part: Option<ID3D12Resource> = None;
+            dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut win_part).unwrap();
+            let win_part = win_part.unwrap();
+            let mut regular: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut regular,
+            )
+            .unwrap();
+            let regular = regular.unwrap();
+
+            gfx::register_window_part(0x9a_0000_0000, 65_536, &win_part);
+            let before = super::SIDE_IMAGES_WIN.get();
+            assert!(!super::allow_in_place_image(false, &win_part), "BLAS image over a streaming window part must route to side_images");
+            assert_eq!(super::SIDE_IMAGES_WIN.get(), before + 1);
+            assert!(super::allow_in_place_image(true, &win_part), "TLAS is not rerouted by the BLAS window-part check");
+            assert!(super::allow_in_place_image(false, &regular), "regular writable buffer stays in-place");
         }
     }
 }

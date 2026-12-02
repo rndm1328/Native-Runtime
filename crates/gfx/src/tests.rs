@@ -1355,7 +1355,7 @@ fn a_depth_twin_carries_the_bytes_at_the_games_barriers() {
                 twin::enter(&l, &depth, &tw, sub);
             }
             if op == Some(twin::Op::Inside) {
-                twin::inside(&l, &tw);
+                twin::inside(l.as_raw(), &l, &tw);
             }
             op
         };
@@ -1797,6 +1797,59 @@ fn twin_sync_cost_on_the_card() {
             println!("{name}: median {:.4} ms, min {:.4}, max {:.4}", ms[ms.len() / 2], ms[0], ms[ms.len() - 1]);
         }
         rb.Unmap(0, None);
+    }
+}
+
+/// Hardware probe: measure `GetResourceAllocationInfo3` size & alignment for standard 2D/array
+/// depth textures (`ALLOW_DEPTH_STENCIL`) and their colour UAV twins (`ALLOW_UNORDERED_ACCESS`)
+/// on the local GPU.
+/// `cargo test --profile diag --offline -p gfx --lib depth_twin_alloc_sizes_on_the_card -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn depth_twin_alloc_sizes_on_the_card() {
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().unwrap()).unwrap().join().unwrap();
+    let shapes: &[(u64, u32, u16, DXGI_FORMAT, &str)] = &[
+        (768, 768, 6, DXGI_FORMAT_R16_TYPELESS, "large-cube"),
+        (2048, 2048, 1, DXGI_FORMAT_R16_TYPELESS, "large-2d"),
+        (1024, 1024, 3, DXGI_FORMAT_R16_TYPELESS, "large-3slice"),
+        (256, 256, 6, DXGI_FORMAT_R16_TYPELESS, "med-cube"),
+        (1024, 1024, 1, DXGI_FORMAT_R16_TYPELESS, "med-2d"),
+        (512, 512, 3, DXGI_FORMAT_R16_TYPELESS, "med-3slice"),
+        (128, 128, 6, DXGI_FORMAT_R16_TYPELESS, "small-cube"),
+        (512, 512, 1, DXGI_FORMAT_R16_TYPELESS, "small-2d"),
+        (256, 256, 3, DXGI_FORMAT_R16_TYPELESS, "small-3slice"),
+        (2560, 1440, 1, DXGI_FORMAT_R32_TYPELESS, "screen-r32"),
+        (1728, 960, 1, DXGI_FORMAT_R32G8X24_TYPELESS, "screen-d32s8"),
+    ];
+    for &(w, h, a, f, tag) in shapes {
+        let dd = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: a,
+            MipLevels: 1,
+            Format: f,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        };
+        let da = allocation_of(&dev, &[dd]);
+        let td = D3D12_RESOURCE_DESC1 {
+            Format: if f == DXGI_FORMAT_R32G8X24_TYPELESS { DXGI_FORMAT_R32_TYPELESS } else { f },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..dd
+        };
+        let ta = allocation_of(&dev, &[td]);
+        println!(
+            "{tag:14} {w}x{h}x{a} fmt={}: depth size={:#x} ({:.3} MiB) align={:#x} | twin size={:#x} ({:.3} MiB) align={:#x}",
+            f.0,
+            da.SizeInBytes,
+            da.SizeInBytes as f64 / 1048576.0,
+            da.Alignment,
+            ta.SizeInBytes,
+            ta.SizeInBytes as f64 / 1048576.0,
+            ta.Alignment
+        );
     }
 }
 
@@ -2919,8 +2972,9 @@ fn buffer_views_in_the_programs_form() {
     // particle bounds' form, run6); 8: typed (a twin), then structured over it (the twin given back).
     let u28 = D3D12_UNORDERED_ACCESS_VIEW_DESC { Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 1, NumElements: 16, StructureByteStride: 28, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_NONE } }, ..u };
     call!(dev, 19, fn(P, P, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, usize), b, std::ptr::null_mut(), &u28, at(7));
-    // Persistent slot: typed (a twin), then structured over it (the twin given back to `spare`
-    // and quarantined for three presents before reuse).
+    // Per-slot fallback path (`SharedTwinMode::Off`): typed (a twin), then structured over it
+    // (the twin given back to `spare` and quarantined for three presents before reuse).
+    let prev_st = views::test_set_shared_twin_mode(views::SharedTwinMode::Off);
     let persist = |k: usize| table + 32 * (20_000 + k);
     let given = views::TWINS_GIVEN_BACK.get();
     make(&srv(DXGI_FORMAT_R32_UINT, 8, 4, 0, none), persist(0));
@@ -2952,6 +3006,7 @@ fn buffer_views_in_the_programs_form() {
         assert_eq!(engine::slot_entries(views::get().unwrap().game_slot(at(8)).unwrap()).unwrap().1, ring_twin, "ring slot reused its retained twin host slot");
         make(&srv(DXGI_FORMAT_UNKNOWN, 3, 10, 16, none), at(8));
     }
+    views::test_set_shared_twin_mode(prev_st);
     // 11: a typed unordered view of 32-bit words from byte 20 (4 bytes past a 16-byte line): a
     // counter cleared by typed stores through the slot's own view and added to through its raw
     // twin, as the clear passes and the passes that count do (runs 6, 8, 9).
@@ -5433,6 +5488,8 @@ fn descdiag_d1_sampling_d2_shape_d4_viewcache_and_d5_noop_on_warp() {
     assert_eq!(s_after, s_mid + 1, "second identical copy of alt view counts as redundant");
 
     // 4. D4 viewcache: miss_new -> 2 hits -> evict after 128 frame_done ticks -> re-miss counts as came_back!
+    // Disable buffer bypass for this sub-check since `BypassMode::On` bypasses all buffer views.
+    let prev_vc_bypass = viewcache::test_set_bypass_mode(viewcache::BypassMode::Off);
     let buf_vc = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc, D3D12_RESOURCE_STATE_COMMON);
     let slot_vc = table + 1203 * 32;
     let (h0, mn0, mb0, _, e20, _, _) = descdiag::test_hooks::vc_totals();
@@ -5456,6 +5513,7 @@ fn descdiag_d1_sampling_d2_shape_d4_viewcache_and_d5_noop_on_warp() {
     call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), buf_vc, &srv_desc, slot_vc);
     let (_, _, mb_post, _, _, _, _) = descdiag::test_hooks::vc_totals();
     assert_eq!(mb_post - mb_pre, 1, "re-creating evicted view detected as came_back");
+    viewcache::test_set_bypass_mode(prev_vc_bypass);
 
     call!(buf_vc, 2, fn() -> u32,);
     call!(buf_b, 2, fn() -> u32,);
@@ -5814,6 +5872,7 @@ fn twin_copy_persistent_to_ring_off_shadow_and_on_on_warp() {
     };
     make_typed(p_slot, 0, 16);
 
+    let prev_st = views::test_set_shared_twin_mode(views::SharedTwinMode::Off);
     let prev_tc = views::test_set_twin_copy_mode(views::TwinCopyMode::Off);
     let prev_vc = viewcache::test_set_bypass_mode(viewcache::BypassMode::Off);
 
@@ -5869,8 +5928,136 @@ fn twin_copy_persistent_to_ring_off_shadow_and_on_on_warp() {
 
     viewcache::test_set_bypass_mode(prev_vc);
     views::test_set_twin_copy_mode(prev_tc);
+    views::test_set_shared_twin_mode(prev_st);
     call!(buf, 2, fn() -> u32,);
     assert_eq!(debug_errors(), errors_before, "twin_copy WARP test produced D3D12 debug errors");
+}
+
+/// End-to-end WARP test for `VICTORY_SHARED_TWIN` (`On` and `Shadow`): verifies that repeated
+/// `cpu_heap -> ring` and `persistent -> ring` copies of the same typed buffer view share ONE
+/// immutable shader-visible host slot (`SLOT_TABLE[TWIN + ds]`), overwriting a persistent source
+/// leaves earlier ring copies pointing to the old immutable slot, and `Shadow` mode reports 0 mismatches.
+#[test]
+fn shared_immutable_twin_deduplicates_copies_across_cpu_heap_and_persistent_on_warp() {
+    let _g = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let errors_before = debug_errors();
+    use_warp();
+    engine::TEST_ENGINE.set(true);
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), [0u8; 0x40].as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+
+    let (base, ring, _) = view_table(dev);
+    let p_slot = base + 32 * 600;
+    let r_slot = |k: usize| ring + 32 * (30_000 + k);
+    let r_idx = |k: usize| (r_slot(k) - base) / 32;
+
+    // Create an ordinary CPU-only heap to test `cpu_heap -> ring` sharing as well.
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        NumDescriptors: 16,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        NodeMask: 0,
+    };
+    let mut cpu_heap: P = std::ptr::null_mut();
+    assert!(call!(dev, 14, fn(*const D3D12_DESCRIPTOR_HEAP_DESC, *const GUID, *mut P) -> HRESULT, &heap_desc, &NO_IID, &mut cpu_heap).is_ok());
+    let cpu_start = call!(cpu_heap, 9, fn() -> usize,);
+    let c_slot = cpu_start + 32 * 2;
+
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 8192,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let buf = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc, D3D12_RESOURCE_STATE_COMMON);
+
+    let make_typed = |h: usize, first: u64, count: u32| {
+        let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_RESOURCE_VIEW_DESC_MAPPING_FIX(),
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first,
+                    NumElements: count,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                },
+            },
+        };
+        call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), buf, &d, h);
+    };
+    #[allow(non_snake_case)]
+    fn D3D12_DEFAULT_SHADER_RESOURCE_VIEW_DESC_MAPPING_FIX() -> u32 {
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    }
+
+    let prev_st = views::test_set_shared_twin_mode(views::SharedTwinMode::On);
+
+    // 1. Create identical typed SRV on both CPU heap and persistent slot.
+    let (made0, hits0, _, _, _) = views::test_shared_twin_counters();
+    make_typed(c_slot, 4, 32); // CPU heap: does not publish yet
+    let (made1, hits1, _, _, _) = views::test_shared_twin_counters();
+    assert_eq!((made1 - made0, hits1 - hits0), (0, 0), "CPU-only heap view creation must not materialize twin");
+
+    // First cpu_heap -> ring copy materializes the shared immutable host slot ONCE.
+    unsafe { views::copy_descriptor(r_slot(0), c_slot) };
+    let (made2, hits2, _, _, _) = views::test_shared_twin_counters();
+    assert_eq!(made2 - made1, 1, "first publication materializes shared twin once");
+    assert_eq!(hits2 - hits1, 0);
+    let (_, th0) = engine::slot_entries(r_idx(0)).expect("slot table entries");
+
+    // 2. Subsequent cpu_heap -> ring copies and persistent slot + persistent -> ring copies ALL reuse `th0`!
+    for k in 1..=4 {
+        unsafe { views::copy_descriptor(r_slot(k), c_slot) };
+    }
+    make_typed(p_slot, 4, 32);
+    unsafe { views::copy_descriptor(r_slot(5), p_slot) };
+    let (made3, hits3, _, _, _) = views::test_shared_twin_counters();
+    assert_eq!(made3 - made2, 0, "reused TwinKey must create zero additional twins");
+    assert_eq!(hits3 - hits2, 6, "4 cpu_heap->ring + 1 persistent publish + 1 persistent->ring all hit shared slot");
+    for k in 1..=5 {
+        let (_, thk) = engine::slot_entries(r_idx(k)).expect("slot table entries");
+        assert_eq!(thk, th0, "ring slot {k} must alias exact shared twin slot {th0}");
+    }
+    assert!(views::twin_facts(r_slot(0)).is_some(), "twin_facts resolves via shared TwinSlot");
+
+    // 3. Mutating persistent source to a different slice allocates a NEW shared slot `th_new` without clobbering `th0`.
+    make_typed(p_slot, 16, 16);
+    unsafe { views::copy_descriptor(r_slot(6), p_slot) };
+    let (_, th_new) = engine::slot_entries(r_idx(6)).expect("slot table entries");
+    let (_, th0_after) = engine::slot_entries(r_idx(0)).expect("slot table entries");
+    assert_ne!(th_new, th0, "distinct TwinKey gets its own immutable host slot");
+    assert_eq!(th0_after, th0, "prior ring slot keeps pointing at immutable old twin slot");
+
+    // 4. Shadow mode validates zero mismatches.
+    views::test_set_shared_twin_mode(views::SharedTwinMode::Shadow);
+    let (_, _, chk0, mis0, _) = views::test_shared_twin_counters();
+    unsafe { views::copy_descriptor(r_slot(7), c_slot) };
+    let (_, _, chk1, mis1, _) = views::test_shared_twin_counters();
+    assert_eq!(chk1 - chk0, 1);
+    assert_eq!(mis1 - mis0, 0, "Shadow mode must observe zero mismatches");
+
+    // 5. Overwriting ring slot with a raw buffer view restores TWIN = REMAP without invalidating `th0`.
+    views::test_set_shared_twin_mode(views::SharedTwinMode::On);
+    let raw_d = raw_srv(0, 64);
+    call!(dev, 18, fn(P, *const D3D12_SHADER_RESOURCE_VIEW_DESC, usize), buf, &raw_d, r_slot(0));
+    let (h0, tw0) = engine::slot_entries(r_idx(0)).expect("slot table entries");
+    assert_eq!(tw0, h0, "raw view has no separate twin");
+
+    views::test_set_shared_twin_mode(prev_st);
+    call!(buf, 2, fn() -> u32,);
+    call!(cpu_heap, 2, fn() -> u32,);
+    assert_eq!(debug_errors(), errors_before, "shared_twin WARP test produced D3D12 debug errors");
 }
 
 /// Deterministic regression test for the compact `Pre` split, lazy `PipelineMade` allocation,
@@ -5947,6 +6134,7 @@ fn drain_releases_com_objects_off_thread_and_runs_card_marks_inline() {
     let inline_tid_c = Arc::clone(&inline_tid);
     drop_held_batch(vec![Arc::new(Held {
         objs: Vec::new(),
+        alias_reals: Vec::new(),
         then: Some(Box::new(move || {
             *inline_tid_c.lock().unwrap() = Some(std::thread::current().id());
         })),
@@ -5964,6 +6152,7 @@ fn drain_releases_com_objects_off_thread_and_runs_card_marks_inline() {
     assert_eq!(refs(&r), before + 2);
     drop_held_batch(vec![Arc::new(Held {
         objs: vec![extra.into()],
+        alias_reals: Vec::new(),
         then: Some(Box::new(move || {
             *drop_tid_c.lock().unwrap() = Some(std::thread::current().id());
             let cur = unsafe {
@@ -6527,6 +6716,7 @@ impl CpuRig {
     fn new() -> CpuRig {
         // The graphics heap stays in PC memory (the form the measured runs use).
         std::env::set_var("VICTORY_MEM_POOL_IN_PC", "1");
+        std::env::set_var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD", "0");
         engine::TEST_ENGINE.set(true);
         let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
         assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
@@ -7113,4 +7303,927 @@ fn kept_views_in_a_declared_range_are_checked_by_block_and_made_again_when_due()
     mem::clear_home(buf_va, 0x1000);
     engine::TEST_ENGINE.set(false);
     let _ = call!(dev, 2, fn() -> u32,);
+}
+
+/// End-to-end verification of `VICTORY_DEPTH_ALIAS=1` (paired tier-2 aliasing heaps for
+/// overlapping twinned depth textures and their single-plane colour UAV twins):
+/// 1. Switch OFF (`false`) keeps depth parents and twins as separate committed resources (0 chunks).
+/// 2. Switch ON (`true`) places 3 overlapping shapes (`128x128x6`, `512x512x1`, `256x256x3`) at
+///    `va0` AND a disjoint neighbour (`512x512x1`) at `va1 = va0 + 0x90000` into ONE paired
+///    depth+twin chunk (2 heaps total for 4 depth textures + 4 colour twins).
+/// 3. Exercises the exact simultaneous multi-alias `Leave` batch (`UA -> SRV` on all 3 shapes at
+///    `va0` in one `Barrier()` call) plus gameplay switches `A -> B -> C` (`SRV -> DSW`,
+///    `ClearDepthStencilView`, `Enter` depth->twin copy, `ActivateTwin` via `UNDEFINED -> UA`,
+///    and `Leave` twin->depth copy).
+/// 4. Verifies exact R16_UNORM readback pixels on `A`, `B`, and untouched neighbour `va1`,
+///    clean chunk teardown on resource release, and ZERO D3D12 debug-layer errors.
+fn run_depth_alias_e2e(warp: bool) {
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let errors_before = debug_errors();
+    if warp {
+        use_warp();
+    } else {
+        WARP.store(false, Relaxed);
+    }
+
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), [0u8; 0x40].as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+
+    let mut queue: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 1], &NO_IID, &mut queue).is_ok());
+    let mut alloc: P = std::ptr::null_mut();
+    assert!(call!(dev, 9, fn(D3D12_COMMAND_LIST_TYPE, *const GUID, *mut P) -> HRESULT, D3D12_COMMAND_LIST_TYPE_DIRECT, &NO_IID, &mut alloc).is_ok());
+    let mut list: P = std::ptr::null_mut();
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 0], alloc, std::ptr::null_mut(), &NO_IID, &mut list).is_ok());
+    assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
+    let mut fence: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, D3D12_FENCE_FLAGS, *const GUID, *mut P) -> HRESULT, 0, D3D12_FENCE_FLAG_NONE, &NO_IID, &mut fence).is_ok());
+
+    let run_list = |fval: u64| {
+        assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
+        call!(queue, 35, fn(u32, *const P, u64, u32), 1, &list, 0, 0);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, fval).is_ok());
+        let ev = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        assert!(call!(fence, 9, fn(u64, HANDLE) -> HRESULT, fval, ev).is_ok());
+        unsafe {
+            WaitForSingleObject(ev, INFINITE);
+            let _ = CloseHandle(ev);
+        }
+        assert!(call!(alloc, 8, fn() -> HRESULT,).is_ok());
+    };
+
+    // Allocate 2 MiB of PC memory opened as an outer home so `dev_create_at` takes the in-place texture path.
+    let mem_len = 2 << 20;
+    let pc_ptr = unsafe { VirtualAlloc(None, mem_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+    assert!(!pc_ptr.is_null());
+    let pc_va = pc_ptr as usize;
+    assert_eq!(pc_va % 0x10000, 0);
+    let pc_heap: ID3D12Heap = unsafe { dev12.cast::<ID3D12Device3>().unwrap().OpenExistingHeapFromAddress(pc_ptr as _) }.unwrap();
+    let pc_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: mem_len as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut pc_buf_opt: Option<ID3D12Resource> = None;
+    unsafe { dev12.CreatePlacedResource(&pc_heap, 0, &pc_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut pc_buf_opt) }.unwrap();
+    let pc_buf = pc_buf_opt.unwrap();
+    mem::set_outer_home(pc_va, mem_len, &pc_buf, 0);
+
+    let make_depth_desc = |w: u64, h: u32, slices: u16| D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: w,
+        Height: h,
+        DepthOrArraySize: slices,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R16_TYPELESS,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let clear_val = D3D12_CLEAR_VALUE {
+        Format: DXGI_FORMAT_D16_UNORM,
+        Anonymous: D3D12_CLEAR_VALUE_0 { DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 0.0, Stencil: 0 } },
+    };
+
+    // 1. Switch OFF: creates separate committed resources, 0 shared chunks.
+    depth_alias::test_set_config(Some(false), true, 4 << 20);
+    let (_, placed0, _, _) = depth_alias::test_stats();
+    let mut off_obj: P = std::ptr::null_mut();
+    let d_small = make_depth_desc(512, 512, 1);
+    assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const D3D12_CLEAR_VALUE, *const GUID, *mut P) -> HRESULT, pc_va as u64, &d_small, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0, &clear_val, &NO_IID, &mut off_obj).is_ok());
+    let off_twin = twin::of(real_of(off_obj) as usize).expect("committed twin created when switch OFF");
+    assert!(!off_twin.aliased, "switch OFF must not mark twin aliased");
+    let (_, placed_after_off, _, _) = depth_alias::test_stats();
+    assert_eq!(placed_after_off, placed0, "switch OFF must not place on shared depth-alias heaps");
+    call!(off_obj, 2, fn() -> u32,);
+
+    // 2. Switch ON: place 3 overlapping shapes at `va0` + 1 disjoint neighbour at `va1 = va0 + 0x90000`.
+    depth_alias::test_set_config(Some(true), true, 4 << 20);
+    let va0 = pc_va as u64;
+    let va1 = va0 + 0x90000;
+    let d_a = make_depth_desc(128, 128, 6);
+    let d_b = make_depth_desc(512, 512, 1);
+    let d_c = make_depth_desc(256, 256, 3);
+    let mut obj_a: P = std::ptr::null_mut();
+    let mut obj_b: P = std::ptr::null_mut();
+    let mut obj_c: P = std::ptr::null_mut();
+    let mut obj_n: P = std::ptr::null_mut();
+    for (va, desc, out) in [(va0, &d_a, &mut obj_a), (va0, &d_b, &mut obj_b), (va0, &d_c, &mut obj_c), (va1, &d_b, &mut obj_n)] {
+        assert!(call!(dev, 133, fn(u64, *const D3D12_RESOURCE_DESC1, i32, *const D3D12_CLEAR_VALUE, *const GUID, *mut P) -> HRESULT, va, desc, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0, &clear_val, &NO_IID, out).is_ok());
+    }
+    let (chunks_on, placed_on, overlap_fb, _) = depth_alias::test_stats();
+    assert_eq!(chunks_on, 1, "all 4 depth+twin pairs fit in 1 shared chunk pair");
+    assert_eq!(placed_on, placed0 + 4, "all 4 depth+twin pairs placed on shared heaps");
+    assert_eq!(overlap_fb, 0, "no overlap fallbacks on disjoint neighbour");
+    for obj in [obj_a, obj_b, obj_c, obj_n] {
+        assert!(twin::of(real_of(obj) as usize).expect("twin").aliased, "twin marked aliased");
+    }
+
+    // Create DSV heap for A (slice 0), B, C (slice 0), and neighbour N.
+    let mut dsv_heap: P = std::ptr::null_mut();
+    let dsv_hd = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 4, ..Default::default() };
+    assert!(call!(dev, 14, fn(*const D3D12_DESCRIPTOR_HEAP_DESC, *const GUID, *mut P) -> HRESULT, &dsv_hd, &NO_IID, &mut dsv_heap).is_ok());
+    let dsv_step = call!(dev, 15, fn(D3D12_DESCRIPTOR_HEAP_TYPE) -> u32, D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
+    let dsv_base = call!(dsv_heap, 9, fn() -> usize,);
+    let dsv_h = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dsv_base + i * dsv_step };
+    let dsv_2d = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT_D16_UNORM, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, ..Default::default() };
+    let dsv_arr = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        Format: DXGI_FORMAT_D16_UNORM,
+        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+        Flags: D3D12_DSV_FLAG_NONE,
+        Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: 1 } },
+    };
+    call!(dev, 21, fn(P, *const D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE), obj_a, &dsv_arr, dsv_h(0));
+    call!(dev, 21, fn(P, *const D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE), obj_b, &dsv_2d, dsv_h(1));
+    call!(dev, 21, fn(P, *const D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE), obj_c, &dsv_arr, dsv_h(2));
+    call!(dev, 21, fn(P, *const D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE), obj_n, &dsv_2d, dsv_h(3));
+
+    let word = |lo: i32, hi: i32| lo as u32 as u64 | (hi as u32 as u64) << 32;
+    let tex_bar = |obj: P, lb: D3D12_BARRIER_LAYOUT, la: D3D12_BARRIER_LAYOUT, ab: D3D12_BARRIER_ACCESS, aa: D3D12_BARRIER_ACCESS, sub: [u64; 3], flags: i32| -> [u64; 8] {
+        [
+            word(D3D12_BARRIER_SYNC_ALL.0, D3D12_BARRIER_SYNC_ALL.0),
+            word(ab.0, aa.0),
+            word(lb.0, la.0),
+            obj as u64,
+            sub[0],
+            sub[1],
+            sub[2],
+            flags as u32 as u64,
+        ]
+    };
+    let send_bars = |list: P, bs: &[[u64; 8]]| {
+        let g = [1u64 | (bs.len() as u64) << 32, bs.as_ptr() as u64];
+        call!(list, 146, fn(u32, *const [u64; 2]), 1, &g);
+    };
+    let all = [u32::MAX as u64, 0, 0];
+    let slice_sub = |s: u32| [1u64 << 32, (s as u64) | (1u64 << 32), 1u64 << 32];
+
+    let readback_r16 = |res: &ID3D12Resource, w: u32, h: u32, fval: u64| -> u16 {
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        let desc = unsafe { res.GetDesc() };
+        unsafe { dev12.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total)) };
+        let rb_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total.max(256),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut rb_opt: Option<ID3D12Resource> = None;
+        unsafe {
+            dev12
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &rb_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb_opt,
+                )
+                .unwrap();
+        }
+        let rb = rb_opt.unwrap();
+        assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+        let l7: ID3D12GraphicsCommandList7 = unsafe { typed::<List>(list) }.cast().unwrap();
+        // Copy from twin (in UNORDERED_ACCESS) via COMMON to readback buffer and return twin to UNORDERED_ACCESS.
+        let b_in = [D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+            pResource: unsafe { std::mem::transmute_copy(res) },
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        }];
+        let b_out = [D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            pResource: unsafe { std::mem::transmute_copy(res) },
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        }];
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&rb) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+        };
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(res) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        unsafe {
+            l7.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: b_in.as_ptr() } }]);
+            l7.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            l7.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: b_out.as_ptr() } }]);
+        }
+        run_list(fval);
+        let mut p: *mut c_void = std::ptr::null_mut();
+        unsafe { rb.Map(0, None, Some(&mut p)).unwrap() };
+        let row_pitch = fp.Footprint.RowPitch as usize;
+        let sample = unsafe { *((p as *const u8).add((h as usize / 2) * row_pitch + (w as usize / 2) * 2) as *const u16) };
+        unsafe { rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+        sample
+    };
+
+    // 3. Present-708 style simultaneous batch Leave (UA -> SRV) on A (6 slices), B (whole), C (3 slices), and N (whole).
+    assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+    let mut init_bars = Vec::new();
+    for s in 0..6 {
+        init_bars.push(tex_bar(obj_a, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, slice_sub(s), 0));
+    }
+    init_bars.push(tex_bar(obj_b, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, all, 0));
+    for s in 0..3 {
+        init_bars.push(tex_bar(obj_c, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, slice_sub(s), 0));
+    }
+    init_bars.push(tex_bar(obj_n, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, all, 0));
+    send_bars(list, &init_bars);
+    run_list(1);
+
+    // 4. Write 0.5 into disjoint neighbour `N` (`va1`), and switch `va0` from C -> A (clear 0.75, Enter -> twin_A).
+    assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+    send_bars(list, &[
+        tex_bar(obj_n, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, all, 0),
+        tex_bar(obj_a, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, all, 0),
+    ]);
+    call!(list, 51, fn(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, f32, u8, u32, *const RECT), dsv_h(3), D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, 0, std::ptr::null());
+    call!(list, 51, fn(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, f32, u8, u32, *const RECT), dsv_h(0), D3D12_CLEAR_FLAG_DEPTH, 0.75, 0, 0, std::ptr::null());
+    send_bars(list, &[
+        tex_bar(obj_n, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, all, 0),
+        tex_bar(obj_a, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, all, 0),
+    ]);
+    run_list(2);
+
+    let twin_a_res = twin::of(real_of(obj_a) as usize).unwrap().plane(0).unwrap().clone();
+    let sample_a = readback_r16(&twin_a_res, 128, 128, 3);
+    assert!((sample_a as i32 - 0xC000).abs() <= 2, "A depth 0.75 synced to aliased twin_A: got {sample_a:#x}");
+
+    // 5. Switch `va0` from A -> B (clear 0.25, Enter -> twin_B), and verify C's ActivateTwin (UNDEFINED -> UA).
+    assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+    send_bars(list, &[
+        tex_bar(obj_b, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, all, 0),
+    ]);
+    call!(list, 51, fn(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, f32, u8, u32, *const RECT), dsv_h(1), D3D12_CLEAR_FLAG_DEPTH, 0.25, 0, 0, std::ptr::null());
+    send_bars(list, &[
+        tex_bar(obj_b, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, all, 0),
+    ]);
+    run_list(4);
+
+    let twin_b_res = twin::of(real_of(obj_b) as usize).unwrap().plane(0).unwrap().clone();
+    let sample_b = readback_r16(&twin_b_res, 512, 512, 5);
+    assert!((sample_b as i32 - 0x4000).abs() <= 2, "B depth 0.25 synced to aliased twin_B: got {sample_b:#x}");
+
+    // Verify disjoint neighbour `N` at `va1 = va0 + 0x90000` was completely untouched by A <-> B switches on `va0`!
+    let twin_n_res = twin::of(real_of(obj_n) as usize).unwrap().plane(0).unwrap().clone();
+    let sample_n = readback_r16(&twin_n_res, 512, 512, 6);
+    assert!((sample_n as i32 - 0x8000).abs() <= 2, "disjoint neighbour N preserved 0.5: got {sample_n:#x}");
+
+    // ActivateTwin path (`UNDEFINED -> UNORDERED_ACCESS`) on C after B owned the twin heap.
+    assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+    send_bars(list, &[
+        tex_bar(obj_c, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, all, D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0),
+    ]);
+    run_list(7);
+
+    // 6. Out-of-order multi-threaded record vs submit + closed-list re-execution (RUN_TWICE):
+    // Record List 2 (A: clear 0.75 + Enter -> twin_A) BEFORE recording List 1 (B: clear 0.25),
+    // then submit List 1 -> List 2, and re-execute List 1 -> List 2 without resetting either list.
+    let mut alloc1: P = std::ptr::null_mut();
+    let mut alloc2: P = std::ptr::null_mut();
+    assert!(call!(dev, 9, fn(D3D12_COMMAND_LIST_TYPE, *const GUID, *mut P) -> HRESULT, D3D12_COMMAND_LIST_TYPE_DIRECT, &NO_IID, &mut alloc1).is_ok());
+    assert!(call!(dev, 9, fn(D3D12_COMMAND_LIST_TYPE, *const GUID, *mut P) -> HRESULT, D3D12_COMMAND_LIST_TYPE_DIRECT, &NO_IID, &mut alloc2).is_ok());
+    let mut list1: P = std::ptr::null_mut();
+    let mut list2: P = std::ptr::null_mut();
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 0], alloc1, std::ptr::null_mut(), &NO_IID, &mut list1).is_ok());
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 0], alloc2, std::ptr::null_mut(), &NO_IID, &mut list2).is_ok());
+
+    // Record List 2 FIRST (touches A while C currently owns the heap).
+    send_bars(list2, &[
+        tex_bar(obj_a, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, all, 0),
+    ]);
+    call!(list2, 51, fn(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, f32, u8, u32, *const RECT), dsv_h(0), D3D12_CLEAR_FLAG_DEPTH, 0.75, 0, 0, std::ptr::null());
+    send_bars(list2, &[
+        tex_bar(obj_a, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, all, 0),
+    ]);
+    assert!(call!(list2, 9, fn() -> HRESULT,).is_ok());
+
+    // Record List 1 SECOND (touches B).
+    send_bars(list1, &[
+        tex_bar(obj_b, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, all, 0),
+    ]);
+    call!(list1, 51, fn(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, f32, u8, u32, *const RECT), dsv_h(1), D3D12_CLEAR_FLAG_DEPTH, 0.25, 0, 0, std::ptr::null());
+    send_bars(list1, &[
+        tex_bar(obj_b, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, all, 0),
+    ]);
+    assert!(call!(list1, 9, fn() -> HRESULT,).is_ok());
+
+    let submit_and_wait = |q: P, l: P, f: P, fval: u64| {
+        call!(q, 35, fn(u32, *const P, u64, u32), 1, &l, 0, 0);
+        assert!(call!(q, 16, fn(P, u64) -> HRESULT, f, fval).is_ok());
+        let ev = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        assert!(call!(f, 9, fn(u64, HANDLE) -> HRESULT, fval, ev).is_ok());
+        unsafe {
+            WaitForSingleObject(ev, INFINITE);
+            let _ = CloseHandle(ev);
+        }
+    };
+
+    // Submit List 1 (B) then List 2 (A): List 2 must still receive submit-time UNDEFINED+DISCARD!
+    let (_, _, _, reinits_before_ooo) = depth_alias::test_stats();
+    submit_and_wait(queue, list1, fence, 8);
+    submit_and_wait(queue, list2, fence, 9);
+    let (_, _, _, reinits_after_ooo) = depth_alias::test_stats();
+    assert!(reinits_after_ooo >= reinits_before_ooo + 2, "out-of-order submit must re-init both B and A ({reinits_before_ooo} -> {reinits_after_ooo})");
+    let sample_a_ooo = readback_r16(&twin_a_res, 128, 128, 10);
+    assert!((sample_a_ooo as i32 - 0xC000).abs() <= 2, "out-of-order A depth 0.75: got {sample_a_ooo:#x}");
+
+    // Re-execute closed List 1 (B) then closed List 2 (A) WITHOUT reset (RUN_TWICE)!
+    submit_and_wait(queue, list1, fence, 11);
+    submit_and_wait(queue, list2, fence, 12);
+    let (_, _, _, reinits_after_rerun) = depth_alias::test_stats();
+    assert!(reinits_after_rerun >= reinits_after_ooo + 2, "closed-list rerun must re-init again ({reinits_after_ooo} -> {reinits_after_rerun})");
+    let sample_a_rerun = readback_r16(&twin_a_res, 128, 128, 13);
+    assert!((sample_a_rerun as i32 - 0xC000).abs() <= 2, "rerun A depth 0.75: got {sample_a_rerun:#x}");
+
+    // 7. Held-queue aliasing re-init: queue waits on an unreached fence when submitting B;
+    // Stage 1 UNDEFINED+DISCARD + Stage 2 must STILL fire (never skipped by `held`).
+    let hold_fence_real: ID3D12Fence = unsafe { dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    wait_before_next_submits(&hold_fence_real, 1);
+    let (_, _, _, reinits_before_held) = depth_alias::test_stats();
+    call!(queue, 35, fn(u32, *const P, u64, u32), 1, &list1, 0, 0);
+    assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 14).is_ok());
+    // Release the hold fence on CPU so GPU runs List 1.
+    unsafe { hold_fence_real.Signal(1) }.unwrap();
+    let ev = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    assert!(call!(fence, 9, fn(u64, HANDLE) -> HRESULT, 14, ev).is_ok());
+    unsafe {
+        WaitForSingleObject(ev, INFINITE);
+        let _ = CloseHandle(ev);
+    }
+    let (_, _, _, reinits_after_held) = depth_alias::test_stats();
+    assert!(reinits_after_held >= reinits_before_held + 1, "held-queue submit must STILL re-init evicted B ({reinits_before_held} -> {reinits_after_held})");
+    let sample_b_held = readback_r16(&twin_b_res, 512, 512, 15);
+    assert!((sample_b_held as i32 - 0x4000).abs() <= 2, "held-queue B depth 0.25: got {sample_b_held:#x}");
+
+    // 8. Cross-queue compute queue touching evicted depth A (SRV) -> runs Stage 1+2 via `across()`
+    // waiting on evicted B's queue stamp; then Direct clears B with NO barrier in the list
+    // (`ClearDepthStencilView` alias tracking) + copies B -> N via slot 86 (`list_copy_resource_86`).
+    let mut c_queue: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[2u32, 0, 0, 1], &NO_IID, &mut c_queue).is_ok());
+    let mut c_alloc: P = std::ptr::null_mut();
+    assert!(call!(dev, 9, fn(D3D12_COMMAND_LIST_TYPE, *const GUID, *mut P) -> HRESULT, D3D12_COMMAND_LIST_TYPE_COMPUTE, &NO_IID, &mut c_alloc).is_ok());
+    let mut c_list: P = std::ptr::null_mut();
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[2u32, 0, 0, 0], c_alloc, std::ptr::null_mut(), &NO_IID, &mut c_list).is_ok());
+    let mut c_fence: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, D3D12_FENCE_FLAGS, *const GUID, *mut P) -> HRESULT, 0, D3D12_FENCE_FLAG_NONE, &NO_IID, &mut c_fence).is_ok());
+
+    send_bars(c_list, &[
+        tex_bar(obj_a, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, all, 0),
+    ]);
+    assert!(call!(c_list, 9, fn() -> HRESULT,).is_ok());
+    submit_and_wait(c_queue, c_list, c_fence, 1);
+
+    // Now A owns the depth heap (left by compute queue). Clear B directly on Direct with NO
+    // preceding barrier in the list -> `ClearDepthStencilView` alias hook must re-init B -> DSW!
+    assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+    call!(list, 51, fn(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, f32, u8, u32, *const RECT), dsv_h(1), D3D12_CLEAR_FLAG_DEPTH, 0.625, 0, 0, std::ptr::null());
+    // Copy B -> N via slot 86 (`CopyResource` with flags word) after moving B to COPY_SOURCE and N to COPY_DEST.
+    send_bars(list, &[
+        tex_bar(obj_b, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_COPY_SOURCE, all, 0),
+        tex_bar(obj_n, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST, all, 0),
+    ]);
+    call!(list, 86, fn(P, P, u32), obj_n, obj_b, 0);
+    send_bars(list, &[
+        tex_bar(obj_n, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, all, 0),
+    ]);
+    run_list(16);
+    let sample_n_copy = readback_r16(&twin_n_res, 512, 512, 17);
+    assert!((sample_n_copy as i32 - 0xA000).abs() <= 2, "barrier-free ClearDSV (0.625) + slot-86 CopyResource B->N: got {sample_n_copy:#x}");
+
+    // 8b. Cross-queue `!has_across` eviction + `already_reinit == true` global-flush test:
+    // Compute queue activates A's twin (`UNDEFINED -> UNORDERED_ACCESS`, `Op::ActivateTwin`,
+    // `has_across == false` on compute!), then Direct activates B's twin (`Op::Inside`) and
+    // B's depth (`UNDEFINED -> DSW (DISCARD)`, `already_reinit == true`): both must emit
+    // `GLOBAL_FLUSHES` and cross-queue `wait_fences` (`CROSS_QUEUE_WAITS`) with 0 debug errors.
+    let gf0 = depth_alias::GLOBAL_FLUSHES.get();
+    let cqw0 = depth_alias::CROSS_QUEUE_WAITS.get();
+    // Submit A on compute (leave it in flight briefly or signal without CPU wait so STAMPS is uncompleted).
+    assert!(call!(c_alloc, 8, fn() -> HRESULT,).is_ok());
+    assert!(call!(c_list, 10, fn(P, P) -> HRESULT, c_alloc, std::ptr::null_mut()).is_ok());
+    send_bars(c_list, &[
+        tex_bar(obj_a, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, all, 0),
+    ]);
+    assert!(call!(c_list, 9, fn() -> HRESULT,).is_ok());
+    // Hold `c_queue` behind an unsignalled fence briefly so `c_queue`'s stamp stays incomplete
+    // when Direct submits `obj_b`, deterministically exercising `Fix::wait_fences`!
+    let hold_c: ID3D12Fence = unsafe { dev12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let cq_real = unsafe { typed::<ID3D12CommandQueue>(c_queue) };
+    unsafe { cq_real.Wait(&hold_c, 1) }.unwrap();
+    call!(c_queue, 35, fn(u32, *const P, u64, u32), 1, &c_list, 0, 0);
+    assert!(call!(c_queue, 16, fn(P, u64) -> HRESULT, c_fence, 2).is_ok());
+
+    // Direct activates B's depth via `already_reinit == true` (`UNDEFINED -> DSW (DISCARD)`),
+    // enters B's twin (`Op::Enter`), and hits `Op::Inside` (`UA -> UA`) while `c_queue`'s stamp
+    // on A+twin_A is still pending!
+    assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+    send_bars(list, &[
+        tex_bar(obj_b, D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, all, D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0),
+    ]);
+    send_bars(list, &[
+        tex_bar(obj_b, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, all, 0),
+    ]);
+    send_bars(list, &[
+        tex_bar(obj_b, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, all, 0),
+    ]);
+    assert!(call!(list, 9, fn() -> HRESULT,).is_ok());
+    call!(queue, 35, fn(u32, *const P, u64, u32), 1, &list, 0, 0);
+    assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, 19).is_ok());
+    // Release `c_queue` and wait for both queues to drain cleanly (verifying deadlock-free ordering).
+    unsafe { hold_c.Signal(1) }.unwrap();
+    let ev_c = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    assert!(call!(c_fence, 9, fn(u64, HANDLE) -> HRESULT, 2, ev_c).is_ok());
+    unsafe { WaitForSingleObject(ev_c, INFINITE); let _ = CloseHandle(ev_c); }
+    let ev_d = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+    assert!(call!(fence, 9, fn(u64, HANDLE) -> HRESULT, 19, ev_d).is_ok());
+    unsafe { WaitForSingleObject(ev_d, INFINITE); let _ = CloseHandle(ev_d); }
+    drop(hold_c);
+    assert!(depth_alias::GLOBAL_FLUSHES.get() >= gf0 + 2, "global cache-flush barrier must fire on both compute and direct alias activations ({gf0} -> {})", depth_alias::GLOBAL_FLUSHES.get());
+    assert!(depth_alias::CROSS_QUEUE_WAITS.get() >= cqw0 + 1, "cross-queue wait_fences must fire when Direct evicts compute-owned sibling without has_across ({cqw0} -> {})", depth_alias::CROSS_QUEUE_WAITS.get());
+
+    // 9. Teardown: releasing resources defers unregistering while an open list holds references,
+    // then reclaims the empty chunk cleanly once submitted and drained on gfx-dropper.
+    drop(twin_a_res);
+    drop(twin_b_res);
+    drop(twin_n_res);
+    // Reset `list1`/`list2` so their `reruns` hold drops cleanly, open `list` to verify deferred teardown!
+    assert!(call!(alloc1, 8, fn() -> HRESULT,).is_ok());
+    assert!(call!(list1, 10, fn(P, P) -> HRESULT, alloc1, std::ptr::null_mut()).is_ok());
+    assert!(call!(list1, 9, fn() -> HRESULT,).is_ok());
+    assert!(call!(alloc2, 8, fn() -> HRESULT,).is_ok());
+    assert!(call!(list2, 10, fn(P, P) -> HRESULT, alloc2, std::ptr::null_mut()).is_ok());
+    assert!(call!(list2, 9, fn() -> HRESULT,).is_ok());
+    assert!(call!(list, 10, fn(P, P) -> HRESULT, alloc, std::ptr::null_mut()).is_ok());
+    // Touch `list` so it is in `OPEN_LISTS`, holding deferred releases until submitted.
+    send_bars(list, &[
+        tex_bar(obj_n, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COMMON, all, 0),
+    ]);
+    for obj in [obj_a, obj_b, obj_c, obj_n] {
+        call!(obj, 2, fn() -> u32,);
+    }
+    let (chunks_while_open, _, _, _) = depth_alias::test_stats();
+    assert_eq!(chunks_while_open, 1, "deferred release must keep chunk/spans alive while open list still holds them");
+    run_list(20);
+    drain();
+    flush_dropper();
+    let (chunks_after, _, _, reinits) = depth_alias::test_stats();
+    assert_eq!(chunks_after, 0, "releasing all placed depth+twin pairs reclaims empty chunk after GPU drain");
+    assert!(reinits >= 8, "aliasing re-initialisations fired across switches, OOO, reruns, held & cross-queue ({reinits})");
+
+    depth_alias::test_set_config(None, false, 0);
+    call!(c_list, 2, fn() -> u32,);
+    call!(c_alloc, 2, fn() -> u32,);
+    call!(c_fence, 2, fn() -> u32,);
+    call!(c_queue, 2, fn() -> u32,);
+    drop(hold_fence_real);
+    call!(list1, 2, fn() -> u32,);
+    call!(list2, 2, fn() -> u32,);
+    call!(alloc1, 2, fn() -> u32,);
+    call!(alloc2, 2, fn() -> u32,);
+    call!(dsv_heap, 2, fn() -> u32,);
+    call!(list, 2, fn() -> u32,);
+    call!(alloc, 2, fn() -> u32,);
+    call!(fence, 2, fn() -> u32,);
+    call!(queue, 2, fn() -> u32,);
+    mem::clear_outer_home(pc_va);
+    drop(pc_buf);
+    drop(pc_heap);
+    unsafe { let _ = VirtualFree(pc_ptr as _, 0, MEM_RELEASE); }
+
+    assert_eq!(debug_errors(), errors_before, "depth_alias E2E produced D3D12 debug errors: {:?}", d3d_ledger::rows_with(""));
+}
+
+#[test]
+fn depth_alias_shared_parents_and_twins_on_warp() {
+    run_depth_alias_e2e(true);
+}
+
+/// Hardware validation of `VICTORY_DEPTH_ALIAS=1` on the local GPU with D3D12 debug layer.
+/// `$env:VICTORY_D3D12_ADAPTER='1'; cargo test --profile diag --offline -p gfx --lib depth_alias_shared_parents_and_twins_on_card -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn depth_alias_shared_parents_and_twins_on_card() {
+    run_depth_alias_e2e(false);
+}
+
+/// Phase 2C (`VICTORY_DESC_ALIAS=on|shadow`): end-to-end WARP test covering:
+/// 1. `persistent -> ring` zero-copy `SLOT_TABLE[REMAP]` aliasing, COW overwrite preservation,
+///    and 3-present quarantine before reuse.
+/// 2. `cpu_heap -> ring` zero-copy aliasing and `{cpu_heap, persistent} -> {persistent, cpu_heap}`
+///    refcounted COW slot sharing (retiring only when the final owner drops its ref).
+/// 3. `remake_pending` on an aliased ring slot redirecting to its own ring host slot without
+///    mutating the aliased immutable COW source slot.
+/// 4. `VICTORY_DESC_ALIAS=shadow` validation (0 mismatches) and `VICTORY_SLOT_TRUTH` validation
+///    proving 0 `SERIAL_OFF`/`HOME_OFF`/`TABLE_OFF`/`LATER_OFF` even when sources are overwritten
+///    before submission (including typed buffers using shared immutable raw twins).
+#[test]
+fn cow_descriptor_aliasing_persistent_cpu_heap_and_quarantine_on_warp() {
+    use views::{truth, DescAliasMode, SharedTwinMode};
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    engine::TEST_ENGINE.set(true);
+    let prev_mode = views::test_set_desc_alias_mode(DescAliasMode::On);
+    let prev_st = views::test_set_shared_twin_mode(SharedTwinMode::On);
+    let errors_before = debug_errors();
+
+    let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12ConfigureVirtualMemoryX").unwrap().addr) };
+    assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let params = [0u8; 0x40];
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+    let (table, ring, _) = view_table(dev);
+    let v = views::get().unwrap();
+    let persist = |k: usize| table + 32 * (30_000 + k);
+    let rslot = |k: usize| ring + 32 * (30_000 + k);
+
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 1 << 16,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let (va_a, va_b) = (0x5700_0000_0000usize, 0x5700_0010_0000usize);
+    let res_a = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf_desc, D3D12_RESOURCE_STATE_GENERIC_READ);
+    let res_b = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &buf_desc, D3D12_RESOURCE_STATE_GENERIC_READ);
+    mem::set_home(va_a, 1 << 16, &real_resource(res_a).unwrap(), 0);
+    mem::set_home(va_b, 1 << 16, &real_resource(res_b).unwrap(), 0);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SrvAt(D3D12_SHADER_RESOURCE_VIEW_DESC, u64, u32, u64, u32);
+    let make_raw_at = |va: usize, n_words: u32, h: usize| {
+        let d = SrvAt(
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: n_words, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                },
+            },
+            va as u64,
+            0x40,
+            0,
+            0,
+        );
+        call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvAt, usize), &D3D12_RESOURCE_DESC { Width: n_words as u64 * 4, ..buf_desc }, &d, h);
+    };
+    let make_typed_at = |va: usize, n_elems: u32, h: usize| {
+        let d = SrvAt(
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: n_elems, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_NONE },
+                },
+            },
+            va as u64,
+            0x40,
+            0,
+            0,
+        );
+        call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvAt, usize), &D3D12_RESOURCE_DESC { Width: n_elems as u64 * 4, ..buf_desc }, &d, h);
+    };
+
+    let mut cpu_heap: P = std::ptr::null_mut();
+    assert!(call!(dev, 14, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 16, 0, 0], &NO_IID, &mut cpu_heap).is_ok());
+    let cpu0 = call!(cpu_heap, 9, fn() -> usize,);
+    let cslot = |k: usize| cpu0 + k * 32;
+
+    // Drain any previously retired COW slots from earlier tests in this process by advancing presents.
+    views::TEST_PRESENTS.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+    for k in 0..8 {
+        make_raw_at(va_a, 16, persist(100 + k));
+    }
+
+    // 1. Persistent -> Ring aliasing + COW overwrite + 3-present quarantine.
+    let (ph0, hh0, rh0, alloc0, ret0, _, _, _) = views::test_desc_alias_counters();
+    make_raw_at(va_a + 4, 16, persist(0)); // 4 bytes off 16-byte line -> remainder = 4
+    let hs1 = engine::slot_entries(v.game_slot(persist(0)).unwrap()).unwrap().0;
+    assert_eq!(views::remainder(persist(0)), 4);
+    unsafe { views::copy_descriptor(rslot(0), persist(0)) };
+    let (ph1, _, _, alloc1, _, _, _, _) = views::test_desc_alias_counters();
+    assert_eq!(ph1, ph0 + 1, "persistent -> ring must hit COW alias fast path");
+    assert_eq!(alloc1, alloc0 + 1, "persistent create allocates 1 COW slot");
+    assert_eq!(engine::slot_entries(v.game_slot(rslot(0)).unwrap()).unwrap().0, hs1, "ring slot aliases persistent COW host slot");
+    assert_eq!(views::written(rslot(0)), Some(true));
+    assert_eq!(views::holds_own(rslot(0)), Some(true));
+    assert_eq!(views::remainder(rslot(0)), 4, "aliased ring slot reads source remainder");
+    assert_eq!(views::address(rslot(0)), (va_a + 4) as u64);
+
+    // Overwrite `persist(0)`: must allocate fresh `hs2 != hs1`, retire `hs1`, and leave `rslot(0)` intact.
+    make_raw_at(va_b, 32, persist(0));
+    let hs2 = engine::slot_entries(v.game_slot(persist(0)).unwrap()).unwrap().0;
+    assert_ne!(hs2, hs1, "overwriting persistent slot must COW to a new host slot");
+    assert_eq!(engine::slot_entries(v.game_slot(rslot(0)).unwrap()).unwrap().0, hs1, "aliased ring slot keeps old immutable hs1");
+    assert_eq!(views::remainder(rslot(0)), 4, "old immutable hs1 remainder untouched");
+    assert_eq!(views::remainder(persist(0)), 0, "new hs2 remainder updated");
+    let (_, _, _, _, ret1, _, _, _) = views::test_desc_alias_counters();
+    assert_eq!(ret1, ret0 + 1, "overwritten hs1 retired into quarantine");
+
+    // Must not reuse `hs1` within < 3 presents, then must reuse `hs1` 3 presents later.
+    make_raw_at(va_b, 16, persist(1));
+    let hs3 = engine::slot_entries(v.game_slot(persist(1)).unwrap()).unwrap().0;
+    assert_ne!(hs3, hs1, "quarantined hs1 must not be reused before SPARE_AFTER presents");
+    views::TEST_PRESENTS.fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+    make_raw_at(va_b, 16, persist(2));
+    let hs4 = engine::slot_entries(v.game_slot(persist(2)).unwrap()).unwrap().0;
+    assert_eq!(hs4, hs1, "quarantined hs1 reused 3 presents later");
+
+    // 2. CPU-only heap -> Ring aliasing + refcount sharing across persistent & cpu_heap copies.
+    make_raw_at(va_a + 8, 24, cslot(0));
+    unsafe { views::copy_descriptor(rslot(1), cslot(0)) };
+    let (_, hh1, _, _, _, _, _, _) = views::test_desc_alias_counters();
+    assert_eq!(hh1, hh0 + 1, "cpu_heap -> ring must hit COW alias fast path");
+    let chs1 = engine::slot_entries(v.game_slot(rslot(1)).unwrap()).unwrap().0;
+    assert_eq!(views::remainder(rslot(1)), 8);
+
+    // Refcount share: cslot(0) -> persist(3) -> persist(4), and cslot(0) -> cslot(1) via API copy.
+    unsafe { views::copy_descriptor(persist(3), cslot(0)) };
+    unsafe { views::copy_descriptor(persist(4), persist(3)) };
+    let ty = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    call!(dev, 24, fn(u32, usize, usize, D3D12_DESCRIPTOR_HEAP_TYPE), 1, cslot(1), cslot(0), ty);
+    let (_, _, rh1, _, ret_before_drop, _, _, _) = views::test_desc_alias_counters();
+    assert_eq!(rh1, rh0 + 3, "cpu->persist, persist->persist, and cpu->cpu must refcount-alias");
+    assert_eq!(engine::slot_entries(v.game_slot(persist(3)).unwrap()).unwrap().0, chs1);
+    assert_eq!(engine::slot_entries(v.game_slot(persist(4)).unwrap()).unwrap().0, chs1);
+    assert_eq!(views::holds_own(persist(3)), Some(true));
+    assert_eq!(views::holds_own(persist(4)), Some(true));
+
+    // Overwriting 3 of 4 owners must NOT retire `chs1`; overwriting the 4th MUST retire `chs1`.
+    make_raw_at(va_b, 16, cslot(0));
+    make_raw_at(va_b, 16, persist(3));
+    make_raw_at(va_b, 16, persist(4));
+    assert_eq!(views::test_desc_alias_counters().4, ret_before_drop, "chs1 stays live while cslot(1) holds last ref");
+    make_raw_at(va_b, 16, cslot(1));
+    assert_eq!(views::test_desc_alias_counters().4, ret_before_drop + 1, "chs1 retired once final strong owner dropped");
+
+    // 3. `remake_pending` on an aliased ring slot writes into `in_ring(ds)` without mutating `shs`.
+    let tex_va = 0x5700_0020_0000usize;
+    let tex_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let tex_srv = SrvAt(
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        },
+        tex_va as u64,
+        0x40,
+        0,
+        0,
+    );
+    call!(dev, 70, fn(*const D3D12_RESOURCE_DESC, *const SrvAt, usize), &tex_desc, &tex_srv, persist(5));
+    let hs_null = engine::slot_entries(v.game_slot(persist(5)).unwrap()).unwrap().0;
+    unsafe { views::copy_descriptor(rslot(2), persist(5)) };
+    assert_eq!(engine::slot_entries(v.game_slot(rslot(2)).unwrap()).unwrap().0, hs_null);
+    let tex_res = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &tex_desc, D3D12_RESOURCE_STATE_COMMON);
+    mem::set_home(tex_va, 64 * 64 * 4, &real_resource(tex_res).unwrap(), 0);
+    assert!(remake_pending(rslot(2), host::meter::presents() + 100), "aliased pending ring slot remade once texture arrives");
+    let remade_hs = engine::slot_entries(v.game_slot(rslot(2)).unwrap()).unwrap().0;
+    assert_ne!(remade_hs, hs_null, "remade ring slot redirects to its own ring host slot");
+    assert_eq!(engine::slot_entries(v.game_slot(persist(5)).unwrap()).unwrap().0, hs_null, "persistent source COW slot untouched");
+
+    // 4. Shadow mode verification (0 mismatches).
+    views::test_set_desc_alias_mode(DescAliasMode::Shadow);
+    let (_, _, _, _, _, _, sc0, sm0) = views::test_desc_alias_counters();
+    make_raw_at(va_a + 12, 16, persist(6));
+    make_raw_at(va_b + 4, 16, cslot(2));
+    unsafe {
+        views::copy_descriptor(rslot(3), persist(6));
+        views::copy_descriptor(rslot(4), cslot(2));
+    }
+    let (_, _, _, _, _, _, sc1, sm1) = views::test_desc_alias_counters();
+    assert_eq!(sc1, sc0 + 2, "shadow mode validated both persistent->ring and cpu_heap->ring");
+    assert_eq!(sm1, sm0, "shadow mode must have zero mismatches");
+
+    // 5. `VICTORY_SLOT_TRUTH` with `DescAliasMode::On` + `SharedTwinMode::On`, including
+    // overwriting persistent & cpu_heap sources BEFORE submission!
+    views::test_set_desc_alias_mode(DescAliasMode::On);
+    truth::TEST_ON.with(|t| t.set(true));
+    truth::reset(77);
+    make_raw_at(va_a + 0x100, 64, persist(7));
+    make_typed_at(va_b + 0x200, 32, cslot(3));
+    unsafe {
+        views::copy_descriptor(rslot(10), persist(7));
+        views::copy_descriptor(rslot(11), cslot(3));
+    }
+    let bind = engine::parse("stage\tCs\nuser_dwords\t1\nuser\t0\t1\tTable\t0\nview\t1\t0\tsrv\traw\t0\t0\nview\t1\t1\tsrv\traw\t0\t0\n").unwrap();
+    let (rs, layout) = engine::root_signature(&dev12, &[(D3D12_SHADER_VISIBILITY_ALL, &bind)]).unwrap();
+    let mut st = engine::ListState::default();
+    st.list = 77;
+    st.table(1, rslot(10) as u64);
+    let n0 = [truth::CHECKED.get(), truth::SERIAL_OFF.get(), truth::HOME_OFF.get(), truth::TABLE_OFF.get(), truth::LATER_OFF.get()];
+    engine::before_draw(&mut st, &rs, &layout);
+    // Immediately overwrite BOTH sources before list submission — COW must keep in-flight slots valid!
+    make_raw_at(va_b, 16, persist(7));
+    make_raw_at(va_a, 16, cslot(3));
+    truth::submitted(77);
+    let n1 = [truth::CHECKED.get(), truth::SERIAL_OFF.get(), truth::HOME_OFF.get(), truth::TABLE_OFF.get(), truth::LATER_OFF.get()];
+    assert_eq!(
+        [n1[0] - n0[0], n1[1] - n0[1], n1[2] - n0[2], n1[3] - n0[3], n1[4] - n0[4]],
+        [2, 0, 0, 0, 0],
+        "slot truth must pass with 0 serial/home/table/later errors even after overwriting aliased sources before submission"
+    );
+
+    truth::TEST_ON.with(|t| t.set(false));
+    views::test_set_shared_twin_mode(prev_st);
+    views::test_set_desc_alias_mode(prev_mode);
+    engine::TEST_ENGINE.set(false);
+    assert_eq!(debug_errors(), errors_before, "COW descriptor aliasing produced D3D12 debug errors");
+}
+
+/// Index-buffer state tracking across a shared single-resource pool (`GPU_UPLOAD` write-only pool):
+/// 1. `CopyBufferRegion(pool)` -> `IASetIndexBuffer(pool)` -> `DrawIndexedInstanced` ->
+///    `CopyBufferRegion(pool)` -> `DrawIndexedInstanced` (without rebinding IB) must emit transitions
+///    cleanly with 0 D3D12 debug errors 538/527.
+/// 2. `IASetIndexBuffer(pool)` WITHOUT drawing followed by `CopyBufferRegion(pool)` must NOT
+///    fabricate an `INDEX_BUFFER` promotion (0 error 527).
+/// 3. Two lists submitted in one `ExecuteCommandLists` batch — List A draws indexed from `pool`
+///    (promoting it to `INDEX_BUFFER` and leaving it in `LEFT_READ`), List B writes `pool` — must
+///    split the submission via `states::joins` so List B starts in `COMMON` (0 error 527).
+#[test]
+fn ia_index_buffer_draw_transitions_and_batch_split_on_warp() {
+    use windows::core::s;
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
+
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let errors_before = debug_errors();
+
+    let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT =
+        unsafe { transmute(exports().iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap().addr) };
+    let mut dev: P = std::ptr::null_mut();
+    assert!(unsafe { create(std::ptr::null_mut(), [0u8; 0x40].as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
+    let dev12 = device().unwrap();
+
+    // Minimal graphics PSO + empty root signature for real DrawIndexedInstanced on WARP.
+    let mut rs_blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+    let rs_desc = D3D12_ROOT_SIGNATURE_DESC::default();
+    unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut rs_blob, None) }.unwrap();
+    let rs_blob = rs_blob.unwrap();
+    let rs: ID3D12RootSignature = unsafe {
+        dev12.CreateRootSignature(0, std::slice::from_raw_parts(rs_blob.GetBufferPointer() as *const u8, rs_blob.GetBufferSize()))
+    }
+    .unwrap();
+    let mut vs_blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+    let vs_src = "float4 main() : SV_Position { return float4(0, 0, 0, 1); }";
+    unsafe { D3DCompile(vs_src.as_ptr() as _, vs_src.len(), s!("ib-test"), None, None, s!("main"), s!("vs_5_0"), 0, 0, &mut vs_blob, None) }.unwrap();
+    let vs_blob = vs_blob.unwrap();
+    let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: unsafe { std::mem::transmute_copy(&rs) },
+        VS: D3D12_SHADER_BYTECODE { pShaderBytecode: unsafe { vs_blob.GetBufferPointer() }, BytecodeLength: unsafe { vs_blob.GetBufferSize() } },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let pso: ID3D12PipelineState = unsafe { dev12.CreateGraphicsPipelineState(&pso_desc) }.unwrap();
+
+    let mut queue: P = std::ptr::null_mut();
+    assert!(call!(dev, 8, fn(*const [u32; 4], *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 1], &NO_IID, &mut queue).is_ok());
+    let mut alloc1: P = std::ptr::null_mut();
+    let mut alloc2: P = std::ptr::null_mut();
+    assert!(call!(dev, 9, fn(D3D12_COMMAND_LIST_TYPE, *const GUID, *mut P) -> HRESULT, D3D12_COMMAND_LIST_TYPE_DIRECT, &NO_IID, &mut alloc1).is_ok());
+    assert!(call!(dev, 9, fn(D3D12_COMMAND_LIST_TYPE, *const GUID, *mut P) -> HRESULT, D3D12_COMMAND_LIST_TYPE_DIRECT, &NO_IID, &mut alloc2).is_ok());
+    let mut list1: P = std::ptr::null_mut();
+    let mut list2: P = std::ptr::null_mut();
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 0], alloc1, std::ptr::null_mut(), &NO_IID, &mut list1).is_ok());
+    assert!(call!(dev, 73, fn(*const [u32; 4], P, P, *const GUID, *mut P) -> HRESULT, &[0u32, 0, 0, 0], alloc2, std::ptr::null_mut(), &NO_IID, &mut list2).is_ok());
+    assert!(call!(list1, 9, fn() -> HRESULT,).is_ok());
+    assert!(call!(list2, 9, fn() -> HRESULT,).is_ok());
+    let mut fence: P = std::ptr::null_mut();
+    assert!(call!(dev, 36, fn(u64, D3D12_FENCE_FLAGS, *const GUID, *mut P) -> HRESULT, 0, D3D12_FENCE_FLAG_NONE, &NO_IID, &mut fence).is_ok());
+
+    let submit_and_wait = |lists: &[P], fval: u64| {
+        call!(queue, 35, fn(u32, *const P, u64, u32), lists.len() as u32, lists.as_ptr(), 0, 0);
+        assert!(call!(queue, 16, fn(P, u64) -> HRESULT, fence, fval).is_ok());
+        let ev = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        assert!(call!(fence, 9, fn(u64, HANDLE) -> HRESULT, fval, ev).is_ok());
+        unsafe {
+            WaitForSingleObject(ev, INFINITE);
+            let _ = CloseHandle(ev);
+        }
+    };
+    let prep_draw = |list: P| {
+        let raw = real_of(list);
+        let l = unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&raw) }.unwrap();
+        unsafe {
+            l.SetGraphicsRootSignature(&rs);
+            l.SetPipelineState(&pso);
+            l.RSSetViewports(&[D3D12_VIEWPORT { Width: 1.0, Height: 1.0, MaxDepth: 1.0, ..Default::default() }]);
+            l.RSSetScissorRects(&[RECT { right: 1, bottom: 1, ..Default::default() }]);
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+        }
+    };
+
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 0x10000,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let src = committed(dev, D3D12_HEAP_TYPE_UPLOAD, &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..buf_desc }, D3D12_RESOURCE_STATE_GENERIC_READ);
+    let pool = committed(dev, D3D12_HEAP_TYPE_DEFAULT, &buf_desc, D3D12_RESOURCE_STATE_COMMON);
+    let pool_va = 0x5c00_0000_0000u64;
+    let pool_real = real_resource(pool).unwrap();
+    mem::set_home(pool_va as usize, 0x10000, &pool_real, 0);
+    let ibv = D3D12_INDEX_BUFFER_VIEW { BufferLocation: pool_va + 0x1000, SizeInBytes: 64, Format: DXGI_FORMAT_R16_UINT };
+
+    // Case 1: CopyBufferRegion -> IASetIndexBuffer -> DrawIndexed -> CopyBufferRegion -> DrawIndexed (same IB, not rebound).
+    assert!(call!(list1, 10, fn(P, P) -> HRESULT, alloc1, std::ptr::null_mut()).is_ok());
+    prep_draw(list1);
+    call!(list1, 15, fn(P, u64, P, u64, u64), pool, 0, src, 0, 256);
+    call!(list1, 47, fn(*const D3D12_INDEX_BUFFER_VIEW), &ibv as *const _);
+    call!(list1, 13, fn(u32, u32, u32, i32, u32), 3, 1, 0, 0, 0);
+    call!(list1, 15, fn(P, u64, P, u64, u64), pool, 0x400, src, 0, 256);
+    call!(list1, 13, fn(u32, u32, u32, i32, u32), 3, 1, 0, 0, 0);
+    assert!(call!(list1, 9, fn() -> HRESULT,).is_ok());
+    submit_and_wait(&[list1], 1);
+    assert!(call!(alloc1, 8, fn() -> HRESULT,).is_ok());
+
+    // Case 2: IASetIndexBuffer WITHOUT drawing -> CopyBufferRegion (must stay in COMMON, no bogus INDEX_BUFFER -> COPY_DEST barrier).
+    assert!(call!(list1, 10, fn(P, P) -> HRESULT, alloc1, std::ptr::null_mut()).is_ok());
+    call!(list1, 47, fn(*const D3D12_INDEX_BUFFER_VIEW), &ibv as *const _);
+    call!(list1, 15, fn(P, u64, P, u64, u64), pool, 0x800, src, 0, 256);
+    assert!(call!(list1, 9, fn() -> HRESULT,).is_ok());
+    submit_and_wait(&[list1], 2);
+    assert!(call!(alloc1, 8, fn() -> HRESULT,).is_ok());
+
+    // Case 3: Batch of 2 lists — list1 promotes pool via DrawIndexed (LEFT_READ), list2 writes pool via CopyBufferRegion.
+    let cuts_before = states::counts()[6];
+    assert!(call!(list1, 10, fn(P, P) -> HRESULT, alloc1, std::ptr::null_mut()).is_ok());
+    prep_draw(list1);
+    call!(list1, 47, fn(*const D3D12_INDEX_BUFFER_VIEW), &ibv as *const _);
+    call!(list1, 13, fn(u32, u32, u32, i32, u32), 3, 1, 0, 0, 0);
+    assert!(call!(list1, 9, fn() -> HRESULT,).is_ok());
+
+    assert!(call!(list2, 10, fn(P, P) -> HRESULT, alloc2, std::ptr::null_mut()).is_ok());
+    call!(list2, 15, fn(P, u64, P, u64, u64), pool, 0xC00, src, 0, 256);
+    assert!(call!(list2, 9, fn() -> HRESULT,).is_ok());
+
+    submit_and_wait(&[list1, list2], 3);
+    assert!(call!(alloc1, 8, fn() -> HRESULT,).is_ok());
+    assert!(call!(alloc2, 8, fn() -> HRESULT,).is_ok());
+    assert!(states::counts()[6] > cuts_before, "states::joins must split the batch between index-read list1 and copy-dest list2");
+
+    mem::clear_home(pool_va as usize, 0x10000);
+    for o in [pool, src, list1, list2, alloc1, alloc2, fence, queue] {
+        call!(o, 2, fn() -> u32,);
+    }
+    assert_eq!(debug_errors(), errors_before, "IA index buffer draw transitions produced D3D12 debug errors: {:?}", d3d_ledger::rows_with(""));
 }

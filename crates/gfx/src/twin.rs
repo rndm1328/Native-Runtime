@@ -46,6 +46,9 @@ pub(crate) struct Twin {
     planes: Vec<PlaneTwin>,
     /// The depth texture has two planes (its plane 1 subresources follow all of plane 0's).
     planar: bool,
+    /// True when both the parent depth texture and its colour twin live on shared tier-2
+    /// depth-alias heaps (`VICTORY_DEPTH_ALIAS=1`).
+    pub(crate) aliased: bool,
     mips: u32,
     slices: u32,
     /// Diag: bit 0 an unordered view made on it, bit 1 a depth-stencil view (`seen`).
@@ -82,6 +85,17 @@ fn planes_of(f: DXGI_FORMAT) -> &'static [(u32, DXGI_FORMAT)] {
         DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => &[(0, DXGI_FORMAT_R32_TYPELESS), (1, DXGI_FORMAT_R8_TYPELESS)],
         DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => &[(1, DXGI_FORMAT_R8_TYPELESS)],
         _ => &[],
+    }
+}
+
+pub(crate) fn plane_count(f: DXGI_FORMAT) -> usize {
+    planes_of(f).len()
+}
+
+pub(crate) fn single_plane_of(f: DXGI_FORMAT) -> Option<(u32, DXGI_FORMAT)> {
+    match planes_of(f) {
+        &[p] => Some(p),
+        _ => None,
     }
 }
 
@@ -140,7 +154,26 @@ pub(crate) fn make(dev: &ID3D12Device10, d: &D3D12_RESOURCE_DESC1) -> Option<Twi
         planes.push(PlaneTwin { plane, res: r, width: td.Width, height: td.Height, bpp });
     }
     MADE.hit();
-    Some(Twin { planes, planar: crate::planar(d.Format), mips: d.MipLevels.max(1) as u32, slices: d.DepthOrArraySize.max(1) as u32, seen: Default::default() })
+    Some(Twin { planes, planar: crate::planar(d.Format), aliased: false, mips: d.MipLevels.max(1) as u32, slices: d.DepthOrArraySize.max(1) as u32, seen: Default::default() })
+}
+
+/// Construct a [`Twin`] from a single-plane colour resource already placed in a shared depth-alias
+/// heap (`VICTORY_DEPTH_ALIAS=1`).
+pub(crate) fn from_placed_plane(plane: u32, fmt: DXGI_FORMAT, res: ID3D12Resource, d: &D3D12_RESOURCE_DESC1) -> Twin {
+    let bpp = match fmt {
+        DXGI_FORMAT_R8_TYPELESS => 1,
+        DXGI_FORMAT_R16_TYPELESS => 2,
+        _ => 4,
+    };
+    MADE.hit();
+    Twin {
+        planes: vec![PlaneTwin { plane, res, width: d.Width, height: d.Height, bpp }],
+        planar: crate::planar(d.Format),
+        aliased: true,
+        mips: d.MipLevels.max(1) as u32,
+        slices: d.DepthOrArraySize.max(1) as u32,
+        seen: Default::default(),
+    }
 }
 
 /// lane H: any twin made (the view paths look twins up only then).
@@ -174,6 +207,9 @@ pub(crate) enum Op {
     /// After the batch: the twins' own barrier (a two-plane texture's twins are two resources,
     /// so the game's entry cannot be turned into theirs).
     Inside,
+    /// After the batch: an aliased twin entered UNORDERED_ACCESS via DISCARD/UNDEFINED without an
+    /// `Enter` copy; emit an aliasing handoff barrier on the twin if another twin evicted it.
+    ActivateTwin,
 }
 
 const IN: [u32; 4] = [
@@ -232,7 +268,7 @@ pub(crate) fn rewrite(e: &mut [u64], twin: &Twin, before: &mut u32, after: &mut 
                 set(&mut e[0], 32, D3D12_BARRIER_SYNC_ALL.0);
                 set(&mut e[1], 32, D3D12_BARRIER_ACCESS_COMMON.0);
                 *after = common;
-                None
+                if twin.aliased { Some(Op::ActivateTwin) } else { None }
             } else {
                 set(&mut e[0], 32, D3D12_BARRIER_SYNC_COPY.0);
                 set(&mut e[1], 32, D3D12_BARRIER_ACCESS_COPY_SOURCE.0);
@@ -263,7 +299,18 @@ fn word(lo: i32, hi: i32) -> u64 {
 }
 
 fn entry(r: &ID3D12Resource, sync: (D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC), access: (D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS), layout: (D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT), sub: [u64; 3]) -> [u64; 8] {
-    [word(sync.0.0, sync.1.0), word(access.0.0, access.1.0), word(layout.0.0, layout.1.0), r.as_raw() as u64, sub[0], sub[1], sub[2], 0]
+    entry_flags(r, sync, access, layout, sub, D3D12_TEXTURE_BARRIER_FLAG_NONE)
+}
+
+fn entry_flags(
+    r: &ID3D12Resource,
+    sync: (D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC),
+    access: (D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS),
+    layout: (D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT),
+    sub: [u64; 3],
+    flags: D3D12_TEXTURE_BARRIER_FLAGS,
+) -> [u64; 8] {
+    [word(sync.0.0, sync.1.0), word(access.0.0, access.1.0), word(layout.0.0, layout.1.0), r.as_raw() as u64, sub[0], sub[1], sub[2], flags.0 as u32 as u64]
 }
 
 fn barrier(l: &ID3D12GraphicsCommandList7, es: &[[u64; 8]]) {
@@ -321,10 +368,14 @@ fn copy(l: &ID3D12GraphicsCommandList7, t: &Twin, depth: &ID3D12Resource, pt: &P
 }
 
 /// A twin's own subresource range for a game range: plane 0 of the twin.
-fn twin_sub(sub: [u64; 3]) -> [u64; 3] {
-    if (sub[0] >> 32) as u32 == 0 {
-        // An index or the whole texture: the whole twin (the copies name the subresources).
-        return [u32::MAX as u64, 0, 0];
+fn twin_sub(t: &Twin, sub: [u64; 3]) -> [u64; 3] {
+    let (first, mips_n) = (sub[0] as u32, (sub[0] >> 32) as u32);
+    if mips_n == 0 {
+        if first == u32::MAX {
+            return [u32::MAX as u64, 0, 0];
+        }
+        let per_plane = (t.mips * t.slices).max(1);
+        return [(first % per_plane) as u64, 0, 0];
     }
     [sub[0], sub[1], 1 << 32]
 }
@@ -348,16 +399,24 @@ fn subs_may_overlap(a: [u64; 3], b: [u64; 3]) -> bool {
 }
 
 fn conflicts_with(barriers: &[[u64; 8]], res_raw: u64, sub: [u64; 3]) -> bool {
-    barriers.iter().any(|e| e[3] == res_raw && subs_may_overlap([e[4], e[5], e[6]], sub))
+    barriers.iter().any(|e| {
+        (e[3] == res_raw && subs_may_overlap([e[4], e[5], e[6]], sub))
+            || (e[3] != res_raw && crate::shared_area_overlaps(e[3] as usize, res_raw as usize))
+    })
 }
 
 use D3D12_BARRIER_ACCESS_COPY_DEST as CD;
 use D3D12_BARRIER_ACCESS_COPY_SOURCE as CS;
+use D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE as DSW_ACC;
+use D3D12_BARRIER_ACCESS_NO_ACCESS as NA;
 use D3D12_BARRIER_ACCESS_UNORDERED_ACCESS as UA;
 use D3D12_BARRIER_LAYOUT_COMMON as LC;
+use D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE as LDSW;
+use D3D12_BARRIER_LAYOUT_UNDEFINED as LUNDEF;
 use D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS as LU;
 use D3D12_BARRIER_SYNC_ALL as ALL;
 use D3D12_BARRIER_SYNC_COPY as COPY;
+use D3D12_TEXTURE_BARRIER_FLAG_DISCARD as FDISCARD;
 
 /// After a batch with a barrier into the unordered or target layout: depth -> twin.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -368,7 +427,7 @@ pub(crate) fn enter(l: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, t: &
         if idx.is_empty() {
             continue;
         }
-        let ts = twin_sub(sub);
+        let ts = twin_sub(t, sub);
         barrier(l, &[entry(&pt.res, (ALL, COPY), (UA, CD), (LU, LC), ts)]);
         copy(l, t, depth, pt, &idx, true);
         barrier(l, &[entry(&pt.res, (COPY, ALL), (CD, UA), (LC, LU), ts)]);
@@ -378,7 +437,7 @@ pub(crate) fn enter(l: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, t: &
 /// Batched `enter`: merges non-overlapping twin pre-barriers, copies, and post-barriers across
 /// all `Op::Enter` ops from one `Barrier()` call into a single pre-barrier + parallel copies +
 /// single post-barrier (cuts per-slice GPU flushes on cube/array shadow maps by 6x-30x).
-pub(crate) fn enter_batch(l: &ID3D12GraphicsCommandList7, ops: &[(&ID3D12Resource, &Twin, [u64; 3])]) {
+pub(crate) fn enter_batch(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandList7, ops: &[(&ID3D12Resource, &Twin, [u64; 3])]) {
     if ops.is_empty() {
         return;
     }
@@ -398,9 +457,10 @@ pub(crate) fn enter_batch(l: &ID3D12GraphicsCommandList7, ops: &[(&ID3D12Resourc
             post.clear();
         }
     };
+    let whole = [u32::MAX as u64, 0, 0];
     for &(depth, t, sub) in ops {
         ENTERED.hit();
-        let ts = twin_sub(sub);
+        let ts = twin_sub(t, sub);
         for (pi, pt) in t.planes.iter().enumerate() {
             let idx = named(t, pt.plane, sub);
             if idx.is_empty() {
@@ -408,6 +468,16 @@ pub(crate) fn enter_batch(l: &ID3D12GraphicsCommandList7, ops: &[(&ID3D12Resourc
             }
             if conflicts_with(&pre, pt.res.as_raw() as u64, ts) {
                 flush(&mut pre, &mut copies, &mut post);
+            }
+            if t.aliased {
+                let raw = pt.res.as_raw() as usize;
+                let twin_intra = crate::depth_alias::record_touch(pc as usize, raw, LU.0 as u32, false).is_some_and(|(_, intra)| intra);
+                if twin_intra {
+                    flush(&mut pre, &mut copies, &mut post);
+                    crate::depth_alias::emit_global_flush(l);
+                    barrier(l, &[entry(&pt.res, (ALL, ALL), (NA, UA), (LUNDEF, LU), whole)]);
+                    crate::layouts::note_intra_reinit(pc, pt.res.as_raw(), LU.0 as u32);
+                }
             }
             pre.push(entry(&pt.res, (ALL, COPY), (UA, CD), (LU, LC), ts));
             post.push(entry(&pt.res, (COPY, ALL), (CD, UA), (LC, LU), ts));
@@ -449,7 +519,7 @@ pub(crate) fn leave(l: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, t: &
         if idx.is_empty() {
             continue;
         }
-        let ts = twin_sub(sub);
+        let ts = twin_sub(t, sub);
         barrier(l, &[entry(&pt.res, (ALL, COPY), (UA, CS), (LU, LC), ts)]);
         copy(l, t, depth, pt, &idx, false);
         barrier(l, &[entry(&pt.res, (COPY, ALL), (CS, UA), (LC, LU), ts)]);
@@ -458,7 +528,7 @@ pub(crate) fn leave(l: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, t: &
 
 /// Batched `leave`: merges all non-overlapping depth + twin pre-barriers, copies, and twin
 /// post-barriers across all `Op::Leave` ops from one `Barrier()` call.
-pub(crate) fn leave_batch(l: &ID3D12GraphicsCommandList7, ops: &[(&ID3D12Resource, &Twin, [u64; 3], &[([u64; 3], u32)])]) {
+pub(crate) fn leave_batch(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandList7, ops: &[(&ID3D12Resource, &Twin, [u64; 3], &[([u64; 3], u32)], bool)]) {
     if ops.is_empty() {
         return;
     }
@@ -478,20 +548,33 @@ pub(crate) fn leave_batch(l: &ID3D12GraphicsCommandList7, ops: &[(&ID3D12Resourc
             post.clear();
         }
     };
-    for &(depth, t, sub, before_subs) in ops {
+    let whole = [u32::MAX as u64, 0, 0];
+    let is_direct = unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    for &(depth, t, sub, before_subs, depth_intra) in ops {
         LEFT.hit();
         let depth_raw = depth.as_raw() as u64;
-        let ts = twin_sub(sub);
+        let ts = twin_sub(t, sub);
         let depth_conflict = if before_subs.is_empty() {
             conflicts_with(&pre, depth_raw, sub)
         } else {
             before_subs.iter().any(|&(s, _)| conflicts_with(&pre, depth_raw, s))
         };
         let twin_conflict = t.planes.iter().any(|pt| conflicts_with(&pre, pt.res.as_raw() as u64, ts));
-        if depth_conflict || twin_conflict {
+        if depth_conflict || twin_conflict || depth_intra {
             flush(&mut pre, &mut copies, &mut post);
         }
-        if before_subs.is_empty() {
+        if depth_intra {
+            crate::depth_alias::emit_global_flush(l);
+            if is_direct {
+                // Stage 1: whole-resource UNDEFINED -> DEPTH_STENCIL_WRITE (DISCARD) clears HTILE;
+                // Stage 2: DSW -> COMMON (COPY_DEST) ahead of twin -> depth copy.
+                barrier(l, &[entry_flags(depth, (ALL, ALL), (NA, DSW_ACC), (LUNDEF, LDSW), whole, FDISCARD)]);
+                pre.push(entry(depth, (ALL, COPY), (DSW_ACC, CD), (LDSW, LC), whole));
+            } else {
+                crate::depth_alias::COMPUTE_INTRA_SKIP.hit();
+                pre.push(entry(depth, (ALL, COPY), (NA, CD), (LUNDEF, LC), whole));
+            }
+        } else if before_subs.is_empty() {
             pre.push(entry(depth, (COPY, COPY), (CS, CD), (LC, LC), sub));
         } else {
             for &(s, b) in before_subs {
@@ -512,6 +595,16 @@ pub(crate) fn leave_batch(l: &ID3D12GraphicsCommandList7, ops: &[(&ID3D12Resourc
             if idx.is_empty() {
                 continue;
             }
+            if t.aliased {
+                let raw = pt.res.as_raw() as usize;
+                let twin_intra = crate::depth_alias::record_touch(pc as usize, raw, LU.0 as u32, false).is_some_and(|(_, intra)| intra);
+                if twin_intra {
+                    flush(&mut pre, &mut copies, &mut post);
+                    crate::depth_alias::emit_global_flush(l);
+                    barrier(l, &[entry(&pt.res, (ALL, ALL), (NA, UA), (LUNDEF, LU), whole)]);
+                    crate::layouts::note_intra_reinit(pc, pt.res.as_raw(), LU.0 as u32);
+                }
+            }
             pre.push(entry(&pt.res, (ALL, COPY), (UA, CS), (LU, LC), ts));
             post.push(entry(&pt.res, (COPY, ALL), (CS, UA), (LC, LU), ts));
             copies.push((depth, t, pi, idx));
@@ -522,9 +615,46 @@ pub(crate) fn leave_batch(l: &ID3D12GraphicsCommandList7, ops: &[(&ID3D12Resourc
 
 /// After a batch with a barrier between the unordered and target layouts on a two-plane
 /// texture: the twins' own.
-pub(crate) fn inside(l: &ID3D12GraphicsCommandList7, t: &Twin) {
-    let es: Vec<[u64; 8]> = t.planes.iter().map(|pt| entry(&pt.res, (ALL, ALL), (UA, UA), (LU, LU), [u32::MAX as u64, 0, 0])).collect();
+pub(crate) fn inside(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandList7, t: &Twin) {
+    let whole = [u32::MAX as u64, 0, 0];
+    if t.aliased {
+        let mut reinits = Vec::new();
+        for pt in &t.planes {
+            let raw = pt.res.as_raw() as usize;
+            if crate::depth_alias::record_touch(pc as usize, raw, LU.0 as u32, false).is_some_and(|(_, intra)| intra) {
+                reinits.push(entry(&pt.res, (ALL, ALL), (NA, UA), (LUNDEF, LU), whole));
+                crate::layouts::note_intra_reinit(pc, pt.res.as_raw(), LU.0 as u32);
+            }
+        }
+        if !reinits.is_empty() {
+            crate::depth_alias::emit_global_flush(l);
+            barrier(l, &reinits);
+        }
+    }
+    let es: Vec<[u64; 8]> = t.planes.iter().map(|pt| entry(&pt.res, (ALL, ALL), (UA, UA), (LU, LU), whole)).collect();
     barrier(l, &es);
+}
+
+/// After a batch where an aliased twin entered `UNORDERED_ACCESS` via `DISCARD`/`UNDEFINED`
+/// without a depth -> twin copy: record the twin touch (and emit an inline `UNDEFINED -> UA`
+/// barrier if another twin evicted it earlier within the same command list).
+pub(crate) fn activate_twin(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandList7, t: &Twin) {
+    if !t.aliased {
+        return;
+    }
+    let whole = [u32::MAX as u64, 0, 0];
+    let mut es = Vec::new();
+    for pt in &t.planes {
+        let raw = pt.res.as_raw() as usize;
+        if crate::depth_alias::record_touch(pc as usize, raw, LU.0 as u32, false).is_some_and(|(_, intra)| intra) {
+            es.push(entry(&pt.res, (ALL, ALL), (NA, UA), (LUNDEF, LU), whole));
+            crate::layouts::note_intra_reinit(pc, pt.res.as_raw(), LU.0 as u32);
+        }
+    }
+    if !es.is_empty() {
+        crate::depth_alias::emit_global_flush(l);
+        barrier(l, &es);
+    }
 }
 
 #[cfg(test)]
@@ -538,7 +668,7 @@ mod tests {
         let undef = D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32;
         let common = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
         let discard = D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32;
-        let dummy = Twin { planes: Vec::new(), mips: 1, slices: 1, planar: false, seen: std::sync::atomic::AtomicU8::new(0) };
+        let dummy = Twin { planes: Vec::new(), mips: 1, slices: 1, planar: false, aliased: false, seen: std::sync::atomic::AtomicU8::new(0) };
 
         // Normal enter (DSW -> UA) and leave (UA -> DSW) still emit sync ops.
         let mut e = [0u64; 8];

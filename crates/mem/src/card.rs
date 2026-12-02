@@ -12,8 +12,9 @@
 //! give that (no GPU upload heaps, or a mapping elsewhere), the pool stays in PC memory, counted
 //! and logged.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
@@ -79,6 +80,15 @@ pub fn write_combined(va: usize) -> bool {
 /// end-to-end; cleared immediately if `mem::freed` ever overlaps it.
 static POOL_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static POOL_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static POOL_HAS_HEAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lock-free check for whether the write-only pool is already backed by Direct3D 12 heaps
+/// (`GPU_UPLOAD` or `UPLOAD`, registered as `OUTER` homes) rather than plain PC memory.
+/// When true, `homes::region_home` must never call `OpenExistingHeapFromAddress` on it.
+#[inline]
+pub(crate) fn pool_has_heaps() -> bool {
+    POOL_HAS_HEAPS.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Whether `[va, va + len)` lies wholly inside the live, end-to-end mapped write-only pool
 /// (without `bufguard` active). Avoids PCIe `ReadProcessMemory` stalls on `GPU_UPLOAD` WC VRAM.
@@ -197,6 +207,96 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
 /// a heap's size or more fails (the fence), and one that lands in the freed range makes the
 /// placement fail (then the pool stays in PC memory). Best called before the game starts its
 /// worker threads.
+/// Dedicated VRAM in bytes for a hardware GPU adapter (`None` for WARP / software).
+fn hardware_vram_bytes(dev: &ID3D12Device) -> Option<usize> {
+    unsafe {
+        let f = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let a = f.EnumAdapterByLuid::<IDXGIAdapter1>(dev.GetAdapterLuid()).ok()?;
+        let d = a.GetDesc1().ok()?;
+        ((d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0).then_some(d.DedicatedVideoMemory)
+    }
+}
+
+/// Whether `dev` runs on a hardware GPU adapter (not WARP / software).
+fn is_hardware_adapter(dev: &ID3D12Device) -> bool {
+    hardware_vram_bytes(dev).is_some()
+}
+
+/// Maximum size of a single write-only pool `GPU_UPLOAD` heap on `dev`.
+/// Hardware GPUs with >= 12 GiB dedicated VRAM (e.g. 16 GiB ReBAR GPUs) keep a single
+/// contiguous 2,200 MiB pool heap in VRAM end-to-end, avoiding any mid-pool split boundary.
+fn max_heap_for(dev: &ID3D12Device) -> usize {
+    if hardware_vram_bytes(dev).is_some_and(|v| v >= (12usize << 30)) {
+        4 << 30
+    } else {
+        MAX_HEAP
+    }
+}
+
+/// Absorb the driver's one-time fenced `CreateHeap` wait once at single-threaded boot
+/// (`attach_device`, before worker threads or the boot watchdog start) so later fenced
+/// placements (`graphics heap` below 4 GiB, `write-only pool`) finish in ~40–300 ms with no
+/// multi-second window where an unreserved address range could be claimed by another thread.
+fn warm_fenced_heap(dev: &ID3D12Device) {
+    if cfg!(test) {
+        return;
+    }
+    if std::env::var("VICTORY_MEM_FENCE_WARMUP").as_deref() == Ok("0") {
+        return;
+    }
+    if !crate::resources::graphics_heap_goes_to_card() && in_pc() {
+        return;
+    }
+    if upload_heap_type(dev) != D3D12_HEAP_TYPE_GPU_UPLOAD || !is_hardware_adapter(dev) {
+        return;
+    }
+    static WARMED: Once = Once::new();
+    WARMED.call_once(|| {
+        const WARM_LEN: usize = 256 << 20;
+        let mut req = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: WINDOW.0 as _,
+            HighestEndingAddress: (WINDOW.1 - 1) as _,
+            Alignment: LINE,
+        };
+        let mut p = [crate::address_requirements(&mut req)];
+        let hole = unsafe { VirtualAlloc2(None, None, WARM_LEN, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut p)) as usize };
+        if hole == 0 {
+            return;
+        }
+        release(hole);
+        let t0 = std::time::Instant::now();
+        let f = fence(WARM_LEN, hole, WARM_LEN);
+        let n_ranges = f.len();
+        let r = make_heap(
+            dev,
+            D3D12_HEAP_TYPE_GPU_UPLOAD,
+            WARM_LEN,
+            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+        );
+        for x in f {
+            release(x);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        match r {
+            Ok((heap, res, _, tm)) => {
+                drop((res, heap));
+                host::log!(
+                    "mem: fenced GPU upload heap warm-up ({} MiB, {} fence ranges) done in {:.0} ms (create/place/map {:.0}/{:.0}/{:.0} ms)",
+                    WARM_LEN >> 20,
+                    n_ranges,
+                    ms,
+                    tm[0],
+                    tm[1],
+                    tm[2],
+                );
+            }
+            Err(e) => {
+                host::log!("mem: fenced GPU upload heap warm-up failed after {:.0} ms: {e}", ms);
+            }
+        }
+    });
+}
+
 pub fn attach_device(dev: &ID3D12Device) {
     crate::homes::invalidate_fast_gh();
     *DEVICE.lock().unwrap() = Some(Dev(dev.clone()));
@@ -204,6 +304,7 @@ pub fn attach_device(dev: &ID3D12Device) {
     static TIER: std::sync::Once = std::sync::Once::new();
     TIER.call_once(|| host::log!("{}", heap_tier_line(dev)));
     crate::budget::start(dev);
+    warm_fenced_heap(dev);
     if let Some(p) = POOL.lock().unwrap().as_mut() {
         if p.heaps.0.is_empty() && !in_pc() {
             POOL_SIZE.store(0, std::sync::atomic::Ordering::Release);
@@ -256,9 +357,9 @@ pub(crate) fn pool_line() -> String {
     }
 }
 
-/// The pool's parts: at most `MAX_HEAP` each, on the 2 MiB line, end to end.
-fn parts(size: usize) -> Vec<(usize, usize)> {
-    let n = size.div_ceil(MAX_HEAP);
+/// The pool's parts: at most `max_heap` each, on the 2 MiB line, end to end.
+fn parts(size: usize, max_heap: usize) -> Vec<(usize, usize)> {
+    let n = size.div_ceil(max_heap);
     let each = (size / n).div_ceil(LINE) * LINE;
     (0..n).map(|i| (i * each, if i + 1 == n { size - i * each } else { each })).collect()
 }
@@ -275,6 +376,11 @@ pub(crate) fn release(va: usize) {
 }
 
 /// Reserve every free range of at least `min` bytes, except `[keep, keep+keep_len)`.
+///
+/// Carves `< min` relief pockets (separated by 64 KiB guard reservations, never abutting
+/// `[keep, keep + keep_len)`) in both low `< keep` space and 64-bit `>= 4 GiB` space so
+/// concurrent `< min` allocations (shader compiler arenas, thread stacks, or driver scratch)
+/// during `CreateHeap` are satisfied from relief pockets instead of stealing `keep`.
 pub(crate) static FENCES: host::Counter = host::Counter::new("mem: address-space fences raised for a card heap's placement (the driver's one-time wait comes at the first)");
 pub(crate) fn fence(min: usize, keep: usize, keep_len: usize) -> Vec<usize> {
     FENCES.hit();
@@ -282,6 +388,13 @@ pub(crate) fn fence(min: usize, keep: usize, keep_len: usize) -> Vec<usize> {
     unsafe { GetSystemInfo(&mut si) };
     let (mut va, top) = (si.lpMinimumApplicationAddress as usize, si.lpMaximumApplicationAddress as usize);
     let mut held = Vec::new();
+    const LOW_RELIEF_POCKETS: usize = 8;
+    const HIGH_RELIEF_POCKETS: usize = 16;
+    const FOUR_GIB: usize = 0x1_0000_0000;
+    let pocket = ((min / 2) & !(crate::PAGE - 1)).clamp(crate::PAGE, 32 << 20);
+    let can_carve = min >= 2 * (1 << 20) && pocket < min;
+    let mut low_pockets = if can_carve { LOW_RELIEF_POCKETS } else { 0 };
+    let mut high_pockets = if can_carve { HIGH_RELIEF_POCKETS } else { 0 };
     while va < top {
         let mut mbi = MEMORY_BASIC_INFORMATION::default();
         if unsafe { VirtualQuery(Some(va as _), &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
@@ -292,8 +405,51 @@ pub(crate) fn fence(min: usize, keep: usize, keep_len: usize) -> Vec<usize> {
             // Free ranges start on the 64 KiB line already; cut out the one we keep.
             for (lo, hi) in [(b, e.min(keep)), (b.max(keep + keep_len), e)] {
                 // A reservation starts on the 64 KiB line; a free range may not.
-                let (lo, hi) = (lo.next_multiple_of(crate::PAGE), hi & !(crate::PAGE - 1));
-                if hi > lo && hi - lo >= min {
+                // Also fence any smaller free slice directly abutting `[keep, keep + keep_len)`
+                // so it cannot merge with our hole and let the driver map below `keep`.
+                let (mut lo, hi) = (lo.next_multiple_of(crate::PAGE), hi & !(crate::PAGE - 1));
+                if hi <= lo {
+                    continue;
+                }
+                let abuts_lo = lo == keep + keep_len;
+                let abuts_hi = hi == keep;
+                // Carve `< min` relief pockets strictly below `keep`, keeping a 64 KiB guard
+                // reservation after every pocket so none can merge with another pocket or `keep`.
+                while low_pockets > 0 && hi <= keep && hi - lo >= min && lo + pocket + crate::PAGE <= hi {
+                    let guard = lo + pocket;
+                    if reserve_at(guard, crate::PAGE) {
+                        held.push(guard);
+                        lo = guard + crate::PAGE;
+                        low_pockets -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                // Carve `< min` relief pockets above 4 GiB (where 64-bit `VirtualAlloc(NULL, ...)`
+                // allocates first). If this range abuts `keep + keep_len`, place a 64 KiB guard
+                // at `lo` first so no relief pocket can merge with our hole.
+                if high_pockets > 0 && hi > FOUR_GIB && hi - lo >= min {
+                    let start = lo.max(FOUR_GIB);
+                    let need_lead_guard = abuts_lo && start == lo;
+                    let prefix_end = if need_lead_guard { start + crate::PAGE } else { start };
+                    if prefix_end > lo && prefix_end < hi {
+                        if reserve_at(lo, prefix_end - lo) {
+                            held.push(lo);
+                            lo = prefix_end;
+                        }
+                    }
+                    while high_pockets > 0 && lo >= FOUR_GIB && hi - lo >= min && lo + pocket + crate::PAGE <= hi {
+                        let guard = lo + pocket;
+                        if reserve_at(guard, crate::PAGE) {
+                            held.push(guard);
+                            lo = guard + crate::PAGE;
+                            high_pockets -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if hi > lo && (hi - lo >= min || abuts_hi || (abuts_lo && lo == keep + keep_len)) {
                     if reserve_at(lo, hi - lo) {
                         held.push(lo);
                     } else {
@@ -316,6 +472,33 @@ pub(crate) fn upload_heap_type(dev: &ID3D12Device) -> D3D12_HEAP_TYPE {
 /// Whether `dev` supports native ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` heaps.
 pub fn supports_gpu_upload(dev: &ID3D12Device) -> bool {
     upload_heap_type(dev) == D3D12_HEAP_TYPE_GPU_UPLOAD
+}
+
+/// Whether internal runtime shader-read tables (`gfx`, `rt`) should use ReBAR
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM instead of L0 `UPLOAD` / `CUSTOM` host RAM
+/// (`VICTORY_INTERNAL_GPU_UPLOAD=0` opts out for A/B comparison).
+pub fn internal_gpu_upload_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_INTERNAL_GPU_UPLOAD").as_deref() != Ok("0"))
+}
+
+/// Heap properties and valid initial resource state for a CPU-written, GPU-read internal buffer:
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD` + `STATE_COMMON` when ReBAR is supported and enabled, else
+/// `D3D12_HEAP_TYPE_UPLOAD` + `STATE_GENERIC_READ`. Returns `(props, initial_state, is_gpu_upload)`.
+pub fn gpu_upload_heap(dev: &ID3D12Device) -> (D3D12_HEAP_PROPERTIES, D3D12_RESOURCE_STATES, bool) {
+    if internal_gpu_upload_on() && supports_gpu_upload(dev) {
+        (
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            D3D12_RESOURCE_STATE_COMMON,
+            true,
+        )
+    } else {
+        (
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            false,
+        )
+    }
 }
 
 /// One heap of `len` bytes, a buffer over all of it, mapped: (heap, buffer, processor address).
@@ -374,7 +557,9 @@ pub(crate) fn commit_on_card_at(base: usize) -> bool {
 /// `VICTORY_MEM_UNCACHED_ON_CARD=0` is the fallback that keeps PC memory.
 pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
     let made = (|| {
-        if std::env::var("VICTORY_MEM_UNCACHED_ON_CARD").as_deref() == Ok("0") || in_pc() {
+        // Only `below_4g` raises an address-space fence; unfenced commits above 4 GiB can go
+        // straight onto GPU upload VRAM even when `VICTORY_MEM_POOL_IN_PC=1`.
+        if std::env::var("VICTORY_MEM_UNCACHED_ON_CARD").as_deref() == Ok("0") || (below_4g && in_pc()) {
             return None;
         }
         let dev = device0()?;
@@ -434,7 +619,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) -> bool {
             b.iter().any(|&x| x != 0).then(|| (i * crate::PAGE, b.to_vec()))
         })
         .collect();
-    let parts = parts(size);
+    let parts = parts(size, max_heap_for(dev));
     let min = parts.iter().map(|p| p.1).min().unwrap();
     let end = base + size + SLACK;
     release(base);
@@ -540,6 +725,7 @@ fn place(dev: &ID3D12Device, pool: &mut Pool, fresh: bool) -> bool {
     }
     pool.heaps = Heaps(heaps);
     pool.card = ty == D3D12_HEAP_TYPE_GPU_UPLOAD;
+    POOL_HAS_HEAPS.store(true, std::sync::atomic::Ordering::Release);
     if pool.card {
         write_combined_range(base, size);
         crate::ownership::note_write_combined(base, size, crate::ownership::RangeKind::WriteCombinedPiece, "write-only pool");
@@ -553,12 +739,32 @@ pub(crate) mod probe {
     //! `warp` runs on the software renderer (lane B runs it); `card` opens the real adapter (the orchestrator runs it).
     use super::*;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-    use windows::Win32::Graphics::Dxgi::*;
 
     pub(crate) fn device(warp: bool) -> ID3D12Device {
         unsafe {
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let a: IDXGIAdapter = if warp { f.EnumWarpAdapter().unwrap() } else { f.EnumAdapters(0).unwrap() };
+            let a: IDXGIAdapter1 = if warp {
+                f.EnumWarpAdapter().unwrap()
+            } else {
+                let mut best: Option<(usize, IDXGIAdapter1, String)> = None;
+                let mut i = 0u32;
+                while let Ok(cand) = f.EnumAdapters1(i) {
+                    i += 1;
+                    let Ok(desc) = cand.GetDesc1() else { continue };
+                    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                        continue;
+                    }
+                    let vram = desc.DedicatedVideoMemory;
+                    if best.as_ref().is_none_or(|(b, ..)| vram > *b) {
+                        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                        let name = String::from_utf16_lossy(&desc.Description[..end]);
+                        best = Some((vram, cand, name));
+                    }
+                }
+                let (vram, chosen, name) = best.expect("no hardware DXGI adapter");
+                println!("card probe adapter: {name} ({} MiB dedicated VRAM)", vram >> 20);
+                chosen
+            };
             let mut d: Option<ID3D12Device> = None;
             D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
             d.unwrap()
@@ -856,6 +1062,47 @@ pub(crate) mod probe {
     #[ignore]
     fn card_low_heap() {
         low_heap(false)
+    }
+
+    /// Whether a single 2,200 MiB GPU_UPLOAD heap lands in its fenced hole on the active GPU and
+    /// stays in true card VRAM end-to-end (not silently demoted to system RAM).
+    #[test]
+    #[ignore]
+    fn card_single_2200_heap() {
+        let dev = device(false);
+        let ty = upload_heap_type(&dev);
+        assert_eq!(ty, D3D12_HEAP_TYPE_GPU_UPLOAD);
+        let len = 2200 << 20;
+        let mut req = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: WINDOW.0 as _,
+            HighestEndingAddress: (WINDOW.1 - 1) as _,
+            Alignment: LINE,
+        };
+        let mut p = [crate::address_requirements(&mut req)];
+        let hole = unsafe { VirtualAlloc2(None, None, len, MEM_RESERVE | VIRTUAL_ALLOCATION_TYPE(0x100000), PAGE_NOACCESS.0, Some(&mut p)) as usize };
+        assert_ne!(hole, 0, "no 2200 MiB hole in WINDOW");
+        release(hole);
+        let f = fence(LINE, hole, len);
+        let t = std::time::Instant::now();
+        let r = make_heap(&dev, ty, len, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        for x in f {
+            release(x);
+        }
+        let (_heap, res, at, tm) = r.unwrap();
+        println!(
+            "single 2200 MiB GPU_UPLOAD heap: {ms:.0} ms (create/place/map {:.0}/{:.0}/{:.0} ms), at {at:#x} (hole {hole:#x}), gpu {:#x}",
+            tm[0],
+            tm[1],
+            tm[2],
+            unsafe { res.GetGPUVirtualAddress() },
+        );
+        assert_eq!(at, hole, "single 2200 MiB heap did not land in its fenced hole");
+        for (label, off) in [("start", 0usize), ("mid", 1100 << 20), ("end", len - (16 << 20))] {
+            let rate = crate::honest::read_rate(at + off, 16 << 10);
+            println!("  read rate at {label} (+{} MiB): {rate:.0} MB/s", off >> 20);
+            assert!(rate < 100.0, "single 2200 MiB heap at {label} read like PC memory ({rate:.0} MB/s)");
+        }
     }
 
     #[test]

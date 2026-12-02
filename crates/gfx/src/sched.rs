@@ -429,6 +429,7 @@ unsafe fn cut(l: *mut c_void) -> bool {
     // engine's binds and fade form are set again at the next draw.
     p.fade_on.store(false, Relaxed);
     p.rt_dirty.store(true, Relaxed);
+    p.bound_ib.store(0, Relaxed);
     p.eng.lock().unwrap().new_pc_list();
     p.ceng.lock().unwrap().new_pc_list();
     crate::set_heaps(l);
@@ -538,22 +539,42 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
         } else {
             None
         };
-        if let Some(f) = fix {
-            if let Some((fence, value)) = f.wait.clone() {
-                // Moves this queue's type cannot make, on gfx's direct queue: the lists before
-                // go first, the rest wait for the moves.
+        if let Some(mut f) = fix {
+            if let Some(work) = f.across.take() {
+                // Moves or aliasing re-inits this queue's type cannot make, on gfx's direct queue:
+                // flush earlier lists in the batch first so `layouts::executed` stamps them into
+                // `STAMPS` before `run_across` queries cross-queue waits!
                 if !batch.is_empty() {
                     let (ex, lay) = unsafe { execute(q, queue, &batch, false) };
                     exec_ticks = exec_ticks.saturating_add(ex);
                     layout_ticks = layout_ticks.saturating_add(lay);
+                    batch.clear();
                 }
-                batch.clear();
-                if let Err(e) = unsafe { queue.Wait(&fence, value) } {
-                    host::log!("gfx: a wait for layout moves failed: {e}");
+                if let Some((fence, value)) = crate::layouts::run_across(work) {
+                    if let Err(e) = unsafe { queue.Wait(&fence, value) } {
+                        host::log!("gfx: a wait for layout moves failed: {e}");
+                    }
+                    let tw0 = host::frames::qpc();
+                    crate::layouts::waited(queue, &fence, value);
+                    layout_ticks = layout_ticks.saturating_add(host::frames::qpc().saturating_sub(tw0));
                 }
-                let tw0 = host::frames::qpc();
-                crate::layouts::waited(queue, &fence, value);
-                layout_ticks = layout_ticks.saturating_add(host::frames::qpc().saturating_sub(tw0));
+            }
+            if !f.wait_fences.is_empty() {
+                if !batch.is_empty() {
+                    let (ex, lay) = unsafe { execute(q, queue, &batch, false) };
+                    exec_ticks = exec_ticks.saturating_add(ex);
+                    layout_ticks = layout_ticks.saturating_add(lay);
+                    batch.clear();
+                }
+                for (wf, wv) in f.wait_fences.drain(..) {
+                    crate::depth_alias::CROSS_QUEUE_WAITS.hit();
+                    if let Err(e) = unsafe { queue.Wait(&wf, wv) } {
+                        host::log!("gfx: a cross-queue alias wait failed: {e}");
+                    }
+                    let tw0 = host::frames::qpc();
+                    crate::layouts::waited(queue, &wf, wv);
+                    layout_ticks = layout_ticks.saturating_add(host::frames::qpc().saturating_sub(tw0));
+                }
             }
             let tj0 = host::frames::qpc();
             batch.extend(f.joins(queue));

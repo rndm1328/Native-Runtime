@@ -7,24 +7,35 @@ struct AdapterInfo {
     index: u32,
     name: String,
     software: bool,
+    dedicated_vram: u64,
 }
 
 // The caller supplies DXGI index order for an override and GPU preference order
 // otherwise. Carry the successful probe's device through to the caller.
+// When no explicit override is requested, prefer the eligible hardware adapter
+// with the largest dedicated VRAM (breaking ties by DXGI high-performance rank)
+// so a discrete GPU is never displaced by a small integrated GPU if Windows
+// flips display preference order.
 fn choose_adapter<'a, T>(
-    mut candidates: impl Iterator<Item = (&'a AdapterInfo, Option<T>)>,
+    candidates: impl Iterator<Item = (&'a AdapterInfo, Option<T>)>,
     requested: &str,
 ) -> Option<(u32, Option<T>)> {
-    candidates
-        .find(|(info, probe)| {
-            !info.software
-                && if requested.is_empty() {
-                    probe.is_some()
-                } else {
-                    adapter_matches(requested, info.index, &info.name)
-                }
-        })
-        .map(|(info, probe)| (info.index, probe))
+    if !requested.is_empty() {
+        return candidates
+            .into_iter()
+            .find(|(info, _)| !info.software && adapter_matches(requested, info.index, &info.name))
+            .map(|(info, probe)| (info.index, probe));
+    }
+    let mut best: Option<(u64, u32, Option<T>)> = None;
+    for (info, probe) in candidates {
+        if info.software || probe.is_none() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best_vram, _, _)| info.dedicated_vram > *best_vram) {
+            best = Some((info.dedicated_vram, info.index, probe));
+        }
+    }
+    best.map(|(_, index, probe)| (index, probe))
 }
 
 pub(super) fn enhanced_barriers(device: &ID3D12Device) -> bool {
@@ -67,6 +78,7 @@ pub(super) fn create_device() -> Result<Option<ID3D12Device>> {
                 name: name.trim_end_matches('\0').to_owned(),
                 software: desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
                     || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c),
+                dedicated_vram: desc.DedicatedVideoMemory as u64,
             };
             adapters.push((info, adapter, desc));
         }
@@ -147,6 +159,7 @@ pub(super) fn create_probe_device() -> Option<ID3D12Device> {
             name: name.trim_end_matches('\0').to_owned(),
             software: desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
                 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c),
+            dedicated_vram: desc.DedicatedVideoMemory as u64,
         };
         adapters.push((info, adapter, desc));
     }
@@ -197,7 +210,16 @@ mod tests {
     use super::{choose_adapter, AdapterInfo};
 
     fn adapter(index: u32, name: &str, software: bool) -> AdapterInfo {
-        AdapterInfo { index, name: name.into(), software }
+        AdapterInfo { index, name: name.into(), software, dedicated_vram: 0 }
+    }
+
+    #[test]
+    fn prefers_discrete_gpu_over_small_igpu_even_if_ranked_first() {
+        let igpu = AdapterInfo { index: 0, name: "AMD Radeon(TM) Graphics".into(), software: false, dedicated_vram: 485 << 20 };
+        let dgpu = AdapterInfo { index: 1, name: "AMD Radeon RX 9070 XT".into(), software: false, dedicated_vram: 16191 << 20 };
+        let candidates = [(&igpu, Some(())), (&dgpu, Some(()))];
+        assert_eq!(choose_adapter(candidates.into_iter(), ""), Some((1, Some(()))));
+        assert_eq!(choose_adapter(candidates.into_iter(), "0"), Some((0, Some(()))));
     }
 
     #[test]

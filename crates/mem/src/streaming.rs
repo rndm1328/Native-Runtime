@@ -64,6 +64,8 @@ static CPU_WIN_BASE: AtomicUsize = AtomicUsize::new(0);
 static CPU_WIN_SIZE: AtomicUsize = AtomicUsize::new(0);
 static GPU_WIN_VEH: std::sync::Once = std::sync::Once::new();
 pub(crate) static GPU_WIN_FAULT_MATERIALIZED: host::Counter = host::Counter::new("mem: virtual-only GPU-window pages faulted in on unexpected processor access (safety net)");
+static GPU_WIN_FAULT_RACED: host::Counter = host::Counter::new("mem: virtual-only GPU-window concurrent faults resolved by peer materialization");
+static GPU_WIN_FAULT_UNHANDLED: host::Counter = host::Counter::new("mem: GPU-window access faults left unhandled (unmapped or inaccessible)");
 static FOREIGN: host::Counter = host::Counter::new("mem: pages of another allocation mapped in the streaming windows");
 static POOL_EVENTS: host::Counter = host::Counter::new("mem: streaming pool events");
 
@@ -142,16 +144,31 @@ unsafe extern "system" fn gpu_window_fault(info: *mut windows::Win32::System::Di
     if fault_va < base || fault_va >= base + size {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    let tile_va = fault_va & !(PAGE - 1);
-    if crate::state().pages.materialize_virtual_tile(tile_va) {
-        if GPU_WIN_FAULT_MATERIALIZED.hit() <= 16 {
-            let rip = unsafe { (*(*info).ContextRecord).Rip };
-            let write = rec.ExceptionInformation[0] != 0;
-            host::log!("mem: virtual-only GPU-window fault at {fault_va:#x} (RIP {rip:#x}, write={write}): materialized real view");
-        }
-        return EXCEPTION_CONTINUE_EXECUTION;
+    if crate::state_owned_by_current_thread() {
+        return EXCEPTION_CONTINUE_SEARCH;
     }
-    EXCEPTION_CONTINUE_SEARCH
+    let tile_va = fault_va & !(PAGE - 1);
+    let write = rec.ExceptionInformation[0] != 0;
+    match crate::state().pages.materialize_virtual_tile(tile_va, fault_va, write) {
+        crate::pages::MaterializeOutcome::Materialized => {
+            if GPU_WIN_FAULT_MATERIALIZED.hit() <= 16 {
+                let rip = unsafe { (*(*info).ContextRecord).Rip };
+                host::log!("mem: virtual-only GPU-window fault at {fault_va:#x} (RIP {rip:#x}, write={write}): materialized real view");
+            }
+            EXCEPTION_CONTINUE_EXECUTION
+        }
+        crate::pages::MaterializeOutcome::AlreadyReady => {
+            GPU_WIN_FAULT_RACED.hit();
+            EXCEPTION_CONTINUE_EXECUTION
+        }
+        crate::pages::MaterializeOutcome::Unhandled(reason) => {
+            if GPU_WIN_FAULT_UNHANDLED.hit() <= 16 {
+                let rip = unsafe { (*(*info).ContextRecord).Rip };
+                host::log!("mem: GPU-window fault at {fault_va:#x} (RIP {rip:#x}, write={write}) NOT materialized: {reason}");
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        }
+    }
 }
 
 fn install_gpu_window_veh(base: usize, size: usize) {

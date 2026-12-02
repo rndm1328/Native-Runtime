@@ -55,9 +55,12 @@ pub(crate) fn on_present_boundary() {
 
 /// 256 cache-line-aligned shards matching `views.rs` (`TWIN_SRC` / `SIDE`): eliminates single-lock
 /// contention across recording threads on the 51k copies/frame descriptor hot path and avoids any
-/// secondary `BTreeMap` / `HashSet` maintenance per copy.
+/// secondary `BTreeMap` / `HashSet` maintenance per copy. All handles in the view table or ordinary
+/// heaps use the exact 1-bit `O3_TRACKED_BIT` inside `SlotShadow` / `FlatRecord` (zero false
+/// positives and zero bloom-filter probes); the compact 64 KiB `VIEW_MARK` filter is only consulted
+/// for handles outside both (e.g. synthetic test addresses).
 const VIEW_SHARDS: usize = 256;
-const VIEW_HALF: usize = 1 << 20;
+const VIEW_HALF: usize = 1 << 13;
 const VIEW_MARKS: usize = VIEW_HALF * 2;
 
 type ViewMap = HashMap<usize, SavedView, BuildHasherDefault<crate::views::HandleHasher>>;
@@ -165,6 +168,9 @@ fn view_maybe(game: usize) -> bool {
     if VIEW_LIVE.0.load(Relaxed) == 0 {
         return false;
     }
+    if let Some(tracked) = crate::views::flat_get_o3_tracked(game) {
+        return tracked;
+    }
     let (b0, b1) = view_buckets(game);
     VIEW_MARK[b0].load(Acquire) != 0 && VIEW_MARK[b1].load(Acquire) != 0
 }
@@ -177,9 +183,11 @@ fn view_shard(game: usize) -> MutexGuard<'static, ViewMap> {
 #[inline]
 fn view_insert(m: &mut ViewMap, game: usize, v: SavedView) {
     if m.insert(game, v).is_none() {
-        let (b0, b1) = view_buckets(game);
-        VIEW_MARK[b0].fetch_add(1, Release);
-        VIEW_MARK[b1].fetch_add(1, Release);
+        if !crate::views::flat_set_o3_tracked(game, true) {
+            let (b0, b1) = view_buckets(game);
+            VIEW_MARK[b0].fetch_add(1, Release);
+            VIEW_MARK[b1].fetch_add(1, Release);
+        }
         VIEW_LIVE.0.fetch_add(1, Relaxed);
     }
 }
@@ -188,9 +196,11 @@ fn view_insert(m: &mut ViewMap, game: usize, v: SavedView) {
 fn view_remove(m: &mut ViewMap, game: usize) -> bool {
     let removed = m.remove(&game).is_some();
     if removed {
-        let (b0, b1) = view_buckets(game);
-        VIEW_MARK[b0].fetch_sub(1, Release);
-        VIEW_MARK[b1].fetch_sub(1, Release);
+        if !crate::views::flat_set_o3_tracked(game, false) {
+            let (b0, b1) = view_buckets(game);
+            VIEW_MARK[b0].fetch_sub(1, Release);
+            VIEW_MARK[b1].fetch_sub(1, Release);
+        }
         VIEW_LIVE.0.fetch_sub(1, Relaxed);
     }
     removed
@@ -283,6 +293,62 @@ pub(crate) fn forget_view(game: usize) {
     }
 }
 
+/// Fast fused forget when the caller already loaded exact 1-bit `O3_TRACKED` from `SlotShadow` or
+/// `FlatRecord`: zero extra handle lookup and zero bloom-filter probe when `was_tracked == false`.
+#[inline]
+pub(crate) fn forget_view_known(game: usize, was_tracked: bool) {
+    if !was_tracked || VIEW_LIVE.0.load(Relaxed) == 0 || REMAKING_O3.get() {
+        return;
+    }
+    if mem::o3::skip_ring_views() && crate::views::is_ring_handle(game) {
+        return;
+    }
+    if !view_remove(&mut view_shard(game), game) {
+        VIEW_EMPTY.hit();
+    }
+}
+
+/// Fast fused carry when the caller already loaded exact 1-bit `O3_TRACKED` for both `src` and
+/// `dst` from `SlotShadow` / `FlatRecord`: one branch on non-tracked copies (99.9%+), zero extra
+/// handle lookups, zero bloom-filter probes, and zero false-positive shard locks.
+#[inline]
+pub(crate) fn carry_view_known(dst: usize, src: usize, src_tracked: bool, dst_tracked: bool) {
+    if !(src_tracked | dst_tracked) || VIEW_LIVE.0.load(Relaxed) == 0 {
+        return;
+    }
+    if mem::o3::skip_ring_views() && crate::views::is_ring_handle(dst) {
+        return;
+    }
+    if REMAKING_O3.get() {
+        return;
+    }
+    carry_view_inner(dst, src, src_tracked, dst_tracked);
+}
+
+#[cold]
+fn carry_view_inner(dst: usize, src: usize, has_src: bool, has_dst: bool) {
+    VIEW_FILTER_HITS.hit();
+    let v = if has_src {
+        let m = view_shard(src);
+        let v = m.get(&src).copied();
+        if v.is_none() {
+            VIEW_EMPTY.hit();
+        }
+        v
+    } else {
+        None
+    };
+    match v {
+        Some(v) => view_insert(&mut view_shard(dst), dst, v),
+        None if has_dst => {
+            if !view_remove(&mut view_shard(dst), dst) {
+                VIEW_EMPTY.hit();
+            }
+        }
+        None => {}
+    }
+}
+
 /// A descriptor copy `src -> dst` carries any tracked O3 view with it.
 /// Never holds two shard locks at once (matches `views::twin_carry`); `SavedView` is `Copy`
 /// (zero COM AddRef/Release). When `skip_ring_views()` is set (always for O3b-only; after world
@@ -304,26 +370,7 @@ pub(crate) fn carry_view(dst: usize, src: usize) {
     if !has_src && !has_dst {
         return;
     }
-    VIEW_FILTER_HITS.hit();
-    let v = if has_src {
-        let m = view_shard(src);
-        let v = m.get(&src).copied();
-        if v.is_none() {
-            VIEW_EMPTY.hit();
-        }
-        v
-    } else {
-        None
-    };
-    match v {
-        Some(v) => view_insert(&mut view_shard(dst), dst, v),
-        None if has_dst => {
-            if !view_remove(&mut view_shard(dst), dst) {
-                VIEW_EMPTY.hit();
-            }
-        }
-        None => {}
-    }
+    carry_view_inner(dst, src, has_src, has_dst);
 }
 
 /// Replay every live descriptor slot whose view falls inside `[va, va + width)`.
@@ -670,9 +717,11 @@ struct StagedPoolCard {
 /// Stage 1 of O3c promotion (called while `SUBMIT_GATE.write()` is held, queues are drained, and
 /// `[chain_lo, chain_hi)` is `PAGE_READONLY`): allocate `DEFAULT` card resource and upload PC
 /// bytes without mutating `mem::set_home`, `Obj`, or views yet.
-fn stage_pool_card(va: usize, width: usize, uav: bool) -> Result<usize, String> {
+fn stage_pool_card(va: usize, width: usize, _uav: bool) -> Result<usize, String> {
     let dev = crate::device().ok_or_else(|| "no device".to_string())?;
-    let flags = if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
+    // Always grant unordered access on promoted DEFAULT pool buffers so `gfx::memdir`
+    // (which maps title-memory pages via raw UAVs) never rejects them as NOT_WRITABLE.
+    let flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = buffer_desc(width as u64, flags);
     let mut res: Option<ID3D12Resource> = None;

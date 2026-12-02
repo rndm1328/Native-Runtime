@@ -83,13 +83,13 @@ fn view_for(res: &ID3D12Resource, off: u64) -> Option<(u32, u64)> {
 pub(crate) fn constants(list: *mut c_void, st: &mut DrawState, s2: u32, v0_bias: u32) -> Option<u64> {
     let dev = crate::device()?;
     if st.page.is_none() || st.used + DRAW_BYTES > PAGE {
-        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let (props, init_state, _) = mem::gpu_upload_heap(&dev);
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: PAGE as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
             SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
         };
         let mut r: Option<ID3D12Resource> = None;
-        unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r) }.ok()?;
+        unsafe { dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, init_state, None, &mut r) }.ok()?;
         let r = r?;
         let mut p = std::ptr::null_mut();
         unsafe { r.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)) }.ok()?;

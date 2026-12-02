@@ -17,7 +17,7 @@
 //! dispatch; nothing of the argument buffer is read.
 
 use std::ffi::c_void;
-use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT};
 
 /// What a signature's one argument is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -120,11 +120,22 @@ pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void
         // Engine runs: the root arguments on the PC list, as at a direct mesh dispatch or dispatch.
         crate::engine_apply(this, shape != Shape::Mesh);
     }
-    // The argument and count buffers are read as indirect arguments: from the state the debug
-    // layer holds for them (states.rs; the game copies its records in with no barrier, as the
-    // console allows: errors 538 and 527, gate5i to gate6w2).
-    crate::states::read(this, a, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0);
+    // The argument and count buffers are read as indirect arguments, and an indexed indirect draw
+    // also accesses the currently bound index buffer (which may share the same single-resource pool).
+    let ib = if shape == Shape::DrawIndexed {
+        crate::pre_list(this).bound_ib.load(std::sync::atomic::Ordering::Relaxed) as *mut c_void
+    } else {
+        std::ptr::null_mut()
+    };
+    let mut a_bits = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0;
+    if !ib.is_null() && ib == a {
+        a_bits |= D3D12_RESOURCE_STATE_INDEX_BUFFER.0;
+    }
+    crate::states::read(this, a, a_bits);
     crate::states::read(this, c, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0);
+    if !ib.is_null() && ib != a {
+        crate::states::read(this, ib, D3D12_RESOURCE_STATE_INDEX_BUFFER.0);
+    }
     unsafe {
         let (v, r) = crate::pc::<crate::List>(this);
         crate::argcensus::before(this, shape, a, a_off); // lane I2 (diag)

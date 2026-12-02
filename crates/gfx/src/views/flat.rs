@@ -70,6 +70,9 @@ pub(crate) fn test_set_mode(m: FlatMode) -> FlatMode {
 
 /// Bits 0..30: generation-tagged interned `TwinSrc` id (`0` = no raw twin).
 pub(crate) const TWIN_ID_MASK: u32 = 0x3FFF_FFFF;
+/// Bit 31 of `FlatRecord::twin_id` / `engine::SlotShadow::twin_id`: exact 1-bit indicator that
+/// `o3::VIEWS` currently holds a `SavedView` for this handle (replaces 8 MiB bloom filter probes).
+pub(crate) const O3_TRACKED_BIT: u32 = 1 << 31;
 
 const TWIN_IDX_MASK: u32 = 0x000F_FFFF; // 20 bits: up to 1,048,575 live unique twin entries
 const TWIN_GEN_SHIFT: u32 = 20; // 10 bits: generations 1..=1023 (never 0)
@@ -100,6 +103,10 @@ pub(crate) struct FlatSnapshot {
     pub(crate) va: u64,
     pub(crate) twin_id: u32,
     pub(crate) pending_id: u32,
+    /// Immutable COW shader-visible host slot + 1 (`0` = none / plain CPU-only descriptor).
+    pub(crate) host_slot: u32,
+    /// Cached shared immutable raw-twin host slot + 1 (`0` = uncached/none).
+    pub(crate) twin_hs: u32,
 }
 
 /// One 64-byte cache-line-aligned seqlock record per handle in an ordinary CPU-only heap.
@@ -108,7 +115,9 @@ pub(crate) struct FlatSnapshot {
 /// zero Rust/C++20 data-race UB while compiling to plain loads/stores on x86-64. Writers serialize
 /// on `ver`'s low bit (odd = write in progress; even = consistent). `pending` stores the 32-bit
 /// interned `pending_id` (`0` = none) in its own word so pending transitions never contend with
-/// seqlock metadata writes.
+/// seqlock metadata writes. `host_slot` and `twin_hs` occupy the final 8 bytes of the 64-byte line.
+/// When `facts_shadow` is retired (normal engine mode), `facts[0]` stores the pre-encoded
+/// `SLOT_TABLE[STRIDES]` word directly.
 #[repr(C, align(64))]
 pub(crate) struct FlatRecord {
     ver: AtomicU32,
@@ -117,6 +126,8 @@ pub(crate) struct FlatRecord {
     pending: AtomicU32,
     va: AtomicU64,
     facts: [AtomicU32; FACT_WORDS],
+    host_slot: AtomicU32,
+    twin_hs: AtomicU32,
 }
 
 const _: () = assert!(std::mem::size_of::<FlatRecord>() == 64);
@@ -130,6 +141,8 @@ impl FlatRecord {
             pending: AtomicU32::new(0),
             va: AtomicU64::new(0),
             facts: [const { AtomicU32::new(0) }; FACT_WORDS],
+            host_slot: AtomicU32::new(0),
+            twin_hs: AtomicU32::new(0),
         }
     }
 
@@ -160,28 +173,84 @@ impl FlatRecord {
                 continue;
             }
             let rem = self.rem.load(Relaxed);
-            let twin_id = self.twin_id.load(Relaxed);
+            let twin_id = self.twin_id.load(Relaxed) & TWIN_ID_MASK;
             let va = self.va.load(Relaxed);
             let facts = std::array::from_fn(|i| self.facts[i].load(Relaxed));
+            let host_slot = self.host_slot.load(Relaxed);
+            let twin_hs = self.twin_hs.load(Relaxed);
             std::sync::atomic::fence(Acquire);
             if self.ver.load(Relaxed) == v0 {
                 let pending_id = self.pending.load(Acquire);
-                return FlatSnapshot { rem, facts, va, twin_id, pending_id };
+                return FlatSnapshot { rem, facts, va, twin_id, pending_id, host_slot, twin_hs };
             }
             std::hint::spin_loop();
         }
     }
 
+    /// Compact seqlock read for the hot aliased `cpu_heap -> ring` path when `facts_shadow` is
+    /// retired: `facts[0]` holds the pre-encoded `SLOT_TABLE[STRIDES]` word directly.
+    /// Returns `(host_slot, twin_hs, va, twin_id, pending_id, stride, o3_tracked)`.
+    #[inline]
+    pub(crate) fn read_alias_compact(&self) -> (u32, u32, u64, u32, u32, u32, bool) {
+        loop {
+            let v0 = self.ver.load(Acquire);
+            if (v0 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let host_slot = self.host_slot.load(Relaxed);
+            let twin_hs = self.twin_hs.load(Relaxed);
+            let tid_raw = self.twin_id.load(Relaxed);
+            let va = self.va.load(Relaxed);
+            let stride = self.facts[0].load(Relaxed);
+            std::sync::atomic::fence(Acquire);
+            if self.ver.load(Relaxed) == v0 {
+                let pending_id = self.pending.load(Acquire);
+                return (
+                    host_slot,
+                    twin_hs,
+                    va,
+                    tid_raw & TWIN_ID_MASK,
+                    pending_id,
+                    stride,
+                    (tid_raw & O3_TRACKED_BIT) != 0,
+                );
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Exact 1-bit `O3_TRACKED` flag for this handle (single Relaxed/Acquire load, zero bloom filter).
+    #[inline]
+    pub(crate) fn o3_tracked(&self) -> bool {
+        (self.twin_id.load(Acquire) & O3_TRACKED_BIT) != 0
+    }
+
+    /// Set or clear bit 31 (`O3_TRACKED_BIT`) coherently under the seqlock so concurrent `write_*`
+    /// calls can never lose the flag update.
+    #[inline]
+    pub(crate) fn set_o3_tracked(&self, tracked: bool) {
+        let cur = self.twin_id.load(Relaxed);
+        if ((cur & O3_TRACKED_BIT) != 0) == tracked {
+            return;
+        }
+        let v = self.lock_write();
+        let now = self.twin_id.load(Relaxed);
+        let next = if tracked { now | O3_TRACKED_BIT } else { now & !O3_TRACKED_BIT };
+        self.twin_id.store(next, Relaxed);
+        self.unlock_write(v);
+    }
+
     /// Single-word atomic read of `twin_id`.
     #[inline]
     pub(crate) fn read_twin_id(&self) -> u32 {
-        self.twin_id.load(Acquire)
+        self.twin_id.load(Acquire) & TWIN_ID_MASK
     }
 
     /// Relaxed read of `twin_id` for the background mark-and-sweep GC root scan.
     #[inline]
     pub(crate) fn read_twin_id_relaxed(&self) -> u32 {
-        self.twin_id.load(Relaxed)
+        self.twin_id.load(Relaxed) & TWIN_ID_MASK
     }
 
     /// Single-word atomic read of `pending_id` (`0` = none; independent of seqlock).
@@ -190,17 +259,111 @@ impl FlatRecord {
         self.pending.load(Acquire)
     }
 
-    /// Write side metadata + `twin_id` coherently under seqlock without touching `pending`.
+    #[inline]
+    fn store_tid_preserve_hi(&self, twin_id: u32) {
+        let hi = self.twin_id.load(Relaxed) & !TWIN_ID_MASK;
+        self.twin_id.store(hi | (twin_id & TWIN_ID_MASK), Relaxed);
+    }
+
+    /// Write side metadata + `twin_id` coherently under seqlock without touching `pending` or `host_slot`.
     #[inline]
     pub(crate) fn write_copy(&self, rem: u32, facts: [u32; FACT_WORDS], va: u64, twin_id: u32) {
         let v = self.lock_write();
         self.rem.store(rem, Relaxed);
-        self.twin_id.store(twin_id & TWIN_ID_MASK, Relaxed);
+        self.store_tid_preserve_hi(twin_id);
         self.va.store(va, Relaxed);
         for i in 0..FACT_WORDS {
             self.facts[i].store(facts[i], Relaxed);
         }
+        self.twin_hs.store(0, Relaxed);
         self.unlock_write(v);
+    }
+
+    /// Compact variant of `write_copy` when `facts_shadow` is retired: writes pre-encoded `stride`
+    /// into `facts[0]` directly without touching `facts[1..8]`.
+    #[inline]
+    pub(crate) fn write_copy_compact(&self, rem: u32, stride: u32, va: u64, twin_id: u32) {
+        let v = self.lock_write();
+        self.rem.store(rem, Relaxed);
+        self.store_tid_preserve_hi(twin_id);
+        self.va.store(va, Relaxed);
+        self.facts[0].store(stride, Relaxed);
+        self.twin_hs.store(0, Relaxed);
+        self.unlock_write(v);
+    }
+
+    /// Write side metadata + `twin_id` + `host_slot` + `twin_hs` coherently under seqlock,
+    /// returning the previous `host_slot` (`old_hs + 1`, or `0` if none) so the caller can release it.
+    #[inline]
+    pub(crate) fn write_copy_with_host(
+        &self,
+        rem: u32,
+        facts: [u32; FACT_WORDS],
+        va: u64,
+        twin_id: u32,
+        host_slot: u32,
+        twin_hs: u32,
+    ) -> u32 {
+        let v = self.lock_write();
+        let prev = self.host_slot.load(Relaxed);
+        self.rem.store(rem, Relaxed);
+        self.store_tid_preserve_hi(twin_id);
+        self.va.store(va, Relaxed);
+        for i in 0..FACT_WORDS {
+            self.facts[i].store(facts[i], Relaxed);
+        }
+        self.host_slot.store(host_slot, Relaxed);
+        self.twin_hs.store(twin_hs, Relaxed);
+        self.unlock_write(v);
+        prev
+    }
+
+    /// Compact variant of `write_copy_with_host` when `facts_shadow` is retired: stores pre-encoded
+    /// `stride` directly into `facts[0]`, skipping the 8-word facts loop.
+    #[inline]
+    pub(crate) fn write_copy_with_host_compact(
+        &self,
+        rem: u32,
+        stride: u32,
+        va: u64,
+        twin_id: u32,
+        host_slot: u32,
+        twin_hs: u32,
+    ) -> u32 {
+        let v = self.lock_write();
+        let prev = self.host_slot.load(Relaxed);
+        self.rem.store(rem, Relaxed);
+        self.store_tid_preserve_hi(twin_id);
+        self.va.store(va, Relaxed);
+        self.facts[0].store(stride, Relaxed);
+        self.host_slot.store(host_slot, Relaxed);
+        self.twin_hs.store(twin_hs, Relaxed);
+        self.unlock_write(v);
+        prev
+    }
+
+    /// Lazily cache `th + 1` in `twin_hs` under the seqlock iff `twin_id` still equals `expected_tid`.
+    #[inline]
+    pub(crate) fn try_cache_twin_hs(&self, expected_tid: u32, th: u32) {
+        let expected = expected_tid & TWIN_ID_MASK;
+        if expected == 0 {
+            return;
+        }
+        let v = self.lock_write();
+        if (self.twin_id.load(Relaxed) & TWIN_ID_MASK) == expected {
+            self.twin_hs.store(th + 1, Relaxed);
+        }
+        self.unlock_write(v);
+    }
+
+    /// Replace only `host_slot` under seqlock, returning the previous `host_slot`.
+    #[inline]
+    pub(crate) fn swap_host_slot(&self, host_slot: u32) -> u32 {
+        let v = self.lock_write();
+        let prev = self.host_slot.load(Relaxed);
+        self.host_slot.store(host_slot, Relaxed);
+        self.unlock_write(v);
+        prev
     }
 
     #[inline]
@@ -220,6 +383,13 @@ impl FlatRecord {
     }
 
     #[inline]
+    pub(crate) fn write_stride(&self, stride: u32) {
+        let v = self.lock_write();
+        self.facts[0].store(stride, Relaxed);
+        self.unlock_write(v);
+    }
+
+    #[inline]
     pub(crate) fn write_va(&self, va: u64) {
         let v = self.lock_write();
         self.va.store(va, Relaxed);
@@ -230,7 +400,8 @@ impl FlatRecord {
     #[inline]
     pub(crate) fn write_twin_id(&self, twin_id: u32) {
         let v = self.lock_write();
-        self.twin_id.store(twin_id & TWIN_ID_MASK, Relaxed);
+        self.store_tid_preserve_hi(twin_id);
+        self.twin_hs.store(0, Relaxed);
         self.unlock_write(v);
     }
 
@@ -262,6 +433,10 @@ impl TwinData {
     }
 }
 
+/// Sentinel stored in `TwinSlot::host_slot` while one thread initializes its shared shader-visible
+/// host descriptor slot on first use.
+const HOST_SLOT_BUSY: u32 = u32::MAX;
+
 #[repr(C, align(64))]
 struct TwinSlot {
     ver: AtomicU32,
@@ -269,11 +444,15 @@ struct TwinSlot {
     n: AtomicU32,
     rem: AtomicU32,
     uav: AtomicU32,
-    _pad: u32,
+    /// Shared immutable shader-visible host slot (`0` = unmaterialized, `HOST_SLOT_BUSY` = single-flight
+    /// creating, `th + 1` = ready). Returned to `Views::spare` only by GC after `deferred_drop` grace.
+    host_slot: AtomicU32,
     res_raw: AtomicUsize,
     first: AtomicU64,
     used: AtomicU64,
 }
+
+const _: () = assert!(std::mem::size_of::<TwinSlot>() == 64);
 
 impl TwinSlot {
     const fn new() -> Self {
@@ -283,7 +462,7 @@ impl TwinSlot {
             n: AtomicU32::new(0),
             rem: AtomicU32::new(0),
             uav: AtomicU32::new(0),
-            _pad: 0,
+            host_slot: AtomicU32::new(0),
             res_raw: AtomicUsize::new(0),
             first: AtomicU64::new(0),
             used: AtomicU64::new(0),
@@ -301,18 +480,57 @@ impl TwinSlot {
         self.n.store(d.n, Relaxed);
         self.rem.store(d.rem, Relaxed);
         self.uav.store(d.uav as u32, Relaxed);
+        self.host_slot.store(0, Relaxed);
         self.used.store(now, Relaxed);
         self.ver.store(v.wrapping_add(2), Release);
     }
 
-    /// Invalidate slot (called under `TWIN_OWNER` lock when retiring an entry).
-    fn clear(&self) {
+    /// Invalidate slot and extract any shared host slot for deferred return (called under `TWIN_OWNER`
+    /// lock when retiring an entry unreachable across two GC scans).
+    fn clear_and_take_host_slot(&self) -> Option<u32> {
+        while self.host_slot.load(Acquire) == HOST_SLOT_BUSY {
+            std::hint::spin_loop();
+        }
         let v = self.ver.load(Relaxed);
         self.ver.store(v.wrapping_add(1), Release);
         std::sync::atomic::fence(Release);
         self.gen.store(0, Relaxed);
         self.res_raw.store(0, Relaxed);
+        let prev = self.host_slot.swap(0, AcqRel);
         self.ver.store(v.wrapping_add(2), Release);
+        (prev != 0 && prev != HOST_SLOT_BUSY).then(|| prev - 1)
+    }
+
+    /// Lock-free fast read of an already-materialized shared host slot (`th`), stamping `used = now`.
+    #[inline]
+    fn read_ready_host_slot(&self, expected_gen: u32, now: u64) -> Option<u32> {
+        loop {
+            let v0 = self.ver.load(Acquire);
+            if (v0 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let gen = self.gen.load(Relaxed);
+            if gen != expected_gen {
+                std::sync::atomic::fence(Acquire);
+                if self.ver.load(Relaxed) == v0 {
+                    return None;
+                }
+                continue;
+            }
+            let hs = self.host_slot.load(Acquire);
+            std::sync::atomic::fence(Acquire);
+            if self.ver.load(Relaxed) == v0 {
+                if hs != 0 && hs != HOST_SLOT_BUSY {
+                    if self.used.load(Relaxed) != now {
+                        self.used.store(now, Relaxed);
+                    }
+                    return Some(hs - 1);
+                }
+                return None;
+            }
+            std::hint::spin_loop();
+        }
     }
 
     #[inline]
@@ -415,7 +633,8 @@ struct TwinOwner {
     /// or the first GC scan present where the slot was unreachable (`!marked && used < scan_start`).
     owned: Vec<Option<(u32, TwinKey, ID3D12Resource, u64)>>,
     free: Vec<(u32, u32)>,
-    deferred_drop: Vec<(u64, u32, u32, ID3D12Resource)>,
+    /// Deferred retirement past the 4-present grace window: `(retired_at, idx, next_gen, res, shared_host_slot)`.
+    deferred_drop: Vec<(u64, u32, u32, ID3D12Resource, Option<u32>)>,
     live: usize,
 }
 
@@ -538,6 +757,67 @@ pub(crate) fn get_twin(twin_id: u32) -> Option<TwinData> {
     slot.read(gen, super::presents_now())
 }
 
+/// Lock-free lookup of a `twin_id`'s already-materialized shared shader-visible host slot (`th`).
+#[inline]
+pub(crate) fn twin_host_slot(twin_id: u32) -> Option<u32> {
+    let (idx, gen) = unpack_twin_id(twin_id)?;
+    let slot = twin_slot(idx)?;
+    slot.read_ready_host_slot(gen, super::presents_now())
+}
+
+/// Lock-free fast path + single-flight initializer for a `twin_id`'s shared immutable shader-visible
+/// host slot. Returns `Some((host_slot, was_hit))` (`was_hit == true` means zero driver calls and
+/// zero WC writes; `was_hit == false` means `init` materialized the descriptor once).
+#[inline]
+pub(crate) fn get_or_init_twin_host_slot<F>(twin_id: u32, mut init: F) -> Option<(u32, bool)>
+where
+    F: FnMut(TwinData) -> Option<u32>,
+{
+    let (idx, gen) = unpack_twin_id(twin_id)?;
+    let slot = twin_slot(idx)?;
+    let now = super::presents_now();
+    if let Some(th) = slot.read_ready_host_slot(gen, now) {
+        return Some((th, true));
+    }
+    // Slow path: read TwinData (also stamps `used = now`, keeping slot alive for GC) and single-flight init.
+    let td = slot.read(gen, now)?;
+    loop {
+        match slot.host_slot.compare_exchange(0, HOST_SLOT_BUSY, AcqRel, Acquire) {
+            Ok(_) => {
+                // Re-verify generation after winning CAS in case GC retired this slot right before `used = now`.
+                if slot.gen.load(Acquire) != gen {
+                    slot.host_slot.store(0, Release);
+                    return None;
+                }
+                match init(td) {
+                    Some(th) => {
+                        slot.host_slot.store(th + 1, Release);
+                        return Some((th, false));
+                    }
+                    None => {
+                        slot.host_slot.store(0, Release);
+                        return None;
+                    }
+                }
+            }
+            Err(HOST_SLOT_BUSY) => {
+                std::hint::spin_loop();
+                if slot.gen.load(Acquire) != gen {
+                    return None;
+                }
+            }
+            Err(cur) => {
+                if slot.gen.load(Acquire) != gen {
+                    return None;
+                }
+                if cur != 0 {
+                    return Some((cur - 1, true));
+                }
+            }
+        }
+    }
+}
+
 /// Refresh `slot.used` for a `twin_id` copied into a CPU-only heap (or via API copy) without
 /// calling `get_twin`, ensuring the background mark-and-sweep GC always sees active copies.
 #[inline]
@@ -564,8 +844,9 @@ pub(crate) fn maybe_gc_twins(now: u64) {
     if mode() == FlatMode::Off {
         return;
     }
-    let want_mark = (now & 31) == 0 && TWIN_INTERN_LIVE.load(Relaxed) > 0;
-    let want_drain = (now & 7) == 0 && TWIN_DEFERRED_COUNT.load(Relaxed) > 0;
+    let mark_mask = if super::shared_twin_pressure() { 7 } else { 31 };
+    let want_mark = (now & mark_mask) == 0 && TWIN_INTERN_LIVE.load(Relaxed) > 0;
+    let want_drain = (now & 3) == 0 && TWIN_DEFERRED_COUNT.load(Relaxed) > 0;
     if !want_mark && !want_drain {
         return;
     }
@@ -623,29 +904,28 @@ fn run_twin_gc_pass(now: u64, do_mark: bool) {
                 }
             };
             if let Some(v) = super::get() {
-                for slot in v.slot_meta_slice() {
-                    let tid = slot.0.load(Relaxed);
-                    if tid != 0 {
-                        mark_tid(tid);
-                    }
-                }
+                crate::engine::visit_slot_twin_ids(v.slots_len(), &mut mark_tid);
             }
             crate::visit_heap_flat_twin_ids(mark_tid);
         }
     }
 
     let mut to_drop: Vec<ID3D12Resource> = Vec::new();
+    let mut to_free_host_slots: Vec<u32> = Vec::new();
     let mut candidates: Vec<(usize, u32, TwinKey, u64)> = Vec::new();
     {
         let mut g = TWIN_OWNER.lock().unwrap_or_else(|e| e.into_inner());
         let Some(o) = g.as_mut() else { return };
-        // Stage 1: release deferred resources past the 4-present grace window and recycle their IDs.
+        // Stage 1: release deferred resources and shared host slots past the 4-present grace window.
         let mut i = 0;
         while i < o.deferred_drop.len() {
             if scan_start >= o.deferred_drop[i].0.saturating_add(4) {
-                let (_, idx, next_gen, res) = o.deferred_drop.swap_remove(i);
+                let (_, idx, next_gen, res, retired_hs) = o.deferred_drop.swap_remove(i);
                 o.free.push((idx, next_gen));
                 to_drop.push(res);
+                if let Some(th) = retired_hs {
+                    to_free_host_slots.push(th);
+                }
             } else {
                 i += 1;
             }
@@ -710,17 +990,18 @@ fn run_twin_gc_pass(now: u64, do_mark: bool) {
                     }
                 }
                 if let Some((g_cur, _, res, _)) = o.owned[idx].take() {
-                    if let Some(slot) = twin_slot(idx) {
-                        slot.clear();
-                    }
+                    let retired_hs = twin_slot(idx).and_then(|slot| slot.clear_and_take_host_slot());
                     let next_gen = if g_cur >= TWIN_GEN_MAX { 1 } else { g_cur + 1 };
-                    o.deferred_drop.push((scan_start, idx as u32, next_gen, res));
+                    o.deferred_drop.push((scan_start, idx as u32, next_gen, res, retired_hs));
                     o.live = o.live.saturating_sub(1);
                 }
             }
             TWIN_INTERN_LIVE.store(o.live, Relaxed);
             TWIN_DEFERRED_COUNT.store(o.deferred_drop.len(), Relaxed);
         }
+    }
+    if !to_free_host_slots.is_empty() {
+        super::give_back_shared_twin_slots(&to_free_host_slots);
     }
     crate::viewcache::drop_evicted_resources(to_drop);
 }
@@ -922,5 +1203,30 @@ mod tests {
         assert_eq!(get_twin(id), None, "unreferenced twin on long-lived buffer must be reclaimed");
         sweep_twins_for_test(t1 + 37, false);
         drop(res);
+    }
+
+    #[test]
+    fn flat_record_compact_stride_and_cached_twin_hs() {
+        let rec = FlatRecord::new();
+        let stride = crate::engine::encode_stride_parts(16, 42);
+        let prev = rec.write_copy_with_host_compact(4, stride, 0x1000_2000, 0x1234, 77, 0);
+        assert_eq!(prev, 0);
+        assert_eq!(rec.read_alias_compact(), (77, 0, 0x1000_2000, 0x1234, 0, stride, false));
+        // Mismatched twin_id must NOT cache a stale twin_hs.
+        rec.try_cache_twin_hs(0x9999, 555);
+        assert_eq!(rec.read_alias_compact().1, 0);
+        // Matching twin_id caches `th + 1`.
+        rec.try_cache_twin_hs(0x1234, 555);
+        assert_eq!(rec.read_alias_compact(), (77, 556, 0x1000_2000, 0x1234, 0, stride, false));
+        // O3_TRACKED bit survives compact writes and surfaces in read_alias_compact.
+        rec.set_o3_tracked(true);
+        assert!(rec.o3_tracked());
+        assert!(rec.read_alias_compact().6);
+        // Overwriting with a new twin_id clears twin_hs while preserving O3_TRACKED.
+        let prev2 = rec.write_copy_with_host_compact(0, 0, 0x2000_0000, 0x5678, 88, 0);
+        assert_eq!(prev2, 77);
+        assert_eq!(rec.read_alias_compact(), (88, 0, 0x2000_0000, 0x5678, 0, 0, true));
+        rec.set_o3_tracked(false);
+        assert!(!rec.o3_tracked());
     }
 }

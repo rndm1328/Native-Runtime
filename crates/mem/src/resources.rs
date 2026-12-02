@@ -335,10 +335,11 @@ fn made(va: u64, raw_len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Res
             TO_CARD.hit();
             return ResourceHome::Card;
         }
-        // The write-only pool in PC memory (VICTORY_MEM_POOL_IN_PC=1): an upload heap's buffer
-        // takes no unordered access, so what the card writes there (and renders into) is made in
-        // a card heap of its own, as in the placeholder area (gate5a: error 340 on a view into it).
-        Some(r) if !buffer && r.home == crate::Home::WriteOnlyPool && !crate::card::pool_bytes().1 && flags.0 & POOL_TARGETS.0 != 0 => {
+        // Card-written / rendered textures placed inside `write-only pool` always get a dedicated
+        // card heap of their own (whether the pool is in PC memory or on GPU_UPLOAD heaps: a
+        // buffer heap cannot back RT/DS/UAV textures, and routing them here keeps them out of
+        // `IN_PLACE_TEXTURES` aliasing hazards).
+        Some(r) if !buffer && r.home == crate::Home::WriteOnlyPool && flags.0 & POOL_TARGETS.0 != 0 => {
             POOL_TO_CARD.hit();
             LIVE.lock().unwrap().insert(va, (len, true));
             return ResourceHome::Card;
@@ -411,7 +412,7 @@ fn made(va: u64, raw_len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Res
     // Move the pieces it touches, as one heap.
     let lo = r.base + (va - r.base) / PIECE * PIECE;
     let hi = (r.base + (va + len - r.base).div_ceil(PIECE) * PIECE).min(r.base + r.size);
-    match to_upload(lo, hi - lo) {
+    match to_upload(lo, hi - lo, false) {
         Ok((heap, buffer)) => {
             PIECES_MOVED.hit();
             IN_PIECE.hit();
@@ -1367,9 +1368,14 @@ pub(crate) fn graphics_heap_mapped(at: Option<usize>) {
 }
 
 fn move_graphics_heap(regions: &[crate::Region], gh: &crate::Region) {
-    let (base, hi) = (gh.base, gh.base + gh.size);
-    let lo = regions.iter().find(|r| r.what == "graphics heap part (tables and constants)" && r.base >= base && r.base < hi).map_or(base, |r| r.base);
-    let declared: usize = regions.iter().filter(|r| r.home == crate::Home::Part && r.base >= base && r.base + r.size <= hi).map(|r| r.size).sum();
+    let (base, gh_hi) = (gh.base, gh.base + gh.size);
+    let lo = regions.iter().find(|r| r.what == "graphics heap part (tables and constants)" && r.base >= base && r.base < gh_hi).map_or(base, |r| r.base);
+    let hi = if graphics_heap_cached_on_card() {
+        gh_hi
+    } else {
+        regions.iter().find(|r| r.what == "graphics heap part (cached)" && r.base > lo && r.base < gh_hi).map_or(gh_hi, |r| r.base)
+    };
+    let declared: usize = regions.iter().filter(|r| r.home == crate::Home::Part && r.base >= base && r.base + r.size <= gh_hi).map(|r| r.size).sum();
     if declared != gh.size {
         if WAITING.hit() == 1 {
             host::log!("mem: the graphics heap waits for its parts: {} of {} MiB declared", declared >> 20, gh.size >> 20);
@@ -1386,12 +1392,18 @@ fn move_graphics_heap(regions: &[crate::Region], gh: &crate::Region) {
         return; // it stays in PC memory (the slow form): those homes stay right
     }
     let t0 = std::time::Instant::now();
-    match to_upload(lo, hi - lo) {
+    match to_upload(lo, hi - lo, true) {
         Ok((heap, buffer)) => {
+            PIECES.lock().unwrap().insert(lo, Piece { len: hi - lo, heap, buffer: buffer.clone() });
             crate::set_home(lo, hi - lo, &buffer, 0);
-            PIECES.lock().unwrap().insert(lo, Piece { len: hi - lo, heap, buffer });
+            crate::homes::publish_card_fast_gh(lo, hi - lo, &buffer);
             GRAPHICS_HEAP_ON_CARD.hit();
-            host::log!("mem: the graphics heap's {} MiB from its tables part at {lo:#x} moved onto a GPU upload heap at the game's address in {:.0} ms", (hi - lo) >> 20, t0.elapsed().as_secs_f64() * 1e3);
+            host::log!(
+                "mem: the graphics heap's {} MiB from its tables part at {lo:#x}..{hi:#x} moved onto a GPU upload heap at the game's address in {:.0} ms{}",
+                (hi - lo) >> 20,
+                t0.elapsed().as_secs_f64() * 1e3,
+                if hi < gh_hi { format!(" (cached {} MiB kept in CPU-cached PC RAM)", (gh_hi - hi) >> 20) } else { String::new() },
+            );
         }
         Err(why) => {
             GRAPHICS_HEAP_REFUSED.hit();
@@ -1419,9 +1431,45 @@ pub(crate) fn card_only(what: &str) -> bool {
     what == "graphics read-write commit"
 }
 
+#[cfg(test)]
+static TEST_GH_ON_CARD: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+#[cfg(test)]
+pub(crate) struct GraphicsHeapModeGuard(i8);
+
+#[cfg(test)]
+impl Drop for GraphicsHeapModeGuard {
+    fn drop(&mut self) {
+        TEST_GH_ON_CARD.store(self.0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn force_graphics_heap_on_card(on: bool) -> GraphicsHeapModeGuard {
+    let prev = TEST_GH_ON_CARD.swap(if on { 1 } else { 0 }, std::sync::atomic::Ordering::AcqRel);
+    GraphicsHeapModeGuard(prev)
+}
+
 pub(crate) fn graphics_heap_goes_to_card() -> bool {
+    #[cfg(test)]
+    {
+        let ov = TEST_GH_ON_CARD.load(std::sync::atomic::Ordering::Acquire);
+        if ov >= 0 {
+            return ov != 0;
+        }
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() != Ok("0"))
+}
+
+/// Whether `graphics heap part (cached)` (CPU-cached on console, read heavily by CPU during
+/// recording) should also be placed onto write-combined `GPU_UPLOAD` VRAM. Default `false`
+/// (moves only the console-WC parts: `tables and constants` + `write-combined`, keeping `cached`
+/// in CPU-cached PC RAM so CPU reads stay fast). Set `VICTORY_MEM_GRAPHICS_HEAP_CACHED_ON_CARD=1`
+/// to include `cached`.
+pub(crate) fn graphics_heap_cached_on_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_CACHED_ON_CARD").as_deref() == Ok("1"))
 }
 
 /// Whether the graphics heap at `base` has moved its card-read parts onto the card.
@@ -1445,8 +1493,8 @@ fn while_fenced() {
     }
 }
 
-fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), String> {
-    if crate::card::in_pc() {
+fn to_upload(va: usize, len: usize, allow_when_pool_in_pc: bool) -> Result<(ID3D12Heap, ID3D12Resource), String> {
+    if !allow_when_pool_in_pc && crate::card::in_pc() {
         return Err("VICTORY_MEM_POOL_IN_PC=1: no fenced card heaps".into());
     }
     let dev = crate::card::device0().ok_or("no device yet")?;
@@ -1557,16 +1605,16 @@ mod probe {
         };
         crate::attach_device(&dev);
         const M: usize = 1 << 20;
-        let gh = crate::virtual_alloc(0, 48 * M, 0x42000, 0x7, 0x1);
-        assert!(gh != 0 && gh + 48 * M <= 1 << 32);
-        for (at, len) in [(0, 8 * M), (8 * M, 8 * M), (16 * M, 16 * M)] {
+        let gh = crate::virtual_alloc(0, 56 * M, 0x42000, 0x7, 0x1);
+        assert!(gh != 0 && gh + 56 * M <= 1 << 32);
+        for (at, len) in [(0, 8 * M), (8 * M, 8 * M), (16 * M, 24 * M)] {
             assert!(crate::pages::split(gh + at, len));
         }
-        let parts = [(0, 8 * M, 0x1004), (8 * M, 8 * M, 0x8404), (16 * M, 16 * M, 0x2404), (32 * M, 16 * M, 0x2004)];
+        let parts = [(0, 8 * M, 0x1004), (8 * M, 8 * M, 0x8404), (16 * M, 24 * M, 0x2404), (40 * M, 16 * M, 0x2004)];
         for &(at, len, p) in &parts {
             assert_eq!(crate::virtual_alloc(gh + at, len, 0x20406000, 0x27, p), gh + at);
         }
-        let mut n = (48 * M / PAGE) as u64;
+        let mut n = (56 * M / PAGE) as u64;
         let mut pg = vec![0u64; n as usize];
         assert_eq!(unsafe { crate::allocate_physical_pages(0x280, &mut n, pg.as_mut_ptr()) }, 1);
         // A page's bytes written before it is mapped (as DirectStorage would) arrive with the map.
@@ -1584,13 +1632,24 @@ mod probe {
             used += k;
         }
         let h = crate::home((gh + 8 * M) as u64).expect("a home");
-        assert_eq!(h.contiguous, 40 * M as u64, "one card buffer from the tables part to the end");
-        assert_eq!(unsafe { h.resource.GetDesc() }.Width, 40 * M as u64);
+        assert_eq!(h.contiguous, 32 * M as u64, "one card buffer covering the console-WC parts (tables + write-combined)");
+        assert_eq!(h.pc, 0, "tables + write-combined live on GPU_UPLOAD VRAM");
+        assert_eq!(unsafe { h.resource.GetDesc() }.Width, 32 * M as u64);
         assert!(!on_card(gh, 8 * M), "the descriptor slots below it stay PC memory");
-        assert_eq!(crate::pages::NOT_LAID_OUT.get(), not_laid_out, "a moved heap's PC-memory part needs no layout (none refused)");
-        assert_eq!(unsafe { *((gh + 32 * M + 8) as *const u64) }, 0, "a fresh page");
-        assert_eq!(unsafe { *((gh + 32 * M) as *const u64) }, 0xcafe, "the first page mapped (cached part) carries its bytes");
+        assert!(!on_card(gh + 40 * M, 16 * M), "the CPU-cached part stays CPU-cached PC memory by default");
+        assert_eq!(crate::pages::NOT_LAID_OUT.get(), not_laid_out, "a moved heap's PC-memory parts need no layout (none refused)");
+        assert_eq!(unsafe { *((gh + 40 * M + 8) as *const u64) }, 0, "a fresh page");
+        assert_eq!(unsafe { *((gh + 40 * M) as *const u64) }, 0xcafe, "the first page mapped (cached part) carries its bytes");
         assert_eq!(crate::home((gh + 8 * M + 8) as u64).map(|x| x.offset), Some(8));
+        let hc = crate::home((gh + 40 * M) as u64).expect("cached part opens as PC home");
+        assert_eq!(hc.contiguous, 16 * M as u64);
+        assert_ne!(hc.pc, 0);
+        // Second lookup into cached hits the dual-slot lock-free FAST_GH without COM AddRef/Release.
+        let hl = crate::home_covering_lent((gh + 40 * M + 0x100) as u64, 256, crate::Access::Read).expect("cached lent via dual FAST_GH");
+        assert_eq!((hl.offset, hl.contiguous, hl.pc), (0x100, (16 * M - 0x100) as u64, hc.pc));
+        // A buffer spanning tables + write-combined + cached splits cleanly across card + PC homes.
+        let spans = resource_spans((gh + 8 * M) as u64, (48 * M) as u64).expect("split across WC card + cached PC");
+        assert_eq!(spans.len(), 3);
     }
 
     #[test]

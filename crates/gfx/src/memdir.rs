@@ -13,7 +13,7 @@
 //! or none at all): still named from it, and counted per second as a defect to look at.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -43,25 +43,44 @@ struct Dir {
     make_view: fn(&ID3D12Resource, u64, u64, u32) -> bool,
     /// Lets a view's home go (tests: at once).
     release: fn(ID3D12Resource, u32),
+    /// Defers clearing `[page, expected]` back to `[0, 0]` until recorded GPU lists finish (tests: at once).
+    defer_unname: fn(&Dir, Vec<(u64, [u32; 2])>),
 }
 /// (lane H) The directory's views: each over a home (or a 4 GiB window of it), held while an
 /// entry names it. When none does, the home goes to gfx's deferred release and the number comes
 /// back for reuse once every list recorded until then has run.
-#[derive(Default)]
 struct Views {
     by_key: HashMap<(usize, u64), u32>,
     /// By view number: (key, the home, entries naming it).
     slots: Vec<Option<((usize, u64), ID3D12Resource, u32)>>,
+    /// Cached host-RAM shadow of the 16 MiB GPU directory so `set_entry` / `rename` / `page_in`
+    /// never read back from write-combined `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM.
+    shadow: Box<[[u32; 2]]>,
+}
+
+impl Views {
+    fn new() -> Self {
+        Self {
+            by_key: HashMap::new(),
+            slots: Vec::new(),
+            shadow: vec![[0u32; 2]; PAGES].into_boxed_slice(),
+        }
+    }
 }
 /// View numbers free for reuse (their last lists have run).
 static FREE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static FREED: host::Counter = host::Counter::new("gfx: title-memory views let go when no page named their home any more");
 
 /// Page `page`'s entry set to `new`, the views' counts kept (the views' lock held).
-fn set_entry(d: &Dir, v: &mut Views, page: u64, new: [u32; 2]) {
-    let e = unsafe { &mut *(d.dir_ptr as *mut [u32; 2]).add(page as usize) };
-    let old = *e;
-    *e = new;
+/// Returns `true` if the entry changed.
+fn set_entry(d: &Dir, v: &mut Views, page: u64, new: [u32; 2]) -> bool {
+    let slot = &mut v.shadow[page as usize];
+    let old = *slot;
+    if old == new {
+        return false;
+    }
+    *slot = new;
+    unsafe { *(d.dir_ptr as *mut [u32; 2]).add(page as usize) = new };
     if new[0] != 0 {
         if let Some(Some(s)) = v.slots.get_mut(new[0] as usize) {
             s.2 += 1;
@@ -83,11 +102,41 @@ fn set_entry(d: &Dir, v: &mut Views, page: u64, new: [u32; 2]) {
             (d.release)(res, n as u32);
         }
     }
+    true
 }
 
 /// A home let go after the lists that may read it, then its number free again.
 fn release_view(r: ID3D12Resource, n: u32) {
     crate::release_after_recorded_then(vec![r], Box::new(move || FREE.lock().unwrap_or_else(|e| e.into_inner()).push(n)));
+}
+
+/// Defer clearing removed directory pages until every recorded list has completed on the GPU,
+/// preventing in-flight lists from reading zeroes on a resource freed on the CPU.
+fn defer_unname_live(_d: &Dir, pages: Vec<(u64, [u32; 2])>) {
+    if pages.is_empty() {
+        return;
+    }
+    crate::release_after_recorded_then(
+        Vec::<ID3D12Resource>::new(),
+        Box::new(move || {
+            if let Some(d) = DIR.get().and_then(|o| o.as_ref()) {
+                apply_unname(d, &pages);
+            }
+        }),
+    );
+}
+
+fn apply_unname(d: &Dir, pages: &[(u64, [u32; 2])]) {
+    let _one = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+    for &(page, expected) in pages {
+        if mem::known_covering(page << 16, 1 << 16).is_some() {
+            continue;
+        }
+        let mut v = d.views.lock().unwrap_or_else(|e| e.into_inner());
+        if v.shadow[page as usize] == expected && set_entry(d, &mut v, page, [0, 0]) {
+            UNNAMED.hit();
+        }
+    }
 }
 
 unsafe impl Send for Dir {}
@@ -107,11 +156,28 @@ static NO_HOME: host::Counter = host::Counter::new("gfx: title-memory pages a pr
 static NOT_WRITABLE: host::Counter = host::Counter::new("gfx: title-memory pages whose home takes no unordered access (left out: it reads zeros)");
 static SINK: host::Counter = host::Counter::new("gfx: title-memory fault sink words found set (a page the directory lacked, its number lost)");
 static FAULT_FRAMES: host::Counter = host::Counter::new("gfx: frames whose title-memory faults named pages (the programs read zeros there that frame)");
-static UNSERVED_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ALREADY_MAPPED: host::Counter = host::Counter::new("gfx: title-memory fault slots whose page was already named when read (in-flight latency or view-count race)");
+static SIBLINGS_NAMED: host::Counter = host::Counter::new("gfx: title-memory sibling pages named proactively from a faulted slab or home");
+static UNSERVED_LINES: AtomicU32 = AtomicU32::new(0);
+static DIAG_LINES: AtomicU32 = AtomicU32::new(0);
 
-/// A buffer in a heap the processor maps and the card reads and writes (system memory).
-fn buffer(dev: &ID3D12Device, bytes: u64, uav: bool) -> Option<(ID3D12Resource, usize, u64)> {
-    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, MemoryPoolPreference: D3D12_MEMORY_POOL_L0, ..Default::default() };
+/// Opt-in fault breakdown (`VICTORY_MEMDIR_DIAG=1`): logs both served and unserved faults with
+/// region class, existing directory entry, view count, source home, and shader site.
+fn diag_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MEMDIR_DIAG").as_deref() == Ok("1"))
+}
+
+/// A buffer the processor maps and the card reads (and writes when `uav == true`).
+/// Read-only GPU buffers (`!uav`: `_dir`, `empty_registry`) live in ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD`
+/// VRAM when supported; GPU-written/CPU-read buffers (`uav`: `_faults`) stay in cached L0 RAM.
+fn buffer(dev: &ID3D12Device, bytes: u64, uav: bool) -> Option<(ID3D12Resource, usize, u64, bool)> {
+    let gpu_upload = !uav && mem::internal_gpu_upload_on() && mem::supports_gpu_upload(dev);
+    let props = if gpu_upload {
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() }
+    } else {
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, MemoryPoolPreference: D3D12_MEMORY_POOL_L0, ..Default::default() }
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
@@ -126,19 +192,35 @@ fn buffer(dev: &ID3D12Device, bytes: u64, uav: bool) -> Option<(ID3D12Resource, 
     unsafe { r.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)) }.ok()?;
     unsafe { std::ptr::write_bytes(p as *mut u8, 0, bytes as usize) };
     let va = unsafe { r.GetGPUVirtualAddress() };
-    Some((r, p as usize, va))
+    Some((r, p as usize, va, gpu_upload))
 }
 
 fn dir() -> Option<&'static Dir> {
     DIR.get_or_init(|| {
         let dev = crate::device()?;
-        let (d, dir_ptr, dir_va) = buffer(&dev, PAGES as u64 * 8, false)?;
-        let (f, faults_ptr, faults_va) = buffer(&dev, FAULT_DWORDS as u64 * 4, true)?;
+        let (d, dir_ptr, dir_va, dir_vram) = buffer(&dev, PAGES as u64 * 8, false)?;
+        let (f, faults_ptr, faults_va, _) = buffer(&dev, FAULT_DWORDS as u64 * 4, true)?;
         // View 0: reads zeros, drops writes.
         let null = crate::views::get()?.own_uav(&dev, None)?;
         crate::engine::slot_mapped(BASE as usize, null, None);
-        host::log!("gfx: the title-memory directory: {} MiB, null view at game slot {BASE} (host slot {null})", (PAGES * 8) >> 20);
-        Some(Dir { _dir: d, dir_ptr, dir_va, _faults: f, faults_ptr, faults_va, views: Mutex::new(Views::default()), count: AtomicU32::new(0), make_view: real_view, release: release_view })
+        host::log!(
+            "gfx: the title-memory directory: {} MiB ({}), null view at game slot {BASE} (host slot {null})",
+            (PAGES * 8) >> 20,
+            if dir_vram { "GPU upload VRAM" } else { "system memory" }
+        );
+        Some(Dir {
+            _dir: d,
+            dir_ptr,
+            dir_va,
+            _faults: f,
+            faults_ptr,
+            faults_va,
+            views: Mutex::new(Views::new()),
+            count: AtomicU32::new(0),
+            make_view: real_view,
+            release: release_view,
+            defer_unname: defer_unname_live,
+        })
     })
     .as_ref()
     .inspect(|d| {
@@ -158,55 +240,87 @@ fn real_view(r: &ID3D12Resource, first: u64, bytes: u64, n: u32) -> bool {
     true
 }
 
-/// Every page of every buffer home, named.
+/// Every page of every known buffer home (registered + already-opened PC slabs/sections), named.
 fn name_all(d: &Dir) {
     let t = std::time::Instant::now();
-    let homes = mem::buffer_homes();
+    let homes = mem::known_buffer_homes();
     for &(va, len) in &homes {
         rename(d, va, len);
     }
-    host::log!("gfx: title-memory pages named ahead: {} over {} homes in {:.1} ms ({} views)", AHEAD.get(), homes.len(), t.elapsed().as_secs_f64() * 1e3, d.count.load(Relaxed));
+    host::log!("gfx: title-memory pages named ahead: {} over {} homes in {:.1} ms ({} views)", AHEAD.get(), homes.len(), t.elapsed().as_secs_f64() * 1e3, d.count.load(Acquire));
 }
 
 /// Home changes since the last bind (mem tells them from any thread, some holding stream's
 /// lock): named at the next bind of a program that reads title memory, before it runs.
 static PENDING: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-static ANY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ANY_PENDING: AtomicBool = AtomicBool::new(false);
+/// Non-zero while any thread is executing `sync_bind` (`rename_pending` / `read_faults`),
+/// ensuring concurrent `bind()` callers do not snapshot a stale `d.count`.
+static NAMING_BUSY: AtomicU32 = AtomicU32::new(0);
 
 fn homes_changed(va: usize, len: usize) {
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((va, len));
-    ANY_PENDING.store(true, Relaxed);
+    ANY_PENDING.store(true, Release);
 }
 
+#[cfg(test)]
 fn rename_pending(d: &Dir) {
-    if !ANY_PENDING.swap(false, Relaxed) {
+    if !ANY_PENDING.swap(false, AcqRel) {
         return;
     }
-    let ranges = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
-    for (va, len) in ranges {
-        rename(d, va, len);
-    }
+    let to_unname = {
+        let _one = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+        drain_pending_locked(d)
+    };
+    (d.defer_unname)(d, to_unname);
 }
 
-/// The pages over `[va, va+len)` named again from the registered homes, or unnamed where none
-/// holds a page now (a later read faults, and the fault path names it from what holds it).
+fn drain_pending_locked(d: &Dir) -> Vec<(u64, [u32; 2])> {
+    let mut to_unname = Vec::new();
+    loop {
+        let ranges = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+        if ranges.is_empty() {
+            break;
+        }
+        for (va, len) in ranges {
+            rename_locked(d, va, len, &mut to_unname);
+        }
+    }
+    to_unname
+}
+
+/// The pages over `[va, va+len)` named again from known homes (registered + already-opened),
+/// or queued for deferred unnaming where none holds a page now.
 fn rename(d: &Dir, va: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let _one = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+    let to_unname = {
+        let _one = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        rename_locked(d, va, len, &mut out);
+        out
+    };
+    (d.defer_unname)(d, to_unname);
+}
+
+fn rename_locked(d: &Dir, va: usize, len: usize, to_unname: &mut Vec<(u64, [u32; 2])>) {
+    if len == 0 {
+        return;
+    }
     let (first, last) = ((va >> 16) as u64, ((va + len - 1) >> 16) as u64);
     for page in first..=last.min(PAGES as u64 - 2) {
-        match mem::registered_covering(page << 16, 1 << 16) {
-            Some(h) if name(d, page, &h).is_ok() => {
-                AHEAD.hit();
+        match mem::known_covering(page << 16, 1 << 16) {
+            Some(h) => {
+                if let Ok(true) = name(d, page, &h) {
+                    AHEAD.hit();
+                }
             }
-            _ => {
-                let mut v = d.views.lock().unwrap_or_else(|e| e.into_inner());
-                let e = unsafe { *(d.dir_ptr as *const [u32; 2]).add(page as usize) };
+            None => {
+                let v = d.views.lock().unwrap_or_else(|e| e.into_inner());
+                let e = v.shadow[page as usize];
                 if e != [0, 0] {
-                    set_entry(d, &mut v, page, [0, 0]);
-                    UNNAMED.hit();
+                    to_unname.push((page, e));
                 }
             }
         }
@@ -262,7 +376,7 @@ pub(crate) fn empty_rt_table() -> Option<u64> {
 }
 
 pub(crate) fn empty_registry(dev: &ID3D12Device) -> Option<(ID3D12Resource, u64)> {
-    buffer(dev, 1 << 16, false).map(|(r, _, va)| (r, va))
+    buffer(dev, 1 << 16, false).map(|(r, _, va, _)| (r, va))
 }
 
 /// At a bind of a program reading title memory: (directory address, faults address, view
@@ -271,11 +385,34 @@ pub(crate) fn bind() -> Option<(u64, u64, u32)> {
     let d = dir()?;
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
     let now = host::meter::presents();
-    rename_pending(d);
-    if LAST.swap(now, Relaxed) != now {
-        read_faults(d);
+    if ANY_PENDING.load(Acquire) || LAST.load(Relaxed) != now || NAMING_BUSY.load(Acquire) != 0 {
+        struct BusyGuard;
+        impl Drop for BusyGuard {
+            fn drop(&mut self) {
+                NAMING_BUSY.fetch_sub(1, AcqRel);
+            }
+        }
+        NAMING_BUSY.fetch_add(1, AcqRel);
+        let _busy = BusyGuard;
+        let to_unname = {
+            let _one = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut unname = if ANY_PENDING.swap(false, AcqRel) {
+                drain_pending_locked(d)
+            } else {
+                Vec::new()
+            };
+            if LAST.swap(now, AcqRel) != now {
+                read_faults_locked(d);
+                if ANY_PENDING.swap(false, AcqRel) {
+                    unname.extend(drain_pending_locked(d));
+                }
+            }
+            unname
+        };
+        drop(_busy);
+        (d.defer_unname)(d, to_unname);
     }
-    Some((d.dir_va, d.faults_va, d.count.load(Relaxed)))
+    Some((d.dir_va, d.faults_va, d.count.load(Acquire)))
 }
 
 /// The pages the programs found missing: named from mem's homes, the words cleared. Lane H's
@@ -284,12 +421,13 @@ pub(crate) fn bind() -> Option<(u64, u64, u32)> {
 /// program's root view) and the instruction's byte offset at p + 8192. Plain stores: the last
 /// writer of a slot wins, so the page is taken from the slot, not from its index.
 // ponytail: read while the card may still write (hints: a page seen late is named a frame later).
-fn read_faults(d: &Dir) {
+fn read_faults_locked(d: &Dir) {
     let f = unsafe { std::slice::from_raw_parts_mut(d.faults_ptr as *mut u32, 12288) };
     if f[0] != 0 {
         SINK.hit();
         f[0] = 0;
     }
+    let diag = diag_on();
     let mut any = false;
     let mut faulted = 0;
     for p in 1..4096 {
@@ -299,7 +437,29 @@ fn read_faults(d: &Dir) {
         }
         any = true;
         faulted += 1;
-        if let Err(why) = page_in(d, page as u64) {
+        let existing = if (page as usize) < PAGES {
+            d.views.lock().unwrap_or_else(|e| e.into_inner()).shadow[page as usize]
+        } else {
+            [0, 0]
+        };
+        let res = page_in_locked(d, page as u64, existing);
+        if diag && DIAG_LINES.fetch_add(1, Relaxed) < 256 {
+            let va = (page as usize) << 16;
+            let reg = mem::region_what_at(va);
+            let kind = ["?", "ray-node", "computed-va", "spilled-root"][(note & 3) as usize];
+            let status = match res {
+                Ok(src) => src,
+                Err(why) => why,
+            };
+            host::log!(
+                "gfx: memdir-diag fault page={page:#x} va={va:#x} region={reg} existing=[{},{:#x}] views={} status={status} pipeline={} ({kind}) site={site:#x}",
+                existing[0],
+                existing[1],
+                d.count.load(Acquire),
+                note >> 2
+            );
+        }
+        if let Err(why) = res {
             if UNSERVED_LINES.fetch_add(1, Relaxed) < 16 {
                 host::log!("gfx: title-memory page {page:#x} ({why}) asked by pipeline {} ({}) at byte {site:#x} of its program", note >> 2, ["?", "a ray structure node", "data at a computed address", "a spilled program's root view"][(note & 3) as usize]);
             }
@@ -312,22 +472,52 @@ fn read_faults(d: &Dir) {
     }
 }
 
-/// A page named in the directory, or why not.
-fn page_in(d: &Dir, page: u64) -> Result<(), &'static str> {
+/// A page named in the directory (along with any unnamed sibling pages in the same newly-opened
+/// slab or home span), or why not. Caller holds `NAMING`.
+fn page_in_locked(d: &Dir, page: u64, existing: [u32; 2]) -> Result<&'static str, &'static str> {
     if page as usize >= PAGES - 1 {
         return Err("past the directory");
     }
-    let Some(h) = mem::home_covering(page << 16, 1 << 16, mem::Access::Write) else {
+    if existing[0] != 0 {
+        ALREADY_MAPPED.hit();
+        return Ok("ALREADY");
+    }
+    let Some((h, span_base, span_len, src)) = mem::home_covering_for_dir(page << 16, 1 << 16) else {
         NO_HOME.hit();
         return Err("no buffer home holds all of it");
     };
-    name(d, page, &h)?;
+    let _ = name(d, page, &h)?;
     PAGED.hit();
-    Ok(())
+    // Eagerly populate unnamed sibling 64 KiB pages within the same resolved slab/home span
+    // (capped at 256 MiB so an OUTER 4 GiB window is never rescanned on a single fault).
+    if span_len > (1 << 16) && span_len <= (256 << 20) {
+        let first = (span_base.next_multiple_of(1 << 16) >> 16) as u64;
+        let end = span_base.saturating_add(span_len);
+        if end >= (1 << 16) {
+            let last = (((end - (1 << 16)) >> 16) as u64).min(PAGES as u64 - 2);
+            for sib in first..=last {
+                if sib == page {
+                    continue;
+                }
+                let already = d.views.lock().unwrap_or_else(|e| e.into_inner()).shadow[sib as usize][0] != 0;
+                if already {
+                    continue;
+                }
+                if let Some(sh) = mem::known_covering(sib << 16, 1 << 16) {
+                    if let Ok(true) = name(d, sib, &sh) {
+                        AHEAD.hit();
+                        SIBLINGS_NAMED.hit();
+                    }
+                }
+            }
+        }
+    }
+    Ok(src)
 }
 
 /// Page `page` named in the directory as the bytes of home `h`, or why not.
-fn name(d: &Dir, page: u64, h: &mem::GpuHome) -> Result<(), &'static str> {
+/// Returns `Ok(true)` if the directory entry changed.
+fn name(d: &Dir, page: u64, h: &mem::GpuHome) -> Result<bool, &'static str> {
     let rd = unsafe { h.resource.GetDesc() };
     if rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || rd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         NOT_WRITABLE.hit();
@@ -345,7 +535,7 @@ fn name(d: &Dir, page: u64, h: &mem::GpuHome) -> Result<(), &'static str> {
         Some(&n) => n,
         None => {
             let reuse = FREE.lock().unwrap_or_else(|e| e.into_inner()).pop();
-            let n = reuse.unwrap_or(d.count.load(Relaxed) + 1);
+            let n = reuse.unwrap_or(d.count.load(Acquire) + 1);
             if n > VIEWS {
                 if VIEWS_FULL.hit() == 1 {
                     host::log!("gfx: the title-memory directory's {VIEWS} views are all taken: pages of further homes stay unnamed (counted)");
@@ -366,14 +556,13 @@ fn name(d: &Dir, page: u64, h: &mem::GpuHome) -> Result<(), &'static str> {
             v.slots[n as usize] = Some((key, h.resource.clone(), 0));
             v.by_key.insert(key, n);
             if reuse.is_none() {
-                d.count.store(n, Relaxed);
+                d.count.store(n, Release);
             }
             host::meter::gauge("gfx: title-memory directory views live", v.by_key.len() as f64);
             n
         }
     };
-    set_entry(d, &mut v, page, [n, (h.offset & 0xffff_ffff) as u32]);
-    Ok(())
+    Ok(set_entry(d, &mut v, page, [n, (h.offset & 0xffff_ffff) as u32]))
 }
 
 #[cfg(test)]
@@ -394,9 +583,9 @@ mod tests {
             d.unwrap()
         };
         use super::*;
-        let (_d, p, va) = buffer(&dev, PAGES as u64 * 8, false).expect("the directory");
+        let (_d, p, va, _) = buffer(&dev, PAGES as u64 * 8, false).expect("the directory");
         assert!(p != 0 && va != 0);
-        let (_f, p, va) = buffer(&dev, FAULT_DWORDS as u64 * 4, true).expect("the faults buffer, with unordered access");
+        let (_f, p, va, _) = buffer(&dev, FAULT_DWORDS as u64 * 4, true).expect("the faults buffer, with unordered access");
         assert!(p != 0 && va != 0);
     }
 
@@ -440,9 +629,24 @@ mod tests {
         fn let_go(_: ID3D12Resource, n: u32) {
             FREE.lock().unwrap().push(n);
         }
-        let (dir_res, dir_ptr, dir_va) = buffer(&dev, PAGES as u64 * 8, false).expect("the directory");
-        let (faults_res, faults_ptr, faults_va) = buffer(&dev, FAULT_DWORDS as u64 * 4, true).expect("the faults buffer");
-        let d = Dir { _dir: dir_res, dir_ptr, dir_va, _faults: faults_res, faults_ptr, faults_va, views: Mutex::new(Views::default()), count: AtomicU32::new(0), make_view: no_view, release: let_go };
+        fn unname_now(d: &Dir, pages: Vec<(u64, [u32; 2])>) {
+            apply_unname(d, &pages);
+        }
+        let (dir_res, dir_ptr, dir_va, _) = buffer(&dev, PAGES as u64 * 8, false).expect("the directory");
+        let (faults_res, faults_ptr, faults_va, _) = buffer(&dev, FAULT_DWORDS as u64 * 4, true).expect("the faults buffer");
+        let d = Dir {
+            _dir: dir_res,
+            dir_ptr,
+            dir_va,
+            _faults: faults_res,
+            faults_ptr,
+            faults_va,
+            views: Mutex::new(Views::new()),
+            count: AtomicU32::new(0),
+            make_view: no_view,
+            release: let_go,
+            defer_unname: unname_now,
+        };
         let entry = |p: u64| unsafe { *(d.dir_ptr as *const [u32; 2]).add(p as usize) };
         // A home at page P + its first 0x400 bytes skipped (the game's address 0x400 into the buffer).
         let va: usize = 0x12_3450_0000;
@@ -500,5 +704,139 @@ mod tests {
         assert_eq!(d.count.load(Relaxed), 2);
         mem::clear_home(va, 1 << 16);
         rename(&d, va, 1 << 16);
+    }
+
+    #[test]
+    fn deferred_unname_preserves_inflight_and_skips_stale_after_replace() {
+        use super::*;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        crate::debug_first();
+        let dev: ID3D12Device = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        };
+        let home = |bytes: u64| -> ID3D12Resource {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+            r.unwrap()
+        };
+        static QUEUED: Mutex<Vec<Vec<(u64, [u32; 2])>>> = Mutex::new(Vec::new());
+        fn defer_collect(_d: &Dir, pages: Vec<(u64, [u32; 2])>) {
+            if !pages.is_empty() {
+                QUEUED.lock().unwrap().push(pages);
+            }
+        }
+        fn no_view(_: &ID3D12Resource, _: u64, _: u64, _: u32) -> bool { true }
+        fn no_release(_: ID3D12Resource, _: u32) {}
+        let (dir_res, dir_ptr, dir_va, _) = buffer(&dev, PAGES as u64 * 8, false).unwrap();
+        let (faults_res, faults_ptr, faults_va, _) = buffer(&dev, FAULT_DWORDS as u64 * 4, true).unwrap();
+        let d = Dir {
+            _dir: dir_res, dir_ptr, dir_va, _faults: faults_res, faults_ptr, faults_va,
+            views: Mutex::new(Views::new()), count: AtomicU32::new(0),
+            make_view: no_view, release: no_release, defer_unname: defer_collect,
+        };
+        let entry = |p: u64| unsafe { *(d.dir_ptr as *const [u32; 2]).add(p as usize) };
+        let va: usize = 0x12_4000_0000;
+        let p = (va >> 16) as u64;
+        let r1 = home(2 << 16);
+        mem::set_home(va, 2 << 16, &r1, 0);
+        rename(&d, va, 2 << 16);
+        let e0 = entry(p);
+        let e1 = entry(p + 1);
+        assert_ne!(e0[0], 0);
+        assert_ne!(e1[0], 0);
+
+        // Clearing the home queues a deferred unname without immediately zeroing in-flight entries.
+        mem::clear_home(va, 2 << 16);
+        rename(&d, va, 2 << 16);
+        assert_eq!(entry(p), e0, "in-flight page 0 kept alive until deferred release");
+        assert_eq!(entry(p + 1), e1, "in-flight page 1 kept alive until deferred release");
+
+        // Replace page 0 with a new home before the deferred callback fires.
+        let r2 = home(1 << 16);
+        mem::set_home(va, 1 << 16, &r2, 0);
+        rename(&d, va, 1 << 16);
+        let e0_new = entry(p);
+        assert_ne!(e0_new, e0);
+
+        // Now fire the stale deferred unname: page 0 must keep r2, page 1 must become [0, 0].
+        let batches = std::mem::take(&mut *QUEUED.lock().unwrap());
+        for b in batches {
+            apply_unname(&d, &b);
+        }
+        assert_eq!(entry(p), e0_new, "stale deferred unname did not clobber replaced page 0");
+        assert_eq!(entry(p + 1), [0, 0], "deferred unname cleared unreplaced page 1");
+        mem::clear_home(va, 1 << 16);
+    }
+
+    #[test]
+    fn page_in_eagerly_names_whole_span_and_skips_already_mapped() {
+        use super::*;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        crate::debug_first();
+        let dev: ID3D12Device = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        };
+        let home = |bytes: u64| -> ID3D12Resource {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+            r.unwrap()
+        };
+        fn no_view(_: &ID3D12Resource, _: u64, _: u64, _: u32) -> bool { true }
+        fn no_release(_: ID3D12Resource, _: u32) {}
+        fn unname_now(d: &Dir, pages: Vec<(u64, [u32; 2])>) { apply_unname(d, &pages); }
+        let (dir_res, dir_ptr, dir_va, _) = buffer(&dev, PAGES as u64 * 8, false).unwrap();
+        let (faults_res, faults_ptr, faults_va, _) = buffer(&dev, FAULT_DWORDS as u64 * 4, true).unwrap();
+        let d = Dir {
+            _dir: dir_res, dir_ptr, dir_va, _faults: faults_res, faults_ptr, faults_va,
+            views: Mutex::new(Views::new()), count: AtomicU32::new(0),
+            make_view: no_view, release: no_release, defer_unname: unname_now,
+        };
+        let entry = |p: u64| unsafe { *(d.dir_ptr as *const [u32; 2]).add(p as usize) };
+        let va: usize = 0x12_5000_0000;
+        let p = (va >> 16) as u64;
+        let r = home(4 << 16);
+        mem::set_home(va, 4 << 16, &r, 0);
+
+        // Fault on page p+1 without calling rename first: all 4 pages of the span are populated.
+        let sibs_before = SIBLINGS_NAMED.get();
+        let res = {
+            let _one = NAMING.lock().unwrap();
+            page_in_locked(&d, p + 1, [0, 0])
+        };
+        assert_eq!(res, Ok("INNER"));
+        for k in 0..4 {
+            assert_eq!(entry(p + k)[1], (k as u32) * 0x10000, "page {k} named eagerly");
+            assert_ne!(entry(p + k)[0], 0);
+        }
+        assert!(SIBLINGS_NAMED.get() - sibs_before >= 3, "sibling pages named proactively");
+
+        // Faulting again on an already-mapped page hits ALREADY_MAPPED without re-paging.
+        let already_before = ALREADY_MAPPED.get();
+        let existing = entry(p + 2);
+        let res2 = {
+            let _one = NAMING.lock().unwrap();
+            page_in_locked(&d, p + 2, existing)
+        };
+        assert_eq!(res2, Ok("ALREADY"));
+        assert_eq!(ALREADY_MAPPED.get(), already_before + 1);
+        mem::clear_home(va, 4 << 16);
     }
 }

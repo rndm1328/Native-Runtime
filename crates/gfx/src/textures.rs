@@ -119,6 +119,8 @@ pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_vo
     let _ours = crate::ours_at(115, "list_copy_texture_region_85");
     crate::sched::before_work(this);
     COPIES.hit();
+    crate::still_home(unsafe { *(dst as *const *mut c_void) }, "a texture copy (slot 85) into");
+    crate::still_home(unsafe { *(src as *const *mut c_void) }, "a texture copy (slot 85) from");
     unsafe {
         let (d, s) = (real_location(dst), real_location(src));
         let (v, r) = pc::<List>(this);
@@ -126,8 +128,15 @@ pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_vo
             if !crate::copy_unlike(d, s) {
                 crate::note_placed_footprint_copy(dst);
                 let raw = |l: &D3D12_TEXTURE_COPY_LOCATION| l.pResource.as_ref().map_or(std::ptr::null_mut(), |p| windows::core::Interface::as_raw(p));
-                crate::states::read(this, raw(s), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
-                crate::states::write(this, raw(d), D3D12_RESOURCE_STATE_COPY_DEST.0);
+                let (dr, sr) = (raw(d), raw(s));
+                crate::states::read(this, sr, D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+                crate::states::write(this, dr, D3D12_RESOURCE_STATE_COPY_DEST.0);
+                crate::writers::touch(r, dr);
+                crate::note_list_alias_command(this, sr as usize, D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32);
+                crate::note_list_alias_command(this, dr as usize, D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32);
+                if !crate::depth_alias::is_tracked(dr as usize) {
+                    crate::note_shared_area_barrier(dr as usize);
+                }
                 (v.CopyTextureRegion)(r, d, x, y, z, s, bx);
             }
         }
@@ -157,17 +166,25 @@ pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, ds
     if crate::is_split(dst) || crate::is_split(src) {
         host::stop!("gfx: a whole-resource copy of a resource in parts (left out)", return);
     }
+    crate::still_home(dst, "a resource copy (slot 86) into");
+    crate::still_home(src, "a resource copy (slot 86) from");
     if crate::resources_unlike(real_of(dst), real_of(src)) {
         return;
     }
     crate::sched::before_work(this);
     crate::note_whole_buffer_copy(dst);
-    crate::note_shared_area_barrier(real_of(dst) as usize);
+    let (dr, sr) = (real_of(dst), real_of(src));
+    crate::note_list_alias_command(this, sr as usize, D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32);
+    crate::note_list_alias_command(this, dr as usize, D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32);
+    if !crate::depth_alias::is_tracked(dr as usize) {
+        crate::note_shared_area_barrier(dr as usize);
+    }
     unsafe {
         let (v, r) = pc::<List>(this);
-        crate::states::read(this, real_of(src), D3D12_RESOURCE_STATE_COPY_SOURCE.0);
-        crate::states::write(this, real_of(dst), D3D12_RESOURCE_STATE_COPY_DEST.0);
-        (v.CopyResource)(r, real_of(dst), real_of(src));
+        crate::states::read(this, sr, D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        crate::states::write(this, dr, D3D12_RESOURCE_STATE_COPY_DEST.0);
+        crate::writers::touch(r, dr);
+        (v.CopyResource)(r, dr, sr);
     }
 }
 

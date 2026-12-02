@@ -15,14 +15,15 @@ struct Live {
     gpu: u64,
     window: u64,
     card: Option<D3dCard>,
-    /// Range ids by (address, length, a texture's): a range is one bound span or one texture
-    /// level's (or tail's) bytes.
-    ids: HashMap<(u64, u64, bool), u64>,
+    /// Range ids by `(address, length, owner texture base VA or 0 for buffers)`: a range is one
+    /// bound span or one texture level's (or tail's) bytes. Including the owning texture's base VA
+    /// prevents range-ID collisions when two end-aligned textures share a mip-0 `(gpu, len)`.
+    ids: HashMap<(u64, u64, u64), u64>,
     /// The same table by id: a forgotten range's entry is found without walking every range
     /// (run az1: 55 s of 300 under the wire lock in that walk, once for each replaced texture).
-    keys: HashMap<u64, (u64, u64, bool)>,
-    /// Textures described before the device, described when it comes.
-    early: Vec<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1)>,
+    keys: HashMap<u64, (u64, u64, u64)>,
+    /// Textures described before the device, described when it comes (`(va, desc, min_mip)`).
+    early: Vec<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, u32)>,
     /// The last id given (ids are never given twice: the table shrinks).
     next_id: u64,
 }
@@ -813,7 +814,7 @@ fn forget(l: &mut Live) {
 
 /// The id table without the forgotten ids the card no longer holds a range for (an id the card
 /// took again stays), each found through `keys`.
-fn drop_ids(ids: &mut HashMap<(u64, u64, bool), u64>, keys: &mut HashMap<u64, (u64, u64, bool)>, gone: &std::collections::HashSet<u64>, held: impl Fn(u64) -> bool) {
+fn drop_ids(ids: &mut HashMap<(u64, u64, u64), u64>, keys: &mut HashMap<u64, (u64, u64, u64)>, gone: &std::collections::HashSet<u64>, held: impl Fn(u64) -> bool) {
     for &id in gone {
         if !held(id) {
             if let Some(k) = keys.remove(&id) {
@@ -824,7 +825,7 @@ fn drop_ids(ids: &mut HashMap<(u64, u64, bool), u64>, keys: &mut HashMap<u64, (u
 }
 
 /// The id of range `key`: its own, or the next one (ids are never given twice).
-fn id_of(ids: &mut HashMap<(u64, u64, bool), u64>, keys: &mut HashMap<u64, (u64, u64, bool)>, next: &mut u64, key: (u64, u64, bool)) -> u64 {
+fn id_of(ids: &mut HashMap<(u64, u64, u64), u64>, keys: &mut HashMap<u64, (u64, u64, u64)>, next: &mut u64, key: (u64, u64, u64)) -> u64 {
     *ids.entry(key).or_insert_with(|| {
         *next += 1;
         keys.insert(*next, key);
@@ -973,6 +974,7 @@ fn maintainer() {
     set_thread_known_prio(windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0);
     let mut last_watch = std::time::Instant::now();
     let mut last_compact_check = std::time::Instant::now();
+    let mut last_reclaim_check = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(10));
         let r = std::panic::catch_unwind(|| {
@@ -1009,7 +1011,17 @@ fn maintainer() {
             last_watch = std::time::Instant::now();
             let _ = std::panic::catch_unwind(watch_holds);
         }
-        if last_compact_check.elapsed() >= std::time::Duration::from_millis(500) {
+        if last_reclaim_check.elapsed() >= std::time::Duration::from_millis(250) {
+            last_reclaim_check = std::time::Instant::now();
+            let _ = std::panic::catch_unwind(|| {
+                if let Ok(mut g) = LIVE.try_lock() {
+                    if let Some(c) = g.as_mut().and_then(|l| l.card.as_mut()) {
+                        c.tick_reclaim();
+                    }
+                }
+            });
+        }
+        if last_compact_check.elapsed() >= std::time::Duration::from_millis(150) {
             last_compact_check = std::time::Instant::now();
             if std::panic::catch_unwind(maybe_compact).is_err() {
                 FLUSHER_PANICKED.hit();
@@ -1034,19 +1046,20 @@ fn build_compact_plan(plan: crate::card::CompactPlan) -> (Vec<(windows::Win32::G
     (premade_shells, premade_buf)
 }
 
-/// Opportunistic steady-state heap compaction on the flusher thread: checks sparsity via a
+/// Opportunistic steady-state heap compaction on the maintainer thread: checks sparsity via a
 /// non-blocking `try_lock`, creates any missing scratch reserved shells off `wire_lock`, and
-/// runs a bounded compaction pass under `wire_lock!()`.
+/// runs a bounded micro-slice pass under `wire_lock!(bg)`.
 fn maybe_compact() {
     let plan = {
         let Ok(mut g) = LIVE.try_lock() else { return };
         g.as_mut().and_then(|l| l.card.as_mut()).and_then(|c| c.plan_periodic_compact())
     };
     let Some(plan) = plan else { return };
+    let (do_tex, do_win) = (plan.do_tex, plan.do_win);
     let (premade_shells, premade_buf) = build_compact_plan(plan);
     let mut g = wire_lock!(bg);
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
-        c.run_periodic_compact(premade_shells, premade_buf);
+        c.run_periodic_compact(premade_shells, premade_buf, do_tex, do_win);
     }
 }
 
@@ -1459,8 +1472,8 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
                     *KNOWN.write().unwrap_or_else(|e| e.into_inner()) = Some(c.known());
                     *LIVE_TEX_PACER.lock().unwrap_or_else(|e| e.into_inner()) = c.tex_pacer();
                     l.card = Some(c);
-                    for (va, d) in std::mem::take(&mut l.early) {
-                        describe_texture(l, va, d, None).dispatch();
+                    for (va, d, min_mip) in std::mem::take(&mut l.early) {
+                        describe_texture(l, va, d, min_mip, None).dispatch();
                     }
                 }
                 Err(e) => host::log!("stream: the card's copy queue refused: {e}"),
@@ -1567,7 +1580,7 @@ fn on_gpu_use(u: gfx::GpuUse) {
                         }
                     }
                     Some(c) => {
-                        let id = id_of(&mut l.ids, &mut l.keys, &mut l.next_id, (va, len, false));
+                        let id = id_of(&mut l.ids, &mut l.keys, &mut l.next_id, (va, len, 0));
                         let filled = l.pool.fill_range(va, len, c);
                         l.pool.describe(id, va, len, &at, c);
                         if filled {
@@ -1575,7 +1588,7 @@ fn on_gpu_use(u: gfx::GpuUse) {
                         }
                     }
                     None => {
-                        let id = id_of(&mut l.ids, &mut l.keys, &mut l.next_id, (va, len, false));
+                        let id = id_of(&mut l.ids, &mut l.keys, &mut l.next_id, (va, len, 0));
                         l.pool.describe(id, va, len, &at, &mut NoCard);
                     }
                 }
@@ -1583,7 +1596,7 @@ fn on_gpu_use(u: gfx::GpuUse) {
             };
             work.dispatch();
         }
-        gfx::GpuUse::Texture { va, desc } => {
+        gfx::GpuUse::Texture { va, desc, min_mip } => {
             // A view at address 0 has no texture (unbound on the console too); record it without
             // acquiring `wire_lock`.
             if va == 0 {
@@ -1591,9 +1604,9 @@ fn on_gpu_use(u: gfx::GpuUse) {
                 crate::ledger::made(0, crate::ledger::Route::Unbound, crate::card::desc_tuple(&desc), 0, crate::ledger::Proof::None);
                 return;
             }
-            // A description the card has already answered "the texture is there" for, the texture
-            // unchanged since: nothing to do, and no lock taken (card.rs `Known`).
-            if known_on() && KNOWN.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.has(va, &desc)) {
+            // A description the card has already answered "the texture is there" for at `min_mip`
+            // or finer, the texture unchanged since: nothing to do, and no lock taken (card.rs `Known`).
+            if known_on() && KNOWN.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.has(va, &desc, min_mip)) {
                 KNOWN_USES.hit();
                 return;
             }
@@ -1602,10 +1615,10 @@ fn on_gpu_use(u: gfx::GpuUse) {
             let mut pre = {
                 let mut g = wire_lock!();
                 let Some(l) = live(&mut g) else { return };
-                match premake(l, va, &desc) {
+                match premake(l, va, &desc, min_mip) {
                     crate::card::Pre::Nothing => return,
                     crate::card::Pre::Here => {
-                        let work = describe_texture(l, va, desc, None);
+                        let work = describe_texture(l, va, desc, min_mip, None);
                         drop(g);
                         work.dispatch();
                         return;
@@ -1649,14 +1662,14 @@ fn on_gpu_use(u: gfx::GpuUse) {
                                 }
                             }
                             if attempt == 0 {
-                                match premake(l, va, &desc) {
+                                match premake(l, va, &desc, min_mip) {
                                     crate::card::Pre::Nothing => {
                                         drop(g);
                                         drop(_flight);
                                         return;
                                     }
                                     crate::card::Pre::Here => {
-                                        let work = describe_texture(l, va, desc, None);
+                                        let work = describe_texture(l, va, desc, min_mip, None);
                                         drop(g);
                                         drop(_flight);
                                         work.dispatch();
@@ -1665,7 +1678,7 @@ fn on_gpu_use(u: gfx::GpuUse) {
                                     other => Some(other),
                                 }
                             } else {
-                                let work = describe_texture(l, va, desc, None);
+                                let work = describe_texture(l, va, desc, min_mip, None);
                                 drop(g);
                                 drop(_flight);
                                 work.dispatch();
@@ -1682,7 +1695,7 @@ fn on_gpu_use(u: gfx::GpuUse) {
                         let work = {
                             let mut g = wire_lock!();
                             let Some(l) = live(&mut g) else { return };
-                            describe_texture(l, va, desc, made)
+                            describe_texture(l, va, desc, min_mip, made)
                         };
                         work.dispatch();
                         return;
@@ -1702,17 +1715,17 @@ static EARLY: host::Counter = host::Counter::new("stream: textures described bef
 /// described when the card comes (audit B3).
 /// What a description at `va` needs (`D3dCard::texture_premake`), for the window's textures only:
 /// before the device, at address 0 and outside the window, all of it is done under the lock.
-fn premake(l: &mut Live, va: u64, desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) -> crate::card::Pre {
+fn premake(l: &mut Live, va: u64, desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, min_mip: u32) -> crate::card::Pre {
     match l.card.as_mut() {
-        Some(c) if va != 0 && (l.gpu..l.gpu + l.window).contains(&va) => c.texture_premake(va, desc),
+        Some(c) if va != 0 && (l.gpu..l.gpu + l.window).contains(&va) => c.texture_premake_mip(va, desc, min_mip),
         _ => crate::card::Pre::Here,
     }
 }
 
-fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, premade: Option<crate::card::Premade>) -> PendingWork {
+fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, min_mip: u32, premade: Option<crate::card::Premade>) -> PendingWork {
     let Some(c) = l.card.as_mut() else {
         EARLY.hit();
-        l.early.push((va, desc));
+        l.early.push((va, desc, min_mip));
         return PendingWork::empty();
     };
     // A view at address 0: no texture (the game makes some before their array is placed); the
@@ -1730,7 +1743,7 @@ fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direc
     }
     let (ids, keys, next) = (&mut l.ids, &mut l.keys, &mut l.next_id);
     let t0 = std::time::Instant::now();
-    let ranges = c.texture_with(va, &desc, &mut |gpu, len| id_of(ids, keys, next, (gpu, len, true)), premade);
+    let ranges = c.texture_with_mip(va, &desc, min_mip, &mut |gpu, len| id_of(ids, keys, next, (gpu, len, va)), premade);
     let t1 = std::time::Instant::now();
     // A replaced texture's ranges go before the new ones are described (an id the new
     // texture took again is described afresh).
@@ -2053,8 +2066,14 @@ fn fill_and_finish_plans(caller: Caller, plans: Vec<crate::card::WholePlan>, at_
                 return None;
             }
             let (mut j, at, len) = plan.make()?;
-            // SAFETY: readable just now; the game's own bytes.
-            j.fill(unsafe { std::slice::from_raw_parts(at as *const u8, len) });
+            // SAFETY: readable just now; the game's own bytes. Bulk-stage write-combined ranges
+            // with AVX2 MOVNTDQA so scattered detile reads hit L1/L2 cache instead of PCIe.
+            let staged = unsafe { crate::readback::stage_wc_bytes(at as usize, len) };
+            let src = match staged.as_deref() {
+                Some(buf) => buf,
+                None => unsafe { std::slice::from_raw_parts(at as *const u8, len) },
+            };
+            j.fill(src);
             Some(j)
         })
         .collect();
@@ -2830,7 +2849,7 @@ mod tests {
         let game = std::thread::spawn(move || {
             on_gpu_use(gfx::GpuUse::Buffer { va: tile as u64 + 0x100, len: 2048 });
             let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
-            on_gpu_use(gfx::GpuUse::Texture { va: (gpu + 12 * mem::PAGE) as u64, desc });
+            on_gpu_use(gfx::GpuUse::Texture { va: (gpu + 12 * mem::PAGE) as u64, desc, min_mip: 0 });
             done.send(()).unwrap();
         });
         assert!(seen.recv_timeout(std::time::Duration::from_secs(20)).is_ok(), "the game's thread stood in on_gpu_use behind the blocked card call");
@@ -2910,7 +2929,7 @@ mod tests {
         let game = std::thread::spawn(move || {
             let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
             let t = std::time::Instant::now();
-            on_gpu_use(gfx::GpuUse::Texture { va: (gpu + 14 * mem::PAGE) as u64, desc });
+            on_gpu_use(gfx::GpuUse::Texture { va: (gpu + 14 * mem::PAGE) as u64, desc, min_mip: 0 });
             on_gpu_use(gfx::GpuUse::Buffer { va: (gpu + 15 * mem::PAGE) as u64, len: 4096 });
             done.send(t.elapsed()).unwrap();
         });
@@ -3003,7 +3022,7 @@ mod tests {
             .name("held premake".into())
             .spawn(move || {
                 let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT(0x105), ..Default::default() };
-                on_gpu_use(gfx::GpuUse::Texture { va, desc });
+                on_gpu_use(gfx::GpuUse::Texture { va, desc, min_mip: 0 });
             })
             .unwrap();
         let t = std::time::Instant::now();
@@ -3166,16 +3185,22 @@ mod id_tests {
     #[test]
     fn forgotten_ids_leave_the_table_by_their_own_entry() {
         let (mut ids, mut keys, mut next) = (HashMap::new(), HashMap::new(), 0u64);
-        let a = id_of(&mut ids, &mut keys, &mut next, (0x1000, 0x100, true));
-        let b = id_of(&mut ids, &mut keys, &mut next, (0x2000, 0x100, true));
-        let c = id_of(&mut ids, &mut keys, &mut next, (0x3000, 0x40, false));
-        assert_eq!((a, b, c), (1, 2, 3));
-        assert_eq!(id_of(&mut ids, &mut keys, &mut next, (0x1000, 0x100, true)), a, "a known range keeps its id");
+        let a = id_of(&mut ids, &mut keys, &mut next, (0x1000, 0x100, 0x1000));
+        let b = id_of(&mut ids, &mut keys, &mut next, (0x2000, 0x100, 0x2000));
+        let c = id_of(&mut ids, &mut keys, &mut next, (0x3000, 0x40, 0));
+        // Distinct textures sharing the same `(gpu, len)` mip span get distinct range IDs (Step 3A).
+        let a_other = id_of(&mut ids, &mut keys, &mut next, (0x1000, 0x100, 0x1800));
+        assert_eq!((a, b, c, a_other), (1, 2, 3, 4));
+        assert_eq!(id_of(&mut ids, &mut keys, &mut next, (0x1000, 0x100, 0x1000)), a, "a known range keeps its id");
         let gone: std::collections::HashSet<u64> = [a, b].into_iter().collect();
         drop_ids(&mut ids, &mut keys, &gone, |id| id == b);
-        assert!(!ids.contains_key(&(0x1000, 0x100, true)) && !keys.contains_key(&a), "forgotten and not held: gone from both");
-        assert_eq!((ids.get(&(0x2000, 0x100, true)), ids.get(&(0x3000, 0x40, false))), (Some(&b), Some(&c)), "held again, and never forgotten: kept");
+        assert!(!ids.contains_key(&(0x1000, 0x100, 0x1000)) && !keys.contains_key(&a), "forgotten and not held: gone from both");
+        assert_eq!(
+            (ids.get(&(0x2000, 0x100, 0x2000)), ids.get(&(0x3000, 0x40, 0)), ids.get(&(0x1000, 0x100, 0x1800))),
+            (Some(&b), Some(&c), Some(&a_other)),
+            "held again, never forgotten, and distinct-owner range: kept"
+        );
         assert_eq!(ids.len(), keys.len());
-        assert_eq!(id_of(&mut ids, &mut keys, &mut next, (0x1000, 0x100, true)), 4, "described again: a new id");
+        assert_eq!(id_of(&mut ids, &mut keys, &mut next, (0x1000, 0x100, 0x1000)), 5, "described again: a new id");
     }
 }

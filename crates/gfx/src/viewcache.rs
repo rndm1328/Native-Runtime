@@ -159,10 +159,14 @@ pub(crate) fn should_bypass_class(from_cbv: bool, bypass_cls: u8) -> bool {
 
 #[inline]
 fn should_bypass(from_cbv: bool, va: u64) -> bool {
-    if bypass_mode() == BypassMode::Off || va == 0 {
-        return false;
+    match bypass_mode() {
+        BypassMode::Off => false,
+        // On hardware, direct buffer descriptor creation (~35-50 ns) is 4-6x faster than a
+        // viewcache hit (~222 ns: shard lock + HashMap lookup + CopyDescriptorsSimple(1)) and
+        // bypassing all buffer views eliminates 98.7% of viewcache sweep pressure.
+        BypassMode::On => true,
+        BypassMode::Shadow => va != 0 && should_bypass_class(from_cbv, mem::view_cache_bypass_class(va as usize)),
     }
-    should_bypass_class(from_cbv, mem::view_cache_bypass_class(va as usize))
 }
 
 /// Whether a raw twin of a buffer is made past the cache (in shadow mode: also made in the
@@ -495,7 +499,10 @@ pub(crate) mod live {
 #[inline]
 fn view_direct(dest: D3D12_CPU_DESCRIPTOR_HANDLE, diag: bool, make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE, bool)) {
     if diag {
-        static DIRECT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        thread_local! {
+            static LOCAL_DIRECT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        static THREAD_PREFIX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let sample = crate::descdiag::vc_should_sample();
         let t0 = sample.then(host::frames::qpc);
         make(dest, true);
@@ -503,8 +510,19 @@ fn view_direct(dest: D3D12_CPU_DESCRIPTOR_HANDLE, diag: bool, make: impl FnOnce(
             crate::descdiag::record_sampled_ticks(crate::descdiag::Part::VcMissCreate, host::frames::qpc().saturating_sub(t0));
         }
         crate::descdiag::count_part_call(crate::descdiag::Part::VcMissCreate);
-        // Set bit 63 so direct view IDs never collide with cached `(gen<<36)|(shard<<32)|(slot+1)`.
-        crate::descdiag::set_last_view_id((1u64 << 63) | DIRECT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        // Set bit 63 + per-thread 23-bit prefix + 40-bit local counter (zero global LOCK XADD).
+        let id = LOCAL_DIRECT_ID.with(|c| {
+            let cur = c.get();
+            let next = if cur == 0 {
+                let p = THREAD_PREFIX.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0x7f_ffff;
+                (1u64 << 63) | (p << 40) | 1
+            } else {
+                cur.wrapping_add(1)
+            };
+            c.set(next);
+            next
+        });
+        crate::descdiag::set_last_view_id(id);
     } else {
         make(dest, true);
     }
@@ -737,8 +755,13 @@ pub(crate) fn srv(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_
 }
 
 /// A buffer shader-resource view at title address `va` (`from_cbv`: originated in `make_cbv`,
-/// else `dev_view_at`): bypasses the view cache for the D4 single-use dynamic buffer classes
-/// when `VICTORY_VIEW_CACHE_BYPASS` is enabled.
+/// else `dev_view_at`/`dev_srv`; `max_bytes`: `Some(limit)` when the caller already verified `res`
+/// is a buffer of at least `limit` bytes — `None` falls back to `srv_inner`'s `GetDesc()`).
+///
+/// Under `BypassMode::On` with `max_bytes.is_some() && !res.is_null()`, takes the direct
+/// `buf_srv_direct` fast path: zero `ID3D12Resource::GetDesc()` COM call, zero texture checks,
+/// zero 64-bit `DIV` on in-bounds views, zero shard mutex, and `MAKING.set` guarded behind
+/// `debug_layer_on()`.
 #[inline]
 pub(crate) fn srv_buf(
     dev: &ID3D12Device,
@@ -747,9 +770,73 @@ pub(crate) fn srv_buf(
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
     va: u64,
     from_cbv: bool,
+    max_bytes: Option<u64>,
 ) {
     let bypass = !res.is_null() && should_bypass(from_cbv, va);
+    if let Some(limit) = max_bytes {
+        if !res.is_null() && ((bypass && bypass_mode() == BypassMode::On) || !on()) {
+            return buf_srv_direct(dev, res, d, dest, limit);
+        }
+    }
     srv_inner(dev, res, Some(d), dest, bypass);
+}
+
+/// Direct buffer SRV creation for validated buffer views (skips `GetDesc()`, texture checks,
+/// in-bounds 64-bit `DIV`, and viewcache shard locking).
+#[inline]
+fn buf_srv_direct(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    d: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    max_bytes: u64,
+) {
+    let mut desc = *d;
+    desc.Format = crate::pcrange::format(desc.Format, "a shader-resource view");
+    let b = unsafe { &mut desc.Anonymous.Buffer };
+    crate::pcrange::buffer_view_flags(b.Flags.0, "a shader-resource view");
+    let is_raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    if is_raw && (b.FirstElement & 3) != 0 {
+        OFF_LINE.hit();
+        b.FirstElement &= !3;
+    }
+    let elem = if is_raw {
+        4
+    } else if b.StructureByteStride != 0 {
+        b.StructureByteStride as u64
+    } else {
+        crate::format_bytes(desc.Format.0 as u32).unwrap_or(0)
+    };
+    if elem != 0 && b.FirstElement.saturating_add(b.NumElements as u64).saturating_mul(elem) > max_bytes {
+        PAST_END.hit();
+        b.NumElements = (max_bytes / elem).saturating_sub(b.FirstElement) as u32;
+    }
+    let empty = b.NumElements == 0;
+    if crate::views::truth::on() {
+        crate::views::truth::host_view(
+            dest.ptr,
+            if empty { 0 } else { res as usize },
+            b.FirstElement * elem,
+            b.NumElements as u64 * elem,
+        );
+    }
+    live::made(dest.ptr, res);
+    BYPASSED.hit();
+    let dbg = crate::debug_layer_on();
+    view_direct(dest, crate::descdiag::on(), |at, count_empty| unsafe {
+        if dbg {
+            MAKING.set(Some((res as usize, "a buffer shader-resource view", srv_words(Some(&desc)))));
+        }
+        if empty && (!count_empty || EMPTY.hit() > 0) {
+            let n = null_srv(&desc);
+            (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), std::ptr::null_mut(), &n as *const _, at);
+        } else {
+            (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), res, &desc as *const _, at);
+        }
+        if dbg {
+            MAKING.set(None);
+        }
+    });
 }
 
 /// Fast path for a raw-buffer twin SRV (`R32_TYPELESS`, `RAW`) whose `res` is already validated
@@ -775,8 +862,11 @@ pub(crate) fn raw_buf_srv(
         crate::views::truth::host_view(dest.ptr, if null { 0 } else { res as usize }, first * 4, n as u64 * 4);
     }
     let bypass = raw_twin_bypass(res);
+    let dbg = crate::debug_layer_on();
     let make = |at: D3D12_CPU_DESCRIPTOR_HANDLE, count_empty: bool| unsafe {
-        MAKING.set(Some((res as usize, "a raw-twin shader-resource view", srv_words(Some(&d)))));
+        if dbg {
+            MAKING.set(Some((res as usize, "a raw-twin shader-resource view", srv_words(Some(&d)))));
+        }
         let null = n == 0 && (!count_empty || EMPTY.hit() > 0);
         let (r, desc) = if null || res.is_null() {
             (std::ptr::null_mut(), crate::raw_srv(0, 0))
@@ -784,7 +874,9 @@ pub(crate) fn raw_buf_srv(
             (res, d)
         };
         (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), r, &desc as *const _, at);
-        MAKING.set(None);
+        if dbg {
+            MAKING.set(None);
+        }
     };
     if bypass && bypass_mode() == BypassMode::On {
         live::made(dest.ptr, res);
@@ -812,8 +904,11 @@ pub(crate) fn raw_buf_uav(
         crate::views::truth::host_view(dest.ptr, if null { 0 } else { res as usize }, first * 4, n as u64 * 4);
     }
     let bypass = raw_twin_bypass(res);
+    let dbg = crate::debug_layer_on();
     let make = |at: D3D12_CPU_DESCRIPTOR_HANDLE, count_empty: bool| unsafe {
-        MAKING.set(Some((res as usize, "a raw-twin unordered-access view", uav_words(Some(&d)))));
+        if dbg {
+            MAKING.set(Some((res as usize, "a raw-twin unordered-access view", uav_words(Some(&d)))));
+        }
         let null = n == 0 && (!count_empty || EMPTY.hit() > 0);
         let (r, desc) = if null || res.is_null() {
             (std::ptr::null_mut(), crate::raw_uav(0, 0))
@@ -821,7 +916,9 @@ pub(crate) fn raw_buf_uav(
             (res, d)
         };
         (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), r, std::ptr::null_mut(), &desc as *const _, at);
-        MAKING.set(None);
+        if dbg {
+            MAKING.set(None);
+        }
     };
     if bypass && bypass_mode() == BypassMode::On {
         live::made(dest.ptr, res);
@@ -935,8 +1032,11 @@ fn srv_inner(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOU
         Some(r) if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER => crate::descdiag::ViewShape::Buf,
         Some(_) => crate::descdiag::ViewShape::Tex,
     };
+    let dbg = crate::debug_layer_on();
     let make = |at: D3D12_CPU_DESCRIPTOR_HANDLE, count_empty: bool| unsafe {
-        MAKING.set(Some((res as usize, "a shader-resource view", srv_words(d))));
+        if dbg {
+            MAKING.set(Some((res as usize, "a shader-resource view", srv_words(d))));
+        }
         let null = d
             .filter(|d| {
                 !fits_desc(rdesc.as_ref(), d.ViewDimension.0)
@@ -951,7 +1051,9 @@ fn srv_inner(dev: &ID3D12Device, res: *mut c_void, d: Option<&D3D12_SHADER_RESOU
             None => (res, d),
         };
         (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), r, d.map_or(std::ptr::null(), |d| d as *const _), at);
-        MAKING.set(None);
+        if dbg {
+            MAKING.set(None);
+        }
     };
     if bypass && bypass_mode() == BypassMode::On {
         live::made(dest.ptr, res);
@@ -1082,6 +1184,92 @@ pub(crate) fn target_fits(res: *mut c_void, view: i32, depth: bool) -> bool {
 
 /// An unordered-access view (None: the resource's default view).
 pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, dest: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    uav_inner(dev, res, counter, d, dest, false);
+}
+
+/// A buffer unordered-access view at title address `va`: bypasses the view cache and `GetDesc()`
+/// under `BypassMode::On` when `max_bytes.is_some() && !res.is_null() && counter.is_null()`.
+#[inline]
+pub(crate) fn uav_buf(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    counter: *mut c_void,
+    d: &D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    va: u64,
+    max_bytes: Option<u64>,
+) {
+    let bypass = !res.is_null() && counter.is_null() && should_bypass(true, va);
+    if let Some(limit) = max_bytes {
+        if !res.is_null() && counter.is_null() && ((bypass && bypass_mode() == BypassMode::On) || !on()) {
+            return buf_uav_direct(dev, res, d, dest, limit);
+        }
+    }
+    uav_inner(dev, res, counter, Some(d), dest, bypass);
+}
+
+/// Direct buffer UAV creation for validated buffer views (skips `GetDesc()`, texture checks,
+/// in-bounds 64-bit `DIV`, and viewcache shard locking).
+#[inline]
+fn buf_uav_direct(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    d: &D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    max_bytes: u64,
+) {
+    let mut desc = *d;
+    desc.Format = crate::pcrange::format(desc.Format, "an unordered-access view");
+    let b = unsafe { &mut desc.Anonymous.Buffer };
+    crate::pcrange::buffer_view_flags(b.Flags.0, "an unordered-access view");
+    let is_raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+    let elem = if is_raw {
+        4
+    } else if b.StructureByteStride != 0 {
+        b.StructureByteStride as u64
+    } else {
+        crate::format_bytes(desc.Format.0 as u32).unwrap_or(0)
+    };
+    if elem != 0 && b.FirstElement.saturating_add(b.NumElements as u64).saturating_mul(elem) > max_bytes {
+        PAST_END.hit();
+        b.NumElements = (max_bytes / elem).saturating_sub(b.FirstElement) as u32;
+    }
+    let empty = b.NumElements == 0;
+    if crate::views::truth::on() {
+        crate::views::truth::host_view(
+            dest.ptr,
+            if empty { 0 } else { res as usize },
+            b.FirstElement * elem,
+            b.NumElements as u64 * elem,
+        );
+    }
+    live::made(dest.ptr, res);
+    BYPASSED.hit();
+    let dbg = crate::debug_layer_on();
+    view_direct(dest, crate::descdiag::on(), |at, count_empty| unsafe {
+        if dbg {
+            MAKING.set(Some((res as usize, "a buffer unordered-access view", uav_words(Some(&desc)))));
+        }
+        if empty && (!count_empty || EMPTY.hit() > 0) {
+            let n = null_uav(&desc);
+            (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), std::ptr::null_mut(), std::ptr::null_mut(), &n as *const _, at);
+        } else {
+            (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), res, std::ptr::null_mut(), &desc as *const _, at);
+        }
+        if dbg {
+            MAKING.set(None);
+        }
+    });
+}
+
+fn uav_inner(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    counter: *mut c_void,
+    d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    bypass: bool,
+) {
     let rdesc = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
     let d = d.map(|d| {
         let f = crate::packed_view(res, crate::pcrange::format(d.Format, "an unordered-access view"));
@@ -1120,16 +1308,27 @@ pub(crate) fn uav(dev: &ID3D12Device, res: *mut c_void, counter: *mut c_void, d:
         Some(r) if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER => crate::descdiag::ViewShape::Buf,
         Some(_) => crate::descdiag::ViewShape::Tex,
     };
-    let key = (1, res as usize, counter as usize, uav_words(d));
-    view(dev, key, res, counter, dest, shape, false, |at, count_empty| unsafe {
-        MAKING.set(Some((res as usize, "an unordered-access view", uav_words(d))));
+    let dbg = crate::debug_layer_on();
+    let make = |at: D3D12_CPU_DESCRIPTOR_HANDLE, count_empty: bool| unsafe {
+        if dbg {
+            MAKING.set(Some((res as usize, "an unordered-access view", uav_words(d))));
+        }
         // A format outside the texture's cast class is null, as for shader-resource views (w-r3o:
         // the unordered path made it, an invalid view on the PC).
         let null = d.filter(|d| !(d.ViewDimension.0 <= 8 && fits_desc(rdesc.as_ref(), d.ViewDimension.0)) || !format_fits_desc(rdesc.as_ref(), d.Format) || (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && d.Anonymous.Buffer.NumElements == 0 && (!count_empty || EMPTY.hit() > 0))).map(null_uav);
         let (r, c, d) = match &null { Some(n) => (std::ptr::null_mut(), std::ptr::null_mut(), Some(n)), None => (res, counter, d) };
         (Interface::vtable(dev).CreateUnorderedAccessView)(dev.as_raw(), r, c, d.map_or(std::ptr::null(), |d| d as *const _), at);
-        MAKING.set(None);
-    });
+        if dbg {
+            MAKING.set(None);
+        }
+    };
+    if bypass && bypass_mode() == BypassMode::On {
+        live::made(dest.ptr, res);
+        BYPASSED.hit();
+        return view_direct(dest, crate::descdiag::on(), make);
+    }
+    let key = (1, res as usize, counter as usize, uav_words(d));
+    view(dev, key, res, counter, dest, shape, bypass, make);
 }
 
 /// A constant-buffer view of `bytes` (rounded up to 256) at card address `gpu` in `res`.

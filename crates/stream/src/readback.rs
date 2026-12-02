@@ -320,6 +320,90 @@ pub fn texture_unmapped(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DES
     }
 }
 
+/// When `at` lies in write-combined (WC) memory (e.g. a ReBAR `GPU_UPLOAD` heap), scattered
+/// uncached detile reads serialize over PCIe (~13x slower). Stream-copy `[at, at + len)` in bulk
+/// using AVX2 `MOVNTDQA` (32-byte WC fill-buffer loads) into cached RAM first; returns `None` for
+/// normal cached memory so callers borrow `&[u8]` directly with zero copy.
+pub(crate) unsafe fn stage_wc_bytes(at: usize, len: usize) -> Option<Vec<u8>> {
+    if len == 0 || !mem::write_combined(at) {
+        return None;
+    }
+    let mut dst = vec![0u8; len];
+    unsafe { copy_wc_to_cached(at as *const u8, dst.as_mut_ptr(), len) };
+    Some(dst)
+}
+
+#[inline]
+unsafe fn copy_wc_to_cached(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { copy_wc_avx2(src, dst, len) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            unsafe { copy_wc_sse41(src, dst, len) };
+            return;
+        }
+    }
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_wc_avx2(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_storeu_si256, _mm256_stream_load_si256};
+    let mut off = 0usize;
+    let align_rem = (32 - (src as usize & 31)) & 31;
+    let head = align_rem.min(len);
+    if head > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        off = head;
+    }
+    while off + 64 <= len {
+        unsafe {
+            let v0 = _mm256_stream_load_si256(src.add(off) as *const __m256i);
+            let v1 = _mm256_stream_load_si256(src.add(off + 32) as *const __m256i);
+            _mm256_storeu_si256(dst.add(off) as *mut __m256i, v0);
+            _mm256_storeu_si256(dst.add(off + 32) as *mut __m256i, v1);
+        }
+        off += 64;
+    }
+    if off + 32 <= len {
+        unsafe {
+            let v0 = _mm256_stream_load_si256(src.add(off) as *const __m256i);
+            _mm256_storeu_si256(dst.add(off) as *mut __m256i, v0);
+        }
+        off += 32;
+    }
+    if off < len {
+        unsafe { std::ptr::copy_nonoverlapping(src.add(off), dst.add(off), len - off) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn copy_wc_sse41(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
+    let mut off = 0usize;
+    let align_rem = (16 - (src as usize & 15)) & 15;
+    let head = align_rem.min(len);
+    if head > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        off = head;
+    }
+    while off + 16 <= len {
+        unsafe {
+            let v = _mm_stream_load_si128(src.add(off) as *const __m128i);
+            _mm_storeu_si128(dst.add(off) as *mut __m128i, v);
+        }
+        off += 16;
+    }
+    if off < len {
+        unsafe { std::ptr::copy_nonoverlapping(src.add(off), dst.add(off), len - off) };
+    }
+}
+
 fn write_back_at_unmap(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC, at_layout: u32) {
     {
         let mut w = WRITING.lock().unwrap_or_else(|p| p.into_inner());
@@ -335,7 +419,11 @@ fn write_back_at_unmap(at: u64, res: &ID3D12Resource, game: &D3D12_RESOURCE_DESC
         WRITE_FAILED.hit();
         return;
     };
-    let console = unsafe { std::slice::from_raw_parts(at as *const u8, size as usize) };
+    let staged = unsafe { stage_wc_bytes(at as usize, size as usize) };
+    let console = match staged.as_deref() {
+        Some(buf) => buf,
+        None => unsafe { std::slice::from_raw_parts(at as *const u8, size as usize) },
+    };
     {
         let mut r = READ_LOCKED.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(k) = r.iter().position(|&a| a == at) {
@@ -906,6 +994,19 @@ mod tests {
             assert!(back == other, "{w}x{h}x{depth}: the written bytes came back");
             let e = crate::testdev::errors(&dev);
             assert!(e.is_empty(), "{w}x{h}x{depth}: the debug layer: {e:#?}");
+        }
+    }
+
+    #[test]
+    fn copy_wc_to_cached_handles_all_alignments_and_lengths() {
+        let backing: Vec<u8> = (0..4200usize).map(|i| (i.wrapping_mul(131) ^ (i >> 3) ^ 0x5a) as u8).collect();
+        for start in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63] {
+            for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 255, 256, 257, 4097] {
+                let src = &backing[start..start + len];
+                let mut dst = vec![0u8; len];
+                unsafe { copy_wc_to_cached(src.as_ptr(), dst.as_mut_ptr(), len) };
+                assert_eq!(dst, src, "mismatch for start={start} len={len}");
+            }
         }
     }
 }

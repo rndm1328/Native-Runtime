@@ -20,9 +20,9 @@
 //! called by `sched::run`; one queue's submissions run in order, so nothing waits).
 //!
 //! Fed by the uses the layer checks: copies (source and destination), query resolves,
-//! ExecuteIndirect's argument and count buffers, and the game's legacy transitions (slot 26).
-//! Root views and vertex and index buffers are not checked by the layer (nor by GPU-based
-//! validation on WARP: lane S's test 2), so they are not fed.
+//! ExecuteIndirect's argument and count buffers, bound index buffers at indexed draws
+//! (DrawIndexedInstanced / ExecuteIndirect(DrawIndexed)), and the game's legacy transitions
+//! (slot 26). Root views are not checked by the layer, so they are not fed.
 
 use std::ffi::c_void;
 use windows::core::Interface;

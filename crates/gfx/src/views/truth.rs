@@ -153,6 +153,14 @@ pub(crate) fn made(game: usize) {
         return;
     }
     let (a, f) = (address(game), facts(game));
+    made_with(game, a, f);
+}
+/// Same as `made`, with pre-loaded `(va, facts)` so COW publishes can tag `game` before swapping
+/// `Views::map` / `FlatRecord::host_slot`.
+pub(crate) fn made_with(game: usize, a: u64, f: [u32; FACT_WORDS]) {
+    if !on() {
+        return;
+    }
     let mut r = [a as u32, (a >> 32) as u32, f[3], f[0], f[6], f[1], SERIAL.fetch_add(1, Relaxed), 0];
     r[7] = seal(&r);
     put(game, r);
@@ -172,6 +180,39 @@ pub(crate) fn copied(dst: usize, src: usize) {
         let e = m.entry(d).or_default();
         (e.res, e.first, e.bytes) = (from.res, from.first, from.bytes);
     }
+}
+/// Aliased descriptor copy `src` -> `dst` (`VICTORY_DESC_ALIAS=on`): carries the 32-byte tag
+/// without touching `HOST`, because `dst` aliases `src`'s immutable COW host slot directly.
+pub(crate) fn copied_tag_only(dst: usize, src: usize) {
+    if !on() {
+        return;
+    }
+    put(dst, record(src));
+}
+/// Copy `HOST`'s `(res, first, bytes)` metadata from a CPU-only heap handle `src_game` (or mirror
+/// host slot) into a freshly materialized COW host slot `dst_hs` (used in `Shadow` mode or when
+/// promoting a CPU-only heap view).
+pub(crate) fn copy_host_view(dst_hs: u32, src_game: usize) {
+    if !on() {
+        return;
+    }
+    if let Some(s) = key(src_game) {
+        let mut g = HOST.lock().unwrap();
+        let m = g.get_or_insert_with(Default::default);
+        let from = m.get(&s).copied().unwrap_or_default();
+        let e = m.entry(dst_hs as u64).or_default();
+        (e.res, e.first, e.bytes) = (from.res, from.first, from.bytes);
+    }
+}
+/// A shared immutable raw-twin host slot `th` was just materialized once (or recycled and
+/// re-materialized): bump its generation so `LATER` / `at_card` catch any premature reuse.
+pub(crate) fn shared_twin_made(th: u32) {
+    if !on() {
+        return;
+    }
+    let mut g = HOST.lock().unwrap();
+    let e = g.get_or_insert_with(Default::default).entry(th as u64).or_default();
+    e.gen = e.gen.wrapping_add(1);
 }
 
 /// Host slot `hs` (game slot `s`, raw twin `twin`) was just published from game handle `game`.
@@ -202,9 +243,12 @@ pub(crate) fn host_view(dest: usize, res: usize, first: u64, bytes: u64) {
         return;
     }
     let Some(v) = get() else { return };
-    // The mirror's slots by host slot; a CPU-only heap's real handle by the game's handle.
+    // The mirror's or shader-visible host heap's slots by host slot; a CPU-only heap's real
+    // handle by the game's handle.
     let k = if dest >= v.mirror_cpu && (dest - v.mirror_cpu) / v.incr < host_slots() as usize {
         ((dest - v.mirror_cpu) / v.incr) as u64
+    } else if dest >= v.host_cpu && (dest - v.host_cpu) / v.incr < host_slots() as usize {
+        ((dest - v.host_cpu) / v.incr) as u64
     } else {
         match crate::game_handle_of(dest) {
             Some(g) => HEAP | g as u64,
@@ -233,14 +277,25 @@ fn line(kind: &str, label: &str, detail: String) {
 pub(crate) fn check(list: usize, key: &str, param: u8, i: u32, game: usize, raw: bool) {
     let Some(v) = get() else { return };
     let Some(s) = v.slot_of(game) else { return };
-    let Some(hs) = host_now(v, s) else { return };
+    let Some(base_hs) = host_now(v, s) else { return };
+    let entries = crate::engine::slot_entries(s);
+    // Under COW descriptor aliasing (`VICTORY_DESC_ALIAS=on`), a ring slot's `SLOT_TABLE[REMAP]`
+    // points at an immutable COW host slot `own != base_hs` rather than `in_ring(s)`.
+    let aliased = v.is_ring_slot(s) && entries.is_some_and(|(own, _)| own != base_hs);
+    let hs = if aliased { entries.unwrap().0 } else { base_hs };
     CHECKED.hit();
-    let label = format!("program {key} table {param} entry {i} (game slot {s}, host slot {hs})");
+    let label = format!("program {key} table {param} entry {i} (game slot {s}, host slot {hs}{})", if aliased { format!(" aliased from ring {base_hs}") } else { String::new() });
     let r = record(game);
     let tag = is_tag(&r).then_some(r);
-    let host = HOST.lock().unwrap().as_ref().and_then(|m| m.get(&(hs as u64)).copied()).unwrap_or_default();
-    let th = v.twins[hs as usize].load(Acquire).checked_sub(1);
-    let twin = th.and_then(|t| HOST.lock().unwrap().as_ref().and_then(|m| m.get(&(t as u64)).copied()));
+    let (host, th, twin) = {
+        let g = HOST.lock().unwrap();
+        let host = g.as_ref().and_then(|m| m.get(&(hs as u64)).copied()).unwrap_or_default();
+        let th = entries
+            .and_then(|(own, tw)| (tw != own).then_some(tw))
+            .or_else(|| v.twins[hs as usize].load(Acquire).checked_sub(1));
+        let twin = th.and_then(|t| g.as_ref().and_then(|m| m.get(&(t as u64)).copied()));
+        (host, th, twin)
+    };
     // 1. The serial.
     if tag.is_none() && host.serial == 0 {
         UNTAGGED.hit();
@@ -269,18 +324,36 @@ pub(crate) fn check(list: usize, key: &str, param: u8, i: u32, game: usize, raw:
         }
     }
     // 3. The slot table the program indexes, and who owns the host slot.
-    let owner = v.by_when[hs as usize].0.load(Relaxed);
-    let entries = crate::engine::slot_entries(s);
-    if owner != s as u32 + 1 || entries.is_some_and(|(own, tw)| own != hs || (raw && th.is_some_and(|t| tw != t))) {
+    let owner = v.by_when[base_hs as usize].0.load(Relaxed);
+    let own_ok = if v.is_ring_slot(s) {
+        owner == s as u32 + 1 && v.was_written(base_hs) && v.was_written(hs)
+    } else {
+        v.map[s].load(Acquire) == hs + 1 && v.was_written(hs)
+    };
+    if !own_ok || entries.is_some_and(|(own, tw)| own != hs || (raw && th.is_some_and(|t| tw != t))) {
         TABLE_OFF.hit();
-        line("the program indexes another host slot, or another game slot owns it", &label, format!("slot table (own, twin) {entries:?}, host slot's owner game slot {:?}, twin {th:?}", owner.checked_sub(1)));
+        line("the program indexes another host slot, or another game slot owns it", &label, format!("slot table (own, twin) {entries:?}, ring/base slot {base_hs} owner {:?}, written=({},{}) twin {th:?}", owner.checked_sub(1), v.was_written(base_hs), v.was_written(hs)));
     }
     // 4. Kept for the list's submission, and as its latest call's (5).
-    LAST.lock().unwrap().get_or_insert_with(Default::default).entry(list).or_default().push((hs, host.gen, label.clone()));
+    {
+        let mut lg = LAST.lock().unwrap();
+        let entry = lg.get_or_insert_with(Default::default).entry(list).or_default();
+        entry.push((hs, host.gen, label.clone()));
+        if raw {
+            if let (Some(t), Some(tw)) = (th, twin) {
+                entry.push((t, tw.gen, format!("{label} (raw twin {t})")));
+            }
+        }
+    }
     let mut g = LATER.lock().unwrap();
     let kept = g.get_or_insert_with(Default::default).entry(list).or_default();
     if kept.len() < KEEP {
-        kept.push((hs, host.gen, label));
+        kept.push((hs, host.gen, label.clone()));
+        if raw && kept.len() < KEEP {
+            if let (Some(t), Some(tw)) = (th, twin) {
+                kept.push((t, tw.gen, format!("{label} (raw twin {t})")));
+            }
+        }
     } else {
         NOT_KEPT.hit();
     }
