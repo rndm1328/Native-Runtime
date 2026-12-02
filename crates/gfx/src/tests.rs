@@ -3871,9 +3871,10 @@ fn waits_and_writes_keep_the_consoles_order_on_warp() {
     close(l4);
     exec(cq, &[l4]);
     signal(cq, fc, 3);
-    let (swaps, ran) = (crate::sched::SWAPS.get(), crate::sched::RAN_BEFORE.get());
+    let (swaps, ran, opened) = (crate::sched::SWAPS.get(), crate::sched::RAN_BEFORE.get(), crate::sched::OPENED.get());
     open(l4, alloc(2));
     assert_eq!(crate::sched::SWAPS.get(), swaps + 1, "(a) the reset took another PC list (its own is on the card)");
+    assert_eq!(crate::sched::OPENED.get(), opened, "(a) the list taken is not opened by us: the game's reset is its only reset on the allocator");
     work(l4, p8, 800);
     close(l4);
     exec(cq, &[l4]);
@@ -3886,6 +3887,20 @@ fn waits_and_writes_keep_the_consoles_order_on_warp() {
     finished(fc, 4);
     assert_eq!((read(p7.1), read(p8.1)), (tags(700), tags(800)), "(a) both recordings ran");
     assert_eq!(crate::sched::RAN_BEFORE.get(), ran, "(a) no wait of ours for the card");
+    // (a) With no pooled list of the type: one is made closed, opened by nobody, and takes a
+    // reset on an allocator as the game's reset gives it (no copy list was ever pooled here).
+    {
+        let (made, opened) = (crate::sched::CLOSED_MADE.get(), crate::sched::OPENED.get());
+        let raw = crate::sched::closed(D3D12_COMMAND_LIST_TYPE_COPY).expect("(a) a closed list is made") as *mut c_void;
+        assert_eq!((crate::sched::CLOSED_MADE.get(), crate::sched::OPENED.get()), (made + 1, opened), "(a) made closed, not opened");
+        let l = unsafe { ID3D12GraphicsCommandList::from_raw(raw) };
+        let a: ID3D12CommandAllocator = unsafe { crate::device().unwrap().CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }.unwrap();
+        assert_eq!(unsafe { l.GetType() }, D3D12_COMMAND_LIST_TYPE_COPY);
+        // Reset succeeds only on a closed command list (calling Close() on an already-closed list
+        // triggers D3D12 debug-layer error 547 and trips the zero-errors assertion below).
+        unsafe { l.Reset(&a, None) }.expect("(a) it is closed already and its first reset is the caller's");
+        unsafe { l.Close() }.unwrap();
+    }
 
     // (b) The same closed list executed twice with a hold between: the second execution waits
     // for the first (the rule of the PC), which the gate holds; the gate opens once it waits.
