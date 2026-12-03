@@ -881,9 +881,16 @@ unsafe impl Send for Slot {}
 /// Off-lock background copy-slot pool: resets fence-completed `Slot`s (`alloc.Reset` +
 /// `list.Reset`) and proactively creates spare `Slot`s completely outside `wire_lock`, so
 /// `new_slot()` and `slot_tex()` pop ready-to-record slots in O(1) without calling D3D12 under
-/// `wire_lock`.
-const READY_SLOT_TARGET: usize = 4;
-const READY_SLOT_CAP: usize = 12;
+/// `wire_lock`. Sized per queue (WS5.3) to absorb `q_sync` bursts without falling back to inline
+/// `CreateCommandAllocator`/`CreateCommandList` under `wire_lock`.
+const READY_SLOT_TARGET_SYNC: usize = 8;
+const READY_SLOT_TARGET_TEX: usize = 4;
+const READY_SLOT_CAP_SYNC: usize = 32;
+const READY_SLOT_CAP_TEX: usize = 16;
+const SLOT_LOW_WATER_SYNC: usize = 6;
+const SLOT_LOW_WATER_TEX: usize = 4;
+const SLOT_TOTAL_CAP_SYNC: usize = 64;
+const SLOT_TOTAL_CAP_TEX: usize = 32;
 
 enum SlotJob {
     Reset { tex: bool, slot: Slot },
@@ -942,9 +949,9 @@ impl SlotRecycler {
                             host::meter::count("stream: microseconds resetting/creating copy slots (off wire lock)", t.elapsed().as_micros() as u64, false);
                             if ok {
                                 slot.value = 0;
-                                let q = if tex { &rt } else { &rs };
+                                let (q, cap) = if tex { (&rt, READY_SLOT_CAP_TEX) } else { (&rs, READY_SLOT_CAP_SYNC) };
                                 let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
-                                if g.len() < READY_SLOT_CAP {
+                                if g.len() < cap {
                                     g.push_back(slot);
                                 }
                             }
@@ -956,9 +963,9 @@ impl SlotRecycler {
                             let pc = if tex { &pct } else { &pcs };
                             pc.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                             if let Ok(slot) = made {
-                                let q = if tex { &rt } else { &rs };
+                                let (q, cap) = if tex { (&rt, READY_SLOT_CAP_TEX) } else { (&rs, READY_SLOT_CAP_SYNC) };
                                 let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
-                                if g.len() < READY_SLOT_CAP {
+                                if g.len() < cap {
                                     g.push_back(slot);
                                 }
                             }
@@ -979,11 +986,11 @@ impl SlotRecycler {
             handle: Some(handle),
         };
         // Proactively pre-seed ready copy slots off-lock so early bursts hit the pool at once.
-        for _ in 0..READY_SLOT_TARGET {
+        for _ in 0..READY_SLOT_TARGET_SYNC {
             sr.request_create(false);
         }
         if has_tex {
-            for _ in 0..READY_SLOT_TARGET {
+            for _ in 0..READY_SLOT_TARGET_TEX {
                 sr.request_create(true);
             }
         }
@@ -1011,12 +1018,16 @@ impl SlotRecycler {
     }
 
     fn ensure_depth(&self, tex: bool, in_flight: usize) {
-        let q = if tex { &self.ready_tex } else { &self.ready_sync };
-        let pc = if tex { &self.pending_create_tex } else { &self.pending_create_sync };
+        let (q, pc, low, total_cap) = if tex {
+            (&self.ready_tex, &self.pending_create_tex, SLOT_LOW_WATER_TEX, SLOT_TOTAL_CAP_TEX)
+        } else {
+            (&self.ready_sync, &self.pending_create_sync, SLOT_LOW_WATER_SYNC, SLOT_TOTAL_CAP_SYNC)
+        };
         let ready = q.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let pending = pc.load(std::sync::atomic::Ordering::Acquire);
-        if ready + pending < 2 && in_flight + ready + pending < 16 {
+        let mut pending = pc.load(std::sync::atomic::Ordering::Acquire);
+        while ready + pending < low && in_flight + ready + pending < total_cap {
             self.request_create(tex);
+            pending += 1;
         }
     }
 
@@ -11709,6 +11720,16 @@ mod fill_tests {
             let tex_hit_before = SLOT_RECYCLER_HIT_TEX.get();
             let _t_hit = card.slot_tex(OpenTouch::Unknown).unwrap();
             assert!(SLOT_RECYCLER_HIT_TEX.get() > tex_hit_before, "ready pop must increment tex hit counter");
+        }
+
+        // WS5.3: even with >= 16 sync submissions in flight, ensure_depth tops up ready_sync to
+        // SLOT_LOW_WATER_SYNC off-lock instead of stalling behind the old 16-slot cap.
+        card.slot_recycler.drain();
+        card.slot_recycler.ensure_depth(false, 20);
+        let t2 = std::time::Instant::now();
+        while card.slot_recycler.ready_sync.lock().unwrap().len() < SLOT_LOW_WATER_SYNC {
+            assert!(t2.elapsed().as_secs() < 5, "SlotRecycler did not refill sync pool above in_flight=20");
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 }

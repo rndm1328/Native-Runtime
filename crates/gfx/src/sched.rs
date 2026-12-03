@@ -54,7 +54,7 @@ static REPLAYED: host::Counter = host::Counter::new("gfx: state calls set again 
 pub(crate) static RAN_BEFORE: host::Counter = host::Counter::new("gfx: lists submitted again before their last run ended (waited for it, no limit: the PC runs a list once at a time)");
 static LOWER: host::Counter = host::Counter::new("gfx: value writes lower than their cell's last (a fence only rises: later waits on it may pass early)");
 static WAITS_BATCH_SPLIT_SAVED: host::Counter = host::Counter::new("gfx sched: ExecuteCommandLists batch splits saved (every wait already satisfied at submit)");
-static CUTS_FOR_SATISFIED_WAIT: host::Counter = host::Counter::new("gfx sched: list cuts made solely for a wait already true at record time (counted only, I3)");
+static CUTS_FOR_SATISFIED_WAIT: host::Counter = host::Counter::new("gfx sched: list cuts elided for a wait already satisfied at record time (WS4.1a+)");
 static SELF_WAIT_ELIGIBLE: host::Counter = host::Counter::new("gfx sched: same-queue self waits eligible for elision (counted only, I3)");
 
 // --- Cells. ---------------------------------------------------------------------------------
@@ -395,25 +395,36 @@ fn set_real(l: *mut c_void, x: usize) {
     unsafe { std::sync::atomic::AtomicPtr::from_ptr(&raw mut (*(l as *mut Obj)).real).store(x as *mut c_void, Release) };
 }
 
-/// Check whether cell `at` already compares `>= value` at record time (either in memory or on
-/// its fence) and has never been written lower, without creating a fence if unseen (I3, WS4.1a+).
+/// Opt-out rollback for WS4.1a+ record-time satisfied wait cut elision (`VICTORY_ELIDE_SATISFIED_CUTS=0`).
+#[inline]
+fn elide_satisfied_cuts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ELIDE_SATISFIED_CUTS").as_deref() != Ok("0"))
+}
+
+/// Check whether tracked monotonic cell `at` is already definitively satisfied (`>= value`) at
+/// record time so a `SCHED_DIRTY` wait can skip cutting the PC command list (WS4.1a+):
+/// - Must already exist in `CELLS` (unseen cells fall through once so `with_cell` tracks them).
+/// - Must never have been written lower (`!c.ever_lower`).
+/// - Its D3D12 fence must have already completed `>= value` (`done != u64::MAX && done >= value`),
+///   or for a CPU-only cell (`!c.gpu`), its memory cell must already read `>= value`.
 fn wait_satisfied_at_record(at: usize, value: u64) -> bool {
-    let mem_true = bytes(at) >= value;
     let g = CELLS.lock().unwrap();
-    match g.as_ref().and_then(|m| m.get(&at)) {
-        Some(c) => {
-            if c.ever_lower {
-                return false;
-            }
-            mem_true || unsafe { c.fence.GetCompletedValue() } >= value
-        }
-        None => mem_true,
+    let Some(c) = g.as_ref().and_then(|m| m.get(&at)) else {
+        return false;
+    };
+    if c.ever_lower {
+        return false;
     }
+    let done = unsafe { c.fence.GetCompletedValue() };
+    (done != u64::MAX && done >= value) || (!c.gpu && bytes(at) >= value)
 }
 
 /// List slot 74 at its place in the list: the part recorded so far is cut off, the wait stands
 /// before the rest. When the current PC list has neither recorded GPU work nor pending writes yet
-/// (`SCHED_CLEAN`), the wait attaches directly without cutting an empty PC list.
+/// (`SCHED_CLEAN`), the wait attaches directly without cutting an empty PC list. When the wait's
+/// tracked monotonic cell is already completed at record time (`SCHED_DIRTY`, `passes::times_on()`
+/// off), the wait and list cut are elided outright (WS4.1a+).
 pub(crate) unsafe fn wait(l: *mut c_void, at: usize, value: u64) {
     let p = crate::pre_list(l);
     let st = p.sched_state.load(Relaxed);
@@ -423,13 +434,16 @@ pub(crate) unsafe fn wait(l: *mut c_void, at: usize, value: u64) {
         CUTS_SKIPPED.hit();
         return;
     }
-    // I3 (WS4.1a+, MEASURE FIRST): count cuts triggered solely by a wait whose cell already
-    // compares true at record time (still perform the cut — do not elide yet).
-    let satisfied_at_record = st == SCHED_DIRTY && wait_satisfied_at_record(at, value);
+    if st == SCHED_DIRTY
+        && !crate::passes::times_on()
+        && elide_satisfied_cuts()
+        && wait_satisfied_at_record(at, value)
+    {
+        CUTS_FOR_SATISFIED_WAIT.hit();
+        PASSED.hit();
+        return;
+    }
     if unsafe { cut(l) } {
-        if satisfied_at_record {
-            CUTS_FOR_SATISFIED_WAIT.hit();
-        }
         p.sched.lock().unwrap().waits.push((at, value));
         crate::passes::gate(l, at, value, true); // lane I2 (diag): the gate's cell
     }
@@ -1358,25 +1372,38 @@ mod unit_tests {
     }
 
     #[test]
-    fn i3_4_1a_plus_wait_satisfied_at_record_checks_memory_fence_and_ever_lower() {
+    fn ws4_1a_plus_wait_satisfied_at_record_checks_tracked_fence_cpu_and_ever_lower() {
         let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
         let _dev = ensure_warp_device();
 
+        // Unseen cells are NOT elided on first sight so `with_cell` can create & track them.
         let unseen = Box::new(AtomicU64::new(4));
         let a_unseen = unseen.as_ptr() as usize;
-        assert!(wait_satisfied_at_record(a_unseen, 4));
-        assert!(!wait_satisfied_at_record(a_unseen, 5));
+        assert!(!wait_satisfied_at_record(a_unseen, 4), "unseen cell must not elide before tracking");
 
-        let fenced = Box::new(AtomicU64::new(0));
-        let a_fenced = fenced.as_ptr() as usize;
-        let _cells = CellGuard(vec![a_fenced]);
-        with_cell(a_fenced, |c| unsafe { c.fence.Signal(9) }.unwrap()).unwrap();
-        assert!(wait_satisfied_at_record(a_fenced, 9), "completed fence satisfies wait at record time");
-        assert!(!wait_satisfied_at_record(a_fenced, 10));
+        // Tracked GPU cell (`gpu = true`): satisfied only once its D3D12 fence completes >= value.
+        let gpu_cell = Box::new(AtomicU64::new(100));
+        let a_gpu = gpu_cell.as_ptr() as usize;
+        let _cells = CellGuard(vec![a_gpu]);
+        with_cell(a_gpu, |c| {
+            c.gpu = true;
+            unsafe { c.fence.Signal(9) }.unwrap();
+        })
+        .unwrap();
+        assert!(wait_satisfied_at_record(a_gpu, 9), "completed GPU fence satisfies wait at record time");
+        assert!(!wait_satisfied_at_record(a_gpu, 10), "GPU cell ignores raw memory when fence < value");
+
+        // Tracked CPU cell (`gpu = false`): satisfied by memory >= value or fence >= value.
+        let cpu_cell = Box::new(AtomicU64::new(0));
+        let a_cpu = cpu_cell.as_ptr() as usize;
+        let _cpu_guard = CellGuard(vec![a_cpu]);
+        with_cell(a_cpu, |_| {}).unwrap();
+        assert!(!wait_satisfied_at_record(a_cpu, 4));
+        cpu_cell.store(4, Release);
+        assert!(wait_satisfied_at_record(a_cpu, 4), "CPU-only cell satisfied when memory >= value");
 
         // Negative control: once `ever_lower` is set, never reported as elidable at record time.
-        with_cell(a_fenced, |c| c.ever_lower = true).unwrap();
-        fenced.store(100, Release);
-        assert!(!wait_satisfied_at_record(a_fenced, 1), "ever_lower cell is disqualified at record time");
+        with_cell(a_gpu, |c| c.ever_lower = true).unwrap();
+        assert!(!wait_satisfied_at_record(a_gpu, 1), "ever_lower cell is disqualified at record time");
     }
 }

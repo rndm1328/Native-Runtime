@@ -1164,9 +1164,11 @@ pub(crate) struct ListPre {
     targets: Mutex<Vec<Target>>,
     /// Lists: the buffers used so far and the state the debug layer holds for each (states.rs).
     pub(crate) bufs: Mutex<states::Bufs>,
-    /// Lists: 1-entry lock-free read-state cache `(real_buf, read_bits)` (`-1` = untracked),
-    /// invalidated by any write/transition/close/reset (`states.rs`).
-    pub(crate) states_fast_read: (AtomicUsize, AtomicI32),
+    /// Lists: 4-entry lock-free read-state cache `[(real_buf, read_bits); 4]` (`-1` = untracked),
+    /// with round-robin eviction (`states_fast_read_next`), targeted invalidation on writes/transitions,
+    /// and full clear on close/reset (`states.rs`, WS2.3).
+    pub(crate) states_fast_read: [(AtomicUsize, AtomicI32); 4],
+    pub(crate) states_fast_read_next: std::sync::atomic::AtomicU8,
     /// Lists: real `ID3D12Resource*` of the currently bound index buffer (0 = none/non-buffer),
     /// fed into `states::read(..., INDEX_BUFFER)` at `DrawIndexedInstanced` and `ExecuteIndirect(DrawIndexed)`.
     pub(crate) bound_ib: AtomicUsize,
@@ -8034,26 +8036,30 @@ fn submit(this: usize, game: &[usize]) -> (u64, u64, u64, u64, u64) {
             let names: Vec<String> = parts.iter().map(|p| object_name(p.list)).collect();
             host::log!("gfx: submit on {} (signal {}, done {}): lists {names:?}, waits {waits:?}", object_name(real_of(this)), q.signalled.load(Relaxed) + 1, fence.GetCompletedValue());
         }
-        static STREAM_WAITS_ALREADY_COMPLETE: host::Counter = host::Counter::new("gfx: stream fence waits already complete at submit (counted only, I3)");
+        static STREAM_WAITS_ALREADY_COMPLETE: host::Counter = host::Counter::new("gfx: stream fence waits already complete at submit (skipped ID3D12CommandQueue::Wait, WS4.4)");
+        static SKIP_COMPLETE_WAITS: OnceLock<bool> = OnceLock::new();
+        let skip_complete = *SKIP_COMPLETE_WAITS.get_or_init(|| std::env::var("VICTORY_SKIP_COMPLETE_WAITS").as_deref() != Ok("0"));
         let mut waited = Vec::new(); // lane I2 (diag): named on the idle before these lists
         let mut max_sync_wait = 0u64;
         for (f, value) in std::mem::take(&mut *q.waits.lock().unwrap()) {
-            if passes::times_on() {
-                waited.push(worldpasses::wait_label(f.as_raw(), value));
-            }
             let done = f.GetCompletedValue();
-            if done != u64::MAX && done >= value {
-                STREAM_WAITS_ALREADY_COMPLETE.hit();
-            }
+            let already_done = done != u64::MAX && done >= value;
             if let Some(kind) = host::frames::copy_fence_kind(f.as_raw() as usize) {
                 if kind == host::frames::COPY_QUEUE_SYNC {
                     max_sync_wait = max_sync_wait.max(value);
                 }
-                if done < value {
+                if !already_done && done < value {
                     let t_wait = host::frames::qpc();
                     let (frame, _) = host::frames::copy_wait_observed(kind, value, t_wait);
                     frames::watch_copy_wait(frame, kind, &f, value, t_wait);
                 }
+            }
+            if already_done && skip_complete {
+                STREAM_WAITS_ALREADY_COMPLETE.hit();
+                continue;
+            }
+            if passes::times_on() {
+                waited.push(worldpasses::wait_label(f.as_raw(), value));
             }
             let hr = (v.Wait)(r, f.as_raw(), value);
             if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&r) {

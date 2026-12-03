@@ -89,43 +89,92 @@ unsafe fn transition(list: *mut c_void, real: usize, before: i32, after: i32) {
     }
 }
 
+#[inline]
+fn fast_read_lookup(lp: &crate::ListPre, key: usize, bits: i32) -> bool {
+    for slot in &lp.states_fast_read {
+        if slot.0.load(std::sync::atomic::Ordering::Relaxed) == key
+            && (slot.1.load(std::sync::atomic::Ordering::Relaxed) & bits) == bits
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn fast_read_store(lp: &crate::ListPre, key: usize, bits: i32) {
+    // Update existing entry in place so the same buffer never occupies two slots.
+    for slot in &lp.states_fast_read {
+        if slot.0.load(std::sync::atomic::Ordering::Relaxed) == key {
+            slot.1.store(bits, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+    }
+    // Otherwise fill the first empty slot.
+    for slot in &lp.states_fast_read {
+        if slot.0.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            slot.0.store(key, std::sync::atomic::Ordering::Relaxed);
+            slot.1.store(bits, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+    }
+    // Otherwise evict round-robin.
+    let idx = (lp.states_fast_read_next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 3) as usize;
+    lp.states_fast_read[idx].0.store(key, std::sync::atomic::Ordering::Relaxed);
+    lp.states_fast_read[idx].1.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+fn fast_read_invalidate_one(lp: &crate::ListPre, key: usize) {
+    for slot in &lp.states_fast_read {
+        if slot.0.load(std::sync::atomic::Ordering::Relaxed) == key {
+            slot.0.store(0, std::sync::atomic::Ordering::Relaxed);
+            slot.1.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+fn fast_read_clear_all(lp: &crate::ListPre) {
+    for slot in &lp.states_fast_read {
+        slot.0.store(0, std::sync::atomic::Ordering::Relaxed);
+        slot.1.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    lp.states_fast_read_next.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Before a read of `real` (a buffer or not, null allowed) as `bits` on game list `list`.
 pub(crate) fn read(list: *mut c_void, real: *mut c_void, bits: i32) {
     if real.is_null() {
         return;
     }
     let lp = crate::pre_list(list);
-    if lp.states_fast_read.0.load(std::sync::atomic::Ordering::Relaxed) == real as usize
-        && (lp.states_fast_read.1.load(std::sync::atomic::Ordering::Relaxed) & bits) == bits
-    {
+    let key = real as usize;
+    if fast_read_lookup(lp, key, bits) {
         FAST_READ_HITS.hit();
         return;
     }
     FAST_READ_MISSES.hit();
     let mut g = lp.bufs.lock().unwrap();
     let Some(b) = g.at(real) else {
-        lp.states_fast_read.0.store(real as usize, std::sync::atomic::Ordering::Relaxed);
-        lp.states_fast_read.1.store(-1, std::sync::atomic::Ordering::Relaxed);
+        fast_read_store(lp, key, -1);
         return;
     };
     if b.now == 0 || !b.explicit && b.now & WRITES == 0 {
         // Promoted from COMMON, or adding to a promoted read.
         b.now |= bits;
-        lp.states_fast_read.0.store(real as usize, std::sync::atomic::Ordering::Relaxed);
-        lp.states_fast_read.1.store(b.now, std::sync::atomic::Ordering::Relaxed);
+        fast_read_store(lp, key, b.now);
         return;
     }
     if b.now & bits == bits && b.now & WRITES == 0 {
-        lp.states_fast_read.0.store(real as usize, std::sync::atomic::Ordering::Relaxed);
-        lp.states_fast_read.1.store(b.now, std::sync::atomic::Ordering::Relaxed);
+        fast_read_store(lp, key, b.now);
         return;
     }
     let after = if b.now & WRITES == 0 { b.now | bits } else { bits };
     READS_MOVED.hit();
     unsafe { transition(list, b.real, b.now, after) };
     (b.now, b.explicit, b.moved) = (after, true, true);
-    lp.states_fast_read.0.store(real as usize, std::sync::atomic::Ordering::Relaxed);
-    lp.states_fast_read.1.store(after, std::sync::atomic::Ordering::Relaxed);
+    fast_read_store(lp, key, after);
 }
 
 /// Before a write of `real` (a buffer or not, null allowed) in write state `state` on game list `list`.
@@ -134,8 +183,7 @@ pub(crate) fn write(list: *mut c_void, real: *mut c_void, state: i32) {
         return;
     }
     let lp = crate::pre_list(list);
-    lp.states_fast_read.0.store(0, std::sync::atomic::Ordering::Relaxed);
-    lp.states_fast_read.1.store(0, std::sync::atomic::Ordering::Relaxed);
+    fast_read_invalidate_one(lp, real as usize);
     let mut g = lp.bufs.lock().unwrap();
     let Some(b) = g.at(real) else { return };
     if b.now == state {
@@ -161,8 +209,7 @@ pub(crate) fn holds(list: *mut c_void, real: *mut c_void) -> bool {
 /// an upload or read-back buffer) is `Some(game's)`, sent as given.
 pub(crate) fn game_transition(list: *mut c_void, real: *mut c_void, game_before: i32, after: i32) -> Option<i32> {
     let lp = crate::pre_list(list);
-    lp.states_fast_read.0.store(0, std::sync::atomic::Ordering::Relaxed);
-    lp.states_fast_read.1.store(0, std::sync::atomic::Ordering::Relaxed);
+    fast_read_invalidate_one(lp, real as usize);
     let mut g = lp.bufs.lock().unwrap();
     let Some(b) = g.at(real) else { return Some(game_before) };
     if b.now == after {
@@ -188,8 +235,7 @@ pub(crate) fn read_carry() -> bool {
 /// back to COMMON (one barrier call); those it only read stay, and are recorded for `joins`.
 pub(crate) fn close(list: *mut c_void) {
     let lp = crate::pre_list(list);
-    lp.states_fast_read.0.store(0, std::sync::atomic::Ordering::Relaxed);
-    lp.states_fast_read.1.store(0, std::sync::atomic::Ordering::Relaxed);
+    fast_read_clear_all(lp);
     let mut g = lp.bufs.lock().unwrap();
     // Off (`VICTORY_READ_CARRY=0`): every buffer used goes back, as before.
     let on = read_carry();
@@ -240,8 +286,7 @@ pub(crate) fn joins(pc: *mut c_void, left: &mut Vec<usize>) -> bool {
 /// At the game's reset of `list`.
 pub(crate) fn reset(list: *mut c_void) {
     let lp = crate::pre_list(list);
-    lp.states_fast_read.0.store(0, std::sync::atomic::Ordering::Relaxed);
-    lp.states_fast_read.1.store(0, std::sync::atomic::Ordering::Relaxed);
+    fast_read_clear_all(lp);
     lp.bufs.lock().unwrap().0.clear();
 }
 
@@ -249,4 +294,64 @@ pub(crate) fn reset(list: *mut c_void) {
 #[cfg(test)]
 pub(crate) fn counts() -> [u64; 7] {
     [WRITES_MOVED.get(), READS_MOVED.get(), GAME_KEPT.get(), GAME_SAME.get(), CLOSE_BACK.get(), LEFT_READ.get(), BATCH_CUTS.get()]
+}
+
+#[cfg(test)]
+mod fast_read_tests {
+    use super::*;
+
+    #[test]
+    fn ws2_3_four_entry_fast_read_cache_hits_targeted_invalidate_and_round_robin() {
+        let lp = crate::ListPre::default();
+        let (a, b, c, d, e) = (0x1000usize, 0x2000usize, 0x3000usize, 0x4000usize, 0x5000usize);
+        let r1 = D3D12_RESOURCE_STATE_INDEX_BUFFER.0;
+        let r2 = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0;
+
+        // Fill all 4 slots with distinct buffers and verify all 4 hit lock-free.
+        fast_read_store(&lp, a, r1);
+        fast_read_store(&lp, b, r1);
+        fast_read_store(&lp, c, r2);
+        fast_read_store(&lp, d, r1 | r2);
+        assert!(fast_read_lookup(&lp, a, r1));
+        assert!(fast_read_lookup(&lp, b, r1));
+        assert!(fast_read_lookup(&lp, c, r2));
+        assert!(fast_read_lookup(&lp, d, r1));
+        assert!(fast_read_lookup(&lp, d, r2));
+        assert!(!fast_read_lookup(&lp, a, r2), "missing state bit must miss");
+
+        // Updating `a` in place adds `r2` without duplicating slots or evicting `b`/`c`/`d`.
+        fast_read_store(&lp, a, r1 | r2);
+        assert!(fast_read_lookup(&lp, a, r2));
+        assert!(fast_read_lookup(&lp, b, r1));
+        assert!(fast_read_lookup(&lp, c, r2));
+        assert!(fast_read_lookup(&lp, d, r1));
+
+        // Targeted invalidation on `b` preserves `a`, `c`, and `d`.
+        fast_read_invalidate_one(&lp, b);
+        assert!(!fast_read_lookup(&lp, b, r1));
+        assert!(fast_read_lookup(&lp, a, r1 | r2));
+        assert!(fast_read_lookup(&lp, c, r2));
+        assert!(fast_read_lookup(&lp, d, r1 | r2));
+
+        // New entry `e` claims the freed slot without evicting `a`, `c`, or `d`.
+        fast_read_store(&lp, e, r1);
+        assert!(fast_read_lookup(&lp, e, r1));
+        assert!(fast_read_lookup(&lp, a, r1));
+        assert!(fast_read_lookup(&lp, c, r2));
+        assert!(fast_read_lookup(&lp, d, r1));
+
+        // 5th distinct buffer evicts round-robin slot 0 (`a`), leaving the other 3 hot.
+        fast_read_store(&lp, b, r1);
+        assert!(fast_read_lookup(&lp, b, r1));
+        assert!(!fast_read_lookup(&lp, a, r1));
+        assert!(fast_read_lookup(&lp, e, r1));
+        assert!(fast_read_lookup(&lp, c, r2));
+        assert!(fast_read_lookup(&lp, d, r1));
+
+        // Full clear on close/reset wipes all 4 slots.
+        fast_read_clear_all(&lp);
+        for k in [a, b, c, d, e] {
+            assert!(!fast_read_lookup(&lp, k, r1));
+        }
+    }
 }
