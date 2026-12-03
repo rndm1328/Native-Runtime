@@ -262,6 +262,10 @@ static CALLS_DISPATCH: host::Counter = host::Counter::new("gfx fsr: ffxDispatch 
 static PC_DISPATCH_UPSCALE: host::Counter = host::Counter::new("gfx fsr: PC FSR upscale dispatches bridged");
 static PC_DISPATCH_REACTIVE: host::Counter = host::Counter::new("gfx fsr: PC FSR reactive-mask dispatches bridged");
 static STAGING_CREATED: host::Counter = host::Counter::new("gfx fsr: legacy staging textures created for Enhanced-Barrier bridge");
+static BARRIER_BATCHES_COALESCED: host::Counter =
+    host::Counter::new("gfx fsr: input staging barrier batches coalesced (Enhanced + Legacy)");
+static ASYNC_COPY_BATCHES: host::Counter =
+    host::Counter::new("gfx fsr: input staging copy batches executed via ID3D12GraphicsCommandList12::CopyResources");
 
 /// Register wrappers for the five FidelityFX loader exports before `host` binds the title.
 pub fn wrap() {
@@ -467,28 +471,57 @@ fn update_staging_state(slot: u8, state: D3D12_RESOURCE_STATES) {
     }
 }
 
-fn legacy_barrier(list: &ID3D12GraphicsCommandList, res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
-    if before == after {
+fn update_staging_states(updates: &[(u8, D3D12_RESOURCE_STATES)]) {
+    if updates.is_empty() {
         return;
     }
-    let mut barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                pResource: ManuallyDrop::new(Some(res.clone())),
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                StateBefore: before,
-                StateAfter: after,
-            }),
-        },
-    };
-    unsafe { list.ResourceBarrier(std::slice::from_ref(&barrier)) };
-    // Explicitly drop the `ID3D12Resource` clone held inside `ManuallyDrop`.
-    unsafe {
-        let mut t = ManuallyDrop::take(&mut barrier.Anonymous.Transition);
-        ManuallyDrop::drop(&mut t.pResource);
+    if let Ok(mut g) = STAGING.lock() {
+        if let Some(m) = g.as_mut() {
+            for &(slot, state) in updates {
+                if let Some(cur) = m.get_mut(&slot) {
+                    cur.state = state;
+                }
+            }
+        }
     }
+}
+
+fn legacy_barriers_batch(
+    list: &ID3D12GraphicsCommandList,
+    transitions: &[(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)],
+) {
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(transitions.len());
+    for &(res, before, after) in transitions {
+        if before == after {
+            continue;
+        }
+        barriers.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: ManuallyDrop::new(Some(res.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        });
+    }
+    if !barriers.is_empty() {
+        unsafe { list.ResourceBarrier(&barriers) };
+        // Explicitly drop each `ID3D12Resource` clone held inside `ManuallyDrop`.
+        for b in &mut barriers {
+            unsafe {
+                let mut t = ManuallyDrop::take(&mut b.Anonymous.Transition);
+                ManuallyDrop::drop(&mut t.pResource);
+            }
+        }
+    }
+}
+
+fn legacy_barrier(list: &ID3D12GraphicsCommandList, res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
+    legacy_barriers_batch(list, &[(res, before, after)]);
 }
 
 fn ffx_state_to_layout(state: u32) -> D3D12_BARRIER_LAYOUT {
@@ -509,52 +542,59 @@ fn ffx_state_to_layout(state: u32) -> D3D12_BARRIER_LAYOUT {
     }
 }
 
-fn enhanced_title_barrier(
+/// Emit a single coalesced Enhanced Barrier `Barrier()` call (1 `D3D12_BARRIER_GROUP`) covering
+/// all title texture transitions in `transitions`. Callers must ensure resources in `transitions`
+/// have no overlapping subresources (deduplicated by `ID3D12Resource*`).
+fn enhanced_title_barriers_batch(
     pc_list: *mut c_void,
     list7: &ID3D12GraphicsCommandList7,
-    res: &ID3D12Resource,
-    before: D3D12_BARRIER_LAYOUT,
-    after: D3D12_BARRIER_LAYOUT,
+    transitions: &[(&ID3D12Resource, D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT)],
 ) {
-    let entries: Vec<([u64; 3], u32)> = if crate::layouts::on() {
-        crate::layouts::note(
-            pc_list,
-            res.as_raw(),
-            D3D12_BARRIER_LAYOUT_COMMON.0 as u32,
-            [u32::MAX as u64, 0, 0],
-            before.0 as u32,
-            after.0 as u32,
-        )
-        .to_vec()
-    } else {
-        vec![([u32::MAX as u64, 0, 0], before.0 as u32)]
-    };
-    let mut barriers: Vec<D3D12_TEXTURE_BARRIER> = Vec::with_capacity(entries.len());
-    let access_after = crate::layout_access(after.0 as u32).unwrap_or(D3D12_BARRIER_ACCESS_COMMON);
-    for (sub, b) in entries {
-        let access_before = if b == u32::MAX {
-            D3D12_BARRIER_ACCESS_NO_ACCESS
+    if transitions.is_empty() {
+        return;
+    }
+    let layouts_on = crate::layouts::on();
+    let mut barriers: Vec<D3D12_TEXTURE_BARRIER> = Vec::with_capacity(transitions.len());
+    for &(res, before, after) in transitions {
+        let entries: Vec<([u64; 3], u32)> = if layouts_on {
+            crate::layouts::note(
+                pc_list,
+                res.as_raw(),
+                D3D12_BARRIER_LAYOUT_COMMON.0 as u32,
+                [u32::MAX as u64, 0, 0],
+                before.0 as u32,
+                after.0 as u32,
+            )
+            .to_vec()
         } else {
-            crate::layout_access(b).unwrap_or(D3D12_BARRIER_ACCESS_COMMON)
+            vec![([u32::MAX as u64, 0, 0], before.0 as u32)]
         };
-        barriers.push(D3D12_TEXTURE_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_ALL,
-            SyncAfter: D3D12_BARRIER_SYNC_ALL,
-            AccessBefore: access_before,
-            AccessAfter: access_after,
-            LayoutBefore: D3D12_BARRIER_LAYOUT(b as i32),
-            LayoutAfter: after,
-            pResource: ManuallyDrop::new(Some(res.clone())),
-            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
-                IndexOrFirstMipLevel: sub[0] as u32,
-                NumMipLevels: (sub[0] >> 32) as u32,
-                FirstArraySlice: sub[1] as u32,
-                NumArraySlices: (sub[1] >> 32) as u32,
-                FirstPlane: sub[2] as u32,
-                NumPlanes: (sub[2] >> 32) as u32,
-            },
-            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
-        });
+        let access_after = crate::layout_access(after.0 as u32).unwrap_or(D3D12_BARRIER_ACCESS_COMMON);
+        for (sub, b) in entries {
+            let access_before = if b == u32::MAX {
+                D3D12_BARRIER_ACCESS_NO_ACCESS
+            } else {
+                crate::layout_access(b).unwrap_or(D3D12_BARRIER_ACCESS_COMMON)
+            };
+            barriers.push(D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: access_before,
+                AccessAfter: access_after,
+                LayoutBefore: D3D12_BARRIER_LAYOUT(b as i32),
+                LayoutAfter: after,
+                pResource: ManuallyDrop::new(Some(res.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: sub[0] as u32,
+                    NumMipLevels: (sub[0] >> 32) as u32,
+                    FirstArraySlice: sub[1] as u32,
+                    NumArraySlices: (sub[1] >> 32) as u32,
+                    FirstPlane: sub[2] as u32,
+                    NumPlanes: (sub[2] >> 32) as u32,
+                },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            });
+        }
     }
     if !barriers.is_empty() {
         let group = D3D12_BARRIER_GROUP {
@@ -567,6 +607,16 @@ fn enhanced_title_barrier(
             unsafe { ManuallyDrop::drop(&mut b.pResource) };
         }
     }
+}
+
+fn enhanced_title_barrier(
+    pc_list: *mut c_void,
+    list7: &ID3D12GraphicsCommandList7,
+    res: &ID3D12Resource,
+    before: D3D12_BARRIER_LAYOUT,
+    after: D3D12_BARRIER_LAYOUT,
+) {
+    enhanced_title_barriers_batch(pc_list, list7, &[(res, before, after)]);
 }
 
 fn unwrap_device_raw(game_dev: *mut c_void) -> *mut c_void {
@@ -588,60 +638,152 @@ struct BridgedOut {
     staging_res: ID3D12Resource,
 }
 
-fn bridge_input(
+struct PreparedInput {
+    slot: u8,
+    input_idx: usize,
+    title_res: ID3D12Resource,
+    title_layout: D3D12_BARRIER_LAYOUT,
+    staging_res: ID3D12Resource,
+    staging_state: D3D12_RESOURCE_STATES,
+}
+
+/// Deduplicate indices of items by raw resource pointer (preserving first-seen order) so a
+/// coalesced Enhanced `Barrier()` call never emits overlapping subresource transitions for the
+/// same title texture if two FSR input slots alias the same resource.
+fn unique_raw_indices(raw_ptrs: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(raw_ptrs.len());
+    for (i, &p) in raw_ptrs.iter().enumerate() {
+        if !raw_ptrs[..i].contains(&p) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Coalesced FSR input + output staging preparation:
+/// 1. Emits ALL pre-copy Enhanced title texture barriers in a **single** `list7.Barrier()` call
+///    (1 `D3D12_BARRIER_GROUP`, deduplicated by `title_res`) and ALL pre-copy Legacy staging
+///    barriers (including output staging -> UAV) in a **single** `list.ResourceBarrier()` call.
+/// 2. Copies all disjoint FSR staging inputs via `ID3D12GraphicsCommandList12::CopyResources`
+///    when `async_cmd::on()` and supported (`VICTORY_ASYNC_COPY=0` rolls back cleanly to
+///    sequential `CopyResource`), with zero inter-copy barriers.
+/// 3. Emits ALL post-copy Legacy staging barriers in a **single** `list.ResourceBarrier()` call
+///    and ALL post-copy Enhanced title texture barriers in a **single** `list7.Barrier()` call.
+fn bridge_inputs_and_prepare_output(
     dev: &ID3D12Device,
     game_list: *mut c_void,
     list: &ID3D12GraphicsCommandList,
     list7: &ID3D12GraphicsCommandList7,
-    slot: u8,
-    res: &mut FfxApiResource,
-) {
-    if res.resource.is_null() {
-        return;
-    }
-    let Some(title_res) = crate::real_resource(res.resource) else {
-        return;
-    };
-    let Some((staging_res, st_state)) = acquire_staging(dev, slot, &title_res, false) else {
-        return;
-    };
-    let title_layout = crate::layouts::own_at(game_list, title_res.as_raw())
-        .map(|l| D3D12_BARRIER_LAYOUT(l as i32))
-        .unwrap_or_else(|| ffx_state_to_layout(res.state));
-
-    enhanced_title_barrier(list.as_raw(), list7, &title_res, title_layout, D3D12_BARRIER_LAYOUT_COPY_SOURCE);
-    legacy_barrier(list, &staging_res, st_state, D3D12_RESOURCE_STATE_COPY_DEST);
-    unsafe { list.CopyResource(&staging_res, &title_res) };
-    legacy_barrier(list, &staging_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    enhanced_title_barrier(list.as_raw(), list7, &title_res, D3D12_BARRIER_LAYOUT_COPY_SOURCE, title_layout);
-    update_staging_state(slot, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-
-    res.resource = staging_res.as_raw();
-    res.state = FFX_API_RESOURCE_STATE_COMPUTE_READ;
-}
-
-fn prepare_output(
-    dev: &ID3D12Device,
-    game_list: *mut c_void,
-    list: &ID3D12GraphicsCommandList,
-    slot: u8,
-    res: &mut FfxApiResource,
+    inputs: &mut [(u8, &mut FfxApiResource)],
+    out_slot: u8,
+    output: &mut FfxApiResource,
 ) -> Option<BridgedOut> {
-    if res.resource.is_null() {
-        return None;
+    let mut prepared: Vec<PreparedInput> = Vec::with_capacity(inputs.len());
+    for (input_idx, (slot, res)) in inputs.iter().enumerate() {
+        if res.resource.is_null() {
+            continue;
+        }
+        let Some(title_res) = crate::real_resource(res.resource) else {
+            continue;
+        };
+        let Some((staging_res, staging_state)) = acquire_staging(dev, *slot, &title_res, false) else {
+            continue;
+        };
+        let title_layout = crate::layouts::own_at(game_list, title_res.as_raw())
+            .map(|l| D3D12_BARRIER_LAYOUT(l as i32))
+            .unwrap_or_else(|| ffx_state_to_layout(res.state));
+        prepared.push(PreparedInput {
+            slot: *slot,
+            input_idx,
+            title_res,
+            title_layout,
+            staging_res,
+            staging_state,
+        });
     }
-    let title_res = crate::real_resource(res.resource)?;
-    let (staging_res, st_state) = acquire_staging(dev, slot, &title_res, true)?;
-    let title_layout = crate::layouts::own_at(game_list, title_res.as_raw())
-        .map(|l| D3D12_BARRIER_LAYOUT(l as i32))
-        .unwrap_or_else(|| ffx_state_to_layout(res.state));
 
-    legacy_barrier(list, &staging_res, st_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    update_staging_state(slot, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let out_prep: Option<(BridgedOut, D3D12_RESOURCE_STATES)> = if !output.resource.is_null() {
+        crate::real_resource(output.resource).and_then(|title_res| {
+            let (staging_res, st_state) = acquire_staging(dev, out_slot, &title_res, true)?;
+            let title_layout = crate::layouts::own_at(game_list, title_res.as_raw())
+                .map(|l| D3D12_BARRIER_LAYOUT(l as i32))
+                .unwrap_or_else(|| ffx_state_to_layout(output.state));
+            output.resource = staging_res.as_raw();
+            output.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+            Some((BridgedOut { slot: out_slot, title_res, title_layout, staging_res }, st_state))
+        })
+    } else {
+        None
+    };
 
-    res.resource = staging_res.as_raw();
-    res.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
-    Some(BridgedOut { slot, title_res, title_layout, staging_res })
+    if prepared.is_empty() {
+        if let Some((ref out, st_state)) = out_prep {
+            legacy_barrier(list, &out.staging_res, st_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            update_staging_state(out.slot, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        return out_prep.map(|(out, _)| out);
+    }
+
+    // Deduplicate title textures in case two input slots ever alias the same title resource.
+    let title_ptrs: Vec<usize> = prepared.iter().map(|p| p.title_res.as_raw() as usize).collect();
+    let unique_idx = unique_raw_indices(&title_ptrs);
+
+    // 1. Pre-copy barriers: 1 Enhanced Barrier() call + 1 Legacy ResourceBarrier() call.
+    let pre_title: Vec<(&ID3D12Resource, D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT)> = unique_idx
+        .iter()
+        .map(|&i| (&prepared[i].title_res, prepared[i].title_layout, D3D12_BARRIER_LAYOUT_COPY_SOURCE))
+        .collect();
+    enhanced_title_barriers_batch(list.as_raw(), list7, &pre_title);
+
+    let mut pre_legacy: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
+        Vec::with_capacity(prepared.len() + usize::from(out_prep.is_some()));
+    for p in &prepared {
+        pre_legacy.push((&p.staging_res, p.staging_state, D3D12_RESOURCE_STATE_COPY_DEST));
+    }
+    if let Some((ref out, st_state)) = out_prep {
+        pre_legacy.push((&out.staging_res, st_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    }
+    legacy_barriers_batch(list, &pre_legacy);
+
+    // 2. Disjoint staging copies: batched ID3D12GraphicsCommandList12::CopyResources when enabled
+    //    and supported; seamless sequential CopyResource fallback otherwise (`VICTORY_ASYNC_COPY=0`).
+    let copy_pairs: Vec<(&ID3D12Resource, &ID3D12Resource)> =
+        prepared.iter().map(|p| (&p.staging_res, &p.title_res)).collect();
+    let async_list = crate::async_cmd::try_from_list_on_device(dev, list);
+    if unsafe { crate::async_cmd::copy_resources(list, async_list.as_ref(), &copy_pairs) } {
+        ASYNC_COPY_BATCHES.hit();
+    }
+
+    // 3. Post-copy barriers: 1 Legacy ResourceBarrier() call + 1 Enhanced Barrier() call.
+    let post_legacy: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> = prepared
+        .iter()
+        .map(|p| (&p.staging_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+        .collect();
+    legacy_barriers_batch(list, &post_legacy);
+
+    let post_title: Vec<(&ID3D12Resource, D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT)> = unique_idx
+        .iter()
+        .map(|&i| (&prepared[i].title_res, D3D12_BARRIER_LAYOUT_COPY_SOURCE, prepared[i].title_layout))
+        .collect();
+    enhanced_title_barriers_batch(list.as_raw(), list7, &post_title);
+
+    if prepared.len() > 1 {
+        BARRIER_BATCHES_COALESCED.hit();
+    }
+
+    let mut state_updates: Vec<(u8, D3D12_RESOURCE_STATES)> =
+        Vec::with_capacity(prepared.len() + usize::from(out_prep.is_some()));
+    for p in &prepared {
+        state_updates.push((p.slot, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        inputs[p.input_idx].1.resource = p.staging_res.as_raw();
+        inputs[p.input_idx].1.state = FFX_API_RESOURCE_STATE_COMPUTE_READ;
+    }
+    if let Some((ref out, _)) = out_prep {
+        state_updates.push((out.slot, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    }
+    update_staging_states(&state_updates);
+
+    out_prep.map(|(out, _)| out)
 }
 
 fn finish_output(list: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, out: BridgedOut) {
@@ -916,13 +1058,23 @@ unsafe extern "C" fn wrap_dispatch(context: *mut *mut c_void, desc: *const FfxAp
             );
         }
 
-        bridge_input(&dev, game_list, &real_list, &list7, 0, &mut d.color);
-        bridge_input(&dev, game_list, &real_list, &list7, 1, &mut d.depth);
-        bridge_input(&dev, game_list, &real_list, &list7, 2, &mut d.motion_vectors);
-        bridge_input(&dev, game_list, &real_list, &list7, 3, &mut d.exposure);
-        bridge_input(&dev, game_list, &real_list, &list7, 4, &mut d.reactive);
-        bridge_input(&dev, game_list, &real_list, &list7, 5, &mut d.transparency_and_composition);
-        let bridged_out = prepare_output(&dev, game_list, &real_list, 6, &mut d.output);
+        let mut upscale_inputs = [
+            (0u8, &mut d.color),
+            (1u8, &mut d.depth),
+            (2u8, &mut d.motion_vectors),
+            (3u8, &mut d.exposure),
+            (4u8, &mut d.reactive),
+            (5u8, &mut d.transparency_and_composition),
+        ];
+        let bridged_out = bridge_inputs_and_prepare_output(
+            &dev,
+            game_list,
+            &real_list,
+            &list7,
+            &mut upscale_inputs,
+            6,
+            &mut d.output,
+        );
 
         d.command_list = real_list.as_raw();
         let rc = unsafe { (pc.dispatch)(context, &d.header) };
@@ -951,9 +1103,19 @@ unsafe extern "C" fn wrap_dispatch(context: *mut *mut c_void, desc: *const FfxAp
         };
         crate::holding(game_list);
 
-        bridge_input(&dev, game_list, &real_list, &list7, 7, &mut d.color_opaque_only);
-        bridge_input(&dev, game_list, &real_list, &list7, 8, &mut d.color_pre_upscale);
-        let bridged_out = prepare_output(&dev, game_list, &real_list, 9, &mut d.out_reactive);
+        let mut reactive_inputs = [
+            (7u8, &mut d.color_opaque_only),
+            (8u8, &mut d.color_pre_upscale),
+        ];
+        let bridged_out = bridge_inputs_and_prepare_output(
+            &dev,
+            game_list,
+            &real_list,
+            &list7,
+            &mut reactive_inputs,
+            9,
+            &mut d.out_reactive,
+        );
 
         d.command_list = real_list.as_raw();
         let rc = unsafe { (pc.dispatch)(context, &d.header) };
@@ -1063,5 +1225,125 @@ mod tests {
         assert_eq!(staging_format(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, false), DXGI_FORMAT_R32G8X24_TYPELESS);
         assert_eq!(staging_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, true), DXGI_FORMAT_R8G8B8A8_TYPELESS);
         assert_eq!(staging_format(DXGI_FORMAT_R16G16B16A16_FLOAT, true), DXGI_FORMAT_R16G16B16A16_FLOAT);
+    }
+
+    #[test]
+    fn unique_raw_indices_deduplicates_preserving_order() {
+        assert_eq!(unique_raw_indices(&[1, 2, 3, 4, 5, 6]), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(unique_raw_indices(&[0x10, 0x20, 0x10, 0x30, 0x20, 0x40]), vec![0, 1, 3, 5]);
+        assert_eq!(unique_raw_indices(&[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn coalesced_fsr_staging_barriers_and_copy_on_warp() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("warp");
+            let mut dev: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev).expect("warp device");
+            let dev = dev.unwrap();
+            let Ok(dev10) = dev.cast::<ID3D12Device10>() else {
+                return;
+            };
+            let q: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+
+            const N: usize = 6;
+            let mut titles = Vec::with_capacity(N);
+            let mut stagings = Vec::with_capacity(N);
+            let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let td1 = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 32,
+                Height: 32,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            };
+            let sd = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 32,
+                Height: 32,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            };
+            for _ in 0..N {
+                let mut raw = std::ptr::null_mut();
+                let hr = (Interface::vtable(&dev10).CreateCommittedResource3)(
+                    dev10.as_raw(),
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &td1,
+                    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    &ID3D12Resource::IID,
+                    &mut raw,
+                );
+                assert!(hr.is_ok(), "CreateCommittedResource3 failed: {hr:?}");
+                titles.push(ID3D12Resource::from_raw(raw));
+
+                let mut st: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &sd, D3D12_RESOURCE_STATE_COMMON, None, &mut st)
+                    .unwrap();
+                stagings.push(st.unwrap());
+            }
+
+            // Exercise the exact 4-barrier + 1-batched-copy sequence used by bridge_inputs_and_prepare_output.
+            let pre_t: Vec<_> = titles
+                .iter()
+                .map(|t| (t, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE))
+                .collect();
+            enhanced_title_barriers_batch(list.as_raw(), &list7, &pre_t);
+            let pre_s: Vec<_> = stagings
+                .iter()
+                .map(|s| (s, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST))
+                .collect();
+            legacy_barriers_batch(&list, &pre_s);
+
+            let pairs: Vec<_> = (0..N).map(|i| (&stagings[i], &titles[i])).collect();
+            let alist = crate::async_cmd::try_from_list_on_device(&dev, &list);
+            let _ = crate::async_cmd::copy_resources(&list, alist.as_ref(), &pairs);
+
+            let post_s: Vec<_> = stagings
+                .iter()
+                .map(|s| (s, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+                .collect();
+            legacy_barriers_batch(&list, &post_s);
+            let post_t: Vec<_> = titles
+                .iter()
+                .map(|t| (t, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE))
+                .collect();
+            enhanced_title_barriers_batch(list.as_raw(), &list7, &post_t);
+
+            list.Close().unwrap();
+            q.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let ev = CreateEventW(None, false, false, None).unwrap();
+            q.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, ev).unwrap();
+            WaitForSingleObject(ev, INFINITE);
+        }
     }
 }

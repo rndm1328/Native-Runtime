@@ -40,6 +40,7 @@ mod present;
 mod fps; // VICTORY_FPS: 60/120/unlocked frame rate support
 mod output; // lane I1 r3l: VICTORY_OUTPUT
 mod fsr; // opt-in PC FidelityFX SDK 2.x (FSR 4.x) upscaler bridge
+pub mod async_cmd; // Agility SDK 1.621.0+ ID3D12GraphicsCommandList12 batched async copies
 mod pix; // diag: VICTORY_PIX_CAPTURE
 mod card;
 mod engine;
