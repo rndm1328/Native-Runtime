@@ -66,7 +66,8 @@ Development PC:
 | CPU | AMD Ryzen 7 9800X3D |
 | GPU | AMD Radeon RX 9070 XT, 16 GB |
 | RAM | 32 GB |
-| OS | Windows 11 Home (build 26300), DirectX 12 Agility SDK `1.620.x` |
+| Driver | AMD Software: Agility SDK Retail Edition `26.20.12.04` (`32.0.32012.4004`) |
+| OS | Windows 11 Home (build 26300), DirectX 12 Agility SDK `1.621.0` |
 
 Open-world frame rate with the [recommended settings](#launching): release build, 2560x1440 output, ray tracing off,
 150-second runs with a warm pipeline cache. The first column is the current build; the other three were measured
@@ -117,7 +118,7 @@ before the descriptor-path rework.
 Prerequisites:
 
 - Windows 11 x64, or Windows 10 x64 with the DirectX 12 Agility SDK (below).
-- DirectX 12 Ultimate GPU with Shader Model 6.6+, Enhanced Barriers, Resource Binding Tier 3, Mesh Shaders Tier 1, and Wave Ops (AMD RDNA 2+ primary target; NVIDIA Turing/RTX 20+ or GTX 16+ with `VICTORY_RT_OFF=1` supported automatically — Pascal/GTX 10 lacks Mesh Shaders Tier 1).
+- DirectX 12 Ultimate GPU with Shader Model 6.6+, Enhanced Barriers, Resource Binding Tier 3, Mesh Shaders Tier 1, and Wave Ops (AMD RDNA 2+ primary target — **AMD Software: Agility SDK Retail Edition `26.20.12.04`** or newer Adrenalin driver with Agility SDK `1.621` support recommended for native depth/stencil UAVs; NVIDIA Turing/RTX 20+ or GTX 16+ with `VICTORY_RT_OFF=1` supported automatically — Pascal/GTX 10 lacks Mesh Shaders Tier 1).
 - Rust stable `x86_64-pc-windows-msvc`, 1.95 or newer.
 - Visual Studio C++ Build Tools (the MSVC linker).
 - The Windows SDK, for `dxcompiler.dll` and `dxil.dll` (found automatically; override with `VICTORY_DXC` /
@@ -131,18 +132,31 @@ cargo build --profile diag -p app       # release with debug symbols, debug asse
 
 Both write `victory-native-amd.exe`, `victory-setup-amd.exe`, and `victory-prebuild-amd.exe` under `target\<profile>\`.
 
-### DirectX 12 Agility SDK (required on Windows 10, optional on Windows 11)
+### DirectX 12 Agility SDK & GPU Drivers (required on Windows 10, optional on Windows 11)
 
-Windows 10's inbox Direct3D 12 lacks enhanced barriers. Set `VICTORY_AGILITY_SDK` at build time to the package's
-minor version (`1.620.2` -> `620`) and stage the DLLs beside the executable:
+Windows 10's inbox Direct3D 12 lacks enhanced barriers. On Windows 11, opting into **DirectX 12 Agility SDK `1.621.0`**
+paired with **AMD Software: Agility SDK Retail Edition `26.20.12.04`** (driver `32.0.32012.4004`, or newer Adrenalin
+releases supporting Agility SDK `1.621`) unlocks **Native Depth/Stencil UAVs** (`D3D12_FEATURE_UAV_OF_DEPTH_STENCIL`,
+opt-in via `VICTORY_NATIVE_DEPTH_UAV=1`) — avoiding colour-twin allocations and `depth <-> twin` copies on single-sampled
+2D `D16`, `D32`, and separate-plane `D32S8` textures while falling back automatically to colour twins for `D24S8`, MSAA,
+interleaved `D32S8`, or older drivers/runtimes.
+
+Set `VICTORY_AGILITY_SDK` at build time to the package's minor version (`1.621.0` -> `621`, or `1.620.2` -> `620`) and
+stage the matching `D3D12Core.dll` beside the executable:
 
 ```powershell
-.\scripts\setup-agility.ps1 -Download -Profile release -IncludeTests
-$env:VICTORY_AGILITY_SDK = "620"
+.\scripts\setup-agility.ps1 -Download -AgilityVersion 1.621.0 -Profile release -IncludeTests
+$env:VICTORY_AGILITY_SDK = "621"
 cargo build --profile release -p app
+
+# Verify the active driver and Agility SDK expose native depth/stencil UAVs (uav_of_depth_stencil=1):
+.\target\release\victory-setup-amd.exe --gpu-info
 ```
 
-When the variable is unset, the system Direct3D 12 is used unchanged.
+When `VICTORY_AGILITY_SDK` is unset, the system Direct3D 12 is used unchanged. After installing or switching GPU
+drivers, re-run `.\scripts\prebuild.ps1 -Profile release` to re-warm AMD's `DxcCache` and driver-version-stamped
+pipeline libraries (the offline `xlate` DXIL shader cache does not need to be rebuilt for a driver or Agility SDK update
+alone).
 
 ### Tests
 
@@ -197,7 +211,9 @@ before the next boot:
 
 On AMD GPUs the script prebuilds through `victory-native-amd --prebuild`, not `victory-prebuild-amd`: the driver's shader
 cache is keyed by executable name, so using `victory-native-amd.exe` keeps AMD's `DxcCache` and Adrenalin profiles
-strictly isolated from upstream `victory-native.exe`. Shaders that crash or hang the driver's compiler are recorded in
+strictly isolated from upstream `victory-native.exe`. Updating or switching GPU drivers (for example, moving to AMD
+Agility SDK Retail Edition `26.20.12.04`) invalidates AMD's `DxcCache` and driver-version-stamped pipeline libraries, so
+re-run `prebuild.ps1` after any driver change. Shaders that crash or hang the driver's compiler are recorded in
 `<VICTORY_CACHE>\pipelines\<scope>\driver-faults.txt` (scoped per shader cache) and skipped from then on.
 
 ## Running
@@ -255,6 +271,7 @@ invoking `victory-native-amd.exe` directly.
 | `VICTORY_SOUND=1` | Software XMA2 audio decoding |
 | `VICTORY_DRIVER_FAULTS=<path>` | AMD: skip the shaders listed in `driver-faults.txt` |
 | `VICTORY_MISSING_PROGRAMS=skip` | Skip draws and dispatches whose program is missing instead of stopping |
+| `VICTORY_NATIVE_DEPTH_UAV=1` | Optional (off by default). Use native D3D12 depth/stencil UAVs instead of colour twins on eligible `D16`/`D32`/`D32S8` targets; requires Agility SDK `1.621.0` + a supporting driver (e.g. AMD `26.20.12.04`), falling back cleanly to colour twins otherwise |
 
 `VICTORY_OWNERSHIP_O3=b,c` is off in the runtime unless set; `run.ps1` enables it on GPUs with 14 GB+ dedicated VRAM
 and automatically defaults it to `0` on `< 14 GB` GPUs (such as 8–12 GB NVIDIA/AMD cards) for VRAM headroom (override
