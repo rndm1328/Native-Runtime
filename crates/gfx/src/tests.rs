@@ -4570,6 +4570,51 @@ fn a_target_does_not_take_a_streamed_texture_of_its_shape() {
     assert!(!adopts(&t, &D3D12_RESOURCE_DESC1 { Width: 512, Flags: D3D12_RESOURCE_FLAG_NONE, ..d }), "another shape");
 }
 
+/// Stream pools reserved shells under `canonical_cast_format` (`BC7_UNORM` for 16-byte BC2/3/5/6H/7,
+/// `BC1_UNORM` for 8-byte BC1/BC4, `R8G8B8A8_UNORM` for 32-bit color) with `pCastableFormats`.
+/// `adopts` must accept same-class non-depth formats so `dev_create_at` does not overwrite stream's
+/// texture home with a blank committed `IN_PLACE_TEXTURES` resource, while still rejecting
+/// cross-class formats, depth formats, and target/UAV creations.
+#[test]
+fn adopts_accepts_canonical_cast_streamed_shell_and_rejects_mismatches() {
+    let shell_bc7 = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 512,
+        Height: 512,
+        DepthOrArraySize: 1,
+        MipLevels: 10,
+        Format: DXGI_FORMAT_BC7_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let make_d = |fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 512,
+        Height: 512,
+        DepthOrArraySize: 1,
+        MipLevels: 10,
+        Format: fmt,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: flags,
+        ..Default::default()
+    };
+    assert!(adopts(&shell_bc7, &make_d(DXGI_FORMAT_BC3_UNORM_SRGB, D3D12_RESOURCE_FLAG_NONE)));
+    assert!(adopts(&shell_bc7, &make_d(DXGI_FORMAT_BC7_UNORM_SRGB, D3D12_RESOURCE_FLAG_NONE)));
+    assert!(adopts(&shell_bc7, &make_d(DXGI_FORMAT_BC5_UNORM, D3D12_RESOURCE_FLAG_NONE)));
+    assert!(!adopts(&shell_bc7, &make_d(DXGI_FORMAT_BC1_UNORM, D3D12_RESOURCE_FLAG_NONE)), "8B BC must not adopt 16B BC shell");
+    assert!(!adopts(&shell_bc7, &make_d(DXGI_FORMAT_BC3_UNORM_SRGB, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)), "target must not adopt streamed shell");
+
+    let shell_bc1 = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_BC1_UNORM, ..shell_bc7 };
+    assert!(adopts(&shell_bc1, &make_d(DXGI_FORMAT_BC1_UNORM_SRGB, D3D12_RESOURCE_FLAG_NONE)));
+    assert!(adopts(&shell_bc1, &make_d(DXGI_FORMAT_BC4_UNORM, D3D12_RESOURCE_FLAG_NONE)));
+    assert!(!adopts(&shell_bc1, &make_d(DXGI_FORMAT_BC7_UNORM, D3D12_RESOURCE_FLAG_NONE)));
+
+    let shell_rgba = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..shell_bc7 };
+    assert!(adopts(&shell_rgba, &make_d(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, D3D12_RESOURCE_FLAG_NONE)));
+    assert!(!adopts(&shell_rgba, &make_d(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_NONE)), "depth format must not adopt color shell");
+    assert!(!adopts(&shell_rgba, &make_d(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)), "depth-stencil resource must not adopt color shell");
+}
+
 /// Run 21b: gfx released nothing (32,500 held, 0 let go; 20,643 card marks, 0 passed): every
 /// list made or reset held every release until its submission, and the game keeps about 600
 /// lists made and idle. The class: a list that has recorded nothing since it was made or reset

@@ -2,11 +2,10 @@
 //! heap` (`tables and constants` + `write-combined` + `cached`: ~174 MiB contiguous).
 //!
 //! Enable explicitly with `VICTORY_MEM_GH_MIRROR=1` (when `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD` is
-//! not set). Default OFF: the default graphics-heap layout places the console-WC parts (`tables
-//! and constants` + `write-combined`, 74 MiB) directly on `GPU_UPLOAD` VRAM with zero write-watch
-//! or double-copy overhead, and keeps `cached` (100 MiB) in 100% coherent CPU-cached PC memory so
-//! per-buffer GPU writes (`Access::Write`) never split-brain against pre-existing or whole-heap
-//! SRVs or cause render-thread wait deadlocks / `GetWriteWatch` flush overhead.
+//! not set). Default OFF: the default graphics-heap layout keeps all 185 MiB unified in 100%
+//! coherent CPU-cached PC memory on lock-free `FAST_GH` so whole-heap 174 MiB buffer views are
+//! never truncated and per-buffer GPU writes (`Access::Write`) never split-brain or incur
+//! `GetWriteWatch` flush overhead.
 //!
 //! When enabled:
 //! 1. **Zero split truncation**: the title's single ~174 MiB global buffer resource/view at

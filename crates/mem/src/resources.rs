@@ -1557,10 +1557,12 @@ pub(crate) fn force_graphics_heap_on_card(on: bool) -> GraphicsHeapModeGuard {
     GraphicsHeapModeGuard(prev)
 }
 
-/// Whether the graphics heap's console write-combined parts (`tables and constants` +
-/// `write-combined`, 74 MiB) move directly onto a `GPU_UPLOAD` heap (default `true`; set
-/// `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0` to keep all 174 MiB unified in PC memory, or set
-/// `VICTORY_MEM_GH_MIRROR=1` to use the opt-in unified `MEM_WRITE_WATCH` + `GPU_UPLOAD` mirror).
+/// Whether the graphics heap's card-read parts (`tables and constants` + `write-combined` +
+/// `cached`, 174 MiB contiguous) move directly onto a `GPU_UPLOAD` heap (default `false`: keeps
+/// all 185 MiB unified in CPU-cached PC memory on lock-free `FAST_GH` so the title's single
+/// 174 MiB global buffer views are never split-truncated and CPU reads of `cached` stay fast;
+/// set `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=1` to place all 174 MiB on `GPU_UPLOAD`, or
+/// `VICTORY_MEM_GH_MIRROR=1` for the opt-in unified `MEM_WRITE_WATCH` + `GPU_UPLOAD` mirror).
 pub(crate) fn graphics_heap_goes_to_card() -> bool {
     #[cfg(test)]
     {
@@ -1570,17 +1572,17 @@ pub(crate) fn graphics_heap_goes_to_card() -> bool {
         }
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() == Ok("1"))
 }
 
-/// Whether `graphics heap part (cached)` (100 MiB) is also placed directly onto write-combined
-/// `GPU_UPLOAD` VRAM. Default `false` (moves only the console-WC parts `tables and constants` +
-/// `write-combined` directly onto `GPU_UPLOAD`, keeping `cached` in 100% coherent CPU-cached PC
-/// RAM on dual-slot `FAST_GH` so CPU reads stay fast and per-buffer GPU writes stay coherent).
-/// Set `VICTORY_MEM_GRAPHICS_HEAP_CACHED_ON_CARD=1` to include `cached`.
+/// Whether `graphics heap part (cached)` (100 MiB) stays unified with `tables and constants` +
+/// `write-combined` when `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=1` moves the graphics heap onto
+/// `GPU_UPLOAD`. Default `true`: splitting `cached` off truncates the title's 174 MiB global
+/// buffer SRV/UAV at +74 MiB (`TYPED_CLAMPED`), dropping geometry and data stored in `cached`.
+/// Set `VICTORY_MEM_GRAPHICS_HEAP_CACHED_ON_CARD=0` only for explicit split diagnostics.
 pub(crate) fn graphics_heap_cached_on_card() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_CACHED_ON_CARD").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_CACHED_ON_CARD").as_deref() != Ok("0"))
 }
 
 /// Whether the graphics heap at `base` has moved its card-read parts onto the card.
@@ -1746,29 +1748,36 @@ mod probe {
             used += k;
         }
         let h = crate::home((gh + 8 * M) as u64).expect("a home");
-        assert_eq!(h.contiguous, 32 * M as u64, "one card buffer covering the console-WC parts (tables + write-combined)");
-        assert_eq!(h.pc, 0, "tables + write-combined live on GPU_UPLOAD VRAM");
-        assert_eq!(unsafe { h.resource.GetDesc() }.Width, 32 * M as u64);
+        assert_eq!(h.contiguous, 48 * M as u64, "one contiguous card buffer covering tables + write-combined + cached");
+        assert_eq!(h.pc, 0, "tables + write-combined + cached live on one GPU_UPLOAD heap when moved");
+        assert_eq!(unsafe { h.resource.GetDesc() }.Width, 48 * M as u64);
         assert!(!on_card(gh, 8 * M), "the descriptor slots below it stay PC memory");
-        assert!(!on_card(gh + 40 * M, 16 * M), "the CPU-cached part stays CPU-cached PC memory by default");
+        assert!(on_card(gh + 40 * M, 16 * M), "cached stays unified with tables+wc so whole-heap views are never truncated");
         assert_eq!(crate::pages::NOT_LAID_OUT.get(), not_laid_out, "a moved heap's PC-memory parts need no layout (none refused)");
         assert_eq!(unsafe { *((gh + 40 * M + 8) as *const u64) }, 0, "a fresh page");
         assert_eq!(unsafe { *((gh + 40 * M) as *const u64) }, 0xcafe, "the first page mapped (cached part) carries its bytes");
         assert_eq!(crate::home((gh + 8 * M + 8) as u64).map(|x| x.offset), Some(8));
-        let hc = crate::home((gh + 40 * M) as u64).expect("cached part opens as PC home");
-        assert_eq!(hc.contiguous, 16 * M as u64);
-        assert_ne!(hc.pc, 0);
-        // Second lookup into cached hits the dual-slot lock-free FAST_GH without COM AddRef/Release.
-        let hl = crate::home_covering_lent((gh + 40 * M + 0x100) as u64, 256, crate::Access::Read).expect("cached lent via dual FAST_GH");
-        assert_eq!((hl.offset, hl.contiguous, hl.pc), (0x100, (16 * M - 0x100) as u64, hc.pc));
-        // A buffer spanning tables + write-combined + cached splits cleanly across card + PC homes.
-        let spans = resource_spans((gh + 8 * M) as u64, (48 * M) as u64).expect("split across WC card + cached PC");
-        assert_eq!(spans.len(), 3);
+        // Lookup into cached hits the same contiguous card buffer on lock-free FAST_GH.
+        let hl = crate::home_covering_lent((gh + 40 * M + 0x100) as u64, 256, crate::Access::Read).expect("cached lent via unified FAST_GH");
+        assert_eq!((hl.offset, hl.contiguous, hl.pc), ((32 * M + 0x100) as u64, (16 * M - 0x100) as u64, 0));
+        // A buffer spanning tables + write-combined + cached is NOT split across disjoint homes.
+        assert!(resource_spans((gh + 8 * M) as u64, (48 * M) as u64).is_none(), "unified card buffer must not split whole-heap views");
         // 64 KiB phase aliases work on the GPU_UPLOAD graphics heap for 12-byte typed views.
         let ah = crate::aligned_home((gh + 8 * M + 0x20020) as u64, 12).expect("phase 1 alias on GPU_UPLOAD graphics heap");
         assert_eq!(ah.offset, 0x10020);
         assert_eq!(ah.offset % 12, 0);
         assert_eq!(ah.pc, 0);
+    }
+
+    #[test]
+    fn graphics_heap_defaults_keep_whole_heap_contiguous() {
+        let _s = crate::serial();
+        if std::env::var_os("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").is_none() {
+            assert!(!graphics_heap_goes_to_card(), "graphics heap defaults to unified CPU-cached PC RAM");
+        }
+        if std::env::var_os("VICTORY_MEM_GRAPHICS_HEAP_CACHED_ON_CARD").is_none() {
+            assert!(graphics_heap_cached_on_card(), "explicit GPU_UPLOAD graphics heap keeps cached unified (no 74 MiB split truncation)");
+        }
     }
 
     #[test]

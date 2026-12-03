@@ -7055,12 +7055,21 @@ pub(crate) fn note_list_alias_command(this: *mut c_void, real: usize, expected_l
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
 
 /// Whether stream's texture `t` at an address is the game's resource `d` made there: the same
-/// shape, and every target, depth or unordered flag `d` asks for (stream makes its textures with
-/// none). Run 21: a render target took a streamed texture of its shape, its view was made null,
-/// and a clear on it removed the run.
+/// shape (or castable canonical format class for non-depth reserved shells), and every target,
+/// depth or unordered flag `d` asks for (stream makes its textures with none). Run 21: a render
+/// target took a streamed texture of its shape, its view was made null, and a clear on it removed
+/// the run.
 pub(crate) fn adopts(t: &D3D12_RESOURCE_DESC, d: &D3D12_RESOURCE_DESC1) -> bool {
     let kinds = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
-    t.Dimension == d.Dimension && (t.Width, t.Height, t.DepthOrArraySize, t.Format) == (d.Width, d.Height, d.DepthOrArraySize, d.Format) && d.Flags.0 & kinds & !t.Flags.0 == 0
+    let depth = (t.Flags.0 | d.Flags.0) & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
+    let format_ok = t.Format == d.Format
+        || (!depth
+            && canonical_cast_format(t.Format) == canonical_cast_format(d.Format)
+            && castable_formats(t.Format, false).contains(&d.Format));
+    t.Dimension == d.Dimension
+        && (t.Width, t.Height, t.DepthOrArraySize) == (d.Width, d.Height, d.DepthOrArraySize)
+        && format_ok
+        && d.Flags.0 & kinds & !t.Flags.0 == 0
 }
 
 // exe: X-210, X-212, X-214, X-216, X-217
