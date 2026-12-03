@@ -463,6 +463,19 @@ pub fn env_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_ASYNC_COPY").as_deref() != Ok("0"))
 }
 
+/// Whether `ID3D12GraphicsCommandList12` batched copies are explicitly opted in on
+/// `D3D12_COMMAND_LIST_TYPE_COPY` (SDMA) lists (`VICTORY_ASYNC_COPY_ON_COPY_QUEUE=1`, default OFF).
+///
+/// AMD Software: Agility SDK Retail Edition `26.20.12.04` (`32.0.32012.4004`) on RX 9070 XT
+/// silently leaves mixed-mip/mixed-format `CopyTextureRegions` targets zeroed on `COPY` lists
+/// with 0 D3D12 Debug Layer errors and can trigger BugCheck `0x00000119 (0x1)` (invalid fence ID).
+/// `DIRECT` and `COMPUTE` lists (including FSR 4.1.2 `CopyResources`) are unaffected.
+#[inline]
+pub fn copy_queue_env_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ASYNC_COPY_ON_COPY_QUEUE").as_deref() == Ok("1"))
+}
+
 /// Queries `D3D12_FEATURE_ASYNC_COMMANDS` (`63`) on `dev` (cached per device pointer).
 /// Returns `0` = not supported, `1` = fallback, `2` = native.
 pub fn probe_device(dev: &ID3D12Device) -> u32 {
@@ -556,8 +569,14 @@ impl AsyncCommandList {
     }
 
     /// Same as [`try_from_list`], reusing an already-held `&ID3D12Device` to avoid `GetDevice`.
+    ///
+    /// Refuses `D3D12_COMMAND_LIST_TYPE_COPY` unless `VICTORY_ASYNC_COPY_ON_COPY_QUEUE=1` is set
+    /// (see [`copy_queue_env_on`]).
     pub fn try_from_list_on_device(dev: &ID3D12Device, list: &ID3D12GraphicsCommandList) -> Option<Self> {
         if !on_device(dev) {
+            return None;
+        }
+        if unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COPY && !copy_queue_env_on() {
             return None;
         }
         unsafe { Self::query_unchecked(list) }
@@ -1576,11 +1595,36 @@ mod tests {
             let ev = CreateEventW(None, false, false, None).unwrap();
             let mut all_errors: Vec<String> = Vec::new();
 
-            // Test BOTH DIRECT and COPY command lists!
-            for (qname, qtype) in [
-                ("DIRECT", D3D12_COMMAND_LIST_TYPE_DIRECT),
-                ("COPY", D3D12_COMMAND_LIST_TYPE_COPY),
-            ] {
+            // Verify COPY-queue safety guard: by default `try_from_list` refuses COPY lists to
+            // avoid AMD 26.20.12.04 SDMA CopyTextureRegions corruption / BugCheck 0x119(0x1).
+            {
+                let copy_alloc: ID3D12CommandAllocator =
+                    dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
+                let copy_list: ID3D12GraphicsCommandList = dev
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &copy_alloc, None)
+                    .unwrap();
+                let copy_alist = try_from_list(&copy_list);
+                assert_eq!(
+                    copy_alist.is_some(),
+                    copy_queue_env_on(),
+                    "COPY list try_from_list must be gated by VICTORY_ASYNC_COPY_ON_COPY_QUEUE"
+                );
+                copy_list.Close().unwrap();
+                eprintln!(
+                    "  [COPY guard] try_from_list(COPY) -> {} (opt_in={})",
+                    copy_alist.is_some(),
+                    copy_queue_env_on()
+                );
+            }
+
+            // Test DIRECT command lists (and COPY only when explicitly opted in via
+            // VICTORY_ASYNC_COPY_ON_COPY_QUEUE=1).
+            let mut queues: Vec<(&str, D3D12_COMMAND_LIST_TYPE)> =
+                vec![("DIRECT", D3D12_COMMAND_LIST_TYPE_DIRECT)];
+            if copy_queue_env_on() {
+                queues.push(("COPY", D3D12_COMMAND_LIST_TYPE_COPY));
+            }
+            for (qname, qtype) in queues {
                 let queue: ID3D12CommandQueue = dev
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: qtype, ..Default::default() })
                     .unwrap();
@@ -2149,7 +2193,10 @@ mod tests {
                 all_errors.len(),
                 all_errors.join("\n")
             );
-            eprintln!("async_copy_batch_debug_layer_on_card: PASS (0 debug layer errors, exact byte equality on DIRECT + COPY)");
+            eprintln!(
+                "async_copy_batch_debug_layer_on_card: PASS (0 debug layer errors, exact byte equality on DIRECT{})",
+                if copy_queue_env_on() { " + COPY" } else { "; COPY safely gated off" }
+            );
         }
     }
 }

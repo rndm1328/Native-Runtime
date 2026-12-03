@@ -3499,22 +3499,40 @@ unsafe extern "system" fn dev_create_srv(this: *mut c_void, res: *mut c_void, de
             let bf = if engine::on() { buffer_format((*desc).Format, b.StructureByteStride) } else { (*desc).Format };
             if engine::on() && !structured_on_host_raw(bf, b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-                if let Some((_held, use_real, use_off, use_left, first, clamped_n)) = resolve_title_buffer(va, real, off, left, elem, b.NumElements, raw) {
+                if let Some(r) = resolve_title_buffer(va, real, off, left, elem, b.NumElements, raw, bf, b.StructureByteStride, false) {
                     if fused {
-                        let tid = raw_twin_intern(use_real, use_off, use_left, clamped_n as u64 * elem, raw, false);
+                        let tid = raw_twin_intern(r.real, r.off, r.left, r.clamped_n as u64 * elem, raw, false);
                         if !vw.set_meta(0, facts, va, tid) {
                             views::set_facts(game, facts);
                             views::set_address(game, va);
-                            raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, false);
+                            raw_twin_with_left(game, r.real, r.off, r.left, r.clamped_n as u64 * elem, raw, false);
                         }
                     } else {
                         views::set_address(game, va);
-                        raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, false);
+                        raw_twin_with_left(game, r.real, r.off, r.left, r.clamped_n as u64 * elem, raw, false);
                     }
                     let (f, stride) = title_buffer_form(bf, b.StructureByteStride);
-                    let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: clamped_n, StructureByteStride: stride, ..b } }, ..*desc };
-                    let lim = if use_left == u64::MAX { rd.map(|d| d.Width) } else { Some(use_off.saturating_add(use_left)) };
-                    return viewcache::srv_buf(dev, use_real, &d, h, va, false, lim);
+                    let lim = if r.left == u64::MAX { rd.map(|d| d.Width) } else { Some(r.off.saturating_add(r.left)) };
+                    return match r.kind {
+                        TitleBufferKind::Standard { first } => {
+                            let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: r.clamped_n, StructureByteStride: stride, ..b } }, ..*desc };
+                            viewcache::srv_buf(dev, r.real, &d, h, va, false, lim)
+                        }
+                        TitleBufferKind::ByteOffset => {
+                            let d = card::D3D12ShaderResourceViewDescByteOffset {
+                                format: f,
+                                view_dimension: card::D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET,
+                                shader_4_component_mapping: (*desc).Shader4ComponentMapping,
+                                buffer_byte_offset: card::D3D12BufferSrvByteOffset {
+                                    offset: r.off,
+                                    size: r.clamped_n as u64 * elem,
+                                    structure_byte_stride: stride,
+                                    flags: b.Flags,
+                                },
+                            };
+                            viewcache::srv_buf_byte_offset(dev, r.real, &d, h, va, false, lim)
+                        }
+                    };
                 }
                 note_engine_raw_view("srv", off, left, elem, b.NumElements, (*desc).Format.0, b.StructureByteStride);
             }
@@ -3666,22 +3684,40 @@ unsafe extern "system" fn dev_create_uav(this: *mut c_void, res: *mut c_void, co
             let bf = if engine::on() { buffer_format((*desc).Format, b.StructureByteStride) } else { (*desc).Format };
             if engine::on() && !structured_on_host_raw(bf, b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
-                if let Some((_held, use_real, use_off, use_left, first, clamped_n)) = resolve_title_buffer(va, real, off, left, elem, b.NumElements, raw) {
+                if let Some(r) = resolve_title_buffer(va, real, off, left, elem, b.NumElements, raw, bf, b.StructureByteStride, true) {
                     if fused {
-                        let tid = raw_twin_intern(use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
+                        let tid = raw_twin_intern(r.real, r.off, r.left, r.clamped_n as u64 * elem, raw, true);
                         if !vw.set_meta(0, facts, va, tid) {
                             views::set_facts(game, facts);
                             views::set_address(game, va);
-                            raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
+                            raw_twin_with_left(game, r.real, r.off, r.left, r.clamped_n as u64 * elem, raw, true);
                         }
                     } else {
                         views::set_address(game, va);
-                        raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
+                        raw_twin_with_left(game, r.real, r.off, r.left, r.clamped_n as u64 * elem, raw, true);
                     }
                     let (f, stride) = title_buffer_form(bf, b.StructureByteStride);
-                    let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: clamped_n, StructureByteStride: stride, ..b } }, ..*desc };
-                    let lim = if use_left == u64::MAX { rd.map(|d| d.Width) } else { Some(use_off.saturating_add(use_left)) };
-                    return viewcache::uav_buf(dev, use_real, std::ptr::null_mut(), &d, h, va, lim);
+                    let lim = if r.left == u64::MAX { rd.map(|d| d.Width) } else { Some(r.off.saturating_add(r.left)) };
+                    return match r.kind {
+                        TitleBufferKind::Standard { first } => {
+                            let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: r.clamped_n, StructureByteStride: stride, ..b } }, ..*desc };
+                            viewcache::uav_buf(dev, r.real, std::ptr::null_mut(), &d, h, va, lim)
+                        }
+                        TitleBufferKind::ByteOffset => {
+                            let d = card::D3D12UnorderedAccessViewDescByteOffset {
+                                format: f,
+                                view_dimension: card::D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET,
+                                buffer_byte_offset: card::D3D12BufferUavByteOffset {
+                                    offset: r.off,
+                                    size: r.clamped_n as u64 * elem,
+                                    structure_byte_stride: stride,
+                                    counter_offset_in_bytes: 0,
+                                    flags: b.Flags,
+                                },
+                            };
+                            viewcache::uav_buf_byte_offset(dev, r.real, std::ptr::null_mut(), &d, h, va, lim)
+                        }
+                    };
                 }
                 note_engine_raw_view("uav", off, left, elem, b.NumElements, (*desc).Format.0, b.StructureByteStride);
             }
@@ -5227,22 +5263,41 @@ unsafe extern "system" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOU
             let bf = if engine::on() { buffer_format(v.Format, b.StructureByteStride) } else { v.Format };
             if engine::on() && !structured_on_host_raw(bf, b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-                if let Some((_held, use_real, use_off, use_left, first, clamped_n)) = resolve_title_buffer(va, home.resource(), off, left, elem, b.NumElements, raw) {
+                if let Some(r) = resolve_title_buffer(va, home.resource(), off, left, elem, b.NumElements, raw, bf, b.StructureByteStride, false) {
                     if fused {
-                        let tid = raw_twin_intern(use_real, use_off, use_left, clamped_n as u64 * elem, raw, false);
+                        let tid = raw_twin_intern(r.real, r.off, r.left, r.clamped_n as u64 * elem, raw, false);
                         if !vw.set_meta(0, facts, va, tid) {
                             views::set_facts(game, facts);
                             views::set_address(game, va);
-                            raw_twin(game, use_real, use_off, clamped_n as u64 * elem, raw, false);
+                            raw_twin(game, r.real, r.off, r.clamped_n as u64 * elem, raw, false);
                         }
                     } else {
                         views::set_facts(game, facts);
                         views::set_address(game, va);
-                        raw_twin(game, use_real, use_off, clamped_n as u64 * elem, raw, false);
+                        raw_twin(game, r.real, r.off, r.clamped_n as u64 * elem, raw, false);
                     }
                     let (f, stride) = title_buffer_form(bf, b.StructureByteStride);
-                    let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: clamped_n, StructureByteStride: stride, ..b } }, ..v };
-                    return viewcache::srv_buf(dev, use_real, &d, h, va, false, known_buf.then(|| use_off.saturating_add(use_left)));
+                    let lim = known_buf.then(|| r.off.saturating_add(r.left));
+                    return match r.kind {
+                        TitleBufferKind::Standard { first } => {
+                            let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: r.clamped_n, StructureByteStride: stride, ..b } }, ..v };
+                            viewcache::srv_buf(dev, r.real, &d, h, va, false, lim)
+                        }
+                        TitleBufferKind::ByteOffset => {
+                            let d = card::D3D12ShaderResourceViewDescByteOffset {
+                                format: f,
+                                view_dimension: card::D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET,
+                                shader_4_component_mapping: v.Shader4ComponentMapping,
+                                buffer_byte_offset: card::D3D12BufferSrvByteOffset {
+                                    offset: r.off,
+                                    size: r.clamped_n as u64 * elem,
+                                    structure_byte_stride: stride,
+                                    flags: b.Flags,
+                                },
+                            };
+                            viewcache::srv_buf_byte_offset(dev, r.real, &d, h, va, false, lim)
+                        }
+                    };
                 }
                 note_engine_raw_view("srv_at", off, left, elem, b.NumElements, v.Format.0, b.StructureByteStride);
             }
@@ -5356,22 +5411,41 @@ unsafe extern "system" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOUR
             let bf = if engine::on() { buffer_format(v.Format, b.StructureByteStride) } else { v.Format };
             if engine::on() && !structured_on_host_raw(bf, b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
-                if let Some((_held, use_real, use_off, use_left, first, clamped_n)) = resolve_title_buffer(va, home.resource(), off, left, elem, b.NumElements, raw) {
+                if let Some(r) = resolve_title_buffer(va, home.resource(), off, left, elem, b.NumElements, raw, bf, b.StructureByteStride, true) {
                     if fused {
-                        let tid = raw_twin_intern(use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
+                        let tid = raw_twin_intern(r.real, r.off, r.left, r.clamped_n as u64 * elem, raw, true);
                         if !vw.set_meta(0, facts, va, tid) {
                             views::set_facts(game, facts);
                             views::set_address(game, va);
-                            raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
+                            raw_twin_with_left(game, r.real, r.off, r.left, r.clamped_n as u64 * elem, raw, true);
                         }
                     } else {
                         views::set_facts(game, facts);
                         views::set_address(game, va);
-                        raw_twin_with_left(game, use_real, use_off, use_left, clamped_n as u64 * elem, raw, true);
+                        raw_twin_with_left(game, r.real, r.off, r.left, r.clamped_n as u64 * elem, raw, true);
                     }
                     let (f, stride) = title_buffer_form(bf, b.StructureByteStride);
-                    let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: clamped_n, StructureByteStride: stride, ..b } }, ..v };
-                    return viewcache::uav_buf(dev, use_real, std::ptr::null_mut(), &d, h, va, known_buf.then(|| use_off.saturating_add(use_left)));
+                    let lim = known_buf.then(|| r.off.saturating_add(r.left));
+                    return match r.kind {
+                        TitleBufferKind::Standard { first } => {
+                            let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: r.clamped_n, StructureByteStride: stride, ..b } }, ..v };
+                            viewcache::uav_buf(dev, r.real, std::ptr::null_mut(), &d, h, va, lim)
+                        }
+                        TitleBufferKind::ByteOffset => {
+                            let d = card::D3D12UnorderedAccessViewDescByteOffset {
+                                format: f,
+                                view_dimension: card::D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET,
+                                buffer_byte_offset: card::D3D12BufferUavByteOffset {
+                                    offset: r.off,
+                                    size: r.clamped_n as u64 * elem,
+                                    structure_byte_stride: stride,
+                                    counter_offset_in_bytes: 0,
+                                    flags: b.Flags,
+                                },
+                            };
+                            viewcache::uav_buf_byte_offset(dev, r.real, std::ptr::null_mut(), &d, h, va, lim)
+                        }
+                    };
                 }
                 note_engine_raw_view("uav_at", off, left, elem, b.NumElements, v.Format.0, b.StructureByteStride);
             }
@@ -6735,12 +6809,19 @@ static ENGINE_RAW_VIEWS: host::Counter = host::Counter::new("gfx: engine-run buf
 /// both (its buffer descriptor has a format and a stride); the PC's are typed (stride 0) or
 /// structured (format unknown). Both, with the stride the format's size: typed (the same
 /// addressing); a stride of another size: structured.
-fn title_buffer_form(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, stride: u32) -> (windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, u32) {
+#[inline]
+fn title_buffer_form_pure(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, stride: u32) -> (windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, u32) {
     if stride == 0 || f == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN {
         return (f, stride);
     }
-    BOTH_FORM.hit();
     if format_bytes(f.0 as u32) == Some(stride as u64) { (f, 0) } else { (windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN, stride) }
+}
+
+fn title_buffer_form(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, stride: u32) -> (windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, u32) {
+    if stride != 0 && f != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN {
+        BOTH_FORM.hit();
+    }
+    title_buffer_form_pure(f, stride)
 }
 static BOTH_FORM: host::Counter = host::Counter::new("gfx: engine-run buffer views with both a format and a stride (typed where the stride is the format's size, else structured)");
 
@@ -6766,6 +6847,7 @@ fn structured_on_host_raw(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT
 }
 
 static TYPED_CLAMPED: host::Counter = host::Counter::new("gfx: engine-run buffer views clamped to their home's end (kept in the title's form instead of downgraded to raw)");
+static BYTE_OFFSET_VIEWS: host::Counter = host::Counter::new("gfx: engine-run unaligned buffer views created via D3D12_*_DIMENSION_BUFFER_BYTE_OFFSET (no heap-phase alias)");
 static PHASE_ALIGNED: host::Counter = host::Counter::new("gfx: engine-run buffer views kept in the title's form via 64 KiB heap-phase alias (e.g. R32G32B32_FLOAT)");
 
 fn note_engine_raw_view(kind: &str, off: u64, left: u64, elem: u64, n: u32, format: i32, stride: u32) {
@@ -6774,10 +6856,28 @@ fn note_engine_raw_view(kind: &str, off: u64, left: u64, elem: u64, n: u32, form
     }
 }
 
-/// Resolve `(held_alias, real_resource, byte_off, byte_left, FirstElement, NumElements)` for an
-/// engine-run buffer view. When a non-power-of-two element view (such as 12-byte `R32G32B32_FLOAT`)
-/// starts off its element line in the base buffer, falls back to a 64 KiB-shifted placed alias of
-/// the same opened heap (`mem::aligned_home`) so the view stays typed/structured instead of raw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TitleBufferKind {
+    Standard { first: u64 },
+    ByteOffset,
+}
+
+struct ResolvedTitleBuffer {
+    _held: Option<ID3D12Resource>,
+    real: *mut c_void,
+    off: u64,
+    left: u64,
+    clamped_n: u32,
+    kind: TitleBufferKind,
+}
+
+/// Resolve an engine-run buffer view on `real` (or a phase-aligned heap alias when required).
+///
+/// 1. When `off` lies on `elem`'s line (`title_first`), emits a standard element-indexed view.
+/// 2. Otherwise, when `!raw && elem > 1 && off % elem != 0`, prefers Direct3D 12 Agility 1.621.0
+///    `D3D12_*_DIMENSION_BUFFER_BYTE_OFFSET` directly on `real` when supported and byte-aligned.
+/// 3. Falls back to a 64 KiB-shifted placed alias of the opened heap (`mem::aligned_home`,
+///    `PHASE_ALIGNED`) when byte-offset views are disabled, unsupported, or unaligned.
 fn resolve_title_buffer(
     va: u64,
     real: *mut c_void,
@@ -6786,16 +6886,57 @@ fn resolve_title_buffer(
     elem: u64,
     n: u32,
     raw: bool,
-) -> Option<(Option<ID3D12Resource>, *mut c_void, u64, u64, u64, u32)> {
+    bf: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    raw_stride: u32,
+    uav: bool,
+) -> Option<ResolvedTitleBuffer> {
+    let (pc_f, pc_stride) = title_buffer_form_pure(bf, raw_stride);
+    // D3D12 never supports 96-bit R32G32B32_* (5..=8) as a Typed UAV (debug layer error 342);
+    // keep them on the raw path rather than emitting a broken typed UAV.
+    if !raw && uav && pc_stride == 0 && matches!(pc_f.0, 5..=8) {
+        return None;
+    }
     if let Some((first, clamped_n)) = title_first(off, left, elem, n, raw) {
-        return Some((None, real, off, left, first, clamped_n));
+        return Some(ResolvedTitleBuffer {
+            _held: None,
+            real,
+            off,
+            left,
+            clamped_n,
+            kind: TitleBufferKind::Standard { first },
+        });
     }
     if !raw && elem > 1 && off % elem != 0 {
+        if card::byte_offset_views_on() && card::byte_offset_view_aligned(pc_f, pc_stride, elem, off) {
+            let fit = (left / elem).min(u32::MAX as u64) as u32;
+            let clamped_n = n.min(fit);
+            if n == 0 || clamped_n > 0 {
+                if clamped_n < n {
+                    TYPED_CLAMPED.hit();
+                }
+                BYTE_OFFSET_VIEWS.hit();
+                return Some(ResolvedTitleBuffer {
+                    _held: None,
+                    real,
+                    off,
+                    left,
+                    clamped_n,
+                    kind: TitleBufferKind::ByteOffset,
+                });
+            }
+        }
         if let Some(ah) = mem::aligned_home(va, elem) {
             if let Some((first, clamped_n)) = title_first(ah.offset, ah.contiguous, elem, n, false) {
                 PHASE_ALIGNED.hit();
                 let raw_ptr = ah.resource.as_raw();
-                return Some((Some(ah.resource), raw_ptr, ah.offset, ah.contiguous, first, clamped_n));
+                return Some(ResolvedTitleBuffer {
+                    _held: Some(ah.resource),
+                    real: raw_ptr,
+                    off: ah.offset,
+                    left: ah.contiguous,
+                    clamped_n,
+                    kind: TitleBufferKind::Standard { first },
+                });
             }
         }
     }
@@ -7207,6 +7348,66 @@ pub(crate) fn note_list_alias_command(this: *mut c_void, real: usize, expected_l
     }
 }
 static MADE_AT: host::Counter = host::Counter::new("gfx: resources made at a game address (slot 133)");
+static TIGHT_ALIGNED_COMMITTED: host::Counter = host::Counter::new("gfx: committed resources created with D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT");
+static TIGHT_ALIGNED_PLACED: host::Counter = host::Counter::new("gfx: placed resources on shared placeholder heaps created with D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT");
+
+/// Create a committed DEFAULT resource via `CreateCommittedResource3`, applying
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (`0x400`) when eligible. Falls back cleanly to `d`
+/// if D3D12 returns `E_INVALIDARG` for a tightly-aligned combination.
+unsafe fn create_committed3_maybe_tight(
+    dev: &ID3D12Device10,
+    p: &D3D12_HEAP_PROPERTIES,
+    d: &D3D12_RESOURCE_DESC1,
+    init_layout: D3D12_BARRIER_LAYOUT,
+    clear: *const D3D12_CLEAR_VALUE,
+    cast: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+    real: &mut *mut c_void,
+) -> HRESULT {
+    if card::tight_alignment_eligible(d) {
+        let d_tight = D3D12_RESOURCE_DESC1 {
+            Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 | card::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT.0),
+            ..*d
+        };
+        let hr = unsafe {
+            (Interface::vtable(dev).CreateCommittedResource3)(
+                dev.as_raw(),
+                p,
+                D3D12_HEAP_FLAG_NONE,
+                &d_tight,
+                init_layout,
+                clear,
+                std::ptr::null_mut(),
+                cast.len() as u32,
+                cast_ptr(cast),
+                &ID3D12Resource::IID,
+                real,
+            )
+        };
+        if hr.is_ok() {
+            TIGHT_ALIGNED_COMMITTED.hit();
+            return hr;
+        }
+        if hr != E_INVALIDARG {
+            return hr;
+        }
+        *real = std::ptr::null_mut();
+    }
+    unsafe {
+        (Interface::vtable(dev).CreateCommittedResource3)(
+            dev.as_raw(),
+            p,
+            D3D12_HEAP_FLAG_NONE,
+            d,
+            init_layout,
+            clear,
+            std::ptr::null_mut(),
+            cast.len() as u32,
+            cast_ptr(cast),
+            &ID3D12Resource::IID,
+            real,
+        )
+    }
+}
 
 /// Whether stream's texture `t` at an address is the game's resource `d` made there: the same
 /// shape (or castable canonical format class for non-depth reserved shells), and every target,
@@ -7316,7 +7517,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
     // own as the address's home (counted by the caller's go-on).
     let own = |real: &mut *mut c_void| -> HRESULT {
         let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, init_layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, real) };
+        let hr = unsafe { create_committed3_maybe_tight(&dev, &p, &d, init_layout, clear, &cast, real) };
         if hr.is_ok() {
             card_owned("the game's resources", *real);
             mem::set_home(va as usize, home_len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&*real) }.unwrap(), 0);
@@ -7344,56 +7545,80 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                 own(&mut real)
             } else {
                 let dev_base: ID3D12Device = dev.clone().cast().unwrap();
-                let alloc = allocation_of(&dev_base, &[d]);
                 let heap_bytes = unsafe { heap.GetDesc() }.SizeInBytes;
-                let fits = alloc.SizeInBytes != u64::MAX
-                    && alloc.SizeInBytes <= run_bytes
-                    && offset.saturating_add(alloc.SizeInBytes) <= heap_bytes
-                    && alloc.Alignment != 0
-                    && offset % alloc.Alignment == 0;
-                if !fits {
+                let fits_in_run = |alloc: D3D12_RESOURCE_ALLOCATION_INFO| -> bool {
+                    alloc.SizeInBytes != u64::MAX
+                        && alloc.SizeInBytes <= run_bytes
+                        && offset.saturating_add(alloc.SizeInBytes) <= heap_bytes
+                        && alloc.Alignment != 0
+                        && offset % alloc.Alignment == 0
+                };
+                let place_one = |desc_to_place: &D3D12_RESOURCE_DESC1, out_real: &mut *mut c_void| -> HRESULT {
+                    unsafe {
+                        (Interface::vtable(&dev).CreatePlacedResource2)(
+                            dev.as_raw(),
+                            heap.as_raw(),
+                            offset,
+                            desc_to_place,
+                            init_layout,
+                            clear,
+                            cast.len() as u32,
+                            cast_ptr(&cast),
+                            &ID3D12Resource::IID,
+                            out_real,
+                        )
+                    }
+                };
+                let mut placed: Option<(D3D12_RESOURCE_ALLOCATION_INFO, bool)> = None;
+                if card::tight_alignment_eligible(&d) {
+                    let d_tight = D3D12_RESOURCE_DESC1 {
+                        Flags: D3D12_RESOURCE_FLAGS(d.Flags.0 | card::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT.0),
+                        ..d
+                    };
+                    let alloc_tight = allocation_of(&dev_base, &[d_tight]);
+                    if fits_in_run(alloc_tight) {
+                        let hr_tight = place_one(&d_tight, &mut real);
+                        if hr_tight.is_ok() {
+                            placed = Some((alloc_tight, true));
+                        } else {
+                            real = std::ptr::null_mut();
+                        }
+                    }
+                }
+                if placed.is_none() {
+                    let alloc = allocation_of(&dev_base, &[d]);
+                    if fits_in_run(alloc) {
+                        let hr_std = place_one(&d, &mut real);
+                        if hr_std.is_ok() {
+                            placed = Some((alloc, false));
+                        } else {
+                            real = std::ptr::null_mut();
+                        }
+                    }
+                }
+                if let Some((used_alloc, tight)) = placed {
+                    if tight {
+                        TIGHT_ALIGNED_PLACED.hit();
+                    }
+                    if twin.is_some() {
+                        mem::area_shared_twinned();
+                    }
+                    if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+                        mem::area_shared_placed();
+                    } else if mem::o3::area_card_on() {
+                        o3b_arm_alloc = Some(used_alloc.SizeInBytes);
+                    }
+                    mem::set_home(va as usize, home_len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
+                    GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
+                    shared_area_add(real as usize, heap.as_raw() as usize, offset, used_alloc.SizeInBytes);
+                    S_OK
+                } else {
                     mem::area_shared_fallback(va, mem::AreaFallback::LargerOrUnaligned);
                     let hr = own(&mut real);
                     if hr.is_ok() && d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && mem::o3::area_card_on() {
                         o3b_arm_alloc = Some(len);
                     }
                     hr
-                } else {
-                    let hr = unsafe {
-                        (Interface::vtable(&dev).CreatePlacedResource2)(
-                            dev.as_raw(),
-                            heap.as_raw(),
-                            offset,
-                            &d,
-                            init_layout,
-                            clear,
-                            cast.len() as u32,
-                            cast_ptr(&cast),
-                            &ID3D12Resource::IID,
-                            &mut real,
-                        )
-                    };
-                    if hr.is_ok() {
-                        if twin.is_some() {
-                            mem::area_shared_twinned();
-                        }
-                        if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
-                            mem::area_shared_placed();
-                        } else if mem::o3::area_card_on() {
-                            o3b_arm_alloc = Some(alloc.SizeInBytes);
-                        }
-                        mem::set_home(va as usize, home_len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
-                        GFX_HOMES.write().unwrap().get_or_insert_with(Default::default).insert(real as usize);
-                        shared_area_add(real as usize, heap.as_raw() as usize, offset, alloc.SizeInBytes);
-                        hr
-                    } else {
-                        mem::area_shared_fallback(va, mem::AreaFallback::LargerOrUnaligned);
-                        let hr = own(&mut real);
-                        if hr.is_ok() && d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && mem::o3::area_card_on() {
-                            o3b_arm_alloc = Some(len);
-                        }
-                        hr
-                    }
                 }
             }
         }
@@ -7408,7 +7633,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                 } else {
                     twin = twin::make(&dev, &d);
                     let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                    let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, init_layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
+                    let hr = unsafe { create_committed3_maybe_tight(&dev, &p, &d, init_layout, clear, &cast, &mut real) };
                     if hr.is_ok() {
                         card_owned("the game's resources", real);
                         mem::set_home(va as usize, home_len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
@@ -7421,7 +7646,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                     twin = twin::make(&dev, &d);
                 }
                 let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, init_layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
+                let hr = unsafe { create_committed3_maybe_tight(&dev, &p, &d, init_layout, clear, &cast, &mut real) };
                 if hr.is_ok() {
                     card_owned("the game's resources", real);
                     mem::set_home(va as usize, home_len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
@@ -7479,7 +7704,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                     } else {
                         twin = twin::make(&dev, &d);
                         let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                        let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
+                        let hr = unsafe { create_committed3_maybe_tight(&dev, &p, &d, layout, clear, &cast, &mut real) };
                         if hr.is_ok() {
                             card_owned("the game's textures made in place", real);
                             mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);
@@ -7493,7 +7718,7 @@ unsafe extern "system" fn dev_create_at(this: *mut c_void, va: u64, desc: *const
                         twin = twin::make(&dev, &d);
                     }
                     let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                    let hr = unsafe { (Interface::vtable(&dev).CreateCommittedResource3)(dev.as_raw(), &p, D3D12_HEAP_FLAG_NONE, &d, layout, clear, std::ptr::null_mut(), cast.len() as u32, cast_ptr(&cast), &ID3D12Resource::IID, &mut real) };
+                    let hr = unsafe { create_committed3_maybe_tight(&dev, &p, &d, layout, clear, &cast, &mut real) };
                     if hr.is_ok() {
                         card_owned("the game's textures made in place", real);
                         mem::set_home(va as usize, len as usize, unsafe { ID3D12Resource::from_raw_borrowed(&real) }.unwrap(), 0);

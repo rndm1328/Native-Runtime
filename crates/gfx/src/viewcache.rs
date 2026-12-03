@@ -403,6 +403,81 @@ fn uav_words(d: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> [u64; 5] {
     [w0, w1, w2, w3, w4]
 }
 
+/// Pack the active fields of an Agility 1.621.0 byte-offset SRV description into 5 canonical
+/// `u64` words. Uses `ViewDimension = 12` in `w0 >> 32`, disjoint from standard buffer views (1).
+pub(crate) fn srv_byte_offset_words(d: &crate::card::D3D12ShaderResourceViewDescByteOffset) -> [u64; 5] {
+    let b = d.buffer_byte_offset;
+    [
+        (d.format.0 as u32 as u64) | ((d.view_dimension.0 as u32 as u64) << 32),
+        (d.shader_4_component_mapping as u64) | ((b.flags.0 as u32 as u64) << 32),
+        b.offset,
+        b.size,
+        b.structure_byte_stride as u64,
+    ]
+}
+
+/// Pack the active fields of an Agility 1.621.0 48-byte UAV byte-offset description into 5
+/// canonical `u64` words. Uses `ViewDimension = 9` in `w0 >> 32`, disjoint from standard buffer
+/// views (1).
+pub(crate) fn uav_byte_offset_words(d: &crate::card::D3D12UnorderedAccessViewDescByteOffset) -> [u64; 5] {
+    let b = d.buffer_byte_offset;
+    [
+        (d.format.0 as u32 as u64) | ((d.view_dimension.0 as u32 as u64) << 32),
+        b.offset,
+        b.size,
+        b.counter_offset_in_bytes,
+        (b.structure_byte_stride as u64) | ((b.flags.0 as u32 as u64) << 32),
+    ]
+}
+
+/// Standard null buffer SRV fallback for an empty (`size == 0`) or misfit byte-offset SRV.
+/// Never emits `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET` with `Size == 0`, because in D3D12
+/// `Size == 0` means "through the end of the buffer", not empty.
+pub(crate) fn null_srv_from_byte_offset(
+    d: &crate::card::D3D12ShaderResourceViewDescByteOffset,
+) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: null_format(d.format),
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: d.shader_4_component_mapping,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: 0,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+            },
+        },
+    }
+}
+
+/// Standard null buffer UAV fallback for an empty (`size == 0`) or misfit byte-offset UAV.
+/// Never emits `D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET` with `Size == 0`. Also substitutes
+/// `R8G8B8A8_UNORM` for 96-bit `R32G32B32_*` formats (5..=8), which D3D12 rejects for any typed
+/// UAV including null views (debug layer error 342).
+pub(crate) fn null_uav_from_byte_offset(
+    d: &crate::card::D3D12UnorderedAccessViewDescByteOffset,
+) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let fmt = if matches!(d.format.0, 0 | 5..=8) {
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
+    } else {
+        d.format
+    };
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: fmt,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: 0,
+                StructureByteStride: 0,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+            },
+        },
+    }
+}
+
 fn owned(p: *mut c_void) -> Option<ID3D12Resource> {
     unsafe { ID3D12Resource::from_raw_borrowed(&p) }.cloned()
 }
@@ -850,6 +925,134 @@ fn buf_srv_direct(
     });
 }
 
+/// Agility 1.621.0 byte-offset buffer SRV (`D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET = 12`).
+/// Supports direct bypass (`BypassMode::On` with known `max_bytes`) and view-cache / shadow modes.
+/// An empty (`size == 0`), null-resource, or out-of-bounds-to-zero view ALWAYS emits a standard
+/// `D3D12_SRV_DIMENSION_BUFFER` null view (never `BUFFER_BYTE_OFFSET` with `Size == 0`).
+pub(crate) fn srv_buf_byte_offset(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    d: &crate::card::D3D12ShaderResourceViewDescByteOffset,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    va: u64,
+    from_cbv: bool,
+    max_bytes: Option<u64>,
+) {
+    let mut desc = *d;
+    desc.format = crate::pcrange::format(desc.format, "a byte-offset shader-resource view");
+    crate::pcrange::buffer_view_flags(desc.buffer_byte_offset.flags.0, "a byte-offset shader-resource view");
+    let is_raw = desc.buffer_byte_offset.flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    let elem = if is_raw {
+        4
+    } else if desc.buffer_byte_offset.structure_byte_stride != 0 {
+        desc.buffer_byte_offset.structure_byte_stride as u64
+    } else {
+        crate::format_bytes(desc.format.0 as u32).unwrap_or(0)
+    };
+    let bypass = !res.is_null() && should_bypass(from_cbv, va);
+    if let Some(limit) = max_bytes {
+        if !res.is_null() && ((bypass && bypass_mode() == BypassMode::On) || !on()) {
+            let b = &mut desc.buffer_byte_offset;
+            if b.size > 0 && b.offset.saturating_add(b.size) > limit {
+                PAST_END.hit();
+                let avail = limit.saturating_sub(b.offset);
+                b.size = if elem != 0 { (avail / elem) * elem } else { avail };
+            }
+            let empty = b.size == 0;
+            if crate::views::truth::on() {
+                crate::views::truth::host_view(
+                    dest.ptr,
+                    if empty { 0 } else { res as usize },
+                    if empty { 0 } else { b.offset },
+                    b.size,
+                );
+            }
+            live::made(dest.ptr, res);
+            BYPASSED.hit();
+            let dbg = crate::debug_layer_on();
+            view_direct(dest, crate::descdiag::on(), |at, count_empty| unsafe {
+                if dbg {
+                    MAKING.set(Some((res as usize, "a byte-offset buffer shader-resource view", srv_byte_offset_words(&desc))));
+                }
+                if empty && (!count_empty || EMPTY.hit() > 0) {
+                    let n = null_srv_from_byte_offset(&desc);
+                    (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), std::ptr::null_mut(), &n as *const _, at);
+                } else {
+                    (Interface::vtable(dev).CreateShaderResourceView)(
+                        dev.as_raw(),
+                        res,
+                        (&desc as *const crate::card::D3D12ShaderResourceViewDescByteOffset).cast(),
+                        at,
+                    );
+                }
+                if dbg {
+                    MAKING.set(None);
+                }
+            });
+            return;
+        }
+    }
+    let rdesc = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
+    let denied = rdesc.is_some_and(|r| r.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0);
+    if denied {
+        DENIED.hit();
+    }
+    let res = if denied { std::ptr::null_mut() } else { res };
+    let rdesc = if denied { None } else { rdesc };
+    let is_buf = fits_desc(rdesc.as_ref(), D3D12_SRV_DIMENSION_BUFFER.0);
+    if let Some(r) = rdesc.filter(|r| r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        let b = &mut desc.buffer_byte_offset;
+        if b.size > 0 && b.offset.saturating_add(b.size) > r.Width {
+            PAST_END.hit();
+            let avail = r.Width.saturating_sub(b.offset);
+            b.size = if elem != 0 { (avail / elem) * elem } else { avail };
+        }
+    }
+    let empty = res.is_null() || !is_buf || desc.buffer_byte_offset.size == 0;
+    if crate::views::truth::on() {
+        crate::views::truth::host_view(
+            dest.ptr,
+            if empty { 0 } else { res as usize },
+            if empty { 0 } else { desc.buffer_byte_offset.offset },
+            if empty { 0 } else { desc.buffer_byte_offset.size },
+        );
+    }
+    let shape = match rdesc {
+        None => crate::descdiag::ViewShape::Null,
+        Some(r) if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER => crate::descdiag::ViewShape::Buf,
+        Some(_) => crate::descdiag::ViewShape::Tex,
+    };
+    let words = srv_byte_offset_words(&desc);
+    let dbg = crate::debug_layer_on();
+    let make = |at: D3D12_CPU_DESCRIPTOR_HANDLE, count_empty: bool| unsafe {
+        if dbg {
+            MAKING.set(Some((res as usize, "a byte-offset buffer shader-resource view", words)));
+        }
+        let null_empty = desc.buffer_byte_offset.size == 0 && (!count_empty || EMPTY.hit() > 0);
+        if res.is_null() || !is_buf || null_empty {
+            let n = null_srv_from_byte_offset(&desc);
+            (Interface::vtable(dev).CreateShaderResourceView)(dev.as_raw(), std::ptr::null_mut(), &n as *const _, at);
+        } else {
+            (Interface::vtable(dev).CreateShaderResourceView)(
+                dev.as_raw(),
+                res,
+                (&desc as *const crate::card::D3D12ShaderResourceViewDescByteOffset).cast(),
+                at,
+            );
+        }
+        if dbg {
+            MAKING.set(None);
+        }
+    };
+    if bypass && bypass_mode() == BypassMode::On {
+        live::made(dest.ptr, res);
+        BYPASSED.hit();
+        return view_direct(dest, crate::descdiag::on(), make);
+    }
+    let key = (0, res as usize, 0, words);
+    view(dev, key, res, std::ptr::null_mut(), dest, shape, bypass, make);
+}
+
 /// Fast path for a raw-buffer twin SRV (`R32_TYPELESS`, `RAW`) whose `res` is already validated
 /// and bounds-clamped as a buffer in `raw_twin`. Skips `GetDesc()` and texture-format checks,
 /// and is made straight at `dest` under I2 (`VICTORY_VIEW_CACHE_BYPASS`), past the cache.
@@ -1295,6 +1498,142 @@ fn buf_uav_direct(
             MAKING.set(None);
         }
     });
+}
+
+/// Agility 1.621.0 byte-offset buffer UAV (`D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET = 9`, 48-byte
+/// descriptor). Supports direct bypass (`BypassMode::On` with known `max_bytes`) and view-cache /
+/// shadow modes. An empty (`size == 0`), null-resource, or out-of-bounds-to-zero view ALWAYS emits
+/// a standard `D3D12_UAV_DIMENSION_BUFFER` null view (never `BUFFER_BYTE_OFFSET` with `Size == 0`).
+pub(crate) fn uav_buf_byte_offset(
+    dev: &ID3D12Device,
+    res: *mut c_void,
+    counter: *mut c_void,
+    d: &crate::card::D3D12UnorderedAccessViewDescByteOffset,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    va: u64,
+    max_bytes: Option<u64>,
+) {
+    let mut desc = *d;
+    desc.format = crate::pcrange::format(desc.format, "a byte-offset unordered-access view");
+    crate::pcrange::buffer_view_flags(desc.buffer_byte_offset.flags.0, "a byte-offset unordered-access view");
+    let is_raw = desc.buffer_byte_offset.flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+    let elem = if is_raw {
+        4
+    } else if desc.buffer_byte_offset.structure_byte_stride != 0 {
+        desc.buffer_byte_offset.structure_byte_stride as u64
+    } else {
+        crate::format_bytes(desc.format.0 as u32).unwrap_or(0)
+    };
+    let bypass = !res.is_null() && counter.is_null() && should_bypass(true, va);
+    if let Some(limit) = max_bytes {
+        if !res.is_null() && counter.is_null() && ((bypass && bypass_mode() == BypassMode::On) || !on()) {
+            let b = &mut desc.buffer_byte_offset;
+            if b.size > 0 && b.offset.saturating_add(b.size) > limit {
+                PAST_END.hit();
+                let avail = limit.saturating_sub(b.offset);
+                b.size = if elem != 0 { (avail / elem) * elem } else { avail };
+            }
+            let empty = b.size == 0;
+            if crate::views::truth::on() {
+                crate::views::truth::host_view(
+                    dest.ptr,
+                    if empty { 0 } else { res as usize },
+                    if empty { 0 } else { b.offset },
+                    b.size,
+                );
+            }
+            live::made(dest.ptr, res);
+            BYPASSED.hit();
+            let dbg = crate::debug_layer_on();
+            view_direct(dest, crate::descdiag::on(), |at, count_empty| unsafe {
+                if dbg {
+                    MAKING.set(Some((res as usize, "a byte-offset buffer unordered-access view", uav_byte_offset_words(&desc))));
+                }
+                if empty && (!count_empty || EMPTY.hit() > 0) {
+                    let n = null_uav_from_byte_offset(&desc);
+                    (Interface::vtable(dev).CreateUnorderedAccessView)(
+                        dev.as_raw(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &n as *const _,
+                        at,
+                    );
+                } else {
+                    (Interface::vtable(dev).CreateUnorderedAccessView)(
+                        dev.as_raw(),
+                        res,
+                        std::ptr::null_mut(),
+                        (&desc as *const crate::card::D3D12UnorderedAccessViewDescByteOffset).cast(),
+                        at,
+                    );
+                }
+                if dbg {
+                    MAKING.set(None);
+                }
+            });
+            return;
+        }
+    }
+    let rdesc = unsafe { ID3D12Resource::from_raw_borrowed(&res) }.map(|r| unsafe { r.GetDesc() });
+    let is_buf = fits_desc(rdesc.as_ref(), D3D12_UAV_DIMENSION_BUFFER.0);
+    if let Some(r) = rdesc.filter(|r| r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        let b = &mut desc.buffer_byte_offset;
+        if b.size > 0 && b.offset.saturating_add(b.size) > r.Width {
+            PAST_END.hit();
+            let avail = r.Width.saturating_sub(b.offset);
+            b.size = if elem != 0 { (avail / elem) * elem } else { avail };
+        }
+    }
+    let empty = res.is_null() || !is_buf || desc.buffer_byte_offset.size == 0;
+    if crate::views::truth::on() {
+        crate::views::truth::host_view(
+            dest.ptr,
+            if empty { 0 } else { res as usize },
+            if empty { 0 } else { desc.buffer_byte_offset.offset },
+            if empty { 0 } else { desc.buffer_byte_offset.size },
+        );
+    }
+    let shape = match rdesc {
+        None => crate::descdiag::ViewShape::Null,
+        Some(r) if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER => crate::descdiag::ViewShape::Buf,
+        Some(_) => crate::descdiag::ViewShape::Tex,
+    };
+    let words = uav_byte_offset_words(&desc);
+    let dbg = crate::debug_layer_on();
+    let make = |at: D3D12_CPU_DESCRIPTOR_HANDLE, count_empty: bool| unsafe {
+        if dbg {
+            MAKING.set(Some((res as usize, "a byte-offset buffer unordered-access view", words)));
+        }
+        let null_empty = desc.buffer_byte_offset.size == 0 && (!count_empty || EMPTY.hit() > 0);
+        if res.is_null() || !is_buf || null_empty {
+            let n = null_uav_from_byte_offset(&desc);
+            (Interface::vtable(dev).CreateUnorderedAccessView)(
+                dev.as_raw(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &n as *const _,
+                at,
+            );
+        } else {
+            (Interface::vtable(dev).CreateUnorderedAccessView)(
+                dev.as_raw(),
+                res,
+                counter,
+                (&desc as *const crate::card::D3D12UnorderedAccessViewDescByteOffset).cast(),
+                at,
+            );
+        }
+        if dbg {
+            MAKING.set(None);
+        }
+    };
+    if bypass && bypass_mode() == BypassMode::On {
+        live::made(dest.ptr, res);
+        BYPASSED.hit();
+        return view_direct(dest, crate::descdiag::on(), make);
+    }
+    let key = (1, res as usize, counter as usize, words);
+    view(dev, key, res, counter, dest, shape, bypass, make);
 }
 
 fn uav_inner(

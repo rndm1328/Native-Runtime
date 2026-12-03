@@ -9206,3 +9206,898 @@ fn native_depth_uav_debug_layer_on_card() {
         }
     }
 }
+
+#[test]
+fn resolve_title_buffer_prefers_byte_offset_over_phase_alias_and_falls_back() {
+    let _guard = card::TEST_AGILITY_TOGGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = card::byte_offset_views_supported();
+    card::test_set_byte_offset_views_env(Some(true));
+    card::set_byte_offset_views_supported(true);
+
+    let fake_real = 0x1000usize as *mut c_void;
+
+    // 1. Element-aligned R32G32B32_FLOAT (off=24, elem=12) -> Standard, not ByteOffset.
+    let r = resolve_title_buffer(0, fake_real, 24, 120, 12, 5, false, DXGI_FORMAT_R32G32B32_FLOAT, 0, false).unwrap();
+    assert_eq!(r.kind, TitleBufferKind::Standard { first: 2 });
+    assert_eq!(r.clamped_n, 5);
+
+    // 2. Unaligned R32G32B32_FLOAT SRV (off=4, 16, 20; elem=12) -> ByteOffset directly on `real`.
+    for off in [4u64, 16, 20] {
+        let r = resolve_title_buffer(0, fake_real, off, 120, 12, 5, false, DXGI_FORMAT_R32G32B32_FLOAT, 0, false).unwrap();
+        assert_eq!(r.kind, TitleBufferKind::ByteOffset);
+        assert_eq!(r.real, fake_real);
+        assert_eq!(r.off, off);
+        assert_eq!(r.clamped_n, 5);
+    }
+
+    // 2b. Typed 96-bit R32G32B32_FLOAT UAV is rejected by D3D12 (error 342) -> None (raw fallback).
+    assert!(resolve_title_buffer(0, fake_real, 4, 120, 12, 5, false, DXGI_FORMAT_R32G32B32_FLOAT, 0, true).is_none());
+    assert!(resolve_title_buffer(0, fake_real, 24, 120, 12, 5, false, DXGI_FORMAT_R32G32B32_FLOAT, 0, true).is_none());
+
+    // 3. Clamping works on ByteOffset: left=30, elem=12, n=5 -> clamped_n=2.
+    let r = resolve_title_buffer(0, fake_real, 4, 30, 12, 5, false, DXGI_FORMAT_R32G32B32_FLOAT, 0, false).unwrap();
+    assert_eq!(r.kind, TitleBufferKind::ByteOffset);
+    assert_eq!(r.clamped_n, 2);
+
+    // 4. n > 0 with left < elem -> None (falls back to raw).
+    assert!(resolve_title_buffer(0, fake_real, 4, 8, 12, 5, false, DXGI_FORMAT_R32G32B32_FLOAT, 0, false).is_none());
+
+    // 5. n == 0 with off % elem != 0 -> ByteOffset with clamped_n == 0 (viewcache emits null view).
+    let r = resolve_title_buffer(0, fake_real, 4, 120, 12, 0, false, DXGI_FORMAT_R32G32B32_FLOAT, 0, false).unwrap();
+    assert_eq!(r.kind, TitleBufferKind::ByteOffset);
+    assert_eq!(r.clamped_n, 0);
+
+    // 6. Structured stride=12 at off=4, stride=24 at off=8, stride=20 at off=4 -> ByteOffset (SRV & UAV).
+    for is_uav in [false, true] {
+        let r = resolve_title_buffer(0, fake_real, 4, 120, 12, 4, false, DXGI_FORMAT_UNKNOWN, 12, is_uav).unwrap();
+        assert_eq!(r.kind, TitleBufferKind::ByteOffset);
+        let r = resolve_title_buffer(0, fake_real, 8, 240, 24, 4, false, DXGI_FORMAT_UNKNOWN, 24, is_uav).unwrap();
+        assert_eq!(r.kind, TitleBufferKind::ByteOffset);
+        let r = resolve_title_buffer(0, fake_real, 4, 200, 20, 4, false, DXGI_FORMAT_UNKNOWN, 20, is_uav).unwrap();
+        assert_eq!(r.kind, TitleBufferKind::ByteOffset);
+    }
+
+    // 7. RAW view off 16-byte line is NEVER turned into ByteOffset (stays None -> raw_span / remainder).
+    assert!(resolve_title_buffer(0, fake_real, 4, 120, 4, 10, true, DXGI_FORMAT_R32_TYPELESS, 0, false).is_none());
+
+    // 8. When byte-offset views are disabled via env or unsupported, falls back cleanly (None with va=0).
+    card::test_set_byte_offset_views_env(Some(false));
+    assert!(resolve_title_buffer(0, fake_real, 4, 120, 12, 5, false, DXGI_FORMAT_R32G32B32_FLOAT, 0, false).is_none());
+    card::test_set_byte_offset_views_env(Some(true));
+    card::set_byte_offset_views_supported(false);
+    assert!(resolve_title_buffer(0, fake_real, 4, 120, 12, 5, false, DXGI_FORMAT_R32G32B32_FLOAT, 0, false).is_none());
+
+    card::set_byte_offset_views_supported(prev);
+    card::test_set_byte_offset_views_env(None);
+}
+
+#[test]
+fn byte_offset_view_words_and_null_fallbacks() {
+    let srv = card::D3D12ShaderResourceViewDescByteOffset {
+        format: DXGI_FORMAT_R32G32B32_FLOAT,
+        view_dimension: card::D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET,
+        shader_4_component_mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        buffer_byte_offset: card::D3D12BufferSrvByteOffset {
+            offset: 16,
+            size: 36,
+            structure_byte_stride: 0,
+            flags: D3D12_BUFFER_SRV_FLAG_NONE,
+        },
+    };
+    let sw = viewcache::srv_byte_offset_words(&srv);
+    assert_eq!(sw[0] >> 32, 12);
+    assert_eq!(sw[2], 16);
+    assert_eq!(sw[3], 36);
+    assert_eq!(sw[4], 0);
+
+    // Empty byte-offset SRV -> standard D3D12_SRV_DIMENSION_BUFFER null view (never BUFFER_BYTE_OFFSET with Size==0).
+    let ns = viewcache::null_srv_from_byte_offset(&srv);
+    assert_eq!(ns.ViewDimension, D3D12_SRV_DIMENSION_BUFFER);
+    assert_eq!(ns.Format, DXGI_FORMAT_R32G32B32_FLOAT);
+    unsafe {
+        assert_eq!(ns.Anonymous.Buffer.FirstElement, 0);
+        assert_eq!(ns.Anonymous.Buffer.NumElements, 0);
+        assert_eq!(ns.Anonymous.Buffer.StructureByteStride, 0);
+    }
+
+    let uav = card::D3D12UnorderedAccessViewDescByteOffset {
+        format: DXGI_FORMAT_UNKNOWN,
+        view_dimension: card::D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET,
+        buffer_byte_offset: card::D3D12BufferUavByteOffset {
+            offset: 8,
+            size: 48,
+            structure_byte_stride: 24,
+            counter_offset_in_bytes: 0,
+            flags: D3D12_BUFFER_UAV_FLAG_NONE,
+        },
+    };
+    let uw = viewcache::uav_byte_offset_words(&uav);
+    assert_eq!(uw[0] >> 32, 9);
+    assert_eq!(uw[1], 8);
+    assert_eq!(uw[2], 48);
+    assert_eq!(uw[3], 0);
+    assert_eq!(uw[4] & 0xffff_ffff, 24);
+
+    // Structured byte-offset UAV null fallback clears stride and gives a concrete format.
+    let nu = viewcache::null_uav_from_byte_offset(&uav);
+    assert_eq!(nu.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+    assert_eq!(nu.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+    unsafe {
+        assert_eq!(nu.Anonymous.Buffer.FirstElement, 0);
+        assert_eq!(nu.Anonymous.Buffer.NumElements, 0);
+        assert_eq!(nu.Anonymous.Buffer.StructureByteStride, 0);
+        assert_eq!(nu.Anonymous.Buffer.CounterOffsetInBytes, 0);
+    }
+
+    // 96-bit R32G32B32_FLOAT UAV null fallback also substitutes R8G8B8A8_UNORM (D3D12 error 342 guard).
+    let uav_f3 = card::D3D12UnorderedAccessViewDescByteOffset {
+        format: DXGI_FORMAT_R32G32B32_FLOAT,
+        ..uav
+    };
+    assert_eq!(viewcache::null_uav_from_byte_offset(&uav_f3).Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+}
+
+/// CARD (`VICTORY_CARD=1`, Agility SDK 1.621.0 + RX 9070 XT): verifies BOTH Rank 4 Part 2
+/// (Tight Alignment committed + sub-64KiB placed + `GetDesc`/`GetResourceAllocationInfo`) and
+/// Rank 5 (Byte-Offset Buffer SRV/UAV creation, `viewcache` bypass & cached & empty->null paths,
+/// plus live GPU compute shader read/write verification) with 0 D3D12 Debug Layer errors.
+#[test]
+#[ignore]
+fn tight_alignment_and_byte_offset_views_on_card() {
+    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+        return;
+    }
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::core::s;
+
+    let _guard = card::TEST_AGILITY_TOGGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_ta_tier = card::tight_alignment_tier();
+    let prev_bo = card::byte_offset_views_supported();
+
+    unsafe {
+        let mut dbg: Option<ID3D12Debug> = None;
+        let dbg_ok = D3D12GetDebugInterface(&mut dbg).is_ok();
+        if let Some(d) = dbg {
+            d.EnableDebugLayer();
+            eprintln!("tight_alignment_and_byte_offset_views_on_card: D3D12 debug layer enabled");
+        } else {
+            eprintln!("tight_alignment_and_byte_offset_views_on_card: D3D12 debug layer unavailable (dbg_ok={dbg_ok})");
+        }
+
+        let dev = adapter::create_probe_device().expect("hardware D3D12 device");
+        let caps = card::query(&dev);
+        eprintln!(
+            "CARD {}: tight_alignment_tier={}, byte_offset_views={}, ser_reorders={}",
+            caps.name, caps.tight_alignment_tier, caps.byte_offset_views, caps.ser_actually_reorders
+        );
+        assert!(caps.tight_alignment_tier >= card::D3D12_TIGHT_ALIGNMENT_TIER_1, "expected Tight Alignment Tier 1+");
+        assert!(caps.byte_offset_views, "expected CreateByteOffsetViewsSupported=true");
+
+        card::test_set_tight_alignment_env(Some(true));
+        card::set_tight_alignment_tier(caps.tight_alignment_tier);
+        card::test_set_byte_offset_views_env(Some(true));
+        card::set_byte_offset_views_supported(caps.byte_offset_views);
+
+        let iq = dev.cast::<ID3D12InfoQueue>().ok();
+        if let Some(q) = &iq {
+            q.ClearStoredMessages();
+        }
+        let drain_iq = |stage: &str| -> Vec<String> {
+            let mut err_msgs = Vec::new();
+            if let Some(q) = &iq {
+                let n = q.GetNumStoredMessages();
+                for i in 0..n {
+                    let mut len = 0usize;
+                    if q.GetMessage(i, None, &mut len).is_err() || len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; len];
+                    let m = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
+                    if q.GetMessage(i, Some(m), &mut len).is_ok() {
+                        let sev = (*m).Severity;
+                        let text = if !(*m).pDescription.is_null() && (*m).DescriptionByteLength > 0 {
+                            let bytes = std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength.saturating_sub(1));
+                            String::from_utf8_lossy(bytes).into_owned()
+                        } else {
+                            String::new()
+                        };
+                        eprintln!("  [{stage} {sev:?} id={}] {text}", (*m).ID.0);
+                        if sev == D3D12_MESSAGE_SEVERITY_ERROR || sev == D3D12_MESSAGE_SEVERITY_CORRUPTION {
+                            err_msgs.push(format!("[{stage} {sev:?} id={}] {text}", (*m).ID.0));
+                        }
+                    }
+                }
+                q.ClearStoredMessages();
+            }
+            err_msgs
+        };
+        let mut all_errors: Vec<String> = Vec::new();
+
+        let dev10: ID3D12Device10 = dev.cast().expect("ID3D12Device10");
+
+        // =========================================================================
+        // PART 1: TIGHT ALIGNMENT (Committed, Placed at sub-64KiB offsets, GetDesc)
+        // =========================================================================
+        let def_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut shared_heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(
+            &D3D12_HEAP_DESC {
+                SizeInBytes: 4 * 1024 * 1024,
+                Properties: def_props,
+                Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+                Flags: D3D12_HEAP_FLAG_NONE,
+            },
+            &mut shared_heap,
+        )
+        .expect("tier-2 DEFAULT heap");
+        let shared_heap = shared_heap.unwrap();
+
+        let ds_clear = D3D12_CLEAR_VALUE {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            Anonymous: D3D12_CLEAR_VALUE_0 {
+                DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 1.0, Stencil: 0 },
+            },
+        };
+        let rt_clear = D3D12_CLEAR_VALUE {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0, 0.0, 0.0, 1.0] },
+        };
+
+        let cases: &[(&str, D3D12_RESOURCE_DESC1, D3D12_BARRIER_LAYOUT, Option<&D3D12_CLEAR_VALUE>, u64, bool)] = &[
+            (
+                "buffer_1024_uav",
+                D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 1024,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                256, // sub-64KiB offset!
+                true,
+            ),
+            (
+                "tex2d_32x32_plain",
+                D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 32,
+                    Height: 32,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_NONE,
+                    ..Default::default()
+                },
+                D3D12_BARRIER_LAYOUT_COMMON,
+                None,
+                4096, // sub-64KiB offset!
+                true,
+            ),
+            (
+                "tex2d_32x32_uav",
+                D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 32,
+                    Height: 32,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                None,
+                8192,
+                true,
+            ),
+            (
+                "tex2d_32x32_rt",
+                D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 32,
+                    Height: 32,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                },
+                D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                Some(&rt_clear),
+                12288,
+                true,
+            ),
+            (
+                "tex2d_32x32_rt_uav",
+                D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 32,
+                    Height: 32,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                Some(&rt_clear),
+                16384,
+                true,
+            ),
+            (
+                "tex2d_32x32_ds",
+                D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 32,
+                    Height: 32,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                    ..Default::default()
+                },
+                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                Some(&ds_clear),
+                20480,
+                false, // AMD RDNA 4 keeps depth-stencil surfaces at 64 KiB alignment, flag still valid
+            ),
+            (
+                "tex2d_32x32_ds_denysr",
+                D3D12_RESOURCE_DESC1 {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 32,
+                    Height: 32,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_D32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+                    ..Default::default()
+                },
+                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                Some(&ds_clear),
+                24576,
+                false,
+            ),
+        ];
+
+        for &(label, desc, layout, clear, sub_offset, expect_smaller) in cases {
+            assert!(card::tight_alignment_eligible(&desc), "{label} should be eligible");
+            let d_tight = D3D12_RESOURCE_DESC1 {
+                Flags: D3D12_RESOURCE_FLAGS(desc.Flags.0 | card::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT.0),
+                ..desc
+            };
+            let std_alloc = allocation_of(&dev, &[desc]);
+            let tight_alloc = allocation_of(&dev, &[d_tight]);
+            eprintln!(
+                "  TA {label}: std=({} B, align {}) vs tight=({} B, align {})",
+                std_alloc.SizeInBytes, std_alloc.Alignment, tight_alloc.SizeInBytes, tight_alloc.Alignment
+            );
+            assert!(
+                tight_alloc.SizeInBytes != u64::MAX && tight_alloc.SizeInBytes <= std_alloc.SizeInBytes,
+                "{label}: tight size ({}) should be <= std size ({})",
+                tight_alloc.SizeInBytes, std_alloc.SizeInBytes
+            );
+            assert!(
+                tight_alloc.Alignment > 0 && tight_alloc.Alignment <= std_alloc.Alignment,
+                "{label}: expected tight alignment ({}) <= std alignment ({})",
+                tight_alloc.Alignment, std_alloc.Alignment
+            );
+            if expect_smaller {
+                assert!(
+                    tight_alloc.Alignment < std_alloc.Alignment && tight_alloc.SizeInBytes < std_alloc.SizeInBytes,
+                    "{label}: expected strictly tighter alignment/size, got tight=({}, {}) vs std=({}, {})",
+                    tight_alloc.SizeInBytes, tight_alloc.Alignment, std_alloc.SizeInBytes, std_alloc.Alignment
+                );
+            }
+
+            // Committed creation via create_committed3_maybe_tight
+            let cast = casts(&desc);
+            let clear_ptr = clear.map_or(std::ptr::null(), |c| c as *const _);
+            let mut comm_raw = std::ptr::null_mut();
+            let before_comm = TIGHT_ALIGNED_COMMITTED.get();
+            let hr = create_committed3_maybe_tight(&dev10, &def_props, &desc, layout, clear_ptr, &cast, &mut comm_raw);
+            assert!(hr.is_ok(), "TA committed {label} failed: {hr:?}");
+            assert_eq!(TIGHT_ALIGNED_COMMITTED.get(), before_comm + 1, "TA committed counter should increment for {label}");
+            let comm_res = ID3D12Resource::from_raw(comm_raw);
+            let gd = comm_res.GetDesc();
+            let ledger_alloc = dev.GetResourceAllocationInfo(0, &[gd]);
+            eprintln!(
+                "    committed GetDesc: Align={} Flags={:#x}; GetResourceAllocationInfo(GetDesc())=({} B, align {})",
+                gd.Alignment, gd.Flags.0, ledger_alloc.SizeInBytes, ledger_alloc.Alignment
+            );
+            assert!(ledger_alloc.SizeInBytes != u64::MAX, "GetResourceAllocationInfo(GetDesc()) failed for {label}");
+
+            // Placed creation at sub-64KiB offset on standard 64KiB DEFAULT heap
+            let placed_off = sub_offset.next_multiple_of(tight_alloc.Alignment);
+            if expect_smaller {
+                assert!(placed_off < 65536, "{label}: expected sub-64KiB placed_off, got {placed_off}");
+            }
+            let mut placed_raw = std::ptr::null_mut();
+            let hr_p = (Interface::vtable(&dev10).CreatePlacedResource2)(
+                dev10.as_raw(),
+                shared_heap.as_raw(),
+                placed_off,
+                &d_tight,
+                layout,
+                clear_ptr,
+                cast.len() as u32,
+                cast_ptr(&cast),
+                &ID3D12Resource::IID,
+                &mut placed_raw,
+            );
+            assert!(hr_p.is_ok(), "TA placed {label} at off={placed_off} failed: {hr_p:?}");
+            let _placed_res = ID3D12Resource::from_raw(placed_raw);
+            all_errors.extend(drain_iq(&format!("TA_{label}")));
+        }
+
+        // =========================================================================
+        // PART 2: BYTE-OFFSET BUFFER VIEWS (SRV/UAV, viewcache, live GPU readback)
+        // =========================================================================
+        let view_heap: ID3D12DescriptorHeap = dev
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 64,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .unwrap();
+        let view_inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let cpu_base = view_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        let gpu_base = view_heap.GetGPUDescriptorHandleForHeapStart().ptr;
+        let cslot = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_base + i * view_inc };
+        let gslot = |i: usize| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_base + (i * view_inc) as u64 };
+
+        let buf_bytes: u64 = 4096;
+        let make_buf = |heap_ty: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: heap_ty, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: buf_bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: flags,
+                    ..Default::default()
+                },
+                state,
+                None,
+                &mut r,
+            )
+            .unwrap();
+            r.unwrap()
+        };
+        let src_buf = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let dst_buf = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let up_buf = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let rb_buf = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        // Fill upload buffer with distinct recognizable u32/f32 words at every 4-byte slot:
+        // dword i = f32::to_bits(1000.0 + i as f32).
+        {
+            let mut p = std::ptr::null_mut();
+            up_buf.Map(0, None, Some(&mut p)).unwrap();
+            let words = std::slice::from_raw_parts_mut(p as *mut u32, (buf_bytes / 4) as usize);
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = (1000.0f32 + i as f32).to_bits();
+            }
+            up_buf.Unmap(0, None);
+        }
+
+        // 2a. Direct CreateShaderResourceView & CreateUnorderedAccessView across typed + structured offsets.
+        //     Note: DXGI_FORMAT_R32G32B32_FLOAT (96-bit) is valid for SRV only in D3D12 (never typed UAV).
+        let view_cases: &[(&str, DXGI_FORMAT, u32, u64, u64, bool)] = &[
+            ("typed_r32g32b32_off4", DXGI_FORMAT_R32G32B32_FLOAT, 0, 4, 36, false),
+            ("typed_r32g32b32_off16", DXGI_FORMAT_R32G32B32_FLOAT, 0, 16, 36, false),
+            ("typed_r32g32b32_off20", DXGI_FORMAT_R32G32B32_FLOAT, 0, 20, 36, false),
+            ("typed_r32g32b32a32_off16", DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, 48, true),
+            ("struct_s12_off4", DXGI_FORMAT_UNKNOWN, 12, 4, 36, true),
+            ("struct_s12_off16", DXGI_FORMAT_UNKNOWN, 12, 16, 36, true),
+            ("struct_s20_off4", DXGI_FORMAT_UNKNOWN, 20, 4, 60, true),
+            ("struct_s24_off8", DXGI_FORMAT_UNKNOWN, 24, 8, 72, true),
+            ("struct_s24_off16", DXGI_FORMAT_UNKNOWN, 24, 16, 72, true),
+            ("struct_s48_off16", DXGI_FORMAT_UNKNOWN, 48, 16, 144, true),
+        ];
+        for (idx, &(label, fmt, stride, off, size, test_uav)) in view_cases.iter().enumerate() {
+            let srv_d = card::D3D12ShaderResourceViewDescByteOffset {
+                format: fmt,
+                view_dimension: card::D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET,
+                shader_4_component_mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                buffer_byte_offset: card::D3D12BufferSrvByteOffset {
+                    offset: off,
+                    size,
+                    structure_byte_stride: stride,
+                    flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                },
+            };
+            (Interface::vtable(&dev).CreateShaderResourceView)(
+                dev.as_raw(),
+                src_buf.as_raw(),
+                (&srv_d as *const card::D3D12ShaderResourceViewDescByteOffset).cast(),
+                cslot(idx * 2),
+            );
+            if test_uav {
+                let uav_d = card::D3D12UnorderedAccessViewDescByteOffset {
+                    format: fmt,
+                    view_dimension: card::D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET,
+                    buffer_byte_offset: card::D3D12BufferUavByteOffset {
+                        offset: off,
+                        size,
+                        structure_byte_stride: stride,
+                        counter_offset_in_bytes: 0,
+                        flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                    },
+                };
+                (Interface::vtable(&dev).CreateUnorderedAccessView)(
+                    dev.as_raw(),
+                    dst_buf.as_raw(),
+                    std::ptr::null_mut(),
+                    (&uav_d as *const card::D3D12UnorderedAccessViewDescByteOffset).cast(),
+                    cslot(idx * 2 + 1),
+                );
+            }
+            all_errors.extend(drain_iq(&format!("BO_{label}")));
+        }
+
+        // 2b. Exercise viewcache::srv_buf_byte_offset & uav_buf_byte_offset in BOTH BypassMode::On and BypassMode::Off,
+        //     including empty size==0 -> standard null view safety (including 96-bit empty UAV guard)!
+        let prev_bypass = viewcache::test_set_bypass_mode(viewcache::BypassMode::On);
+        for mode in [viewcache::BypassMode::On, viewcache::BypassMode::Off] {
+            viewcache::test_set_bypass_mode(mode);
+            let non_empty_srv = card::D3D12ShaderResourceViewDescByteOffset {
+                format: DXGI_FORMAT_R32G32B32_FLOAT,
+                view_dimension: card::D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET,
+                shader_4_component_mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                buffer_byte_offset: card::D3D12BufferSrvByteOffset {
+                    offset: 4,
+                    size: 36,
+                    structure_byte_stride: 0,
+                    flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                },
+            };
+            let empty_srv = card::D3D12ShaderResourceViewDescByteOffset {
+                buffer_byte_offset: card::D3D12BufferSrvByteOffset { size: 0, ..non_empty_srv.buffer_byte_offset },
+                ..non_empty_srv
+            };
+            let non_empty_struct_uav = card::D3D12UnorderedAccessViewDescByteOffset {
+                format: DXGI_FORMAT_UNKNOWN,
+                view_dimension: card::D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET,
+                buffer_byte_offset: card::D3D12BufferUavByteOffset {
+                    offset: 16,
+                    size: 36,
+                    structure_byte_stride: 12,
+                    counter_offset_in_bytes: 0,
+                    flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                },
+            };
+            let empty_struct_uav = card::D3D12UnorderedAccessViewDescByteOffset {
+                buffer_byte_offset: card::D3D12BufferUavByteOffset { size: 0, ..non_empty_struct_uav.buffer_byte_offset },
+                ..non_empty_struct_uav
+            };
+            let non_empty_typed_uav = card::D3D12UnorderedAccessViewDescByteOffset {
+                format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                view_dimension: card::D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET,
+                buffer_byte_offset: card::D3D12BufferUavByteOffset {
+                    offset: 16,
+                    size: 48,
+                    structure_byte_stride: 0,
+                    counter_offset_in_bytes: 0,
+                    flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                },
+            };
+            let empty_f3_uav = card::D3D12UnorderedAccessViewDescByteOffset {
+                format: DXGI_FORMAT_R32G32B32_FLOAT,
+                view_dimension: card::D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET,
+                buffer_byte_offset: card::D3D12BufferUavByteOffset {
+                    offset: 4,
+                    size: 0,
+                    structure_byte_stride: 0,
+                    counter_offset_in_bytes: 0,
+                    flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                },
+            };
+            viewcache::srv_buf_byte_offset(&dev, src_buf.as_raw(), &non_empty_srv, cslot(24), 0x1000, false, Some(buf_bytes));
+            viewcache::srv_buf_byte_offset(&dev, src_buf.as_raw(), &empty_srv, cslot(25), 0x1000, false, Some(buf_bytes));
+            viewcache::uav_buf_byte_offset(&dev, dst_buf.as_raw(), std::ptr::null_mut(), &non_empty_struct_uav, cslot(26), 0x1000, Some(buf_bytes));
+            viewcache::uav_buf_byte_offset(&dev, dst_buf.as_raw(), std::ptr::null_mut(), &empty_struct_uav, cslot(27), 0x1000, Some(buf_bytes));
+            viewcache::uav_buf_byte_offset(&dev, dst_buf.as_raw(), std::ptr::null_mut(), &non_empty_typed_uav, cslot(28), 0x1000, Some(buf_bytes));
+            viewcache::uav_buf_byte_offset(&dev, dst_buf.as_raw(), std::ptr::null_mut(), &empty_f3_uav, cslot(29), 0x1000, Some(buf_bytes));
+            all_errors.extend(drain_iq(&format!("BO_viewcache_{mode:?}")));
+        }
+        viewcache::test_set_bypass_mode(prev_bypass);
+
+        // 2c. Real GPU compute shader execution & readback proving exact float3, float4 & structured values!
+        //     Shader copies 3 elements from SRV t0 -> UAV u0 (both bound via descriptor table).
+        let compile_cs = |src: &str| -> Vec<u8> {
+            let mut code: Option<ID3DBlob> = None;
+            let mut err: Option<ID3DBlob> = None;
+            let r = D3DCompile(
+                src.as_ptr() as *const _,
+                src.len(),
+                s!("bo-cs"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut err),
+            );
+            if r.is_err() {
+                let msg = err.map_or_else(String::new, |e| {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize())).into_owned()
+                });
+                panic!("D3DCompile failed: {msg}");
+            }
+            let b = code.unwrap();
+            std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec()
+        };
+        // Buffer<float3> (typed R32G32B32_FLOAT byte-offset SRV) -> RWStructuredBuffer<float3> (stride=12 byte-offset UAV)
+        let cs_f3_to_s12 = compile_cs(
+            "Buffer<float3> src : register(t0);\n\
+             RWStructuredBuffer<float3> dst : register(u0);\n\
+             [numthreads(3, 1, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = src[id.x]; }\n",
+        );
+        let cs_f4 = compile_cs(
+            "Buffer<float4> src : register(t0);\n\
+             RWBuffer<float4> dst : register(u0);\n\
+             [numthreads(3, 1, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = src[id.x]; }\n",
+        );
+        let cs_s12 = compile_cs(
+            "struct S12 { uint a; uint b; uint c; };\n\
+             StructuredBuffer<S12> src : register(t0);\n\
+             RWStructuredBuffer<S12> dst : register(u0);\n\
+             [numthreads(3, 1, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = src[id.x]; }\n",
+        );
+        let cs_s20 = compile_cs(
+            "struct S20 { uint d[5]; };\n\
+             StructuredBuffer<S20> src : register(t0);\n\
+             RWStructuredBuffer<S20> dst : register(u0);\n\
+             [numthreads(3, 1, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = src[id.x]; }\n",
+        );
+        let cs_s24 = compile_cs(
+            "struct S24 { uint d[6]; };\n\
+             StructuredBuffer<S24> src : register(t0);\n\
+             RWStructuredBuffer<S24> dst : register(u0);\n\
+             [numthreads(3, 1, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = src[id.x]; }\n",
+        );
+        let cs_s48 = compile_cs(
+            "struct S48 { uint d[12]; };\n\
+             StructuredBuffer<S48> src : register(t0);\n\
+             RWStructuredBuffer<S48> dst : register(u0);\n\
+             [numthreads(3, 1, 1)]\n\
+             void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = src[id.x]; }\n",
+        );
+
+        let ranges = [
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 1,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 0,
+            },
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: 1,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 1,
+            },
+        ];
+        let param = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let mut rs_blob: Option<ID3DBlob> = None;
+        D3D12SerializeRootSignature(
+            &D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: 1,
+                pParameters: &param,
+                ..Default::default()
+            },
+            D3D_ROOT_SIGNATURE_VERSION_1,
+            &mut rs_blob,
+            None,
+        )
+        .unwrap();
+        let rs_blob = rs_blob.unwrap();
+        let root: ID3D12RootSignature = dev
+            .CreateRootSignature(
+                0,
+                std::slice::from_raw_parts(rs_blob.GetBufferPointer() as *const u8, rs_blob.GetBufferSize()),
+            )
+            .unwrap();
+        let make_pso = |bc: &[u8]| -> ID3D12PipelineState {
+            dev.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bc.as_ptr() as _, BytecodeLength: bc.len() },
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let pso_f3_s12 = make_pso(&cs_f3_to_s12);
+        let pso_f4 = make_pso(&cs_f4);
+        let pso_s12 = make_pso(&cs_s12);
+        let pso_s20 = make_pso(&cs_s20);
+        let pso_s24 = make_pso(&cs_s24);
+        let pso_s48 = make_pso(&cs_s48);
+
+        let q: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+            .unwrap();
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let mut fval = 0u64;
+
+        // Place test pairs in distinct non-overlapping ranges of dst_buf so we can verify exact writes & zero neighbor corruption:
+        // (label, pso, srv_fmt, srv_stride, uav_fmt, uav_stride, src_off, dst_off, size_bytes)
+        let gpu_checks: &[(&str, &ID3D12PipelineState, DXGI_FORMAT, u32, DXGI_FORMAT, u32, u64, u64, u64)] = &[
+            ("f3_off4_to_s12", &pso_f3_s12, DXGI_FORMAT_R32G32B32_FLOAT, 0, DXGI_FORMAT_UNKNOWN, 12, 4, 256 + 4, 36),
+            ("f3_off16_to_s12", &pso_f3_s12, DXGI_FORMAT_R32G32B32_FLOAT, 0, DXGI_FORMAT_UNKNOWN, 12, 16, 384 + 16, 36),
+            ("f3_off20_to_s12", &pso_f3_s12, DXGI_FORMAT_R32G32B32_FLOAT, 0, DXGI_FORMAT_UNKNOWN, 12, 20, 512 + 20, 36),
+            ("f4_off16", &pso_f4, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, 640 + 16, 48),
+            ("s12_off4", &pso_s12, DXGI_FORMAT_UNKNOWN, 12, DXGI_FORMAT_UNKNOWN, 12, 4, 768 + 4, 36),
+            ("s12_off16", &pso_s12, DXGI_FORMAT_UNKNOWN, 12, DXGI_FORMAT_UNKNOWN, 12, 16, 896 + 16, 36),
+            ("s20_off4", &pso_s20, DXGI_FORMAT_UNKNOWN, 20, DXGI_FORMAT_UNKNOWN, 20, 4, 1024 + 4, 60),
+            ("s24_off8", &pso_s24, DXGI_FORMAT_UNKNOWN, 24, DXGI_FORMAT_UNKNOWN, 24, 8, 1280 + 8, 72),
+            ("s48_off16", &pso_s48, DXGI_FORMAT_UNKNOWN, 48, DXGI_FORMAT_UNKNOWN, 48, 16, 1536 + 16, 144),
+        ];
+
+        // Upload src_buf from up_buf (dst_buf starts zero-initialized on DEFAULT heap).
+        list.CopyBufferRegion(&src_buf, 0, &up_buf, 0, buf_bytes);
+        let to_read = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::transmute_copy(&src_buf),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                    StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                }),
+            },
+        };
+        list.ResourceBarrier(&[to_read]);
+        list.SetDescriptorHeaps(&[Some(view_heap.clone())]);
+        list.SetComputeRootSignature(&root);
+
+        for (i, &(_label, pso, srv_fmt, srv_stride, uav_fmt, uav_stride, src_off, dst_off, size)) in gpu_checks.iter().enumerate() {
+            let slot_base = 34 + i * 2;
+            let srv_d = card::D3D12ShaderResourceViewDescByteOffset {
+                format: srv_fmt,
+                view_dimension: card::D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET,
+                shader_4_component_mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                buffer_byte_offset: card::D3D12BufferSrvByteOffset {
+                    offset: src_off,
+                    size,
+                    structure_byte_stride: srv_stride,
+                    flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                },
+            };
+            let uav_d = card::D3D12UnorderedAccessViewDescByteOffset {
+                format: uav_fmt,
+                view_dimension: card::D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET,
+                buffer_byte_offset: card::D3D12BufferUavByteOffset {
+                    offset: dst_off,
+                    size,
+                    structure_byte_stride: uav_stride,
+                    counter_offset_in_bytes: 0,
+                    flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                },
+            };
+            (Interface::vtable(&dev).CreateShaderResourceView)(
+                dev.as_raw(),
+                src_buf.as_raw(),
+                (&srv_d as *const card::D3D12ShaderResourceViewDescByteOffset).cast(),
+                cslot(slot_base),
+            );
+            (Interface::vtable(&dev).CreateUnorderedAccessView)(
+                dev.as_raw(),
+                dst_buf.as_raw(),
+                std::ptr::null_mut(),
+                (&uav_d as *const card::D3D12UnorderedAccessViewDescByteOffset).cast(),
+                cslot(slot_base + 1),
+            );
+            list.SetPipelineState(pso);
+            list.SetComputeRootDescriptorTable(0, gslot(slot_base));
+            list.Dispatch(1, 1, 1);
+        }
+
+        let to_copy = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::transmute_copy(&dst_buf),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        };
+        list.ResourceBarrier(&[to_copy]);
+        list.CopyBufferRegion(&rb_buf, 0, &dst_buf, 0, buf_bytes);
+        list.Close().unwrap();
+        q.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        fval += 1;
+        q.Signal(&fence, fval).unwrap();
+        while fence.GetCompletedValue() < fval {
+            std::thread::yield_now();
+        }
+
+        // Verify exact GPU readback bytes AND untouched guard words before/after each range!
+        let mut p = std::ptr::null_mut();
+        rb_buf.Map(0, None, Some(&mut p)).unwrap();
+        let rb_words = std::slice::from_raw_parts(p as *const u32, (buf_bytes / 4) as usize);
+        for &(label, _pso, _sf, _ss, _uf, _us, src_off, dst_off, size) in gpu_checks {
+            let n_words = (size / 4) as usize;
+            let src_w = (src_off / 4) as usize;
+            let dst_w = (dst_off / 4) as usize;
+            assert_eq!(rb_words[dst_w - 1], 0, "{label}: guard word before range corrupted");
+            assert_eq!(rb_words[dst_w + n_words], 0, "{label}: guard word after range corrupted");
+            for k in 0..n_words {
+                let want = (1000.0f32 + (src_w + k) as f32).to_bits();
+                let got = rb_words[dst_w + k];
+                assert_eq!(
+                    got, want,
+                    "{label}: dword[{k}] mismatch (want {}, got {})",
+                    f32::from_bits(want), f32::from_bits(got)
+                );
+            }
+            eprintln!("  GPU readback {label} (src_off={src_off}, dst_off={dst_off}, size={size}): EXACT MATCH");
+        }
+        rb_buf.Unmap(0, None);
+
+        all_errors.extend(drain_iq("BO_gpu_readback"));
+        assert!(
+            all_errors.is_empty(),
+            "tight_alignment_and_byte_offset_views_on_card raised {} D3D12 debug error(s):\n{}",
+            all_errors.len(),
+            all_errors.join("\n")
+        );
+        eprintln!("tight_alignment_and_byte_offset_views_on_card: PASSED with 0 D3D12 Debug Layer errors");
+    }
+
+    card::set_tight_alignment_tier(prev_ta_tier);
+    card::test_set_tight_alignment_env(None);
+    card::set_byte_offset_views_supported(prev_bo);
+    card::test_set_byte_offset_views_env(None);
+}

@@ -5,6 +5,8 @@
 //! translation settings.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::OnceLock;
 use windows::core::{Interface, BOOL};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -19,6 +21,203 @@ pub(crate) const D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT: D3D12_FEATURE = D3D12_FEAT
 pub(crate) const D3D12_FEATURE_ASYNC_COMMANDS: D3D12_FEATURE = D3D12_FEATURE(63);
 pub(crate) const D3D12_FEATURE_D3D12_OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
 pub(crate) const D3D12_FEATURE_UAV_OF_DEPTH_STENCIL: D3D12_FEATURE = D3D12_FEATURE(81);
+
+/// DirectX 12 Agility SDK 1.621.0 tight alignment constants (`d3d12.h`), not yet exposed in
+/// `windows 0.62.2`.
+pub(crate) const D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT: D3D12_RESOURCE_FLAGS =
+    D3D12_RESOURCE_FLAGS(0x400);
+#[allow(dead_code)]
+pub(crate) const D3D12_TIGHT_ALIGNMENT_TIER_NOT_SUPPORTED: u32 = 0;
+pub(crate) const D3D12_TIGHT_ALIGNMENT_TIER_1: u32 = 1;
+#[allow(dead_code)]
+pub(crate) const D3D12_TIGHT_ALIGNMENT_MAX_COMMITTED_BUFFER_ALIGNMENT: u64 = 4096;
+#[allow(dead_code)]
+pub(crate) const D3D12_TIGHT_ALIGNMENT_MAX_PLACED_BUFFER_ALIGNMENT: u64 = 256;
+#[allow(dead_code)]
+pub(crate) const D3D12_TIGHT_ALIGNMENT_MIN_COMMITTED_RESOURCE_ALIGNMENT: u64 = 4096;
+#[allow(dead_code)]
+pub(crate) const D3D12_TIGHT_ALIGNMENT_MIN_PLACED_RESOURCE_ALIGNMENT: u64 = 8;
+
+/// DirectX 12 Agility SDK 1.621.0 byte-offset buffer view dimensions (`d3d12.h`), not yet exposed
+/// in `windows 0.62.2`.
+pub(crate) const D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET: D3D12_SRV_DIMENSION =
+    D3D12_SRV_DIMENSION(12);
+pub(crate) const D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET: D3D12_UAV_DIMENSION =
+    D3D12_UAV_DIMENSION(9);
+
+/// DirectX 12 Agility SDK 1.621.0 `D3D12_BUFFER_SRV_BYTE_OFFSET` (`d3d12.h`, 24 bytes, align 8).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct D3D12BufferSrvByteOffset {
+    pub offset: u64,
+    pub size: u64,
+    pub structure_byte_stride: u32,
+    pub flags: D3D12_BUFFER_SRV_FLAGS,
+}
+
+/// DirectX 12 Agility SDK 1.621.0 `D3D12_SHADER_RESOURCE_VIEW_DESC` with the `BufferByteOffset`
+/// union arm (`d3d12.h`, 40 bytes, align 8).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct D3D12ShaderResourceViewDescByteOffset {
+    pub format: DXGI_FORMAT,
+    pub view_dimension: D3D12_SRV_DIMENSION,
+    pub shader_4_component_mapping: u32,
+    pub buffer_byte_offset: D3D12BufferSrvByteOffset,
+}
+
+/// DirectX 12 Agility SDK 1.621.0 `D3D12_BUFFER_UAV_BYTE_OFFSET` (`d3d12.h`, 40 bytes, align 8).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct D3D12BufferUavByteOffset {
+    pub offset: u64,
+    pub size: u64,
+    pub structure_byte_stride: u32,
+    pub counter_offset_in_bytes: u64,
+    pub flags: D3D12_BUFFER_UAV_FLAGS,
+}
+
+/// DirectX 12 Agility SDK 1.621.0 `D3D12_UNORDERED_ACCESS_VIEW_DESC` with the `BufferByteOffset`
+/// union arm (`d3d12.h`, **48 bytes**, align 8 — 8 bytes larger than `windows 0.62.2`'s 40-byte
+/// `D3D12_UNORDERED_ACCESS_VIEW_DESC`!).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct D3D12UnorderedAccessViewDescByteOffset {
+    pub format: DXGI_FORMAT,
+    pub view_dimension: D3D12_UAV_DIMENSION,
+    pub buffer_byte_offset: D3D12BufferUavByteOffset,
+}
+
+/// Active D3D12 device's `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT` tier and
+/// `D3D12_FEATURE_D3D12_OPTIONS22::CreateByteOffsetViewsSupported` flag (set in `card::check`).
+static TIGHT_ALIGNMENT_TIER: AtomicU32 = AtomicU32::new(0);
+static BYTE_OFFSET_VIEWS_SUPPORTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) static TEST_AGILITY_TOGGLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+static TEST_TIGHT_ALIGNMENT_ENV: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=env, 1=off, 2=on
+#[cfg(test)]
+static TEST_BYTE_OFFSET_VIEWS_ENV: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=env, 1=off, 2=on
+
+#[cfg(test)]
+pub(crate) fn test_set_tight_alignment_env(enabled: Option<bool>) {
+    TEST_TIGHT_ALIGNMENT_ENV.store(
+        match enabled {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Release,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_byte_offset_views_env(enabled: Option<bool>) {
+    TEST_BYTE_OFFSET_VIEWS_ENV.store(
+        match enabled {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Release,
+    );
+}
+
+pub(crate) fn set_tight_alignment_tier(tier: u32) {
+    TIGHT_ALIGNMENT_TIER.store(tier, Release);
+}
+
+pub(crate) fn tight_alignment_tier() -> u32 {
+    TIGHT_ALIGNMENT_TIER.load(Acquire)
+}
+
+/// `VICTORY_TIGHT_ALIGNMENT` opt-out (`!= "0"`, default ON when device reports tier >= 1).
+pub(crate) fn tight_alignment_env_on() -> bool {
+    #[cfg(test)]
+    match TEST_TIGHT_ALIGNMENT_ENV.load(Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TIGHT_ALIGNMENT").as_deref() != Ok("0"))
+}
+
+#[inline]
+pub(crate) fn tight_alignment_on() -> bool {
+    tight_alignment_env_on() && tight_alignment_tier() >= D3D12_TIGHT_ALIGNMENT_TIER_1
+}
+
+/// Whether `d` is eligible to request `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (`0x400`).
+pub(crate) fn tight_alignment_eligible(d: &D3D12_RESOURCE_DESC1) -> bool {
+    if !tight_alignment_on() {
+        return false;
+    }
+    if d.Alignment != 0 {
+        return false;
+    }
+    let disallowed = D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT.0
+        | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER.0
+        | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY.0
+        | D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY.0;
+    if d.Flags.0 & disallowed != 0 {
+        return false;
+    }
+    match d.Dimension {
+        D3D12_RESOURCE_DIMENSION_BUFFER => d.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D
+        | D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        | D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            d.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN && d.SampleDesc.Count <= 1
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn set_byte_offset_views_supported(supported: bool) {
+    BYTE_OFFSET_VIEWS_SUPPORTED.store(supported, Release);
+}
+
+pub(crate) fn byte_offset_views_supported() -> bool {
+    BYTE_OFFSET_VIEWS_SUPPORTED.load(Acquire)
+}
+
+/// `VICTORY_BYTE_OFFSET_VIEWS` opt-out (`!= "0"`, default ON when device reports
+/// `OPTIONS22::CreateByteOffsetViewsSupported`).
+pub(crate) fn byte_offset_views_env_on() -> bool {
+    #[cfg(test)]
+    match TEST_BYTE_OFFSET_VIEWS_ENV.load(Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BYTE_OFFSET_VIEWS").as_deref() != Ok("0"))
+}
+
+#[inline]
+pub(crate) fn byte_offset_views_on() -> bool {
+    byte_offset_views_env_on() && byte_offset_views_supported()
+}
+
+/// Minimum byte-offset alignment for a non-raw typed or structured byte-offset buffer view of
+/// element size `elem` bytes. Returns `None` when `elem <= 1`.
+#[inline]
+pub(crate) fn byte_offset_view_alignment(_fmt: DXGI_FORMAT, _stride: u32, elem: u64) -> Option<u64> {
+    if elem <= 1 {
+        return None;
+    }
+    Some((1u64 << elem.trailing_zeros()).min(16))
+}
+
+/// Whether byte offset `off` satisfies the alignment requirement for a non-raw
+/// `D3D12_*_DIMENSION_BUFFER_BYTE_OFFSET` view of `(fmt, stride, elem)`.
+#[inline]
+pub(crate) fn byte_offset_view_aligned(fmt: DXGI_FORMAT, stride: u32, elem: u64, off: u64) -> bool {
+    byte_offset_view_alignment(fmt, stride, elem).is_some_and(|align| off % align == 0)
+}
 
 /// DirectX 12 Agility SDK retail `D3D12_FEATURE_DATA_TIGHT_ALIGNMENT` (`d3d12.h`).
 /// `support_tier`: `0` = NOT_SUPPORTED, `1` = TIER_1.
@@ -299,8 +498,10 @@ pub(crate) fn check(dev: &ID3D12Device) {
         caps.d32s8_interleaved,
         caps.uav_of_d32s8_planar,
     );
+    set_tight_alignment_tier(caps.tight_alignment_tier);
+    set_byte_offset_views_supported(caps.byte_offset_views);
     host::log!(
-        "gfx: agility features: uav_of_depth_stencil={} (d32s8_interleaved={}, d32s8_planar_uav={}), async_commands={} ({}), tight_alignment_tier={}, byte_offset_views={}, ser_reorders={}",
+        "gfx: agility features: uav_of_depth_stencil={} (d32s8_interleaved={}, d32s8_planar_uav={}), async_commands={} ({}), tight_alignment_tier={} (active={}), byte_offset_views={} (active={}), ser_reorders={}",
         caps.uav_of_depth_stencil,
         caps.d32s8_interleaved,
         caps.uav_of_d32s8_planar,
@@ -311,7 +512,9 @@ pub(crate) fn check(dev: &ID3D12Device) {
             _ => "none",
         },
         caps.tight_alignment_tier,
+        tight_alignment_on(),
         caps.byte_offset_views,
+        byte_offset_views_on(),
         caps.ser_actually_reorders,
     );
     if crate::twin::native_depth_uav_env_on() {
@@ -442,6 +645,15 @@ mod tests {
     fn agility_1621_feature_struct_layouts() {
         assert_eq!(D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT, D3D12_FEATURE(54));
         assert_eq!(std::mem::size_of::<D3D12FeatureDataTightAlignment>(), 4);
+        assert_eq!(std::mem::align_of::<D3D12FeatureDataTightAlignment>(), 4);
+        assert_eq!(D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT, D3D12_RESOURCE_FLAGS(0x400));
+        assert_eq!(D3D12_TIGHT_ALIGNMENT_TIER_NOT_SUPPORTED, 0);
+        assert_eq!(D3D12_TIGHT_ALIGNMENT_TIER_1, 1);
+        assert_eq!(D3D12_TIGHT_ALIGNMENT_MAX_COMMITTED_BUFFER_ALIGNMENT, 4096);
+        assert_eq!(D3D12_TIGHT_ALIGNMENT_MAX_PLACED_BUFFER_ALIGNMENT, 256);
+        assert_eq!(D3D12_TIGHT_ALIGNMENT_MIN_COMMITTED_RESOURCE_ALIGNMENT, 4096);
+        assert_eq!(D3D12_TIGHT_ALIGNMENT_MIN_PLACED_RESOURCE_ALIGNMENT, 8);
+
         assert_eq!(D3D12_FEATURE_ASYNC_COMMANDS, D3D12_FEATURE(63));
         assert_eq!(std::mem::size_of::<D3D12FeatureDataAsyncCommands>(), 4);
         assert_eq!(D3D12_FEATURE_D3D12_OPTIONS22, D3D12_FEATURE(65));
@@ -454,6 +666,136 @@ mod tests {
         assert_eq!(std::mem::align_of::<D3D12FeatureDataUavOfDepthStencil>(), 4);
         assert_eq!(std::mem::offset_of!(D3D12FeatureDataUavOfDepthStencil, uav_of_depth_stencil_supported), 0);
         assert_eq!(std::mem::offset_of!(D3D12FeatureDataUavOfDepthStencil, d32s8_interleaved), 4);
+
+        // Byte-offset SRV / UAV descriptor ABI layouts (d3d12.h 1.621.0 L3951-3997, L4231-4271).
+        assert_eq!(D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET, D3D12_SRV_DIMENSION(12));
+        assert_eq!(D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET, D3D12_UAV_DIMENSION(9));
+
+        assert_eq!(std::mem::size_of::<D3D12BufferSrvByteOffset>(), 24);
+        assert_eq!(std::mem::align_of::<D3D12BufferSrvByteOffset>(), 8);
+        assert_eq!(std::mem::offset_of!(D3D12BufferSrvByteOffset, offset), 0);
+        assert_eq!(std::mem::offset_of!(D3D12BufferSrvByteOffset, size), 8);
+        assert_eq!(std::mem::offset_of!(D3D12BufferSrvByteOffset, structure_byte_stride), 16);
+        assert_eq!(std::mem::offset_of!(D3D12BufferSrvByteOffset, flags), 20);
+
+        assert_eq!(std::mem::size_of::<D3D12ShaderResourceViewDescByteOffset>(), 40);
+        assert_eq!(std::mem::align_of::<D3D12ShaderResourceViewDescByteOffset>(), 8);
+        assert_eq!(std::mem::offset_of!(D3D12ShaderResourceViewDescByteOffset, format), 0);
+        assert_eq!(std::mem::offset_of!(D3D12ShaderResourceViewDescByteOffset, view_dimension), 4);
+        assert_eq!(std::mem::offset_of!(D3D12ShaderResourceViewDescByteOffset, shader_4_component_mapping), 8);
+        assert_eq!(std::mem::offset_of!(D3D12ShaderResourceViewDescByteOffset, buffer_byte_offset), 16);
+
+        assert_eq!(std::mem::size_of::<D3D12BufferUavByteOffset>(), 40);
+        assert_eq!(std::mem::align_of::<D3D12BufferUavByteOffset>(), 8);
+        assert_eq!(std::mem::offset_of!(D3D12BufferUavByteOffset, offset), 0);
+        assert_eq!(std::mem::offset_of!(D3D12BufferUavByteOffset, size), 8);
+        assert_eq!(std::mem::offset_of!(D3D12BufferUavByteOffset, structure_byte_stride), 16);
+        assert_eq!(std::mem::offset_of!(D3D12BufferUavByteOffset, counter_offset_in_bytes), 24);
+        assert_eq!(std::mem::offset_of!(D3D12BufferUavByteOffset, flags), 32);
+
+        assert_eq!(std::mem::size_of::<D3D12UnorderedAccessViewDescByteOffset>(), 48);
+        assert_eq!(std::mem::align_of::<D3D12UnorderedAccessViewDescByteOffset>(), 8);
+        assert_eq!(std::mem::offset_of!(D3D12UnorderedAccessViewDescByteOffset, format), 0);
+        assert_eq!(std::mem::offset_of!(D3D12UnorderedAccessViewDescByteOffset, view_dimension), 4);
+        assert_eq!(std::mem::offset_of!(D3D12UnorderedAccessViewDescByteOffset, buffer_byte_offset), 8);
+        assert_eq!(std::mem::size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>(), 40);
+    }
+
+    #[test]
+    fn tight_alignment_eligibility_and_toggle() {
+        let _guard = TEST_AGILITY_TOGGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_tier = tight_alignment_tier();
+        test_set_tight_alignment_env(Some(true));
+        set_tight_alignment_tier(D3D12_TIGHT_ALIGNMENT_TIER_1);
+
+        let buf = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        assert!(tight_alignment_eligible(&buf));
+        assert!(!tight_alignment_eligible(&D3D12_RESOURCE_DESC1 { Alignment: 65536, ..buf }));
+        assert!(!tight_alignment_eligible(&D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT, ..buf }));
+        assert!(!tight_alignment_eligible(&D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, ..buf }));
+        assert!(!tight_alignment_eligible(&D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE, ..buf }));
+        assert!(!tight_alignment_eligible(&D3D12_RESOURCE_DESC1 { Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..buf }));
+
+        let tex = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        assert!(tight_alignment_eligible(&tex));
+        assert!(!tight_alignment_eligible(&D3D12_RESOURCE_DESC1 {
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
+            ..tex
+        }));
+        assert!(!tight_alignment_eligible(&D3D12_RESOURCE_DESC1 {
+            Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            ..tex
+        }));
+
+        // Opt-out env disables tight alignment even on Tier 1 device.
+        test_set_tight_alignment_env(Some(false));
+        assert!(!tight_alignment_eligible(&buf));
+        assert!(!tight_alignment_eligible(&tex));
+
+        // Tier 0 device disables tight alignment even when env is on.
+        test_set_tight_alignment_env(Some(true));
+        set_tight_alignment_tier(D3D12_TIGHT_ALIGNMENT_TIER_NOT_SUPPORTED);
+        assert!(!tight_alignment_eligible(&buf));
+        assert!(!tight_alignment_eligible(&tex));
+
+        set_tight_alignment_tier(prev_tier);
+        test_set_tight_alignment_env(None);
+    }
+
+    #[test]
+    fn byte_offset_view_alignment_and_toggle() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN,
+        };
+        let _guard = TEST_AGILITY_TOGGLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = byte_offset_views_supported();
+
+        assert_eq!(byte_offset_view_alignment(DXGI_FORMAT_R32G32B32_FLOAT, 0, 12), Some(4));
+        assert!(byte_offset_view_aligned(DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, 4));
+        assert!(byte_offset_view_aligned(DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, 16));
+        assert!(byte_offset_view_aligned(DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, 20));
+        assert!(!byte_offset_view_aligned(DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, 2));
+
+        assert_eq!(byte_offset_view_alignment(DXGI_FORMAT_UNKNOWN, 12, 12), Some(4));
+        assert_eq!(byte_offset_view_alignment(DXGI_FORMAT_UNKNOWN, 20, 20), Some(4));
+        assert_eq!(byte_offset_view_alignment(DXGI_FORMAT_UNKNOWN, 24, 24), Some(8));
+        assert!(byte_offset_view_aligned(DXGI_FORMAT_UNKNOWN, 24, 24, 8));
+        assert!(byte_offset_view_aligned(DXGI_FORMAT_UNKNOWN, 24, 24, 16));
+        assert!(!byte_offset_view_aligned(DXGI_FORMAT_UNKNOWN, 24, 24, 4));
+        assert_eq!(byte_offset_view_alignment(DXGI_FORMAT_UNKNOWN, 1, 1), None);
+
+        test_set_byte_offset_views_env(Some(true));
+        set_byte_offset_views_supported(true);
+        assert!(byte_offset_views_on());
+        test_set_byte_offset_views_env(Some(false));
+        assert!(!byte_offset_views_on());
+        test_set_byte_offset_views_env(Some(true));
+        set_byte_offset_views_supported(false);
+        assert!(!byte_offset_views_on());
+
+        set_byte_offset_views_supported(prev);
+        test_set_byte_offset_views_env(None);
     }
 
     #[test]
