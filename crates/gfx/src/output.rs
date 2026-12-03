@@ -106,6 +106,7 @@ pub(crate) unsafe extern "system" fn option(block: usize, settings: usize, _: us
     unsafe {
         let own_second = *((block + 0x1e8) as *const u8);
         *((settings + 0x13c) as *mut u8) = own_second;
+        crate::fps::override_limit(block, "option block");
         let (pw, ph) = ((block + 0x204) as *mut u32, (block + 0x208) as *mut u32);
         let chosen = (*pw, *ph);
         let f = fitted(chosen.0, chosen.1, "display option");
@@ -337,5 +338,29 @@ mod tests {
         assert_eq!(run_seeded(0, (3840, 2160), None, Some(OTHER)), ((3840, 2160), OTHER), "off: not written");
         assert_eq!(run_seeded(1440, (1920, 1080), None, Some(OTHER)), ((1920, 1080), OTHER), "already small enough: not written");
         assert_eq!(run_seeded(1440, (3840, 2160), None, Some(OTHER)), ((2560, 1440), OTHER), "not the game's read: left");
+    }
+
+    #[test]
+    fn option_block_overrides_frame_rate_limit_even_without_output_fit() {
+        let word = |v: &[u8], at: usize| u32::from_le_bytes(v[at..at + 4].try_into().unwrap());
+        let put = |v: &mut [u8], at: usize, x: u32| v[at..at + 4].copy_from_slice(&x.to_le_bytes());
+
+        let mut block = vec![0u8; 0x240];
+        let mut settings = vec![0u8; 0x200];
+        put(&mut block, 0x204, 3840);
+        put(&mut block, 0x208, 2160);
+        block[0x20c] = 0; // tripleBuffered stays 0
+        put(&mut block, 0x210, 30);
+
+        TEST_SWITCH.with(|t| t.set((0, false)));
+        crate::fps::TEST_MODE.with(|t| t.set(Some(crate::fps::Mode::Cap(60))));
+        unsafe { option(block.as_mut_ptr() as usize, settings.as_mut_ptr() as usize, 0, 0) };
+        crate::fps::TEST_MODE.with(|t| t.set(None));
+
+        assert_eq!(
+            (word(&block, 0x204), word(&block, 0x208), block[0x20c], word(&block, 0x210)),
+            (3840, 2160, 0, 60),
+            "VICTORY_FPS overrides +0x210 even when VICTORY_OUTPUT is off, leaving tripleBuffered=0"
+        );
     }
 }

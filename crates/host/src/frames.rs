@@ -1381,8 +1381,16 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
         });
     }
 
-    let mut slow: Vec<&SlowRow> = all_scope.iter().filter(|x| x.d_call_ms >= 40.0).collect();
-    let normal: Vec<&SlowRow> = all_scope.iter().filter(|x| x.d_call_ms < 40.0).collect();
+    let (_, slow_ms, _) = crate::meter::frame_budget_ms();
+    let mut slow: Vec<&SlowRow> = all_scope.iter().filter(|x| x.d_call_ms >= slow_ms).collect();
+    let normal: Vec<&SlowRow> = all_scope.iter().filter(|x| x.d_call_ms < slow_ms).collect();
+    let slow_tag = if (slow_ms - slow_ms.round()).abs() < 1e-6 {
+        format!("{:.0}ms", slow_ms)
+    } else {
+        format!("{slow_ms:.1}ms")
+    };
+    let slow_label = format!("slow >={slow_tag}");
+    let normal_label = format!("normal <{slow_tag}");
 
     // World-scope summary comparing submit & descriptor time in slow (>=40 ms) vs normal (<40 ms) frames.
     if !all_scope.is_empty() {
@@ -1427,8 +1435,8 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
                 sub_sum / n,
             );
         };
-        summarize("slow >=40ms", &slow);
-        summarize("normal <40ms", &normal);
+        summarize(&slow_label, &slow);
+        summarize(&normal_label, &normal);
 
         let summarize_s0 = |label: &str, slice: &[&SlowRow]| {
             if slice.is_empty() {
@@ -1461,8 +1469,8 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
                 max_ms(|s| s.utm_us),
             );
         };
-        summarize_s0("slow >=40ms", &slow);
-        summarize_s0("normal <40ms", &normal);
+        summarize_s0(&slow_label, &slow);
+        summarize_s0(&normal_label, &normal);
 
         // The ray-tracing calls by stage and the start gap, each as its mean a frame.
         let summarize_stages = |label: &str, slice: &[&SlowRow]| {
@@ -1488,8 +1496,8 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
                 rises.join(" "),
             );
         };
-        summarize_stages("slow >=40ms", &slow);
-        summarize_stages("normal <40ms", &normal);
+        summarize_stages(&slow_label, &slow);
+        summarize_stages(&normal_label, &normal);
     }
 
     // The columns added after the first 57 follow them in this order (scripts read by name).
@@ -1967,6 +1975,31 @@ mod tests {
                 let cells: Vec<&str> = l.split('\t').collect();
                 assert_eq!(cells.len(), names.len(), "{l}");
                 assert_eq!(cells[d_call].parse::<f64>().unwrap() >= 40.0, late, "{l}");
+            }
+        }
+
+        // Dynamic 60 fps threshold: a ~25 ms frame is classified as slow (>= 20.0 ms).
+        crate::meter::set_target_us(16_667);
+        issuing();
+        let b = present_called();
+        presented(b, 0);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        issuing();
+        present_called();
+        let slow60 = std::env::temp_dir().join(format!("victory-host-test60-{}.slow-frames.tsv", std::process::id()));
+        let ontime60 = std::env::temp_dir().join(format!("victory-host-test60-{}.ontime-frames.tsv", std::process::id()));
+        write_sync_report(&slow60, None);
+        crate::meter::set_target_us(0);
+        let (s60, o60) = (std::fs::read_to_string(&slow60).unwrap(), std::fs::read_to_string(&ontime60).unwrap());
+        let _ = (std::fs::remove_file(&slow60), std::fs::remove_file(&ontime60));
+        assert!(s60.lines().skip(1).any(|l| {
+            let v = l.split('\t').nth(d_call).unwrap().parse::<f64>().unwrap();
+            (20.0..40.0).contains(&v)
+        }), "25 ms frame must land in slow-frames.tsv at 60 fps");
+        for (file, late) in [(&s60, true), (&o60, false)] {
+            for l in file.lines().skip(1) {
+                let cells: Vec<&str> = l.split('\t').collect();
+                assert_eq!(cells[d_call].parse::<f64>().unwrap() >= 20.0, late, "{l}");
             }
         }
     }

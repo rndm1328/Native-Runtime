@@ -1438,11 +1438,19 @@ pub(crate) fn drop_evicted_resources(dead: Vec<ID3D12Resource>) {
     }
 }
 
-/// At each present, sweep one shard (`(now - 1) % SHARDS`) using the same 64-present age and
+/// Texture-view eviction age in presents: 64 presents (~2.1 s) at 30 fps, scaled linearly with
+/// target FPS (128 at 60 fps, 256 at 120/unlocked) so wall-clock retention stays ~2 s.
+#[inline]
+fn max_age_presents(fps_hint: u32) -> u64 {
+    ((64u64 * fps_hint as u64 + 15) / 30).clamp(64, 512)
+}
+
+/// At each present, sweep one shard (`(now - 1) % SHARDS`) using the FPS-scaled age window and
 /// sole-owner resource policy. Amortizes eviction across presents instead of stalling every 64th.
 pub(crate) fn frame_done() {
     let now = PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let shard_idx = ((now - 1) as usize) & (SHARDS - 1);
+    let max_age = max_age_presents(crate::fps::target_fps_hint());
     let diag = crate::descdiag::on();
     let t0 = diag.then(host::frames::qpc);
     let refs = |r: &Option<ID3D12Resource>| {
@@ -1460,7 +1468,7 @@ pub(crate) fn frame_done() {
         if let Some(c) = g.as_mut() {
             let mut gone = Vec::new();
             c.map.retain(|k, e| {
-                let keep = now.saturating_sub(e.used) <= 64 && refs(&e._res) > 1 && refs(&e._counter) > 1;
+                let keep = now.saturating_sub(e.used) <= max_age && refs(&e._res) > 1 && refs(&e._counter) > 1;
                 if !keep {
                     if diag {
                         crate::descdiag::vc_note_evict(e.diag_tag, key_hash(k), e.uses);
@@ -1500,6 +1508,16 @@ pub(crate) fn test_total_entries() -> usize {
 #[cfg(test)]
 pub(crate) fn test_occupied_shards() -> usize {
     CACHE.iter().filter(|s| s.lock().unwrap().as_ref().is_some_and(|c| !c.map.is_empty())).count()
+}
+
+#[cfg(test)]
+#[test]
+fn view_cache_age_scales_with_target_fps() {
+    assert_eq!(max_age_presents(30), 64);
+    assert_eq!(max_age_presents(40), 85);
+    assert_eq!(max_age_presents(60), 128);
+    assert_eq!(max_age_presents(120), 256);
+    assert_eq!(max_age_presents(240), 512);
 }
 
 /// A probe, not a test of ours: one raw buffer view on the software renderer under the debug

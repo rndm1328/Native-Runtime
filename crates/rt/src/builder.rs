@@ -292,6 +292,16 @@ struct ScratchPoolState {
 /// simultaneous multi-queue write conflicts (error 1047) while keeping steady-state allocations
 /// at zero. Excess burst capacity above [`Self::DECAY_FLOOR_BYTES`] decays after
 /// [`Self::DECAY_IDLE_PRESENTS`] idle presents (default on; opt out with
+/// Monotonic wall-clock milliseconds since first RT pool use, keeping idle decay at a constant
+/// real-time duration (6 s idle, 1 s scan cadence) regardless of frame rate (30 / 60 / 120 / VRR).
+fn decay_clock_ms() -> u64 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// A default-heap UAV buffer pool: recycles scratch buffers across frames so steady-state runs
+/// allocate zero buffers per frame. Excess burst capacity above [`Self::DECAY_FLOOR_BYTES`]
+/// decays after [`Self::DECAY_IDLE_MS`] idle wall-clock milliseconds (default on; opt out with
 /// `VICTORY_RT_SCRATCH_DECAY=0`).
 struct ScratchPool {
     free: std::sync::Mutex<ScratchPoolState>,
@@ -303,8 +313,8 @@ impl ScratchPool {
     const MAX_BYTES: u64 = 160 << 20;
     const MAX_BUFS: usize = 512;
     const DECAY_FLOOR_BYTES: u64 = 32 << 20;
-    const DECAY_IDLE_PRESENTS: u64 = 180;
-    const DECAY_SCAN_INTERVAL: u64 = 30;
+    const DECAY_IDLE_MS: u64 = 6_000;
+    const DECAY_SCAN_INTERVAL_MS: u64 = 1_000;
 
     fn decay_on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -325,7 +335,7 @@ impl ScratchPool {
     }
 
     unsafe fn take(&self, dev: &ID3D12Device5, need: u64) -> Option<(ID3D12Resource, u64)> {
-        self.take_at(dev, need, host::meter::presents())
+        self.take_at(dev, need, decay_clock_ms())
     }
 
     unsafe fn take_at(&self, dev: &ID3D12Device5, need: u64, now: u64) -> Option<(ID3D12Resource, u64)> {
@@ -358,7 +368,7 @@ impl ScratchPool {
     }
 
     fn give_back(&self, bufs: Vec<SendBuf>) {
-        self.give_back_at(bufs, host::meter::presents(), Self::decay_on());
+        self.give_back_at(bufs, decay_clock_ms(), Self::decay_on());
     }
 
     fn give_back_at(&self, bufs: Vec<SendBuf>, now: u64, decay: bool) {
@@ -373,8 +383,8 @@ impl ScratchPool {
                     evicted.push(b);
                 }
             }
-            if decay && g.bytes > Self::DECAY_FLOOR_BYTES && now.saturating_sub(g.last_trim_present) >= Self::DECAY_SCAN_INTERVAL {
-                Self::trim_locked(&mut g, now, Self::DECAY_FLOOR_BYTES, Self::DECAY_IDLE_PRESENTS, &mut evicted);
+            if decay && g.bytes > Self::DECAY_FLOOR_BYTES && now.saturating_sub(g.last_trim_present) >= Self::DECAY_SCAN_INTERVAL_MS {
+                Self::trim_locked(&mut g, now, Self::DECAY_FLOOR_BYTES, Self::DECAY_IDLE_MS, &mut evicted);
                 self.last_trim_hint.store(g.last_trim_present, std::sync::atomic::Ordering::Relaxed);
             }
             self.bytes_hint.store(g.bytes, std::sync::atomic::Ordering::Relaxed);
@@ -387,13 +397,13 @@ impl ScratchPool {
         if !Self::decay_on() {
             return;
         }
-        let now = host::meter::presents();
+        let now = decay_clock_ms();
         if self.bytes_hint.load(std::sync::atomic::Ordering::Relaxed) <= Self::DECAY_FLOOR_BYTES
-            || now.saturating_sub(self.last_trim_hint.load(std::sync::atomic::Ordering::Relaxed)) < Self::DECAY_SCAN_INTERVAL
+            || now.saturating_sub(self.last_trim_hint.load(std::sync::atomic::Ordering::Relaxed)) < Self::DECAY_SCAN_INTERVAL_MS
         {
             return;
         }
-        self.trim_idle_at(now, Self::DECAY_FLOOR_BYTES, Self::DECAY_IDLE_PRESENTS);
+        self.trim_idle_at(now, Self::DECAY_FLOOR_BYTES, Self::DECAY_IDLE_MS);
     }
 
     fn trim_idle_at(&self, now: u64, floor_bytes: u64, idle_presents: u64) {
@@ -536,8 +546,8 @@ impl UploadPool {
     const MAX_BYTES: u64 = 160 << 20;
     const MAX_SLABS: usize = 128;
     const DECAY_FLOOR_BYTES: u64 = 32 << 20;
-    const DECAY_IDLE_PRESENTS: u64 = 180;
-    const DECAY_SCAN_INTERVAL: u64 = 30;
+    const DECAY_IDLE_MS: u64 = 6_000;
+    const DECAY_SCAN_INTERVAL_MS: u64 = 1_000;
     /// Minimum free slabs maintained asynchronously for hot 16 MiB unpacked and 4 MiB arena tiers.
     const REFILL_16M_TARGET: usize = 2;
     const REFILL_4M_TARGET: usize = 2;
@@ -590,7 +600,7 @@ impl UploadPool {
     }
 
     unsafe fn take(self: &std::sync::Arc<Self>, dev: &ID3D12Device5, need: u64) -> Option<std::sync::Arc<UploadSlab>> {
-        self.take_at(dev, need, host::meter::presents())
+        self.take_at(dev, need, decay_clock_ms())
     }
 
     unsafe fn take_at(self: &std::sync::Arc<Self>, dev: &ID3D12Device5, need: u64, now: u64) -> Option<std::sync::Arc<UploadSlab>> {
@@ -656,7 +666,7 @@ impl UploadPool {
     }
 
     fn give_back(&self, s: SendUpload) {
-        self.give_back_at(s, host::meter::presents(), ScratchPool::decay_on());
+        self.give_back_at(s, decay_clock_ms(), ScratchPool::decay_on());
     }
 
     fn give_back_at(&self, s: SendUpload, now: u64, decay: bool) {
@@ -669,8 +679,8 @@ impl UploadPool {
             } else {
                 evicted.push(s);
             }
-            if decay && g.bytes > Self::DECAY_FLOOR_BYTES && now.saturating_sub(g.last_trim_present) >= Self::DECAY_SCAN_INTERVAL {
-                Self::trim_locked(&mut g, now, Self::DECAY_FLOOR_BYTES, Self::DECAY_IDLE_PRESENTS, &mut evicted);
+            if decay && g.bytes > Self::DECAY_FLOOR_BYTES && now.saturating_sub(g.last_trim_present) >= Self::DECAY_SCAN_INTERVAL_MS {
+                Self::trim_locked(&mut g, now, Self::DECAY_FLOOR_BYTES, Self::DECAY_IDLE_MS, &mut evicted);
                 self.last_trim_hint.store(g.last_trim_present, std::sync::atomic::Ordering::Relaxed);
             }
             self.bytes_hint.store(g.bytes, std::sync::atomic::Ordering::Relaxed);
@@ -682,13 +692,13 @@ impl UploadPool {
         if !ScratchPool::decay_on() {
             return;
         }
-        let now = host::meter::presents();
+        let now = decay_clock_ms();
         if self.bytes_hint.load(std::sync::atomic::Ordering::Relaxed) <= Self::DECAY_FLOOR_BYTES
-            || now.saturating_sub(self.last_trim_hint.load(std::sync::atomic::Ordering::Relaxed)) < Self::DECAY_SCAN_INTERVAL
+            || now.saturating_sub(self.last_trim_hint.load(std::sync::atomic::Ordering::Relaxed)) < Self::DECAY_SCAN_INTERVAL_MS
         {
             return;
         }
-        self.trim_idle_at(now, Self::DECAY_FLOOR_BYTES, Self::DECAY_IDLE_PRESENTS);
+        self.trim_idle_at(now, Self::DECAY_FLOOR_BYTES, Self::DECAY_IDLE_MS);
     }
 
     fn trim_idle_at(&self, now: u64, floor_bytes: u64, idle_presents: u64) {

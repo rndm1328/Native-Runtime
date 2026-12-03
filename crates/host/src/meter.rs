@@ -30,6 +30,8 @@ static OURS_WAIT: AtomicU64 = AtomicU64::new(0);
 static PACED: AtomicU64 = AtomicU64::new(0);
 /// The frame interval the game asked to be paced to (microseconds; 0: none).
 static PACING_US: AtomicU64 = AtomicU64::new(0);
+/// The active target frame interval used for telemetry budgets (microseconds; 0: 30 fps default).
+static TARGET_US: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// This thread's waits inside our calls so far (nanoseconds): taken out of `Ours`.
@@ -109,6 +111,35 @@ impl Drop for Waiting {
 /// The frame interval the game's frames are paced to (microseconds), for the headline.
 pub fn pacing(us: u32) {
     PACING_US.store(us as u64, Ordering::Relaxed);
+    if us != 0 {
+        TARGET_US.store(us as u64, Ordering::Relaxed);
+    }
+}
+
+/// Set the target frame interval (microseconds) used by scorecard pacing metrics and the
+/// slow-frame split threshold (independent of `pacing()`, so unlocked runs can omit a pacing
+/// label while still flagging >20 ms hitches).
+pub fn set_target_us(us: u32) {
+    TARGET_US.store(us as u64, Ordering::Relaxed);
+}
+
+/// Compute `(target_ms, slow_threshold_ms, pacing_tolerance_ms)` for a target interval in
+/// microseconds (`0` defaults to stock 30 fps: `33.333 ms`, `40.0 ms`, `2.0 ms`).
+pub fn frame_budget_for_us(us: u64) -> (f64, f64, f64) {
+    if us == 0 {
+        return (33.333, 40.0, 2.0);
+    }
+    let target_ms = us as f64 / 1000.0;
+    let slow_ms = ((target_ms * 1.2) * 10.0).round() / 10.0;
+    let tol_ms = if target_ms < 12.0 { 1.0 } else { 2.0 };
+    (target_ms, slow_ms.max(target_ms + 0.5), tol_ms)
+}
+
+/// Active `(target_ms, slow_threshold_ms, pacing_tolerance_ms)` for the current run.
+pub fn frame_budget_ms() -> (f64, f64, f64) {
+    let us = TARGET_US.load(Ordering::Relaxed);
+    let us = if us != 0 { us } else { PACING_US.load(Ordering::Relaxed) };
+    frame_budget_for_us(us)
 }
 
 /// A wait we created (milliseconds): a frame with much of it is labelled *ours*.
@@ -645,7 +676,10 @@ pub(crate) fn scorecard() {
     let (fps_scope, fps) = if world.frames > 0 { ("world", world) } else { ("all", all) };
     let mut card: Vec<f64> = fs.iter().map(|f| f.card).collect();
     let mut rt: Vec<f64> = fs.iter().map(|f| f.rt).collect();
-    let paced = fs.iter().filter(|f| (f.ms - 33.333).abs() <= 2.0).count() as f64 / fs.len().max(1) as f64;
+    let (target_ms, slow_ms, tol_ms) = frame_budget_ms();
+    let paced_target = fs.iter().filter(|f| (f.ms - target_ms).abs() <= tol_ms).count() as f64 / fs.len().max(1) as f64;
+    let within_budget = fs.iter().filter(|f| f.ms <= slow_ms).count() as f64 / fs.len().max(1) as f64;
+    let paced_33 = fs.iter().filter(|f| (f.ms - 33.333).abs() <= 2.0).count() as f64 / fs.len().max(1) as f64;
     let within40 = fs.iter().filter(|f| f.ms <= 40.0).count() as f64 / fs.len().max(1) as f64;
     let share = |l| fs.iter().filter(|f| f.label() == l).count() as f64 / fs.len().max(1) as f64;
     let ours: Vec<(String, f64)> = (0..7).map(|i| (LAYERS[i].to_string(), fs.iter().map(|f| f.ours[i]).sum::<f64>() / fs.len().max(1) as f64)).collect();
@@ -661,13 +695,13 @@ pub(crate) fn scorecard() {
     let fw_json = fw.map_or_else(|| "null".into(), |p| p.to_string());
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let json = format!(
-        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"p999\": {}, \"worst\": {} }},\n  \"world\": {{ \"first_present\": {}, \"frames\": {}, \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"p999\": {}, \"worst\": {} }}, \"fps\": {{ \"median\": {}, \"low_1_percent\": {}, \"low_0_1_percent\": {} }} }},\n  \"fps\": {{ \"scope\": \"{}\", \"median\": {}, \"low_1_percent\": {}, \"low_0_1_percent\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"game_sleeps\": {{ \"calls\": {}, \"of_0_ms\": {}, \"asked_ms\": {:.1}, \"took_ms\": {:.1} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"gauges\": {{ {} }},\n{}  \"counts\": {{ {} }}\n}}\n",
+        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"p999\": {}, \"worst\": {} }},\n  \"world\": {{ \"first_present\": {}, \"frames\": {}, \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"p999\": {}, \"worst\": {} }}, \"fps\": {{ \"median\": {}, \"low_1_percent\": {}, \"low_0_1_percent\": {} }} }},\n  \"fps\": {{ \"scope\": \"{}\", \"median\": {}, \"low_1_percent\": {}, \"low_0_1_percent\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"target_frame_ms\": {},\n  \"slow_threshold_ms\": {},\n  \"share_within_budget\": {},\n  \"pacing_share_target\": {},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"game_sleeps\": {{ \"calls\": {}, \"of_0_ms\": {}, \"asked_ms\": {:.1}, \"took_ms\": {:.1} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"gauges\": {{ {} }},\n{}  \"counts\": {{ {} }}\n}}\n",
         esc(&run.to_string_lossy()), secs, num(cpu / secs.max(1e-9)), fs.len(),
         num(all.median), num(all.p99), num(all.p999), num(all.worst),
         fw_json, world.frames, num(world.median), num(world.p99), num(world.p999), num(world.worst),
         num(world.fps_median), num(world.fps_low_1pct), num(world.fps_low_0_1pct),
         fps_scope, num(fps.fps_median), num(fps.fps_low_1pct), num(fps.fps_low_0_1pct),
-        num(first), num(second), settled, num(within40), num(paced), card_reports,
+        num(first), num(second), settled, num(target_ms), num(slow_ms), num(within_budget), num(paced_target), num(within40), num(paced_33), card_reports,
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
         ours.iter().map(|(k, v)| format!("\"{k}\": {}", num(*v))).collect::<Vec<_>>().join(", "),
         num(share(Label::Card)), num(share(Label::Processor)), num(share(Label::Ours)),
@@ -691,12 +725,12 @@ pub(crate) fn scorecard() {
         String::new()
     };
     let md = format!(
-        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / p99.9 / worst (all {} frames) | {} / {} / {} / {} |\n{}| Frame rate median / 1% low / 0.1% low (fps, {}) | {} / {} / {} |\n{}| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at 40 ms or less | {} |\n| Presents within 2 ms of 33.3 ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n| Game sleeps (of 0 ms; asked, took) | {} ({}; {:.1} ms, {:.1} ms) |\n\n## Named counts\n\n{}\n\n## Gauges (last, max)\n\n{}\n\n## Counts\n\n{}\n",
+        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / p99.9 / worst (all {} frames) | {} / {} / {} / {} |\n{}| Frame rate median / 1% low / 0.1% low (fps, {}) | {} / {} / {} |\n{}| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at {:.1} ms or less | {} |\n| Presents within {:.1} ms of {:.1} ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n| Game sleeps (of 0 ms; asked, took) | {} ({}; {:.1} ms, {:.1} ms) |\n\n## Named counts\n\n{}\n\n## Gauges (last, max)\n\n{}\n\n## Counts\n\n{}\n",
         run.to_string_lossy(), secs, fs.len(), card_reports,
         all.frames, num(all.median), num(all.p99), num(all.p999), num(all.worst),
         world_md,
         fps_scope, num(fps.fps_median), num(fps.fps_low_1pct), num(fps.fps_low_0_1pct), frames_md,
-        if settled { "yes" } else { "no" }, num(first), num(second), num(within40), num(paced),
+        if settled { "yes" } else { "no" }, num(first), num(second), slow_ms, num(within_budget), tol_ms, target_ms, num(paced_target),
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
         ours.iter().map(|(k, v)| format!("{k} {}", num(*v))).collect::<Vec<_>>().join(", "),
         num(cpu / secs.max(1e-9)),
@@ -877,5 +911,28 @@ mod tests {
             !drained2.iter().any(|s| s.starts_with(name_a)),
             "second drain sees zero after reset"
         );
+    }
+
+    #[test]
+    fn frame_budget_scales_dynamically_with_target_interval() {
+        assert_eq!(frame_budget_for_us(0), (33.333, 40.0, 2.0));
+        assert_eq!(frame_budget_for_us(33_333), (33.333, 40.0, 2.0));
+        assert_eq!(frame_budget_for_us(25_000), (25.0, 30.0, 2.0));
+        assert_eq!(frame_budget_for_us(16_667), (16.667, 20.0, 2.0));
+        assert_eq!(frame_budget_for_us(11_111), (11.111, 13.3, 1.0));
+        assert_eq!(frame_budget_for_us(8_333), (8.333, 10.0, 1.0));
+        assert_eq!(frame_budget_for_us(6_944), (6.944, 8.3, 1.0));
+
+        let prev_t = TARGET_US.swap(0, Ordering::Relaxed);
+        let prev_p = PACING_US.swap(0, Ordering::Relaxed);
+        pacing(16_667);
+        assert_eq!(frame_budget_ms(), (16.667, 20.0, 2.0));
+        // Unlocked mode clears pacing while keeping explicit target for slow-frame cutoff.
+        pacing(0);
+        set_target_us(16_667);
+        assert_eq!(PACING_US.load(Ordering::Relaxed), 0);
+        assert_eq!(frame_budget_ms(), (16.667, 20.0, 2.0));
+        TARGET_US.store(prev_t, Ordering::Relaxed);
+        PACING_US.store(prev_p, Ordering::Relaxed);
     }
 }

@@ -182,11 +182,47 @@ fn mouse_invert_y() -> bool {
     *INVERT
 }
 
+/// Resolve mouse-look smoothing half-life in seconds:
+/// - `VICTORY_MOUSE_HALF_LIFE_MS=<ms>` overrides explicitly (clamped `4..=250 ms`).
+/// - Otherwise: `16 ms` when `VICTORY_FPS` targets `>= 60` or `0`/`unlocked`, `45 ms` at stock 30 fps.
+#[cfg(any(windows, test))]
+fn mouse_half_life_from_env(override_ms: Option<&str>, fps_env: Option<&str>) -> f32 {
+    if let Some(secs) = override_ms
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|ms| (ms / 1000.0).clamp(0.004, 0.250))
+    {
+        return secs;
+    }
+    let high_fps = fps_env.map(str::trim).is_some_and(|s| {
+        s == "0"
+            || s.eq_ignore_ascii_case("unlocked")
+            || s.eq_ignore_ascii_case("uncapped")
+            || s.parse::<u32>().is_ok_and(|n| n >= 60)
+    });
+    if high_fps {
+        MouseLook::HIGH_FPS_HALF_LIFE_SECS
+    } else {
+        MouseLook::HALF_LIFE_SECS
+    }
+}
+
+#[cfg(windows)]
+fn mouse_half_life_secs() -> f32 {
+    static HL: LazyLock<f32> = LazyLock::new(|| {
+        mouse_half_life_from_env(
+            std::env::var("VICTORY_MOUSE_HALF_LIFE_MS").ok().as_deref(),
+            std::env::var("VICTORY_FPS").ok().as_deref(),
+        )
+    });
+    *HL
+}
+
 /// Exponentially smoothed mouse-delta to right-stick velocity converter.
 ///
-/// The poll loop runs at 125 Hz (8 ms) while 3D gameplay may render at low
-/// framerates (~5 FPS). A 45 ms half-life keeps flicks alive long enough for
-/// the next rendered frame to sample them while settling cleanly to zero.
+/// The poll loop runs at 125 Hz (8 ms). At stock 30 fps (or slower), a 45 ms half-life keeps
+/// flicks alive across frames; at >=60 fps (`VICTORY_FPS`), the default drops to 16 ms for
+/// responsive camera control (overridable via `VICTORY_MOUSE_HALF_LIFE_MS`).
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct MouseLook {
@@ -198,6 +234,7 @@ struct MouseLook {
 impl MouseLook {
     const BASE_SENS: f32 = 0.022;
     const HALF_LIFE_SECS: f32 = 0.045;
+    const HIGH_FPS_HALF_LIFE_SECS: f32 = 0.016;
     const DEADZONE: f32 = 0.015;
 
     fn reset(&mut self) {
@@ -205,9 +242,22 @@ impl MouseLook {
         self.vy = 0.0;
     }
 
+    #[cfg(test)]
     fn step(&mut self, dx: i32, dy: i32, dt: Duration, sens: f32, invert_y: bool) -> (f32, f32) {
+        self.step_with_half_life(dx, dy, dt, sens, invert_y, Self::HALF_LIFE_SECS)
+    }
+
+    fn step_with_half_life(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        dt: Duration,
+        sens: f32,
+        invert_y: bool,
+        half_life_secs: f32,
+    ) -> (f32, f32) {
         let dt_secs = dt.as_secs_f32().clamp(0.001, 0.25);
-        let decay = 0.5_f32.powf(dt_secs / Self::HALF_LIFE_SECS);
+        let decay = 0.5_f32.powf(dt_secs / half_life_secs.clamp(0.004, 0.250));
         let scale = Self::BASE_SENS * sens;
         let y_sign = if invert_y { 1.0 } else { -1.0 };
         self.vx = (self.vx * decay + dx as f32 * scale).clamp(-1.0, 1.0);
@@ -1553,8 +1603,14 @@ mod host {
                     }
                 };
                 if self.mouse_locked {
-                    self.mouse_look
-                        .step(dx, dy, dt, mouse_sens(), mouse_invert_y())
+                    self.mouse_look.step_with_half_life(
+                        dx,
+                        dy,
+                        dt,
+                        mouse_sens(),
+                        mouse_invert_y(),
+                        mouse_half_life_secs(),
+                    )
                 } else {
                     (0.0, 0.0)
                 }
@@ -1795,5 +1851,25 @@ mod contract_tests {
         assert_eq!(SEEN.lock().unwrap().iter().filter(|s| s.0 == pad0).count(), 2, "never again once unregistered");
         assert_eq!(register_device(this, std::ptr::null(), 0, STATUS_CONNECTED, 0, std::ptr::null_mut(), None, &mut token), E_INVALIDARG);
         assert!(::host::contract::mismatches().iter().any(|l| l.starts_with("contract: GameInput device callback: a callback and a device kind:")), "named");
+    }
+
+    #[test]
+    fn mouse_half_life_adapts_for_60fps_and_respects_override() {
+        assert!((mouse_half_life_from_env(None, None) - 0.045).abs() < 1e-6);
+        assert!((mouse_half_life_from_env(None, Some("30")) - 0.045).abs() < 1e-6);
+        assert!((mouse_half_life_from_env(None, Some("60")) - 0.016).abs() < 1e-6);
+        assert!((mouse_half_life_from_env(None, Some("120")) - 0.016).abs() < 1e-6);
+        assert!((mouse_half_life_from_env(None, Some("0")) - 0.016).abs() < 1e-6);
+        assert!((mouse_half_life_from_env(None, Some("unlocked")) - 0.016).abs() < 1e-6);
+        assert!((mouse_half_life_from_env(Some("24"), Some("60")) - 0.024).abs() < 1e-6);
+
+        let mut slow = MouseLook::default();
+        let mut fast = MouseLook::default();
+        let dt = Duration::from_millis(16);
+        slow.step_with_half_life(20, 0, dt, 1.0, false, 0.045);
+        fast.step_with_half_life(20, 0, dt, 1.0, false, 0.016);
+        let (sx, _) = slow.step_with_half_life(0, 0, dt, 1.0, false, 0.045);
+        let (fx, _) = fast.step_with_half_life(0, 0, dt, 1.0, false, 0.016);
+        assert!(fx < sx && fx > 0.0, "16 ms half-life decays faster than 45 ms: {fx} vs {sx}");
     }
 }

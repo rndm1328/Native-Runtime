@@ -36,6 +36,7 @@ mod pending;
 mod places;
 mod writewatch;
 mod present;
+mod fps; // VICTORY_FPS: 60/120/unlocked frame rate support
 mod output; // lane I1 r3l: VICTORY_OUTPUT
 mod fsr; // opt-in PC FidelityFX SDK 2.x (FSR 4.x) upscaler bridge
 mod pix; // diag: VICTORY_PIX_CAPTURE
@@ -109,6 +110,7 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "site", name: "gfx_output_size", addr: output::size as *const c_void },
     host::Export { dll: "site", name: "gfx_output_scale", addr: output::render_scale as *const c_void },
     host::Export { dll: "site", name: "gfx_output_block", addr: output::block as *const c_void },
+    host::Export { dll: "site", name: "gfx_fps_apply", addr: fps::apply as *const c_void },
     // The game's hang handler, which the main loop sets while it waits for the render thread (X-716).
     host::Export { dll: "site", name: "gfx_hang_trap", addr: hang_trap as *const c_void },
 ];
@@ -2510,15 +2512,52 @@ unsafe extern "system" fn dxgi_enum_outputs(_this: *mut c_void, i: u32, out: *mu
     S_OK
 }
 
-static REFRESH_RATES: host::Counter = host::Counter::new("gfx: display refresh rates asked (answered with none: the game takes its 60 Hz rows)");
+static REFRESH_RATES: host::Counter = host::Counter::new("gfx: display refresh rates asked (answered with none at 30/60 fps, or 120 Hz when VICTORY_FPS needs the 120 Hz row)");
+static REFRESH_120_LOGGED: host::Counter = host::Counter::new("gfx: display refresh rates answered with 120 Hz mode (VICTORY_FPS)");
 
-/// Output slot 21 (GetDisplayModeList1 by shape: DXGI_MODE_DESC1 records, the rate numerator at +8). No
-/// list is given, so the game keeps 60 Hz: the swap chain's pacing is ours either way.
-unsafe extern "system" fn dxgi_refresh_rates(_this: *mut c_void, _format: u32, _flags: u32, count: *mut u32, _records: *mut c_void) -> HRESULT {
+/// Output slot 21 (`GetDisplayModeList1` by shape: 32-byte `DXGI_MODE_DESC1` records, refresh
+/// numerator at `+8`). Stock 30/60 fps returns 0 modes so the game uses its 60 Hz row; when
+/// `VICTORY_FPS` needs the 120 Hz interval table (`40`, `>60`, or `unlocked`), advertises one
+/// 120/1 Hz mode record.
+unsafe extern "system" fn dxgi_refresh_rates(_this: *mut c_void, format: u32, _flags: u32, count: *mut u32, records: *mut c_void) -> HRESULT {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const _: () = {
+        assert!(std::mem::size_of::<DXGI_MODE_DESC1>() == 32);
+        assert!(std::mem::offset_of!(DXGI_MODE_DESC1, RefreshRate) == 8);
+    };
     let _ours = crate::ours_at(2, "dxgi_refresh_rates");
     REFRESH_RATES.hit();
-    if !count.is_null() {
+    if count.is_null() {
+        return E_INVALIDARG;
+    }
+    if !fps::advertise_120hz() {
         unsafe { *count = 0 };
+        return S_OK;
+    }
+    if records.is_null() {
+        unsafe { *count = 1 };
+        return S_OK;
+    }
+    let cap = unsafe { *count };
+    if cap == 0 {
+        unsafe { *count = 1 };
+        return DXGI_ERROR_MORE_DATA;
+    }
+    let mode = DXGI_MODE_DESC1 {
+        Width: 3840,
+        Height: 2160,
+        RefreshRate: DXGI_RATIONAL { Numerator: 120, Denominator: 1 },
+        Format: DXGI_FORMAT(if format != 0 { format as i32 } else { DXGI_FORMAT_R8G8B8A8_UNORM.0 }),
+        ScanlineOrdering: DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE,
+        Scaling: DXGI_MODE_SCALING_UNSPECIFIED,
+        Stereo: BOOL(0),
+    };
+    unsafe {
+        std::ptr::write(records as *mut DXGI_MODE_DESC1, mode);
+        *count = 1;
+    }
+    if REFRESH_120_LOGGED.hit() <= 2 {
+        host::log!("gfx: display refresh rates: advertised 120 Hz mode (VICTORY_FPS)");
     }
     S_OK
 }

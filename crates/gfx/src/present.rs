@@ -5,10 +5,10 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Mutex;
 
-use windows::core::{Interface, HRESULT};
+use windows::core::{Interface, BOOL, HRESULT};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -20,6 +20,48 @@ use crate::typed;
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static WAITABLE: AtomicUsize = AtomicUsize::new(0);
 static TOKEN: AtomicU64 = AtomicU64::new(0);
+/// True when the active swap chain presents with `SyncInterval = 0` (VRR / immediate tearing).
+static IMMEDIATE_PRESENT: AtomicBool = AtomicBool::new(false);
+
+/// `VICTORY_VSYNC=auto|0|1`:
+/// - `auto` (default): `Present(0, ALLOW_TEARING)` when `VICTORY_FPS` is active (VRR / low-latency
+///   Independent Flip on Windows 11), `Present(1, 0)` in stock 30 fps mode.
+/// - `0` / `off` / `false`: immediate tearing flip (`Present(0, ALLOW_TEARING)` when supported).
+/// - `1` / `on` / `true`: strict VSync (`Present(1, 0)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VsyncMode {
+    Auto,
+    Off,
+    On,
+}
+
+fn parse_vsync(raw: Option<&str>) -> VsyncMode {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("1") || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => VsyncMode::On,
+        Some(s) if s.eq_ignore_ascii_case("0") || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") => VsyncMode::Off,
+        _ => VsyncMode::Auto,
+    }
+}
+
+fn vsync_mode() -> VsyncMode {
+    static MODE: std::sync::OnceLock<VsyncMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_vsync(std::env::var("VICTORY_VSYNC").ok().as_deref()))
+}
+
+fn present_args(vsync: VsyncMode, fps_active: bool, tearing_supported: bool) -> (u32, DXGI_PRESENT) {
+    let immediate = match vsync {
+        VsyncMode::On => false,
+        VsyncMode::Off => true,
+        VsyncMode::Auto => fps_active,
+    };
+    if !immediate {
+        (1, DXGI_PRESENT(0))
+    } else if tearing_supported {
+        (0, DXGI_PRESENT_ALLOW_TEARING)
+    } else {
+        (0, DXGI_PRESENT(0))
+    }
+}
 
 pub(crate) fn set_window(w: HWND) {
     WINDOW.store(w.0 as isize, Relaxed);
@@ -77,6 +119,7 @@ pub(crate) struct Presenter {
     event: HANDLE,
     pub(crate) next: u64,
     shown: (u32, u32),
+    tearing: bool,
 }
 unsafe impl Send for Presenter {}
 
@@ -109,7 +152,17 @@ fn make_presenter(queue: *mut c_void, surface: &D3D12_RESOURCE_DESC) -> windows:
         q.GetDevice(&mut dev)?;
         let dev = dev.unwrap();
         let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
+        let tearing_ok = factory.cast::<IDXGIFactory5>().ok().is_some_and(|f5| {
+            let mut supported = BOOL(0);
+            f5.CheckFeatureSupport(
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                (&mut supported as *mut BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+            .is_ok()
+                && supported.as_bool()
+        });
+        let mut desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: surface.Width as u32,
             Height: surface.Height,
             Format: format,
@@ -119,12 +172,27 @@ fn make_presenter(queue: *mut c_void, surface: &D3D12_RESOURCE_DESC) -> windows:
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32
+                | if tearing_ok { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 },
             ..Default::default()
         };
-        let swap: IDXGISwapChain3 = factory.CreateSwapChainForHwnd(q, hwnd, &desc, None, None)?.cast()?;
+        let (swap, tearing) = match factory.CreateSwapChainForHwnd(q, hwnd, &desc, None, None) {
+            Ok(s) => (s.cast::<IDXGISwapChain3>()?, tearing_ok),
+            Err(e) if tearing_ok => {
+                host::log!("gfx: swap chain with ALLOW_TEARING failed ({e}); retrying without tearing");
+                desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+                (factory.CreateSwapChainForHwnd(q, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?, false)
+            }
+            Err(e) => return Err(e),
+        };
         let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+        const MAX_LATENCY: u32 = 2;
+        if let Err(e) = swap.SetMaximumFrameLatency(MAX_LATENCY) {
+            host::log!("gfx: SetMaximumFrameLatency({MAX_LATENCY}) failed: {e}");
+        }
         WAITABLE.store(swap.GetFrameLatencyWaitableObject().0 as usize, Release);
+        let (sync_interval, _) = present_args(vsync_mode(), crate::fps::active(), tearing);
+        IMMEDIATE_PRESENT.store(sync_interval == 0, Release);
         let mut ring = Vec::new();
         for _ in 0..BUFFERS {
             let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
@@ -135,8 +203,16 @@ fn make_presenter(queue: *mut c_void, surface: &D3D12_RESOURCE_DESC) -> windows:
         }
         let fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
-        host::log!("gfx: swap chain {}x{} format {} on window {:?}, {BUFFERS} buffers", desc.Width, desc.Height, format.0, hwnd.0);
-        Ok(Presenter { swap, queue, ring, fence, event, next: 0, shown: (desc.Width, desc.Height) })
+        host::log!(
+            "gfx: swap chain {}x{} format {} on window {:?}, {BUFFERS} buffers, ALLOW_TEARING={}, MaxFrameLatency={MAX_LATENCY}, vsync={}",
+            desc.Width,
+            desc.Height,
+            format.0,
+            hwnd.0,
+            if tearing { "on" } else { "off" },
+            if sync_interval == 0 { "off(vrr)" } else { "on" }
+        );
+        Ok(Presenter { swap, queue, ring, fence, event, next: 0, shown: (desc.Width, desc.Height), tearing })
     }
 }
 
@@ -468,10 +544,12 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
             pr.swap.SetSourceSize(shown.0, shown.1)?;
             pr.shown = shown;
         }
+        let (sync, flags) = present_args(vsync_mode(), crate::fps::active(), pr.tearing);
+        IMMEDIATE_PRESENT.store(sync == 0, Release);
         let t_dxgi = std::time::Instant::now();
         let hr = {
             let _wait = host::meter::waiting();
-            pr.swap.Present(1, DXGI_PRESENT(0))
+            pr.swap.Present(sync, flags)
         };
         let dxgi_us = t_dxgi.elapsed().as_micros() as u64;
         host::frames::note_present_timing_us(k, fence_us, dxgi_us, 0);
@@ -688,10 +766,33 @@ pub(crate) unsafe extern "system" fn set_frame_interval(_dev: *mut c_void, _outp
     let _ours = crate::ours_at(110, "set_frame_interval");
     host::log!("gfx: frame interval {length_us} us, period {period}, flags {flags:#x}");
     INTERVAL_US.store(length_us, Relaxed);
+    NEXT_US.store(0, Relaxed);
+    let eff = effective_interval_us() as u32;
     if pace_on() {
-        host::meter::pacing(length_us);
+        host::meter::pacing(eff);
+    } else {
+        host::meter::pacing(0);
+    }
+    if let Some(target_us) = crate::fps::telemetry_target_us() {
+        host::meter::set_target_us(target_us);
+    } else if length_us != 0 {
+        host::meter::set_target_us(length_us);
     }
     S_OK
+}
+
+/// Effective frame-event pacing interval in microseconds: `0` before the title sets an interval or
+/// in `VICTORY_FPS=0|unlocked` mode; `VICTORY_FPS`'s rounded interval when capped; `INTERVAL_US`
+/// verbatim in stock mode.
+fn effective_interval_us() -> u64 {
+    let raw = INTERVAL_US.load(Relaxed);
+    if raw == 0 {
+        return 0;
+    }
+    match crate::fps::pace_interval_us() {
+        Some(us) => us as u64,
+        None => raw as u64,
+    }
 }
 
 /// The console's frame interval (slot 78's length): its frame events come once an interval.
@@ -717,12 +818,43 @@ enum Late {
 
 static LATE_MOVED: host::Counter = host::Counter::new("gfx: late frame-event waits returned at once, the interval grid moved to now (VICTORY_LATE_FRAME=1)");
 
-/// `VICTORY_LATE_FRAME=1`: a frame-event wait that comes after its boundary returns at once
-/// and restarts the interval grid at `now` (`pace`). Off by default: every wait is held to
-/// the next boundary after it, so a frame a few milliseconds over one interval takes two.
-fn late_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_LATE_FRAME").as_deref() == Ok("1"))
+/// `VICTORY_LATE_FRAME=1|0`: when enabled, a frame-event wait that comes after its boundary
+/// returns at once and restarts the interval grid at `now` (`pace`). Defaults to `false` at stock
+/// 30 fps (every wait held to the next boundary) and `true` whenever `VICTORY_FPS` is active or
+/// the interval is `<= 20 ms` (preventing 60->30 fps double-buffer cadence cliffs).
+fn late_override() -> Option<bool> {
+    static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *OVR.get_or_init(|| match std::env::var("VICTORY_LATE_FRAME").ok().as_deref().map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("1") || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") => Some(true),
+        Some(s) if s.eq_ignore_ascii_case("0") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") => Some(false),
+        _ => None,
+    })
+}
+
+fn late_enabled(override_val: Option<bool>, fps_active: bool, len_us: u64) -> bool {
+    if let Some(v) = override_val {
+        return v;
+    }
+    fps_active || (len_us > 0 && len_us <= 20_000)
+}
+
+fn late_on(len_us: u64) -> bool {
+    late_enabled(late_override(), crate::fps::active(), len_us)
+}
+
+/// Cap for draining DXGI's frame-latency waitable handle in `wait_frame_event`:
+/// non-blocking (`0 ms`) when unlocked immediate tearing is active; otherwise scaled with the
+/// active interval down to `4 ms` (so 120/240 fps never stall on a 16 ms floor).
+fn waitable_cap_ms(effective_us: u64, timeout_ms: u32, immediate: bool) -> u32 {
+    if effective_us == 0 && immediate {
+        return 0;
+    }
+    let interval_ms = if effective_us == 0 {
+        16
+    } else {
+        ((effective_us / 1000) as u32).clamp(4, 50)
+    };
+    timeout_ms.min(interval_ms)
 }
 
 /// What a frame-event wait at `now` does, `next` being the boundary due (0: none yet): the time
@@ -843,14 +975,14 @@ fn timer_to(us: u64) -> bool {
 }
 
 fn paced_wait(timeout_ms: u32) -> bool {
-    let len = INTERVAL_US.load(Relaxed) as u64;
+    let len = effective_interval_us();
     if len == 0 || !pace_on() {
         return true;
     }
     let _wait = host::meter::waiting();
     let now = clock_us();
     let due = NEXT_US.load(Relaxed);
-    let (target, after, late) = pace(now, len, due, late_on());
+    let (target, after, late) = pace(now, len, due, late_on(len));
     if target - now > timeout_ms as u64 * 1000 {
         std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
         return false;
@@ -1195,7 +1327,7 @@ fn signal_scheduled(ty: u32) {
 /// `Ok(Some(i))` if ancillary handle `i` fired first (when `!wait_all`), or `Err(())` on timeout.
 fn wait_with_ancillary(timeout_ms: u32, ancillary: &[HANDLE], wait_all: bool) -> Result<Option<u32>, ()> {
     use windows::Win32::System::Threading::*;
-    let len = INTERVAL_US.load(Relaxed) as u64;
+    let len = effective_interval_us();
     let paced = len != 0 && pace_on();
     if !paced {
         if ancillary.is_empty() {
@@ -1220,7 +1352,7 @@ fn wait_with_ancillary(timeout_ms: u32, ancillary: &[HANDLE], wait_all: bool) ->
     let _wait = host::meter::waiting();
     let now = clock_us();
     let due_at = NEXT_US.load(Relaxed);
-    let (target, after, late) = pace(now, len, due_at, late_on());
+    let (target, after, late) = pace(now, len, due_at, late_on(len));
     let rem_us = target.saturating_sub(now);
     let timer = unsafe { CreateWaitableTimerExW(None, windows::core::PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }
         .or_else(|_| unsafe { CreateWaitableTimerW(None, false, windows::core::PCWSTR::null()) });
@@ -1343,8 +1475,7 @@ pub(crate) unsafe extern "system" fn wait_frame_event(_dev: *mut c_void, ty: u32
         if h == 0 {
             EARLY_WAITS.hit();
         } else {
-            let interval_ms = (INTERVAL_US.load(Relaxed) / 1000).clamp(16, 50);
-            let cap_ms = timeout_ms.min(interval_ms);
+            let cap_ms = waitable_cap_ms(effective_interval_us(), timeout_ms, IMMEDIATE_PRESENT.load(Acquire));
             let r = {
                 let _wait = host::meter::waiting();
                 unsafe { WaitForSingleObjectEx(HANDLE(h as *mut c_void), cap_ms, true) }
@@ -1461,4 +1592,56 @@ fn wait_frame_event_never_deadlocks_and_honors_timeout_and_ancillary() {
     WAITABLE.store(prev_waitable, Release);
     INTERVAL_US.store(prev_interval, Relaxed);
     NEXT_US.store(0, Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn vsync_late_frame_and_waitable_policies_scale_for_60_120_and_unlocked() {
+    assert_eq!(parse_vsync(None), VsyncMode::Auto);
+    assert_eq!(parse_vsync(Some("auto")), VsyncMode::Auto);
+    assert_eq!(parse_vsync(Some("0")), VsyncMode::Off);
+    assert_eq!(parse_vsync(Some("off")), VsyncMode::Off);
+    assert_eq!(parse_vsync(Some("1")), VsyncMode::On);
+    assert_eq!(parse_vsync(Some("on")), VsyncMode::On);
+
+    // Auto keeps VSync at stock 30 fps, switches to VRR/ALLOW_TEARING when VICTORY_FPS is active.
+    assert_eq!(present_args(VsyncMode::Auto, false, true), (1, DXGI_PRESENT(0)));
+    assert_eq!(present_args(VsyncMode::Auto, true, true), (0, DXGI_PRESENT_ALLOW_TEARING));
+    assert_eq!(present_args(VsyncMode::Auto, true, false), (0, DXGI_PRESENT(0)));
+    assert_eq!(present_args(VsyncMode::On, true, true), (1, DXGI_PRESENT(0)));
+    assert_eq!(present_args(VsyncMode::Off, false, true), (0, DXGI_PRESENT_ALLOW_TEARING));
+
+    // Late-frame re-anchoring defaults off at stock 30 fps, on for <=20 ms or VICTORY_FPS, and respects overrides.
+    assert!(!late_enabled(None, false, 33_333));
+    assert!(late_enabled(None, false, 16_667));
+    assert!(late_enabled(None, true, 33_333));
+    assert!(!late_enabled(Some(false), true, 16_667));
+    assert!(late_enabled(Some(true), false, 33_333));
+
+    // Waitable drain timeout scales down below 16 ms for 120/240 fps and is 0 when unlocked+immediate.
+    assert_eq!(waitable_cap_ms(33_333, INFINITE, false), 33);
+    assert_eq!(waitable_cap_ms(16_667, INFINITE, true), 16);
+    assert_eq!(waitable_cap_ms(8_333, INFINITE, true), 8);
+    assert_eq!(waitable_cap_ms(4_167, INFINITE, true), 4);
+    assert_eq!(waitable_cap_ms(0, INFINITE, true), 0);
+    assert_eq!(waitable_cap_ms(0, INFINITE, false), 16);
+    assert_eq!(waitable_cap_ms(33_333, 5, false), 5);
+
+    // effective_interval_us follows VICTORY_FPS cap/unlocked once INTERVAL_US is non-zero.
+    let prev = INTERVAL_US.swap(33_333, Relaxed);
+    crate::fps::TEST_MODE.with(|t| t.set(Some(crate::fps::Mode::Stock)));
+    assert_eq!(effective_interval_us(), 33_333);
+    crate::fps::TEST_MODE.with(|t| t.set(Some(crate::fps::Mode::Cap(60))));
+    assert_eq!(effective_interval_us(), 16_667);
+    crate::fps::TEST_MODE.with(|t| t.set(Some(crate::fps::Mode::Cap(90))));
+    assert_eq!(effective_interval_us(), 11_111);
+    crate::fps::TEST_MODE.with(|t| t.set(Some(crate::fps::Mode::Cap(120))));
+    assert_eq!(effective_interval_us(), 8_333);
+    crate::fps::TEST_MODE.with(|t| t.set(Some(crate::fps::Mode::Unlocked)));
+    assert_eq!(effective_interval_us(), 0);
+    INTERVAL_US.store(0, Relaxed);
+    crate::fps::TEST_MODE.with(|t| t.set(Some(crate::fps::Mode::Cap(60))));
+    assert_eq!(effective_interval_us(), 0, "does not pace before SetFrameIntervalX");
+    crate::fps::TEST_MODE.with(|t| t.set(None));
+    INTERVAL_US.store(prev, Relaxed);
 }

@@ -399,7 +399,7 @@ fn find_fence_and_retires(pe: &PeFile, caller_counts: &HashMap<usize, u32>) -> R
 }
 
 /// Discovers `gfx_output_scale`, `gfx_output_option`, `gfx_output_size`, `gfx_output_block`,
-/// and globals `output_size`, `output_format`, `output_buffers`, `view_ring_chunk`.
+/// `gfx_fps_apply`, and globals `output_size`, `output_format`, `output_buffers`, `view_ring_chunk`.
 fn find_output_sites(pe: &PeFile) -> Result<(Vec<PatchSite>, Vec<(String, u64)>), String> {
     let t_rva = pe.text_section().rva;
     let text = pe.text_bytes();
@@ -566,6 +566,8 @@ fn find_output_sites(pe: &PeFile) -> Result<(Vec<PatchSite>, Vec<(String, u64)>)
     }
     let (sz_rva, sz_len, g_size, g_format, g_buffers, g_ring, blk_rva, blk_len, blk_base, blk_dst, blk_src) = matched[0];
 
+    let fps_apply = find_gfx_fps_apply(pe, sz_rva, g_buffers)?;
+
     let patches = vec![
         make_patch(
             pe,
@@ -594,6 +596,7 @@ fn find_output_sites(pe: &PeFile) -> Result<(Vec<PatchSite>, Vec<(String, u64)>)
                 reg64_name(blk_src)
             ),
         )?,
+        fps_apply,
     ];
     let globals = vec![
         ("output_size".into(), g_size),
@@ -602,6 +605,89 @@ fn find_output_sites(pe: &PeFile) -> Result<(Vec<PatchSite>, Vec<(String, u64)>)
         ("output_format".into(), g_format),
     ];
     Ok((patches, globals))
+}
+
+/// Locates the 5-byte `call rel32` preceded by `mov rcx, r_base` within 32 bytes before the
+/// unique `mov eax, [r_base + 0x210]; mov edx, 1000` frame-rate limit read in the settings-apply
+/// function. Hooking that call (`call-hook`) delivers `collection` in `rcx` right before the
+/// limit word is loaded, without overwriting any register-producing instructions.
+fn find_fps_apply_call_in_func(fb: &[u8]) -> Option<usize> {
+    const LIMIT_OFF: [u8; 4] = 0x210u32.to_le_bytes();
+    const MAX_FPS_IMM: [u8; 5] = [0xba, 0xe8, 0x03, 0x00, 0x00]; // mov edx, 1000
+
+    let mut limit_hits = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = fb[pos..].windows(4).position(|w| w == LIMIT_OFF) {
+        let hit = pos + rel;
+        pos = hit + 1;
+        if hit >= 2
+            && hit + 9 <= fb.len()
+            && fb[hit - 2] == 0x8b
+            && (fb[hit - 1] & 0xf8) == 0x80
+            && (fb[hit - 1] & 7) != 4
+            && fb[hit + 4..hit + 9] == MAX_FPS_IMM
+        {
+            let has_rex = hit >= 3 && fb[hit - 3] == 0x41;
+            let start = hit - 2 - usize::from(has_rex);
+            let r_base = (u8::from(has_rex) << 3) | (fb[hit - 1] & 7);
+            limit_hits.push((start, r_base));
+        }
+    }
+    if limit_hits.len() != 1 {
+        return None;
+    }
+    let (limit_off, r_base) = limit_hits[0];
+
+    let rex_89 = 0x48 | ((r_base >> 3) << 2);
+    let modrm_89 = 0xc1 | ((r_base & 7) << 3);
+    let rex_8b = 0x48 | (r_base >> 3);
+    let modrm_8b = 0xc8 | (r_base & 7);
+
+    let win_start = limit_off.saturating_sub(32);
+    let mut call_hits = Vec::new();
+    for j in win_start..limit_off.saturating_sub(7) {
+        let mov_rcx_base = (fb[j] == rex_89 && fb[j + 1] == 0x89 && fb[j + 2] == modrm_89)
+            || (fb[j] == rex_8b && fb[j + 1] == 0x8b && fb[j + 2] == modrm_8b);
+        if mov_rcx_base && fb[j + 3] == 0xe8 && j + 8 <= limit_off {
+            call_hits.push(j + 3);
+        }
+    }
+    (call_hits.len() == 1).then(|| call_hits[0])
+}
+
+/// Discovers the opt-in `gfx_fps_apply` call-hook site structurally: the unique `.pdata`
+/// function that both calls `gfx_output_size` (`sz_rva`) and writes `output_buffers` (`g_buffers`),
+/// at the `mov rcx, r_base; call rel32` immediately preceding the `+0x210` frame-rate limit read.
+fn find_gfx_fps_apply(pe: &PeFile, sz_rva: usize, g_buffers: u64) -> Result<PatchSite, String> {
+    let mut hits = Vec::new();
+    for &f in &pe.funcs {
+        let Some(fb) = pe.func_bytes(f) else { continue };
+        let mut calls_output_size = false;
+        let mut writes_output_buffers = false;
+        for k in 0..fb.len().saturating_sub(4) {
+            if fb[k] == 0xe8 {
+                let target = (f.0 as i64 + k as i64 + 5 + i32_at(fb, k + 1) as i64) as usize;
+                if target == sz_rva {
+                    calls_output_size = true;
+                }
+            }
+            if k + 6 <= fb.len() && fb[k] == 0x89 && (fb[k + 1] & 0xc7) == 0x05 {
+                let va = (pe.image_base as i64 + f.0 as i64 + k as i64 + 6 + i32_at(fb, k + 2) as i64) as u64;
+                if va == g_buffers {
+                    writes_output_buffers = true;
+                }
+            }
+        }
+        if calls_output_size && writes_output_buffers {
+            if let Some(call_off) = find_fps_apply_call_in_func(fb) {
+                hits.push(f.0 + call_off);
+            }
+        }
+    }
+    if hits.len() != 1 {
+        return Err(format!("sites: expected 1 gfx_fps_apply site in settings apply, found {}", hits.len()));
+    }
+    make_patch(pe, "gfx_fps_apply", hits[0], 5, "if-env VICTORY_FPS call-hook gfx_fps_apply")
 }
 
 /// Discovers `gfx_hang_trap` and `gfx_hang_trap2` via deliberate `mov dword ptr [0], imm32` traps.
@@ -1166,5 +1252,38 @@ mod tests {
     fn fnv1a64_matches_standard_test_vector() {
         assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn finds_fps_apply_call_hook_before_frame_rate_limit_read() {
+        // Synthetic function snippet:
+        //   0x00: mov rcx, rsi             (48 89 f1)
+        //   0x03: call +0x123456           (e8 56 34 12 00)  <- expected hook offset = 3
+        //   0x08: mov ecx, [rsi+0x144]     (8b 8e 44 01 00 00)
+        //   0x0e: call +0x10               (e8 10 00 00 00)
+        //   0x13: mov eax, [rsi+0x210]     (8b 86 10 02 00 00)
+        //   0x19: mov edx, 1000            (ba e8 03 00 00)
+        let code = [
+            0x48, 0x89, 0xf1,
+            0xe8, 0x56, 0x34, 0x12, 0x00,
+            0x8b, 0x8e, 0x44, 0x01, 0x00, 0x00,
+            0xe8, 0x10, 0x00, 0x00, 0x00,
+            0x8b, 0x86, 0x10, 0x02, 0x00, 0x00,
+            0xba, 0xe8, 0x03, 0x00, 0x00,
+        ];
+        assert_eq!(find_fps_apply_call_in_func(&code), Some(3));
+
+        // Extended base register (r14 = 14):
+        //   0x00: mov rcx, r14             (4c 89 f1)
+        //   0x03: call +0                  (e8 00 00 00 00)
+        //   0x08: mov eax, [r14+0x210]     (41 8b 86 10 02 00 00)
+        //   0x0f: mov edx, 1000            (ba e8 03 00 00)
+        let code_r14 = [
+            0x4c, 0x89, 0xf1,
+            0xe8, 0x00, 0x00, 0x00, 0x00,
+            0x41, 0x8b, 0x86, 0x10, 0x02, 0x00, 0x00,
+            0xba, 0xe8, 0x03, 0x00, 0x00,
+        ];
+        assert_eq!(find_fps_apply_call_in_func(&code_r14), Some(3));
     }
 }

@@ -25,6 +25,11 @@ param(
 
     [int]$Seconds = 0,
     [int]$Output = 1080,
+    # Target frame rate override (VICTORY_FPS): "" = stock 30 fps, "60", "120", or "0"/"unlocked".
+    [string]$Fps = "",
+    # Swap-chain VSync override (VICTORY_VSYNC): "" = auto (VRR/tearing when VICTORY_FPS is set, VSync at stock 30), "0" = tearing/VRR, "1" = strict VSync.
+    [ValidateSet("", "auto", "0", "1")]
+    [string]$Vsync = "",
 
     [bool]$MemPoolInPc = $false,
     [bool]$AreaShared = $true,
@@ -162,6 +167,20 @@ if (-not [string]::IsNullOrWhiteSpace($resolvedFsrDll)) {
     }
 }
 
+$effectiveFps = if (-not [string]::IsNullOrWhiteSpace($Fps)) {
+    $Fps
+} elseif ($ExtraEnv.ContainsKey("VICTORY_FPS") -and -not [string]::IsNullOrWhiteSpace([string]$ExtraEnv["VICTORY_FPS"])) {
+    [string]$ExtraEnv["VICTORY_FPS"]
+} else {
+    ""
+}
+if (-not [string]::IsNullOrWhiteSpace($effectiveFps)) {
+    $gfxPatchesPath = Join-Path $env:VICTORY_SITES "gfx.patches.txt"
+    if ((Test-Path $gfxPatchesPath) -and -not (Select-String -Path $gfxPatchesPath -Pattern '^gfx_fps_apply\b' -Quiet)) {
+        Write-Warning "gfx.patches.txt is missing the opt-in gfx_fps_apply site; run .\scripts\setup-sites.ps1 so VICTORY_FPS updates the engine's live frame-rate limit and simulation timestep."
+    }
+}
+
 $gpuMismatch = Test-VictoryCacheGpuMatch -Marker $engineMarker -Gpu $gpu
 if (-not [string]::IsNullOrWhiteSpace($gpuMismatch)) {
     throw "Incompatible shader cache at $engineIndex ($gpuMismatch). Rebuild with: $cacheFix"
@@ -259,6 +278,12 @@ try {
         "VICTORY_D3D_DEBUG" = $(if ($D3dDebug) { "1" } else { "0" })
         "VICTORY_CPU_AFFINITY" = $CpuAffinity
     }
+    if (-not [string]::IsNullOrWhiteSpace($Fps)) {
+        $envMap["VICTORY_FPS"] = $Fps
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Vsync)) {
+        $envMap["VICTORY_VSYNC"] = $Vsync
+    }
     if (-not [string]::IsNullOrWhiteSpace($PoolRelease)) {
         $envMap["VICTORY_POOL_RELEASE"] = $PoolRelease
     }
@@ -290,7 +315,8 @@ try {
     try {
         $rtLabel = if ($nativeRt) { "native" } else { "off" }
         $fsrLabel = if (-not [string]::IsNullOrWhiteSpace($resolvedFsrDll)) { "pc" } else { "shipped" }
-        Write-Host "Launching $exe (run=$Name, profile=$Profile, output=${Output}p, rt=$rtLabel, fsr=$fsrLabel, cache=$activeEngineCache)..."
+        $fpsLabel = if (-not [string]::IsNullOrWhiteSpace($effectiveFps)) { $effectiveFps } else { "stock(30)" }
+        Write-Host "Launching $exe (run=$Name, profile=$Profile, output=${Output}p, fps=$fpsLabel, rt=$rtLabel, fsr=$fsrLabel, cache=$activeEngineCache)..."
         $startParams = @{
             FilePath = $exe
             NoNewWindow = $true
