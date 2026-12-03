@@ -994,6 +994,8 @@ pub struct Builder {
     /// immediately visible to every queue regardless of command-list execution order), replaced
     /// on change: (slab, its address, rows).
     keys_last: Option<(std::sync::Arc<UploadSlab>, u64, u32)>,
+    /// Reusable scratch buffer for `snapshot()` to avoid per-rebuild `Vec` heap allocations.
+    snapshot_rows: Vec<[u64; 4]>,
     /// [0] structures that stay; [1] builds the game asked a compacted size of: it copies each to
     /// a compacted one and gives the memory to the next build, so they go together and their
     /// chunks empty. Both reuse freed ranges in place once the card's fence clears them.
@@ -2306,6 +2308,7 @@ impl Builder {
                 rows_free: Vec::new(),
                 rows_changed: false,
                 keys_last: None,
+                snapshot_rows: Vec::new(),
                 pool: [Pool::new_as_with_spares(2), Pool::new_as_with_spares(1)],
                 side_images: Pool::new_side(),
                 root,
@@ -2608,8 +2611,10 @@ impl Builder {
         self.map.get(&game)?.instance_table.as_ref().map(|i| unsafe { i.0.GetGPUVirtualAddress() })
     }
     /// The per-geometry table (`GeometryEntry`), indexed by an instance's geometry base plus the
-    /// committed geometry index.
-    pub fn geometry_table(&self) -> u64 {
+    /// committed geometry index. Flushes pending row updates lazily on demand so BLAS builds and
+    /// compaction copies never pay for redundant full-table upload copies when no shader reads it.
+    pub fn geometry_table(&mut self) -> u64 {
+        unsafe { self.flush_rows() };
         self.geo.1
     }
     fn retire_upload(&mut self, slab: std::sync::Arc<UploadSlab>) {
@@ -2755,7 +2760,9 @@ impl Builder {
         let size = align(if tlas { size.saturating_add(size >> 1).max(64 << 10) } else { size });
         let (chunk, off, va, _) = self.pool[short as usize].alloc(&self.dev, size, &mut self.retired)?;
         self.map.insert(key, Structure { chunk, off, short, va, size, span, backing, tlas, updatable: false, geom: (0, 0), instance_table: None, compacted: None, image: None, view: None });
-        self.keys_changed();
+        if !tlas {
+            self.keys_changed();
+        }
         Some(self.map.get_mut(&key).unwrap())
     }
 
@@ -2772,7 +2779,9 @@ impl Builder {
         if let Some((tb, cap)) = s.instance_table {
             self.retired_uav.push(SendBuf { buf: tb, size: cap });
         }
-        self.keys_changed();
+        if !s.tlas {
+            self.keys_changed();
+        }
     }
 
     /// Diag: a few top levels' instance descriptions read from the game's memory: how many name a
@@ -3126,7 +3135,9 @@ impl Builder {
             Some((va, res)) => {
                 if let Some(a) = old_side {
                     self.side_images.free(a.chunk, a.off, a.size, &mut self.retired);
-                    self.keys_changed();
+                    if !tlas {
+                        self.keys_changed();
+                    }
                 }
                 (va, Some(res), None)
             }
@@ -3288,18 +3299,17 @@ impl Builder {
         // With images, a bottom level without one is not listed: its instances get the empty
         // structure and mask 0 (counted), not candidates in a structure the game's walk would
         // test whatever bytes lie at the destination for.
-        let rows: Vec<[u64; 4]> = self
-            .map
-            .iter()
-            .filter(|(_, s)| !s.tlas && (!images() || s.image.is_some()))
-            .map(|(k, s)| {
+        self.snapshot_rows.clear();
+        let need_image = images();
+        for (&k, s) in &self.map {
+            if !s.tlas && (!need_image || s.image.is_some()) {
                 let img_sh8 = s.image.and_then(|(_, _, side)| side.map(|a| a.title_va >> 8)).unwrap_or(0);
-                [*k, s.va, s.geom.0 as u64, img_sh8]
-            })
-            .collect();
-        let (slab, va) = self.upload_arena.alloc(&self.dev, &self.upload_pool, bytes(&rows), &mut self.retired_uploads)?;
+                self.snapshot_rows.push([k, s.va, s.geom.0 as u64, img_sh8]);
+            }
+        }
+        let (slab, va) = self.upload_arena.alloc(&self.dev, &self.upload_pool, bytes(&self.snapshot_rows), &mut self.retired_uploads)?;
         TABLE_VERSIONS.hit();
-        let at = (va, rows.len() as u32);
+        let at = (va, self.snapshot_rows.len() as u32);
         if let Some((old, ..)) = self.keys_last.replace((slab, at.0, at.1)) {
             self.retire_upload(old);
         }
@@ -3477,7 +3487,6 @@ impl Builder {
                 compacted: call_compacted,
             });
         }
-        self.flush_rows();
         self.flush_registry();
         patched
     }
@@ -3611,7 +3620,6 @@ impl Builder {
             let _stage = stage::enter(stage::RT_RECORD);
             list.CopyRaytracingAccelerationStructure(dva, va, mode);
         }
-        self.flush_rows();
         COPIES.hit();
         let _stage = stage::enter(stage::RT_IMAGE);
         let Some((sig, bytes, src_side)) = image else { return false };
@@ -3622,7 +3630,9 @@ impl Builder {
             (Some(f), Some((t, res))) => {
                 if let Some(a) = old_dest_side {
                     self.side_images.free(a.chunk, a.off, a.size, &mut self.retired);
-                    self.keys_changed();
+                    if !tlas {
+                        self.keys_changed();
+                    }
                 }
                 (f, t, Some(res), None)
             }
@@ -3656,7 +3666,9 @@ impl Builder {
                     if let Some(a) = side {
                         self.side_images.free(a.chunk, a.off, a.size, &mut self.retired);
                     }
-                    self.keys_changed();
+                    if !tlas {
+                        self.keys_changed();
+                    }
                 }
                 return false;
             }
@@ -4538,6 +4550,51 @@ mod index_tests {
             assert_eq!(unpack.retired_uploads.len(), 1, "oldest slab retired once past kept ring");
             let va_a2 = unpack.plain(buf_a.as_ptr() as u64, 64).unwrap();
             assert_ne!(va_a2, va_a, "evicted slab 1 entry re-uploads cleanly into active slab");
+        }
+    }
+
+    #[test]
+    fn lazy_geometry_table_flush_and_tlas_snapshot_preservation() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device5};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+        let dev: ID3D12Device5 = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory1().expect("CreateDXGIFactory1");
+            let adapter: IDXGIAdapter1 = f.EnumWarpAdapter().expect("EnumWarpAdapter");
+            let mut d: Option<ID3D12Device5> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d).expect("D3D12CreateDevice WARP");
+            d.unwrap()
+        };
+        let Some(mut b) = super::Builder::new(dev) else { return };
+        unsafe {
+            // 1. `geometry_table()` flushes `rows` lazily only when dirty.
+            let initial_va = b.geo.1;
+            let base = b.geo_alloc(2);
+            b.rows[base as usize].flags = 0x1234;
+            b.rows_changed = true;
+            assert_eq!(b.geo.1, initial_va, "rows_changed does not eagerly upload before query");
+            let flushed_va = b.geometry_table();
+            assert_ne!(flushed_va, initial_va, "geometry_table() flushes dirty rows on demand");
+            assert!(!b.rows_changed);
+            assert_eq!(b.geometry_table(), flushed_va, "clean geometry_table() does not re-upload");
+
+            // 2. TLAS `place` / `drop_key` preserve cached BLAS `keys_last` snapshot; BLAS changes invalidate it.
+            b.place(0x7000_0000, 1024, 1024, false, false).unwrap();
+            let snap1 = b.snapshot().expect("initial snapshot");
+            assert!(b.keys_last.is_some());
+
+            b.place(0x8000_0000, 1024, 1024, true, false).unwrap();
+            assert!(b.keys_last.is_some(), "TLAS place must not invalidate BLAS key snapshot");
+            assert_eq!(b.snapshot(), Some(snap1));
+
+            b.drop_key(0x8000_0000);
+            assert!(b.keys_last.is_some(), "TLAS drop_key must not invalidate BLAS key snapshot");
+            assert_eq!(b.snapshot(), Some(snap1));
+
+            b.place(0x7100_0000, 1024, 1024, false, false).unwrap();
+            assert!(b.keys_last.is_none(), "BLAS place must invalidate BLAS key snapshot");
+            let snap2 = b.snapshot().expect("rebuilt snapshot");
+            assert_ne!(snap2.0, snap1.0);
         }
     }
 }

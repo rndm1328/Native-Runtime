@@ -46,6 +46,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -54,20 +55,50 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 const UNDEF: u32 = u32::MAX;
+/// Sentinel inside [`SubTouch`] meaning "this list has not touched this subresource" (distinct
+/// from `UNDEF = u32::MAX` and every valid `D3D12_BARRIER_LAYOUT` value `0..=31`).
+const UNTOUCHED: u32 = u32::MAX - 1;
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// Whether the model is on: unless `VICTORY_LAYOUTS=0` (read once).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_LAYOUTS").as_deref() != Ok("0"))
 }
-/// Subresources whose layout in the layer the model cannot tell (touched by two queues in an order
-/// the layer may take otherwise): no fix-up for them.
-static NOT_SURE: Mutex<Option<std::collections::HashSet<(usize, usize)>>> = Mutex::new(None);
 
 /// Tests: whether any subresource of `real` is not sure.
 #[cfg(test)]
 pub(crate) fn unsure(real: *mut c_void) -> bool {
-    NOT_SURE.lock().unwrap().as_ref().is_some_and(|s| s.iter().any(|t| t.0 == real as usize))
+    SUBMITTED.lock().unwrap().as_ref().and_then(|m| m.get(&(real as usize))).is_some_and(|t| t.any_unsure())
 }
 
 static LIST_BEFORE: host::Counter = host::Counter::new("gfx layouts: texture barriers sent from the layout their list left the texture in (not the game's before)");
@@ -155,17 +186,200 @@ fn planes(f: DXGI_FORMAT) -> u32 {
     if ok { (info.PlaneCount as u32).max(1) } else { 1 }
 }
 
-/// The submitted layouts, per real texture: its shape and each subresource's layout.
-static SUBMITTED: Mutex<Option<HashMap<usize, (Shape, Vec<u32>)>>> = Mutex::new(None);
+/// Per-subresource barrier summary recorded on a PC list: compact 8-byte representation using
+/// [`UNTOUCHED`] instead of two `Option<u32>`s (16 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubTouch {
+    first: u32,
+    last: u32,
+}
+
+impl SubTouch {
+    const NONE: Self = Self { first: UNTOUCHED, last: UNTOUCHED };
+    #[inline(always)]
+    fn is_untouched(self) -> bool {
+        self.first == UNTOUCHED && self.last == UNTOUCHED
+    }
+    #[inline(always)]
+    fn first_opt(self) -> Option<u32> {
+        (self.first != UNTOUCHED).then_some(self.first)
+    }
+    #[inline(always)]
+    fn last_opt(self) -> Option<u32> {
+        (self.last != UNTOUCHED).then_some(self.last)
+    }
+}
+
+/// Push or raise `val` for `fk` in a small per-texture/per-subresource deferred fence list.
+#[inline]
+fn upsert_deferred(list: &mut Vec<(FenceKey, u64)>, fk: FenceKey, val: u64) {
+    if let Some(e) = list.iter_mut().find(|(k, _)| *k == fk) {
+        if e.1 < val {
+            e.1 = val;
+        }
+    } else {
+        list.push((fk, val));
+    }
+}
+
+/// Unified per-texture submission-order state (submitted layouts, single-queue ownership,
+/// `NOT_SURE` bitset, and pending out-of-order held-batch touches), looked up with a single
+/// `FxMap` access per texture in `fixup()`, `executed()`, and `own_move()`.
+struct TexState {
+    shape: Shape,
+    layouts: Vec<u32>,
+    /// Per-subresource queue owner (`NONE_YET`, `queue_raw`, or `MANY`), lazily allocated on first
+    /// `fixup()` touch so `made()` stays minimal.
+    queues: Vec<usize>,
+    /// Inline bitset of unsure subresources `0..64` (zero heap allocation for typical textures).
+    unsure_lo: u64,
+    /// Overflow bitset for unsure subresources `>= 64`.
+    unsure_hi: Vec<u64>,
+    /// Pending held-batch touches covering every subresource of this texture (deduped by `FenceKey`).
+    deferred_all: Vec<(FenceKey, u64)>,
+    /// Pending held-batch touches for individual subresources (deduped by `FenceKey`).
+    deferred_sub: Vec<(usize, Vec<(FenceKey, u64)>)>,
+}
+
+impl TexState {
+    fn new(shape: Shape, made: u32) -> Self {
+        Self {
+            shape,
+            layouts: vec![made; shape.count()],
+            queues: Vec::new(),
+            unsure_lo: 0,
+            unsure_hi: Vec::new(),
+            deferred_all: Vec::new(),
+            deferred_sub: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn is_unsure(&self, i: usize) -> bool {
+        if i < 64 {
+            (self.unsure_lo & (1u64 << i)) != 0
+        } else {
+            let w = (i - 64) >> 6;
+            self.unsure_hi.get(w).is_some_and(|&bits| (bits & (1u64 << (i & 63))) != 0)
+        }
+    }
+
+    #[inline(always)]
+    fn set_unsure(&mut self, i: usize) {
+        if i < 64 {
+            self.unsure_lo |= 1u64 << i;
+        } else {
+            let w = (i - 64) >> 6;
+            if self.unsure_hi.len() <= w {
+                self.unsure_hi.resize(w + 1, 0);
+            }
+            self.unsure_hi[w] |= 1u64 << (i & 63);
+        }
+    }
+
+    #[inline(always)]
+    fn clear_unsure(&mut self, i: usize) {
+        if i < 64 {
+            self.unsure_lo &= !(1u64 << i);
+        } else {
+            let w = (i - 64) >> 6;
+            if let Some(bits) = self.unsure_hi.get_mut(w) {
+                *bits &= !(1u64 << (i & 63));
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn clear_all_unsure(&mut self) {
+        self.unsure_lo = 0;
+        self.unsure_hi.clear();
+    }
+
+    #[inline(always)]
+    fn any_unsure(&self) -> bool {
+        self.unsure_lo != 0 || self.unsure_hi.iter().any(|&b| b != 0)
+    }
+
+    #[inline(always)]
+    fn has_deferred(&self) -> bool {
+        !self.deferred_all.is_empty() || !self.deferred_sub.is_empty()
+    }
+
+    /// Record whether subresource `i` (of `n`) was previously touched by queue `q` alone, then
+    /// record `q`'s touch (mirroring the single-queue rule).
+    #[inline(always)]
+    fn one_queue(&mut self, i: usize, q: usize, n: usize) -> bool {
+        if self.queues.len() < n {
+            self.queues.resize(n, NONE_YET);
+        }
+        let slot = &mut self.queues[i];
+        let before = *slot;
+        *slot = if before == NONE_YET || before == q { q } else { MANY };
+        before == q
+    }
+
+    /// Prune completed whole-texture deferred entries once per texture and return whether another
+    /// queue still has an incomplete whole-texture held touch.
+    #[inline]
+    fn prune_deferred_all(&mut self, queue: usize, snap: &[(FenceKey, u64)]) -> bool {
+        if self.deferred_all.is_empty() {
+            return false;
+        }
+        self.deferred_all.retain(|&(fk, x)| done_for(snap, fk) < x);
+        self.deferred_all.iter().any(|&(fk, _)| fk.0 != queue)
+    }
+
+    /// Check/prune per-subresource deferred entries for subresource `i`.
+    #[inline]
+    fn out_of_order_sub(&mut self, i: usize, queue: usize, snap: &[(FenceKey, u64)]) -> bool {
+        if self.deferred_sub.is_empty() {
+            return false;
+        }
+        let Some(pos) = self.deferred_sub.iter().position(|(sub, _)| *sub == i) else {
+            return false;
+        };
+        let v = &mut self.deferred_sub[pos].1;
+        v.retain(|&(fk, x)| done_for(snap, fk) < x);
+        let other = v.iter().any(|&(fk, _)| fk.0 != queue);
+        if v.is_empty() {
+            self.deferred_sub.swap_remove(pos);
+        }
+        other
+    }
+
+    /// Record a held-batch touch on subresource `i`.
+    #[inline]
+    fn push_deferred_sub(&mut self, i: usize, fk: FenceKey, val: u64) {
+        if let Some((_, v)) = self.deferred_sub.iter_mut().find(|(sub, _)| *sub == i) {
+            upsert_deferred(v, fk, val);
+        } else {
+            self.deferred_sub.push((i, vec![(fk, val)]));
+        }
+    }
+
+    /// Whether any subresource still has an incomplete deferred touch (`own_move` diagnostic).
+    fn any_deferred_pending(&self) -> bool {
+        if !self.has_deferred() {
+            return false;
+        }
+        let snap_store = qfences_completed();
+        let snap = snap_store.as_slice();
+        self.deferred_all.iter().any(|&(fk, x)| done_for(snap, fk) < x)
+            || self.deferred_sub.iter().any(|(_, v)| v.iter().any(|&(fk, x)| done_for(snap, fk) < x))
+    }
+}
+
+/// The submitted layouts and per-texture tracking state, per real texture.
+static SUBMITTED: Mutex<Option<FxMap<usize, TexState>>> = Mutex::new(None);
 
 /// Per PC list: the textures it touched, per subresource (first expected, last left). A first of
 /// UNDEF is a discard (any layout). Stored behind `Arc` so `fixup()` and `executed()` share it
 /// without deep-cloning per-texture subresource vectors on every submit.
 /// Sharded 32 ways by PC command-list pointer so concurrent recording threads never contend.
-type ListRec = Vec<(usize, Vec<(Option<u32>, Option<u32>)>)>;
+type ListRec = Vec<(usize, Vec<SubTouch>)>;
 const LIST_SHARDS: usize = 32;
 #[repr(align(64))]
-struct ListShard(Mutex<Option<HashMap<usize, Arc<ListRec>>>>);
+struct ListShard(Mutex<Option<FxMap<usize, Arc<ListRec>>>>);
 impl ListShard {
     const fn new() -> Self {
         Self(Mutex::new(None))
@@ -174,7 +388,7 @@ impl ListShard {
 static LISTS: [ListShard; LIST_SHARDS] = [const { ListShard::new() }; LIST_SHARDS];
 
 #[inline]
-fn list_shard(pc: usize) -> &'static Mutex<Option<HashMap<usize, Arc<ListRec>>>> {
+fn list_shard(pc: usize) -> &'static Mutex<Option<FxMap<usize, Arc<ListRec>>>> {
     let h = (pc as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59;
     &LISTS[h as usize & (LIST_SHARDS - 1)].0
 }
@@ -200,11 +414,8 @@ impl NoteResult {
     }
 }
 
-fn entry<'a>(m: &'a mut HashMap<usize, (Shape, Vec<u32>)>, real: usize, made: u32) -> &'a mut (Shape, Vec<u32>) {
-    m.entry(real).or_insert_with(|| {
-        let s = Shape::of(real);
-        (s, vec![made; s.count()])
-    })
+fn entry<'a>(m: &'a mut FxMap<usize, TexState>, real: usize, made: u32) -> &'a mut TexState {
+    m.entry(real).or_insert_with(|| TexState::new(Shape::of(real), made))
 }
 
 /// The subresource ranges of each texture that gfx has initialised with a discard of its own
@@ -212,7 +423,7 @@ fn entry<'a>(m: &'a mut HashMap<usize, (Shape, Vec<u32>)>, real: usize, made: u3
 /// Sharded 32 ways with `RwLock` so repeated checks on already-initialised textures take a
 /// shared read lock with no cross-thread contention.
 #[repr(align(64))]
-struct InitShard(RwLock<Option<HashMap<usize, Vec<[u64; 3]>>>>);
+struct InitShard(RwLock<Option<FxMap<usize, Vec<[u64; 3]>>>>);
 impl InitShard {
     const fn new() -> Self {
         Self(RwLock::new(None))
@@ -221,7 +432,7 @@ impl InitShard {
 static INITIALISED: [InitShard; LIST_SHARDS] = [const { InitShard::new() }; LIST_SHARDS];
 
 #[inline]
-fn init_shard(real: usize) -> &'static RwLock<Option<HashMap<usize, Vec<[u64; 3]>>>> {
+fn init_shard(real: usize) -> &'static RwLock<Option<FxMap<usize, Vec<[u64; 3]>>>> {
     let h = (real as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59;
     &INITIALISED[h as usize & (LIST_SHARDS - 1)].0
 }
@@ -238,7 +449,7 @@ pub(crate) fn first_discard(real: *mut c_void, sub: [u64; 3]) -> bool {
         }
     }
     let mut g = shard.write().unwrap_or_else(|e| e.into_inner());
-    let ranges = g.get_or_insert_with(HashMap::new).entry(key).or_default();
+    let ranges = g.get_or_insert_with(Default::default).entry(key).or_default();
     if ranges.contains(&sub) {
         return false;
     }
@@ -265,15 +476,12 @@ pub(crate) fn uninitialise(real: usize) {
 pub(crate) fn made(real: *mut c_void, layout: u32) {
     uninitialise(real as usize);
     if !on() {
-        OFF.lock().unwrap().get_or_insert_with(HashMap::new).insert(real as usize, layout);
+        OFF.lock().unwrap().get_or_insert_with(Default::default).insert(real as usize, layout);
         return;
     }
     this_device();
-    if let Some(m) = QUEUES.lock().unwrap().as_mut() {
-        m.remove(&(real as usize));
-    }
     let s = Shape::of(real as usize);
-    SUBMITTED.lock().unwrap().get_or_insert_with(Default::default).insert(real as usize, (s, vec![layout; s.count()]));
+    SUBMITTED.lock().unwrap().get_or_insert_with(Default::default).insert(real as usize, TexState::new(s, layout));
 }
 
 /// PC list `pc` starts recording: its record is new.
@@ -298,7 +506,7 @@ pub(crate) fn note_intra_reinit(pc: *mut c_void, real: *mut c_void, after_layout
     this_device();
     let shape = {
         let mut g = SUBMITTED.lock().unwrap();
-        entry(g.get_or_insert_with(Default::default), real as usize, after_layout).0
+        entry(g.get_or_insert_with(Default::default), real as usize, after_layout).shape
     };
     let count = shape.count();
     let mut g = list_shard(pc as usize).lock().unwrap();
@@ -306,15 +514,15 @@ pub(crate) fn note_intra_reinit(pc: *mut c_void, real: *mut c_void, after_layout
     let k = match list.iter().position(|t| t.0 == real as usize) {
         Some(k) => k,
         None => {
-            list.push((real as usize, vec![(None, None); count]));
+            list.push((real as usize, vec![SubTouch::NONE; count]));
             list.len() - 1
         }
     };
     for s in &mut list[k].1 {
-        if s.0.is_none() {
-            s.0 = Some(UNDEF);
+        if s.first == UNTOUCHED {
+            s.first = UNDEF;
         }
-        s.1 = Some(after_layout);
+        s.last = after_layout;
     }
 }
 
@@ -343,7 +551,7 @@ pub(crate) fn note_with_shape(
         None => {
             let s = {
                 let mut g = SUBMITTED.lock().unwrap();
-                entry(g.get_or_insert_with(Default::default), real as usize, made).0
+                entry(g.get_or_insert_with(Default::default), real as usize, made).shape
             };
             if let Some(c) = shape_cache {
                 let packed = s.pack();
@@ -361,7 +569,7 @@ pub(crate) fn note_with_shape(
     let k = match list.iter().position(|t| t.0 == real as usize) {
         Some(k) => k,
         None => {
-            list.push((real as usize, vec![(None, None); count]));
+            list.push((real as usize, vec![SubTouch::NONE; count]));
             list.len() - 1
         }
     };
@@ -372,11 +580,11 @@ pub(crate) fn note_with_shape(
         if i >= subs.len() {
             return NoteResult::One((sub, before));
         }
-        let h = if before == UNDEF { UNDEF } else { subs[i].1.unwrap_or(before) };
-        if subs[i].1.is_none() {
-            subs[i].0 = Some(before);
+        let h = if before == UNDEF { UNDEF } else if subs[i].last != UNTOUCHED { subs[i].last } else { before };
+        if subs[i].last == UNTOUCHED {
+            subs[i].first = before;
         }
-        subs[i].1 = Some(after);
+        subs[i].last = after;
         if h != before {
             LIST_BEFORE.hit();
         }
@@ -387,7 +595,7 @@ pub(crate) fn note_with_shape(
     let mut mixed = false;
     if first == u32::MAX {
         for s in subs.iter() {
-            let h = if before == UNDEF { UNDEF } else { s.1.unwrap_or(before) };
+            let h = if before == UNDEF { UNDEF } else if s.last != UNTOUCHED { s.last } else { before };
             match uniform {
                 None => uniform = Some(h),
                 Some(u) if u != h => {
@@ -399,10 +607,10 @@ pub(crate) fn note_with_shape(
         }
         if !mixed {
             for s in subs.iter_mut() {
-                if s.1.is_none() {
-                    s.0 = Some(before);
+                if s.last == UNTOUCHED {
+                    s.first = before;
                 }
-                s.1 = Some(after);
+                s.last = after;
             }
             let h = uniform.unwrap_or(before);
             if h != before {
@@ -413,11 +621,11 @@ pub(crate) fn note_with_shape(
         SPLIT.hit();
         let mut out = Vec::with_capacity(subs.len());
         for (i, s) in subs.iter_mut().enumerate() {
-            let h = if before == UNDEF { UNDEF } else { s.1.unwrap_or(before) };
-            if s.1.is_none() {
-                s.0 = Some(before);
+            let h = if before == UNDEF { UNDEF } else if s.last != UNTOUCHED { s.last } else { before };
+            if s.last == UNTOUCHED {
+                s.first = before;
             }
-            s.1 = Some(after);
+            s.last = after;
             out.push(([i as u64, 0, 0], h));
         }
         return NoteResult::Many(out);
@@ -431,7 +639,7 @@ pub(crate) fn note_with_shape(
                 if i >= subs.len() {
                     continue;
                 }
-                let h = if before == UNDEF { UNDEF } else { subs[i].1.unwrap_or(before) };
+                let h = if before == UNDEF { UNDEF } else if subs[i].last != UNTOUCHED { subs[i].last } else { before };
                 match uniform {
                     None => uniform = Some(h),
                     Some(u) if u != h => {
@@ -451,10 +659,10 @@ pub(crate) fn note_with_shape(
                     if i >= subs.len() {
                         continue;
                     }
-                    if subs[i].1.is_none() {
-                        subs[i].0 = Some(before);
+                    if subs[i].last == UNTOUCHED {
+                        subs[i].first = before;
                     }
-                    subs[i].1 = Some(after);
+                    subs[i].last = after;
                 }
             }
         }
@@ -473,11 +681,11 @@ pub(crate) fn note_with_shape(
                 if i >= subs.len() {
                     continue;
                 }
-                let h = if before == UNDEF { UNDEF } else { subs[i].1.unwrap_or(before) };
-                if subs[i].1.is_none() {
-                    subs[i].0 = Some(before);
+                let h = if before == UNDEF { UNDEF } else if subs[i].last != UNTOUCHED { subs[i].last } else { before };
+                if subs[i].last == UNTOUCHED {
+                    subs[i].first = before;
                 }
-                subs[i].1 = Some(after);
+                subs[i].last = after;
                 out.push(([i as u64, 0, 0], h));
             }
         }
@@ -507,7 +715,7 @@ pub(crate) fn own_at_sub(list: *mut c_void, real: *mut c_void, sub: u32) -> Opti
         .as_ref()
         .and_then(|m| m.get(&pc))
         .and_then(|l| l.iter().find(|t| t.0 == real as usize))
-        .and_then(|t| t.1.get(sub as usize)?.1)
+        .and_then(|t| t.1.get(sub as usize)?.last_opt())
 }
 
 /// The layout `list`'s own last barrier left texture `real`'s subresource 0 in (None: the list
@@ -522,10 +730,10 @@ pub(crate) fn own_at(list: *mut c_void, real: *mut c_void) -> Option<u32> {
 /// read-backs' and the present's before.
 // ponytail: an entry stays after its texture's release until a texture made at the same real
 // address replaces it (`made`); forget at release if the table's size shows.
-static OFF: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+static OFF: Mutex<Option<FxMap<usize, u32>>> = Mutex::new(None);
 
 pub(crate) fn off_submitted(real: usize, after: u32) {
-    OFF.lock().unwrap().get_or_insert_with(HashMap::new).insert(real, after);
+    OFF.lock().unwrap().get_or_insert_with(Default::default).insert(real, after);
 }
 
 pub(crate) fn off_at(real: *mut c_void) -> Option<u32> {
@@ -539,12 +747,13 @@ pub(crate) fn submitted(real: *mut c_void) -> Option<u32> {
     if !on() {
         return None;
     }
-    SUBMITTED.lock().unwrap().as_ref()?.get(&(real as usize)).and_then(|t| t.1.first().copied())
+    SUBMITTED.lock().unwrap().as_ref()?.get(&(real as usize)).and_then(|t| t.layouts.first().copied())
 }
 
-/// Per queue, the waits put on it (sched's cell waits, the game's queue waits, the waits for moves).
+/// Per queue, the waits put on it (sched's cell waits, the game's queue waits, the waits for moves),
+/// coalesced per `(fence_raw)` to keep only the highest pending target value per fence.
 #[allow(clippy::type_complexity)]
-static WAITS: Mutex<Option<HashMap<usize, Vec<(ID3D12Fence, u64)>>>> = Mutex::new(None);
+static WAITS: Mutex<Option<FxMap<usize, Vec<(usize, ID3D12Fence, u64)>>>> = Mutex::new(None);
 
 /// A queue Wait for `value` on `fence` put on `queue`.
 pub(crate) fn waited(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) {
@@ -552,7 +761,16 @@ pub(crate) fn waited(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64
         return;
     }
     this_device();
-    WAITS.lock().unwrap().get_or_insert_with(Default::default).entry(queue.as_raw() as usize).or_default().push((fence.clone(), value));
+    let fraw = fence.as_raw() as usize;
+    let mut g = WAITS.lock().unwrap();
+    let v = g.get_or_insert_with(Default::default).entry(queue.as_raw() as usize).or_default();
+    if let Some(e) = v.iter_mut().find(|(k, ..)| *k == fraw) {
+        if e.2 < value {
+            e.2 = value;
+        }
+    } else {
+        v.push((fraw, fence.clone(), value));
+    }
 }
 
 /// Whether `queue` has a wait the card has not reached. The card's fence values lag the layer's
@@ -561,20 +779,10 @@ pub(crate) fn waited(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64
 fn held(queue: usize) -> bool {
     let mut g = WAITS.lock().unwrap();
     let Some(w) = g.as_mut().and_then(|m| m.get_mut(&queue)) else { return false };
-    w.retain(|(f, v)| unsafe { f.GetCompletedValue() } < *v);
+    w.retain(|(_, f, v)| unsafe { f.GetCompletedValue() } < *v);
     !w.is_empty()
 }
 
-/// Per texture, per subresource: the one queue that has touched it since it was made, or
-/// `MANY` once another has. A subresource only one queue touches is checked by the layer in that
-/// queue's order, whatever that queue waits for: the layout its earlier lists left is the one the
-/// layer holds before the next (the 1334 class of the game's own barriers on lists behind a wait:
-/// s-on, runs 1 and 8).
-// ponytail: a texture first touched by a second queue while the first queue's list with a
-// same-queue fix-up is still behind its wait can still meet that fix-up out of order, once per
-// subresource (it is `MANY` from then on); a texture's first touch never takes the rule.
-#[allow(clippy::type_complexity)]
-static QUEUES: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
 const MANY: usize = usize::MAX;
 const NONE_YET: usize = 0;
 
@@ -583,11 +791,6 @@ const NONE_YET: usize = 0;
 /// final batches); `is_mid == true` is a dedicated mid-submission fence signaled only when
 /// `sched::run` flushes a non-final sub-batch (e.g. before a mid-submission wait/write).
 type FenceKey = (usize, bool);
-
-/// Subresources a held batch touched: `(FenceKey, fence_value)` referencing `QFENCES` (avoids
-/// per-subresource `ID3D12Fence` COM `AddRef`/`Release` traffic in `executed()` and `fixup()`).
-#[allow(clippy::type_complexity)]
-static DEFERRED: Mutex<Option<HashMap<(usize, usize), Vec<(FenceKey, u64)>>>> = Mutex::new(None);
 
 /// Snapshot of completed fence values for every entry in `QFENCES`.
 /// Uses an inline 32-slot buffer on the hot path (normal runs have < 10 queues) and spills to a
@@ -645,45 +848,12 @@ fn done_for(snap: &[(FenceKey, u64)], fk: FenceKey) -> u64 {
     u64::MAX
 }
 
-/// Whether subresource `i` of `real` has a touch out of order by a queue other than `queue` not
-/// yet done, using caller-held `DEFERRED` map and a per-`fixup` queue-fence completion snapshot.
-fn out_of_order_in(
-    de: &mut Option<HashMap<(usize, usize), Vec<(FenceKey, u64)>>>,
-    real: usize,
-    i: usize,
-    queue: usize,
-    snap: &[(FenceKey, u64)],
-) -> bool {
-    let Some(m) = de.as_mut() else { return false };
-    let Some(v) = m.get_mut(&(real, i)) else { return false };
-    v.retain(|&(fk, x)| done_for(snap, fk) < x);
-    let other = v.iter().any(|&(fk, _)| fk.0 != queue);
-    if v.is_empty() {
-        m.remove(&(real, i));
-    }
-    other
-}
-
 /// A texture's size and format, for the log lines (the card run's textures have no other name).
 fn about(real: usize) -> String {
     let raw = real as *mut c_void;
     let Some(r) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw) }) else { return String::new() };
     let d = unsafe { r.GetDesc() };
     format!("{}x{}x{} mips {} format {} flags {:#x}", d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0)
-}
-
-/// Whether subresource `i` (of `n`) of texture `real` was touched before, and by queue `q` alone
-/// (so the layout the model holds is one `q`'s own earlier list left); `q`'s touch now recorded.
-/// A first touch is not: another queue's list submitted after it may be checked first.
-fn one_queue_in(qs: &mut Option<HashMap<usize, Vec<usize>>>, real: usize, i: usize, q: usize, n: usize) -> bool {
-    let v = qs.get_or_insert_with(Default::default).entry(real).or_insert_with(|| vec![NONE_YET; n]);
-    if v.len() < n {
-        v.resize(n, NONE_YET);
-    }
-    let slot = &mut v[i];
-    let before = *slot;
-    *slot = if before == NONE_YET || before == q { q } else { MANY };
-    before == q
 }
 
 /// Whether a list of type `ty` may name layout `l` (measured on WARP for compute and copy lists:
@@ -733,25 +903,18 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
     let mut evicted_reals: Vec<usize> = Vec::new();
     let mut moves: Vec<(usize, usize, u32, u32)> = Vec::new();
     let mut across: Vec<(usize, usize, u32, u32)> = Vec::new();
-    // Subresources to mark not sure, and those a list in order makes sure again.
-    let (mut unsure, mut sure): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+    // Subresources currently marked unsure that this list makes sure again if `!held_now` (empty
+    // on 99.9% of calls, avoiding per-fixup heap allocations and HashSet removals).
+    let mut clear_unsure: Vec<(usize, usize)> = Vec::new();
     {
         let mut g = SUBMITTED.lock().unwrap();
-        let mut de_g = DEFERRED.lock().unwrap();
-        let snap_store = if de_g.as_ref().is_some_and(|m| !m.is_empty()) {
-            qfences_completed()
-        } else {
-            FenceSnap::empty()
-        };
-        let snap = snap_store.as_slice();
-        let mut ns_g = NOT_SURE.lock().unwrap();
-        let mut q_g = QUEUES.lock().unwrap();
         let m = g.get_or_insert_with(Default::default);
+        let mut snap_store: Option<FenceSnap> = None;
 
         // Submission-order depth-alias re-initialisation (`UNDEFINED + DISCARD` for depth parents,
         // `UNDEFINED` for colour twins). Because `LayoutBefore = UNDEFINED` is valid from any
         // layout, this runs unconditionally even when `held || other || doubt` is true.
-        let mut reinit_info: HashMap<usize, (bool, Vec<u32>)> = HashMap::new();
+        let mut reinit_info: Option<FxMap<usize, (bool, Vec<u32>)>> = None;
         if let Some(arec) = alias_rec.as_ref() {
             let plan = crate::depth_alias::resolve_at_submit(arec);
             evicted_reals = plan.evicted;
@@ -762,17 +925,18 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
                     D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32
                 };
                 let t = entry(m, real, s1_layout);
-                let prev_layouts = t.1.clone();
+                let prev_layouts = t.layouts.clone();
                 let via_across = !legal(ty, s1_layout);
                 if via_across {
                     stage1_across.push((real, is_depth, s1_layout));
                 } else {
                     stage1_here.push((real, is_depth, s1_layout));
                 }
-                for (i, slot) in t.1.iter_mut().enumerate() {
+                for slot in &mut t.layouts {
                     *slot = s1_layout;
-                    sure.push((real, i));
                 }
+                // Stage 1 UNDEFINED re-init always clears doubt on its own resource even if held.
+                t.clear_all_unsure();
                 let in_rec = rec.as_ref().is_some_and(|r| r.iter().any(|x| x.0 == real));
                 if !in_rec {
                     // Non-barrier touch (e.g. ClearDepthStencilView, OMSetRenderTargets,
@@ -780,7 +944,7 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
                     let copy_dest = D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32;
                     let copy_src = D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32;
                     let common = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
-                    for (i, slot) in t.1.iter_mut().enumerate() {
+                    for (i, slot) in t.layouts.iter_mut().enumerate() {
                         let prev = prev_layouts.get(i).copied().unwrap_or(UNDEF);
                         let target = if expected_layout == copy_dest || expected_layout == copy_src {
                             if prev == common || prev == expected_layout { prev } else { expected_layout }
@@ -809,7 +973,7 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
                         }
                     }
                 } else {
-                    reinit_info.insert(real, (via_across, prev_layouts));
+                    reinit_info.get_or_insert_with(Default::default).insert(real, (via_across, prev_layouts));
                 }
             }
         }
@@ -821,11 +985,19 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
                     NOT_MADE.hit();
                 }
                 let t = entry(m, *real, D3D12_BARRIER_LAYOUT_COMMON.0 as u32);
-                let mut reinit_entry = reinit_info.get(real).map(|(va, pl)| (*va, pl.as_slice()));
-                for (i, (first, last)) in subs.iter().enumerate() {
-                    if first.is_none() && last.is_none() {
+                let mut reinit_entry = reinit_info.as_ref().and_then(|ri| ri.get(real)).map(|(va, pl)| (*va, pl.as_slice()));
+                let has_def = t.has_deferred();
+                let all_other = if has_def {
+                    let snap = snap_store.get_or_insert_with(qfences_completed).as_slice();
+                    t.prune_deferred_all(qk, snap)
+                } else {
+                    false
+                };
+                let n_subs = subs.len();
+                for (i, st) in subs.iter().enumerate() {
+                    if st.is_untouched() {
                         if let Some((via_across, prev_layouts)) = reinit_entry {
-                            if let Some(have) = t.1.get_mut(i) {
+                            if let Some(have) = t.layouts.get_mut(i) {
                                 let prev = prev_layouts.get(i).copied().unwrap_or(UNDEF);
                                 if prev != UNDEF && prev != *have && crate::layout_access(*have).is_some() {
                                     if !via_across && legal(ty, prev) {
@@ -840,14 +1012,24 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
                         }
                         continue;
                     }
-                    let Some(have) = t.1.get_mut(i) else { continue };
-                    let other = out_of_order_in(&mut de_g, *real, i, qk, snap);
-                    let doubt = ns_g.as_ref().is_some_and(|s| s.contains(&(*real, i)));
-                    let alone = !off && one_queue_in(&mut q_g, *real, i, qk, subs.len()) && !other && !doubt;
+                    if i >= t.layouts.len() {
+                        continue;
+                    }
+                    let other = if all_other {
+                        true
+                    } else if has_def && !t.deferred_sub.is_empty() {
+                        let snap = snap_store.get_or_insert_with(qfences_completed).as_slice();
+                        t.out_of_order_sub(i, qk, snap)
+                    } else {
+                        false
+                    };
+                    let doubt = t.is_unsure(i);
+                    let alone = !off && t.one_queue(i, qk, n_subs) && !other && !doubt;
+                    let have = &mut t.layouts[i];
                     if let Some((ref mut via_across, _)) = reinit_entry {
                         // Stage 1 just initialised `real` out of `UNDEFINED` into `*have`, so its
                         // layout before this list is certain regardless of `held || other || doubt`.
-                        if let Some(f) = *first {
+                        if let Some(f) = st.first_opt() {
                             if f != UNDEF && f != *have {
                                 if !*via_across && legal(ty, *have) && legal(ty, f) && crate::layout_access(*have).is_some() {
                                     moves.push((*real, i, *have, f));
@@ -872,13 +1054,12 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
                                 }
                             }
                         }
-                        if let Some(l) = *last {
+                        if let Some(l) = st.last_opt() {
                             *have = l;
                         }
-                        sure.push((*real, i));
                         continue;
                     }
-                    if let Some(f) = *first {
+                    if let Some(f) = st.first_opt() {
                         let here = *have == UNDEF || legal(ty, *have) && legal(ty, f) && crate::layout_access(*have).is_some();
                         if f != UNDEF && f != *have && (held || other || doubt) && !(alone && here) {
                             // The layer may hold another layout here than the model: none sent.
@@ -904,14 +1085,14 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
                             }
                         }
                     }
-                    if let Some(l) = *last {
+                    if let Some(l) = st.last_opt() {
                         *have = l;
                         // Another queue's touch out of order not yet done: either may be the
                         // layer's last. A list in order makes it sure again.
                         if other {
-                            unsure.push((*real, i));
-                        } else {
-                            sure.push((*real, i));
+                            t.set_unsure(i);
+                        } else if doubt && !held {
+                            clear_unsure.push((*real, i));
                         }
                     }
                 }
@@ -919,19 +1100,10 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
         }
         // A list behind a wait for moves counts as held (its touches out of order) too.
         let held_now = held || !stage1_across.is_empty() || !across.is_empty();
-        if !unsure.is_empty() || (!held_now && !sure.is_empty()) {
-            let s = ns_g.get_or_insert_with(Default::default);
-            s.extend(unsure);
-            if !held_now {
-                for k in sure {
-                    s.remove(&k);
-                }
-            }
-        } else if !reinit_info.is_empty() {
-            // Stage 1 UNDEFINED re-init always clears doubt on its own resources even if held.
-            if let Some(s) = ns_g.as_mut() {
-                for (r, _) in &reinit_info {
-                    s.retain(|&(x, _)| x != *r);
+        if !held_now && !clear_unsure.is_empty() {
+            for (r, i) in clear_unsure {
+                if let Some(t) = m.get_mut(&r) {
+                    t.clear_unsure(i);
                 }
             }
         }
@@ -1107,9 +1279,9 @@ fn send(list: &ID3D12GraphicsCommandList7, moves: impl Iterator<Item = (usize, u
 
 /// Per queue: the textures the batch being made touches; per texture, the fence value after the
 /// last batch that touched it; per `(queue, is_mid)`, the fence and last mid-batch value.
-static PENDING: Mutex<Option<HashMap<usize, Vec<Touched>>>> = Mutex::new(None);
-static STAMPS: Mutex<Option<HashMap<usize, (FenceKey, u64)>>> = Mutex::new(None);
-static QFENCES: Mutex<Option<HashMap<FenceKey, (ID3D12Fence, u64)>>> = Mutex::new(None);
+static PENDING: Mutex<Option<FxMap<usize, Vec<Touched>>>> = Mutex::new(None);
+static STAMPS: Mutex<Option<FxMap<usize, (FenceKey, u64)>>> = Mutex::new(None);
+static QFENCES: Mutex<Option<FxMap<FenceKey, (ID3D12Fence, u64)>>> = Mutex::new(None);
 
 /// After each ExecuteCommandLists of `sched::run` on `queue`: stamp the textures its lists
 /// touched with `reused` (the queue's own end-of-submit fence on a final sub-batch, avoiding a
@@ -1118,11 +1290,14 @@ pub(crate) fn executed(queue: &ID3D12CommandQueue, reused: Option<(&ID3D12Fence,
     if !on() {
         return;
     }
-    let touched = PENDING.lock().unwrap().as_mut().and_then(|m| m.remove(&(queue.as_raw() as usize))).unwrap_or_default();
+    let k = queue.as_raw() as usize;
+    let touched = {
+        let mut pg = PENDING.lock().unwrap();
+        pg.as_mut().and_then(|m| m.get_mut(&k)).map(std::mem::take).unwrap_or_default()
+    };
     if touched.is_empty() {
         return;
     }
-    let k = queue.as_raw() as usize;
     let (fk, val) = if let Some((qf, qv)) = reused {
         let fk = (k, false);
         let mut g = QFENCES.lock().unwrap();
@@ -1154,37 +1329,41 @@ pub(crate) fn executed(queue: &ID3D12CommandQueue, reused: Option<(&ID3D12Fence,
         (fk, *v)
     };
     let any_held = touched.iter().any(|t| t.held);
-    let mut st = STAMPS.lock().unwrap();
-    let st = st.get_or_insert_with(Default::default);
-    if any_held {
-        let mut de = DEFERRED.lock().unwrap();
-        let de = de.get_or_insert_with(Default::default);
-        for t in touched {
-            if let Some(rec) = &t.rec {
-                for &(real, ref subs) in rec.iter() {
-                    st.insert(real, (fk, val));
-                    if t.held {
-                        for (i, (_, last)) in subs.iter().enumerate() {
-                            if last.is_some() {
-                                de.entry((real, i)).or_default().push((fk, val));
-                            }
-                        }
-                    }
-                }
-            }
-            for real in t.alias_reals {
-                st.insert(real, (fk, val));
-            }
-        }
-    } else {
-        for t in touched {
+    {
+        let mut st = STAMPS.lock().unwrap();
+        let st = st.get_or_insert_with(Default::default);
+        for t in &touched {
             if let Some(rec) = &t.rec {
                 for &(real, _) in rec.iter() {
                     st.insert(real, (fk, val));
                 }
             }
-            for real in t.alias_reals {
+            for &real in &t.alias_reals {
                 st.insert(real, (fk, val));
+            }
+        }
+    }
+    if any_held {
+        let mut g = SUBMITTED.lock().unwrap();
+        let m = g.get_or_insert_with(Default::default);
+        for t in touched {
+            if !t.held {
+                continue;
+            }
+            if let Some(rec) = &t.rec {
+                for &(real, ref subs) in rec.iter() {
+                    let Some(tex) = m.get_mut(&real) else { continue };
+                    let all_touched = !subs.is_empty() && subs.iter().all(|s| s.last != UNTOUCHED);
+                    if all_touched {
+                        upsert_deferred(&mut tex.deferred_all, fk, val);
+                    } else {
+                        for (i, s) in subs.iter().enumerate() {
+                            if s.last != UNTOUCHED {
+                                tex.push_deferred_sub(i, fk, val);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1289,10 +1468,7 @@ fn this_device_slow(now: usize) {
     for shard in &INITIALISED {
         *shard.0.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
-    *NOT_SURE.lock().unwrap() = None;
-    *QUEUES.lock().unwrap() = None;
     *WAITS.lock().unwrap() = None;
-    *DEFERRED.lock().unwrap() = None;
     POOL.lock().unwrap().clear();
     *PENDING.lock().unwrap() = None;
     *STAMPS.lock().unwrap() = None;
@@ -1324,32 +1500,23 @@ pub fn own_move(list: &ID3D12GraphicsCommandList7, res: &ID3D12Resource, sub: Op
         let mut own = None;
         let t = match m.get_mut(&real) {
             Some(t) => t,
-            None => {
-                let s = Shape::of(real);
-                own.insert((s, vec![made; s.count()]))
-            }
+            None => own.insert(TexState::new(Shape::of(real), made)),
         };
-        let pending = {
-            let de_g = DEFERRED.lock().unwrap();
-            if de_g.as_ref().is_some_and(|d| !d.is_empty()) {
-                let snap_store = qfences_completed();
-                let snap = snap_store.as_slice();
-                de_g.as_ref().is_some_and(|d| d.iter().any(|((r, _), v)| *r == real && v.iter().any(|&(fk, x)| done_for(snap, fk) < x)))
-            } else {
-                false
-            }
-        };
-        if pending || NOT_SURE.lock().unwrap().as_ref().is_some_and(|s| s.iter().any(|t| t.0 == real)) {
+        if t.any_deferred_pending() || t.any_unsure() {
             if OWN_UNSURE.hit() <= 8 {
                 host::log!("gfx layouts: an own move of texture {real:#x} whose layout the model cannot tell (from its layout in the processor's order)");
             }
         }
-        let all: Vec<(usize, u32)> = t.1.iter().copied().enumerate().collect();
-        let moved: Vec<(usize, u32)> = all.into_iter().filter(|&(i, l)| sub.is_none_or(|s| s as usize == i) && l != to).collect();
+        let mut moved: Vec<(usize, u32)> = Vec::new();
+        for (i, &l) in t.layouts.iter().enumerate() {
+            if sub.is_none_or(|s| s as usize == i) && l != to {
+                moved.push((i, l));
+            }
+        }
         // One out of the undefined layout comes back common.
         for &(i, l) in &moved {
             if l == UNDEF {
-                t.1[i] = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+                t.layouts[i] = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
             }
         }
         moved
@@ -1445,5 +1612,58 @@ mod unit_tests {
             shards.insert(ptr);
         }
         assert!(shards.len() >= LIST_SHARDS / 2, "expected broad shard spread, got {} of {LIST_SHARDS}", shards.len());
+    }
+
+    #[test]
+    fn tex_state_unsure_bitset_and_deferred_coalescing() {
+        let shape = Shape { mips: 4, slices: 32, planes: 1 }; // 128 subresources (> 64 inline bits)
+        let mut t = TexState::new(shape, 0);
+        assert!(!t.any_unsure());
+        for idx in [0usize, 63, 64, 127] {
+            t.set_unsure(idx);
+            assert!(t.is_unsure(idx));
+        }
+        assert!(t.any_unsure());
+        assert!(!t.is_unsure(1));
+        assert!(!t.is_unsure(65));
+        t.clear_unsure(63);
+        t.clear_unsure(64);
+        assert!(!t.is_unsure(63));
+        assert!(!t.is_unsure(64));
+        assert!(t.is_unsure(0) && t.is_unsure(127));
+        t.clear_all_unsure();
+        assert!(!t.any_unsure());
+
+        // Whole-texture and per-subresource deferred entries deduplicate per FenceKey (keeping max).
+        let q1: FenceKey = (0x1000, false);
+        let q2: FenceKey = (0x2000, false);
+        upsert_deferred(&mut t.deferred_all, q1, 5);
+        upsert_deferred(&mut t.deferred_all, q1, 3);
+        upsert_deferred(&mut t.deferred_all, q1, 9);
+        assert_eq!(t.deferred_all, vec![(q1, 9)]);
+        t.push_deferred_sub(7, q2, 4);
+        t.push_deferred_sub(7, q2, 8);
+        assert_eq!(t.deferred_sub.len(), 1);
+        assert_eq!(t.deferred_sub[0].1, vec![(q2, 8)]);
+
+        // When q1 is incomplete (done=8 < 9) and q2 is incomplete (done=7 < 8):
+        // q2 sees q1's whole-texture touch as out-of-order; q1 sees q2's subresource 7 as out-of-order.
+        let snap_mid = [(q1, 8u64), (q2, 7u64)];
+        assert!(t.prune_deferred_all(0x2000, &snap_mid));
+        assert!(!t.prune_deferred_all(0x1000, &snap_mid));
+        assert!(t.out_of_order_sub(7, 0x1000, &snap_mid));
+        assert!(!t.out_of_order_sub(8, 0x1000, &snap_mid));
+
+        // Once both fences pass, pruning empties both deferred vectors.
+        let snap_done = [(q1, 9u64), (q2, 8u64)];
+        assert!(!t.prune_deferred_all(0x2000, &snap_done));
+        assert!(!t.out_of_order_sub(7, 0x1000, &snap_done));
+        assert!(!t.has_deferred());
+
+        // Single-queue ownership transitions NONE_YET -> q1 -> q1 (alone) -> MANY.
+        assert!(!t.one_queue(5, 0x1000, 128), "first touch is not alone");
+        assert!(t.one_queue(5, 0x1000, 128), "second touch by same queue is alone");
+        assert!(!t.one_queue(5, 0x2000, 128), "second queue marks MANY");
+        assert!(!t.one_queue(5, 0x1000, 128), "stays MANY");
     }
 }

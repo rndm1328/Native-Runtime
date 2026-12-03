@@ -20,12 +20,20 @@ use windows::core::Interface;
 
 const LIST_SHARDS: usize = 32;
 
+#[derive(Default)]
+struct ListWrites {
+    all: Vec<usize>,
+    win: Vec<usize>,
+}
+
 #[repr(align(64))]
-struct ListShard(Mutex<Option<HashMap<usize, Vec<usize>>>>);
+struct ListShard(Mutex<Option<HashMap<usize, ListWrites>>>);
 
 /// Real resources each real list wrote or moved, since its reset (sharded by list pointer so
 /// concurrent render threads never contend on a single mutex during `list_enhanced_barriers`).
 static LISTS: [ListShard; LIST_SHARDS] = [const { ListShard(Mutex::new(None)) }; LIST_SHARDS];
+/// Number of open PC lists currently carrying at least one streaming window part in `ListWrites::win`.
+static WIN_LISTS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// Each real resource's latest writing submission per queue fence:
 /// `(fence_raw, fence, value, sync_wait_val)`, where `sync_wait_val` is the highest primary
 /// copy-queue fence value that submission waited on before executing.
@@ -39,7 +47,23 @@ static VIEWS: RwLock<Option<HashMap<usize, (usize, bool)>>> = RwLock::new(None);
 static WINDOW_PARTS: RwLock<Vec<(u64, u64, usize)>> = RwLock::new(Vec::new());
 static WIN_VA_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
 static WIN_VA_MAX: AtomicU64 = AtomicU64::new(0);
+static WIN_RAW_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
+static WIN_RAW_MAX: AtomicUsize = AtomicUsize::new(0);
 static WIN_RES_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// 512-bit (single cache line) lock-free Bloom filter over registered window-part raw pointers,
+/// rejecting >96% of in-range non-window resources in `is_window_part_raw` with zero lock RMWs.
+#[repr(align(64))]
+struct WinBloom([AtomicU64; 8]);
+static WIN_RAW_BLOOM: WinBloom = WinBloom([const { AtomicU64::new(0) }; 8]);
+
+#[inline(always)]
+fn win_bloom_bits(raw: usize) -> (usize, u64, usize, u64) {
+    let h1 = (raw as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let h2 = h1.rotate_right(32).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let b1 = (h1 >> 55) as usize;
+    let b2 = (h2 >> 55) as usize;
+    (b1 >> 6, 1u64 << (b1 & 63), b2 >> 6, 1u64 << (b2 & 63))
+}
 /// Serializes cross-queue window-part submissions between `gfx::queue_execute` (only for
 /// submissions whose lists actually write a window part) and `stream::submit` (only for ops
 /// targeting a window part), so `q_sync`'s `UpdateTileMappings`/`CopyBufferRegion` fence
@@ -63,6 +87,11 @@ pub fn register_window_part(va: u64, len: u64, res: &ID3D12Resource) {
     } else {
         g.push((va, hi, raw));
     }
+    let (w1, m1, w2, m2) = win_bloom_bits(raw);
+    WIN_RAW_BLOOM.0[w1].fetch_or(m1, Release);
+    WIN_RAW_BLOOM.0[w2].fetch_or(m2, Release);
+    WIN_RAW_MIN.fetch_min(raw, Release);
+    WIN_RAW_MAX.fetch_max(raw, Release);
     WIN_VA_MIN.fetch_min(va, Release);
     WIN_VA_MAX.fetch_max(hi, Release);
     WIN_RES_COUNT.store(g.len(), Release);
@@ -75,13 +104,40 @@ pub fn unregister_window_part(res: &ID3D12Resource) {
         let mut g = WINDOW_PARTS.write().unwrap_or_else(|e| e.into_inner());
         g.retain(|&(_, _, r)| r != raw);
         let (mut lo, mut hi) = (u64::MAX, 0u64);
-        for &(a, b, _) in g.iter() {
+        let (mut rlo, mut rhi) = (usize::MAX, 0usize);
+        let mut bloom = [0u64; 8];
+        for &(a, b, r) in g.iter() {
             lo = lo.min(a);
             hi = hi.max(b);
+            rlo = rlo.min(r);
+            rhi = rhi.max(r);
+            let (w1, m1, w2, m2) = win_bloom_bits(r);
+            bloom[w1] |= m1;
+            bloom[w2] |= m2;
         }
         WIN_VA_MIN.store(lo, Release);
         WIN_VA_MAX.store(hi, Release);
+        WIN_RAW_MIN.store(rlo, Release);
+        WIN_RAW_MAX.store(rhi, Release);
+        for i in 0..8 {
+            WIN_RAW_BLOOM.0[i].store(bloom[i], Release);
+        }
         WIN_RES_COUNT.store(g.len(), Release);
+    }
+    if WIN_LISTS_ACTIVE.load(Acquire) > 0 {
+        for shard in &LISTS {
+            let mut g = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = g.as_mut() {
+                for entry in m.values_mut() {
+                    if !entry.win.is_empty() {
+                        entry.win.retain(|&r| r != raw);
+                        if entry.win.is_empty() {
+                            WIN_LISTS_ACTIVE.fetch_sub(1, Release);
+                        }
+                    }
+                }
+            }
+        }
     }
     let mut sg = WIN_SYNC.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(m) = sg.as_mut() {
@@ -90,10 +146,17 @@ pub fn unregister_window_part(res: &ID3D12Resource) {
     }
 }
 
-/// Fast check whether real resource `raw` is a registered streaming window part.
+/// Fast lock-free check whether real resource `raw` is a registered streaming window part.
 #[inline]
 pub(crate) fn is_window_part_raw(raw: usize) -> bool {
     if WIN_RES_COUNT.load(Acquire) == 0 {
+        return false;
+    }
+    if raw < WIN_RAW_MIN.load(Acquire) || raw > WIN_RAW_MAX.load(Acquire) {
+        return false;
+    }
+    let (w1, m1, w2, m2) = win_bloom_bits(raw);
+    if (WIN_RAW_BLOOM.0[w1].load(Acquire) & m1) == 0 || (WIN_RAW_BLOOM.0[w2].load(Acquire) & m2) == 0 {
         return false;
     }
     let g = WINDOW_PARTS.read().unwrap_or_else(|e| e.into_inner());
@@ -142,7 +205,7 @@ pub fn note_list_window_write(list: *mut c_void, game_va: u64) {
         }
     }
     if n > 0 {
-        touch_batch(list, &hits[..n]);
+        touch_window_batch(list, &hits[..n]);
     }
 }
 
@@ -166,23 +229,16 @@ pub fn note_window_part_sync(res: &ID3D12Resource, fence: &ID3D12Fence, value: u
 
 /// Collect any registered window-part raw pointers written by any list in `lists`.
 pub(crate) fn window_parts_touched(lists: &[*mut c_void]) -> Vec<usize> {
-    if WIN_RES_COUNT.load(Acquire) == 0 || lists.is_empty() {
+    if WIN_LISTS_ACTIVE.load(Acquire) == 0 || WIN_RES_COUNT.load(Acquire) == 0 || lists.is_empty() {
         return Vec::new();
     }
-    let win_raws: Vec<usize> = {
-        let g = WINDOW_PARTS.read().unwrap_or_else(|e| e.into_inner());
-        if g.is_empty() {
-            return Vec::new();
-        }
-        g.iter().map(|&(_, _, r)| r).collect()
-    };
     let mut out = Vec::new();
     for &l in lists {
         let key = l as usize;
         let g = LISTS[shard_idx(key)].0.lock().unwrap();
-        if let Some(v) = g.as_ref().and_then(|m| m.get(&key)) {
-            for &r in v {
-                if win_raws.contains(&r) && !out.contains(&r) {
+        if let Some(entry) = g.as_ref().and_then(|m| m.get(&key)) {
+            for &r in &entry.win {
+                if !out.contains(&r) {
                     out.push(r);
                 }
             }
@@ -233,9 +289,38 @@ pub(crate) fn touch(list: *mut c_void, res: *mut c_void) {
         return;
     }
     let l = list as usize;
+    let r = res as usize;
+    let is_win = is_window_part_raw(r);
     let mut g = LISTS[shard_idx(l)].0.lock().unwrap();
-    let v = g.get_or_insert_with(HashMap::new).entry(l).or_default();
-    insert_unique(v, res as usize);
+    let entry = g.get_or_insert_with(HashMap::new).entry(l).or_default();
+    insert_unique(&mut entry.all, r);
+    if is_win {
+        let was_empty = entry.win.is_empty();
+        insert_unique(&mut entry.win, r);
+        if was_empty {
+            WIN_LISTS_ACTIVE.fetch_add(1, Release);
+        }
+    }
+}
+
+/// Record known streaming window parts directly into both `all` and `win` for `list`.
+fn touch_window_batch(list: *mut c_void, parts: &[usize]) {
+    if list.is_null() || parts.is_empty() {
+        return;
+    }
+    let l = list as usize;
+    let mut g = LISTS[shard_idx(l)].0.lock().unwrap();
+    let entry = g.get_or_insert_with(HashMap::new).entry(l).or_default();
+    let was_empty = entry.win.is_empty();
+    for &r in parts {
+        if r != 0 {
+            insert_unique(&mut entry.all, r);
+            insert_unique(&mut entry.win, r);
+        }
+    }
+    if was_empty && !entry.win.is_empty() {
+        WIN_LISTS_ACTIVE.fetch_add(1, Release);
+    }
 }
 
 /// Batch version of [`touch`] for `list_enhanced_barriers`: acquires the list's shard lock once
@@ -244,12 +329,37 @@ pub(crate) fn touch_batch(list: *mut c_void, resources: &[usize]) {
     if list.is_null() || resources.is_empty() {
         return;
     }
+    // Check window-part membership outside `LISTS[shard]` so `WINDOW_PARTS` and `LISTS` never nest.
+    let mut win_stack = [0usize; 8];
+    let mut win_len = 0usize;
+    let mut win_overflow = Vec::new();
+    if WIN_RES_COUNT.load(Acquire) != 0 {
+        for &r in resources {
+            if r != 0 && is_window_part_raw(r) {
+                if win_len < win_stack.len() {
+                    win_stack[win_len] = r;
+                    win_len += 1;
+                } else {
+                    win_overflow.push(r);
+                }
+            }
+        }
+    }
     let l = list as usize;
     let mut g = LISTS[shard_idx(l)].0.lock().unwrap();
-    let v = g.get_or_insert_with(HashMap::new).entry(l).or_default();
+    let entry = g.get_or_insert_with(HashMap::new).entry(l).or_default();
     for &r in resources {
         if r != 0 {
-            insert_unique(v, r);
+            insert_unique(&mut entry.all, r);
+        }
+    }
+    if win_len > 0 {
+        let was_empty = entry.win.is_empty();
+        for &r in win_stack[..win_len].iter().chain(win_overflow.iter()) {
+            insert_unique(&mut entry.win, r);
+        }
+        if was_empty && !entry.win.is_empty() {
+            WIN_LISTS_ACTIVE.fetch_add(1, Release);
         }
     }
 }
@@ -311,7 +421,11 @@ pub(crate) fn reset(lists: &[*mut c_void]) {
     for &l in lists {
         let key = l as usize;
         if let Some(m) = LISTS[shard_idx(key)].0.lock().unwrap().as_mut() {
-            m.remove(&key);
+            if let Some(removed) = m.remove(&key) {
+                if !removed.win.is_empty() {
+                    WIN_LISTS_ACTIVE.fetch_sub(1, Release);
+                }
+            }
         }
     }
 }
@@ -320,21 +434,30 @@ pub(crate) fn reset(lists: &[*mut c_void]) {
 /// `sync_wait_val` is the highest primary copy-queue fence value this submission waited on
 /// before executing (0 if none).
 pub(crate) fn ran(lists: &[*mut c_void], fence: &ID3D12Fence, value: u64, sync_wait_val: u64) {
-    let mut res: Vec<usize> = Vec::new();
+    let mut stack = [0usize; 64];
+    let mut stack_len = 0usize;
+    let mut overflow: Vec<usize> = Vec::new();
     for &l in lists {
         let key = l as usize;
         let g = LISTS[shard_idx(key)].0.lock().unwrap();
-        if let Some(v) = g.as_ref().and_then(|m| m.get(&key)) {
-            res.extend_from_slice(v);
+        if let Some(entry) = g.as_ref().and_then(|m| m.get(&key)) {
+            for &r in &entry.all {
+                if stack_len < stack.len() {
+                    stack[stack_len] = r;
+                    stack_len += 1;
+                } else {
+                    overflow.push(r);
+                }
+            }
         }
     }
-    if res.is_empty() {
+    if stack_len == 0 {
         return;
     }
     let fkey = fence.as_raw() as usize;
     let mut g = LAST.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
-    for r in res {
+    for &r in stack[..stack_len].iter().chain(overflow.iter()) {
         let entry = m.entry(r).or_default();
         if let Some(pos) = entry.iter().position(|(k, ..)| *k == fkey) {
             if entry[pos].2 < value {
@@ -499,5 +622,18 @@ mod tests {
         unsafe { f_copy.Signal(9) }.unwrap();
         assert!(pending_window_part_syncs(&touched).is_empty());
         reset(&[list]);
+        assert!(window_parts_touched(&[list]).is_empty());
+
+        // Direct resource-level `touch` and `touch_batch` also feed `window_parts_touched`,
+        // and `unregister_window_part` cleans up Bloom/range filters and active-list state.
+        let list2 = 0x3334_0000usize as *mut c_void;
+        let non_win = 0xdead_beefusize as *mut c_void;
+        touch_batch(list2, &[non_win as usize, part.as_raw() as usize]);
+        assert!(!is_window_part_raw(non_win as usize));
+        assert_eq!(window_parts_touched(&[list2]), vec![part.as_raw() as usize]);
+        unregister_window_part(&part);
+        assert!(!is_window_part(&part));
+        assert!(window_parts_touched(&[list2]).is_empty());
+        reset(&[list2]);
     }
 }

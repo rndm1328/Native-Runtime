@@ -7539,10 +7539,21 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     let _ours = crate::ours_at(42, "queue_execute");
     let t_total0 = host::frames::qpc();
     host::frames::submitted();
-    let game: Vec<usize> = unsafe { std::slice::from_raw_parts(lists, n as usize) }.iter().map(|&l| l as usize).collect();
+    let raw_lists = unsafe { std::slice::from_raw_parts(lists, n as usize) };
+    let mut game_stack = [0usize; 16];
+    let mut game_heap = Vec::new();
+    let game: &[usize] = if raw_lists.len() <= game_stack.len() {
+        for (i, &l) in raw_lists.iter().enumerate() {
+            game_stack[i] = l as usize;
+        }
+        &game_stack[..raw_lists.len()]
+    } else {
+        game_heap.extend(raw_lists.iter().map(|&l| l as usize));
+        &game_heap
+    };
     // Measured (gate6q): the game runs one closed list again once a frame without a reset.
     static RUN_TWICE: host::Counter = host::Counter::new("gfx: lists executed again without a reset since their last execute (the same recording run twice)");
-    for &l in &game {
+    for &l in game {
         views::truth::submitted(l);
         let lp = pre_list(l as *mut c_void);
         if lp.submitted_once.swap(true, Relaxed) {
@@ -7554,7 +7565,7 @@ unsafe extern "system" fn queue_execute(this: *mut c_void, n: u32, lists: *const
     }
     // The processor may have opened a gate since the last call (the frame gate, X-442).
     sched::cpu_cells();
-    let (before_t, ring_t, layout_t, exec_t, drain_t) = submit(this as usize, &game);
+    let (before_t, ring_t, layout_t, exec_t, drain_t) = submit(this as usize, game);
     let total_t = host::frames::qpc().saturating_sub(t_total0);
     let us_per_tick = host::frames::ms_per_tick() * 1000.0;
     let to_us = |t: u64| (t as f64 * us_per_tick).round() as u64;
@@ -7581,8 +7592,17 @@ fn submit(this: usize, game: &[usize]) -> (u64, u64, u64, u64, u64) {
     }
     let this = this as *mut c_void;
     let game_ids = game;
-    let game: Vec<*mut c_void> = game.iter().map(|&l| l as *mut c_void).collect();
-    let game = &game[..];
+    let mut game_ptr_stack = [std::ptr::null_mut(); 16];
+    let mut game_ptr_heap = Vec::new();
+    let game: &[*mut c_void] = if game.len() <= game_ptr_stack.len() {
+        for (i, &l) in game.iter().enumerate() {
+            game_ptr_stack[i] = l as *mut c_void;
+        }
+        &game_ptr_stack[..game.len()]
+    } else {
+        game_ptr_heap.extend(game.iter().map(|&l| l as *mut c_void));
+        &game_ptr_heap
+    };
     let parts: Vec<sched::Part> = game.iter().flat_map(|&l| sched::parts(l)).collect();
     let q = pre_queue(this);
     let fence = q.fence.get().unwrap();
@@ -7637,8 +7657,18 @@ fn submit(this: usize, game: &[usize]) -> (u64, u64, u64, u64, u64) {
         ring_ticks = host::frames::qpc().saturating_sub(tr0);
         // A PC list runs once at a time (Direct3D's rule; the console runs it again at once).
         sched::ran_before(&parts);
-        let part_lists: Vec<*mut c_void> = parts.iter().map(|p| p.list).collect();
-        let touched_win = writers::window_parts_touched(&part_lists);
+        let mut part_list_stack = [std::ptr::null_mut(); 16];
+        let mut part_list_heap = Vec::new();
+        let part_lists: &[*mut c_void] = if parts.len() <= part_list_stack.len() {
+            for (i, p) in parts.iter().enumerate() {
+                part_list_stack[i] = p.list;
+            }
+            &part_list_stack[..parts.len()]
+        } else {
+            part_list_heap.extend(parts.iter().map(|p| p.list));
+            &part_list_heap
+        };
+        let touched_win = writers::window_parts_touched(part_lists);
         static WIN_PART_GAME_WRITES: host::Counter = host::Counter::new("gfx: game submissions that wrote a streaming window part");
         if !touched_win.is_empty() {
             WIN_PART_GAME_WRITES.hit();
@@ -7686,7 +7716,7 @@ fn submit(this: usize, game: &[usize]) -> (u64, u64, u64, u64, u64) {
             host::log!("gfx: signal of a queue's own fence failed {hr:?}");
         }
         q.signalled.store(value, Release);
-        writers::ran(&part_lists, fence, value, max_sync_wait);
+        writers::ran(part_lists, fence, value, max_sync_wait);
         drop(_win_gate);
         frames::submitted(fence, value);
         sched::ran(&parts, fence, value);

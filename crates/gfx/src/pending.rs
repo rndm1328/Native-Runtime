@@ -19,7 +19,166 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, Once, RwLock};
-use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SRV_DIMENSION_BUFFER,
+    D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_SRV_DIMENSION_TEXTURE1D,
+    D3D12_SRV_DIMENSION_TEXTURE1DARRAY, D3D12_SRV_DIMENSION_TEXTURE2D,
+    D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SRV_DIMENSION_TEXTURE2DMS,
+    D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY, D3D12_SRV_DIMENSION_TEXTURE3D,
+    D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+    D3D12_UAV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_TEXTURE1D, D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+    D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_UAV_DIMENSION_TEXTURE2DMS, D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY,
+    D3D12_UAV_DIMENSION_TEXTURE3D, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+};
+
+const _: () = {
+    assert!(std::mem::size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>() == 40);
+    assert!(std::mem::align_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>() <= 8);
+    assert!(std::mem::size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>() == 40);
+    assert!(std::mem::align_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>() <= 8);
+};
+
+/// Zeroes all struct padding and unused union tail bytes in a raw 40-byte SRV/UAV desc + 8-byte
+/// GPU address (`[u64; 6]`), so uninitialized caller stack bytes never defeat intern deduplication.
+fn canonicalize_view(view: [u64; 6], uav: bool) -> [u64; 6] {
+    let mut out = [0u64; 6];
+    out[5] = view[5];
+    if uav {
+        // SAFETY: `[u64; 6]` is 48 bytes and 8-byte aligned; `D3D12_UNORDERED_ACCESS_VIEW_DESC` is
+        // 40 bytes with alignment <= 8 (verified by compile-time assertions above).
+        let src = unsafe { &*(view.as_ptr() as *const D3D12_UNORDERED_ACCESS_VIEW_DESC) };
+        let dst = unsafe { &mut *(out.as_mut_ptr() as *mut D3D12_UNORDERED_ACCESS_VIEW_DESC) };
+        dst.Format = src.Format;
+        dst.ViewDimension = src.ViewDimension;
+        unsafe {
+            match src.ViewDimension {
+                D3D12_UAV_DIMENSION_BUFFER => {
+                    let b = src.Anonymous.Buffer;
+                    dst.Anonymous.Buffer.FirstElement = b.FirstElement;
+                    dst.Anonymous.Buffer.NumElements = b.NumElements;
+                    dst.Anonymous.Buffer.StructureByteStride = b.StructureByteStride;
+                    dst.Anonymous.Buffer.CounterOffsetInBytes = b.CounterOffsetInBytes;
+                    dst.Anonymous.Buffer.Flags = b.Flags;
+                }
+                D3D12_UAV_DIMENSION_TEXTURE1D => {
+                    dst.Anonymous.Texture1D.MipSlice = src.Anonymous.Texture1D.MipSlice;
+                }
+                D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+                    let a = src.Anonymous.Texture1DArray;
+                    dst.Anonymous.Texture1DArray.MipSlice = a.MipSlice;
+                    dst.Anonymous.Texture1DArray.FirstArraySlice = a.FirstArraySlice;
+                    dst.Anonymous.Texture1DArray.ArraySize = a.ArraySize;
+                }
+                D3D12_UAV_DIMENSION_TEXTURE2D => {
+                    let t = src.Anonymous.Texture2D;
+                    dst.Anonymous.Texture2D.MipSlice = t.MipSlice;
+                    dst.Anonymous.Texture2D.PlaneSlice = t.PlaneSlice;
+                }
+                D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+                    let a = src.Anonymous.Texture2DArray;
+                    dst.Anonymous.Texture2DArray.MipSlice = a.MipSlice;
+                    dst.Anonymous.Texture2DArray.FirstArraySlice = a.FirstArraySlice;
+                    dst.Anonymous.Texture2DArray.ArraySize = a.ArraySize;
+                    dst.Anonymous.Texture2DArray.PlaneSlice = a.PlaneSlice;
+                }
+                D3D12_UAV_DIMENSION_TEXTURE2DMS => {}
+                D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY => {
+                    let a = src.Anonymous.Texture2DMSArray;
+                    dst.Anonymous.Texture2DMSArray.FirstArraySlice = a.FirstArraySlice;
+                    dst.Anonymous.Texture2DMSArray.ArraySize = a.ArraySize;
+                }
+                D3D12_UAV_DIMENSION_TEXTURE3D => {
+                    let t = src.Anonymous.Texture3D;
+                    dst.Anonymous.Texture3D.MipSlice = t.MipSlice;
+                    dst.Anonymous.Texture3D.FirstWSlice = t.FirstWSlice;
+                    dst.Anonymous.Texture3D.WSize = t.WSize;
+                }
+                _ => return view,
+            }
+        }
+    } else {
+        // SAFETY: `[u64; 6]` is 48 bytes and 8-byte aligned; `D3D12_SHADER_RESOURCE_VIEW_DESC` is
+        // 40 bytes with alignment <= 8 (verified by compile-time assertions above).
+        let src = unsafe { &*(view.as_ptr() as *const D3D12_SHADER_RESOURCE_VIEW_DESC) };
+        let dst = unsafe { &mut *(out.as_mut_ptr() as *mut D3D12_SHADER_RESOURCE_VIEW_DESC) };
+        dst.Format = src.Format;
+        dst.ViewDimension = src.ViewDimension;
+        dst.Shader4ComponentMapping = src.Shader4ComponentMapping;
+        unsafe {
+            match src.ViewDimension {
+                D3D12_SRV_DIMENSION_BUFFER => {
+                    let b = src.Anonymous.Buffer;
+                    dst.Anonymous.Buffer.FirstElement = b.FirstElement;
+                    dst.Anonymous.Buffer.NumElements = b.NumElements;
+                    dst.Anonymous.Buffer.StructureByteStride = b.StructureByteStride;
+                    dst.Anonymous.Buffer.Flags = b.Flags;
+                }
+                D3D12_SRV_DIMENSION_TEXTURE1D => {
+                    let t = src.Anonymous.Texture1D;
+                    dst.Anonymous.Texture1D.MostDetailedMip = t.MostDetailedMip;
+                    dst.Anonymous.Texture1D.MipLevels = t.MipLevels;
+                    dst.Anonymous.Texture1D.ResourceMinLODClamp = t.ResourceMinLODClamp;
+                }
+                D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                    let a = src.Anonymous.Texture1DArray;
+                    dst.Anonymous.Texture1DArray.MostDetailedMip = a.MostDetailedMip;
+                    dst.Anonymous.Texture1DArray.MipLevels = a.MipLevels;
+                    dst.Anonymous.Texture1DArray.FirstArraySlice = a.FirstArraySlice;
+                    dst.Anonymous.Texture1DArray.ArraySize = a.ArraySize;
+                    dst.Anonymous.Texture1DArray.ResourceMinLODClamp = a.ResourceMinLODClamp;
+                }
+                D3D12_SRV_DIMENSION_TEXTURE2D => {
+                    let t = src.Anonymous.Texture2D;
+                    dst.Anonymous.Texture2D.MostDetailedMip = t.MostDetailedMip;
+                    dst.Anonymous.Texture2D.MipLevels = t.MipLevels;
+                    dst.Anonymous.Texture2D.PlaneSlice = t.PlaneSlice;
+                    dst.Anonymous.Texture2D.ResourceMinLODClamp = t.ResourceMinLODClamp;
+                }
+                D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                    let a = src.Anonymous.Texture2DArray;
+                    dst.Anonymous.Texture2DArray.MostDetailedMip = a.MostDetailedMip;
+                    dst.Anonymous.Texture2DArray.MipLevels = a.MipLevels;
+                    dst.Anonymous.Texture2DArray.FirstArraySlice = a.FirstArraySlice;
+                    dst.Anonymous.Texture2DArray.ArraySize = a.ArraySize;
+                    dst.Anonymous.Texture2DArray.PlaneSlice = a.PlaneSlice;
+                    dst.Anonymous.Texture2DArray.ResourceMinLODClamp = a.ResourceMinLODClamp;
+                }
+                D3D12_SRV_DIMENSION_TEXTURE2DMS => {}
+                D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => {
+                    let a = src.Anonymous.Texture2DMSArray;
+                    dst.Anonymous.Texture2DMSArray.FirstArraySlice = a.FirstArraySlice;
+                    dst.Anonymous.Texture2DMSArray.ArraySize = a.ArraySize;
+                }
+                D3D12_SRV_DIMENSION_TEXTURE3D => {
+                    let t = src.Anonymous.Texture3D;
+                    dst.Anonymous.Texture3D.MostDetailedMip = t.MostDetailedMip;
+                    dst.Anonymous.Texture3D.MipLevels = t.MipLevels;
+                    dst.Anonymous.Texture3D.ResourceMinLODClamp = t.ResourceMinLODClamp;
+                }
+                D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                    let c = src.Anonymous.TextureCube;
+                    dst.Anonymous.TextureCube.MostDetailedMip = c.MostDetailedMip;
+                    dst.Anonymous.TextureCube.MipLevels = c.MipLevels;
+                    dst.Anonymous.TextureCube.ResourceMinLODClamp = c.ResourceMinLODClamp;
+                }
+                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                    let c = src.Anonymous.TextureCubeArray;
+                    dst.Anonymous.TextureCubeArray.MostDetailedMip = c.MostDetailedMip;
+                    dst.Anonymous.TextureCubeArray.MipLevels = c.MipLevels;
+                    dst.Anonymous.TextureCubeArray.First2DArrayFace = c.First2DArrayFace;
+                    dst.Anonymous.TextureCubeArray.NumCubes = c.NumCubes;
+                    dst.Anonymous.TextureCubeArray.ResourceMinLODClamp = c.ResourceMinLODClamp;
+                }
+                D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE => {
+                    dst.Anonymous.RaytracingAccelerationStructure.Location = src.Anonymous.RaytracingAccelerationStructure.Location;
+                }
+                _ => return view,
+            }
+        }
+    }
+    out
+}
 
 /// What the game asked at slot 70 or 71: the description of what lies at the address, its
 /// 40-byte view description followed by the u64 address, and which slot.
@@ -52,9 +211,74 @@ pub(crate) static REMADE: host::Counter = host::Counter::new("gfx: texture views
 // `homes_changed` advances odd -> even (invalidating all views holding `snap_epoch` without
 // double-counting repeated `homes_changed` calls before a new `made_over`).
 
+enum ActiveDedup {
+    Small(Vec<(PendingKey, u32)>),
+    Map(DedupMap),
+}
+
+impl ActiveDedup {
+    fn new() -> Self {
+        Self::Small(Vec::new())
+    }
+
+    fn get(&self, key: &PendingKey) -> Option<u32> {
+        match self {
+            Self::Small(v) => v.iter().find_map(|(k, pid)| (k == key).then_some(*pid)),
+            Self::Map(m) => m.get(key).copied(),
+        }
+    }
+
+    fn insert(&mut self, key: PendingKey, pid: u32) {
+        match self {
+            Self::Small(v) => {
+                if v.len() >= 16 {
+                    let mut m: DedupMap = Default::default();
+                    m.reserve(v.len() + 1);
+                    for (k, p) in v.drain(..) {
+                        m.insert(k, p);
+                    }
+                    m.insert(key, pid);
+                    *self = Self::Map(m);
+                } else {
+                    v.push((key, pid));
+                }
+            }
+            Self::Map(m) => {
+                m.insert(key, pid);
+            }
+        }
+    }
+
+    fn drain_mark_needs_check(&mut self) -> bool {
+        let mut any = false;
+        match self {
+            Self::Small(v) => {
+                for (_, pid) in v.drain(..) {
+                    mark_needs_check(pid);
+                    any = true;
+                }
+            }
+            Self::Map(m) => {
+                for (_, pid) in m.drain() {
+                    mark_needs_check(pid);
+                    any = true;
+                }
+                *self = Self::Small(Vec::new());
+            }
+        }
+        any
+    }
+}
+
+struct ActiveWatch {
+    /// Active odd epoch currently populating `dedup` (`0` when idle / cleared).
+    epoch: u64,
+    dedup: ActiveDedup,
+}
+
 struct AddrWatch {
     epoch: AtomicU64,
-    pids: Mutex<Vec<u32>>,
+    active: Mutex<ActiveWatch>,
 }
 
 static ADDR_EPOCHS: RwLock<BTreeMap<u64, &'static AddrWatch>> = RwLock::new(BTreeMap::new());
@@ -121,7 +345,10 @@ fn addr_watch_for(addr: u64) -> &'static AddrWatch {
     }
     let mut g = ADDR_EPOCHS.write().unwrap_or_else(|e| e.into_inner());
     let watch = *g.entry(addr).or_insert_with(|| {
-        Box::leak(Box::new(AddrWatch { epoch: AtomicU64::new(0), pids: Mutex::new(Vec::new()) }))
+        Box::leak(Box::new(AddrWatch {
+            epoch: AtomicU64::new(0),
+            active: Mutex::new(ActiveWatch { epoch: 0, dedup: ActiveDedup::new() }),
+        }))
     });
     ADDR_EPOCH_LIVE.store(g.len(), Relaxed);
     watch
@@ -190,7 +417,7 @@ impl PendingSlot {
 }
 
 const CHUNK_SIZE: usize = 1024;
-const MAX_CHUNKS: usize = 1024;
+const MAX_CHUNKS: usize = 16_384;
 const MAX_SLOTS: u32 = (CHUNK_SIZE * MAX_CHUNKS) as u32;
 
 struct Chunk([UnsafeCell<PendingSlot>; CHUNK_SIZE]);
@@ -218,7 +445,7 @@ fn get_slot(pid: u32) -> Option<PendingSlot> {
 fn alloc_slot(slot: PendingSlot) -> u32 {
     let idx = NEXT_SLOT.fetch_add(1, Relaxed);
     if idx >= MAX_SLOTS {
-        return host::stop!("gfx: pending texture-view intern table full (1,048,576 entries; entry omitted)", 0);
+        return host::stop!("gfx: pending texture-view intern table full (16,777,216 entries; entry omitted)", 0);
     }
     let ci = idx as usize / CHUNK_SIZE;
     let mut ptr = CHUNKS[ci].load(Acquire);
@@ -392,29 +619,53 @@ static CHECKED: Mutex<Option<HashMap<usize, (u32, u64), BuildHasherDefault<crate
 /// The null view just made at game handle `game` waits for a texture at its address.
 pub(crate) fn keep(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: bool) {
     MADE_NULL.hit();
+    let view = canonicalize_view(view, uav);
     let (pid, _) = intern(res, view, uav, true, std::ptr::null(), 0);
     store_pid(game, pid);
     bump_change_epoch();
 }
 
 /// The view just made at game handle `game` is over the texture at its address.
+/// Deduplicates within the address's active odd epoch under `watch.active` so dead epochs never
+/// accumulate in the global `DEDUP` map, and canonicalizes view padding/union-tail bytes so
+/// identical descriptors reuse the same interned slot.
 pub(crate) fn made_over(game: usize, res: D3D12_RESOURCE_DESC, view: [u64; 6], uav: bool) {
     static LISTEN: Once = Once::new();
     LISTEN.call_once(|| mem::on_homes_changed(homes_changed));
+    let view = canonicalize_view(view, uav);
     let addr = view[5];
     let watch = addr_watch_for(addr);
-    let snap_epoch = capture_made_over_epoch(&watch.epoch);
-    let (pid, fresh) = intern(res, view, uav, false, &watch.epoch as *const AtomicU64, snap_epoch);
-    if fresh {
-        {
-            let mut ps = watch.pids.lock().unwrap_or_else(|e| e.into_inner());
-            ps.push(pid);
+    let key = PendingKey::from_desc(res, view, uav, false, 0);
+    let (pid, drained_stale) = {
+        let mut act = watch.active.lock().unwrap_or_else(|e| e.into_inner());
+        let snap_epoch = capture_made_over_epoch(&watch.epoch);
+        let mut drained = false;
+        if act.epoch != snap_epoch {
+            if act.epoch != 0 {
+                drained = act.dedup.drain_mark_needs_check();
+            }
+            act.epoch = snap_epoch;
         }
-        // Close the race window if `homes_changed` bumped `watch.epoch` before we pushed `pid`.
-        if watch.epoch.load(Acquire) != snap_epoch {
-            mark_needs_check(pid);
-            bump_due_epoch();
-        }
+        let pid = if let Some(existing) = act.dedup.get(&key) {
+            existing
+        } else {
+            let pid = alloc_slot(PendingSlot {
+                res,
+                view,
+                uav,
+                is_null: false,
+                epoch_cell: &watch.epoch as *const AtomicU64,
+                snap_epoch,
+            });
+            if pid != 0 {
+                act.dedup.insert(key, pid);
+            }
+            pid
+        };
+        (pid, drained)
+    };
+    if drained_stale {
+        bump_due_epoch();
     }
     store_pid(game, pid);
 }
@@ -431,22 +682,24 @@ fn homes_changed(va: usize, len: usize) {
     {
         let g = ADDR_EPOCHS.read().unwrap_or_else(|e| e.into_inner());
         for (_, &watch) in g.range(lo..hi) {
-            let mut flipped = false;
+            let mut flipped_even = 0u64;
             loop {
                 let e = watch.epoch.load(Acquire);
                 if (e & 1) == 0 {
                     break;
                 }
-                if watch.epoch.compare_exchange_weak(e, e.wrapping_add(1), AcqRel, Acquire).is_ok() {
+                let next_even = e.wrapping_add(1);
+                if watch.epoch.compare_exchange_weak(e, next_even, AcqRel, Acquire).is_ok() {
                     moved += 1;
-                    flipped = true;
+                    flipped_even = next_even;
                     break;
                 }
             }
-            if flipped {
-                let mut ps = watch.pids.lock().unwrap_or_else(|e| e.into_inner());
-                for pid in ps.drain(..) {
-                    mark_needs_check(pid);
+            if flipped_even != 0 {
+                let mut act = watch.active.lock().unwrap_or_else(|e| e.into_inner());
+                if act.epoch != 0 && act.epoch < flipped_even {
+                    act.dedup.drain_mark_needs_check();
+                    act.epoch = 0;
                 }
             }
         }
@@ -580,5 +833,93 @@ mod tests {
         forget(h1);
         forget(h2);
         assert!(!is_tracked(h1) && !is_tracked(h2));
+    }
+
+    #[test]
+    fn canonicalize_view_deduplicates_padding_and_clears_epoch_dedup() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        let addr: u64 = 0x7_CAFE_BABE_0000;
+        let h1: usize = 0x1_0000_3000;
+        let h2: usize = 0x1_0000_4000;
+        let h3: usize = 0x1_0000_5000;
+        let res = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 4,
+            ..Default::default()
+        };
+
+        // Construct two identical Texture2D SRVs with distinct garbage in bytes 12..16 (struct
+        // padding after Shader4ComponentMapping) and bytes 32..40 (unused union tail).
+        let make_srv_raw = |pad_u32: u32, tail_u64: u64| -> [u64; 6] {
+            let mut raw = [0u64; 6];
+            let d = unsafe { &mut *(raw.as_mut_ptr() as *mut D3D12_SHADER_RESOURCE_VIEW_DESC) };
+            d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28);
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            d.Shader4ComponentMapping = 5768;
+            d.Anonymous.Texture2D.MostDetailedMip = 1;
+            d.Anonymous.Texture2D.MipLevels = 3;
+            d.Anonymous.Texture2D.PlaneSlice = 0;
+            d.Anonymous.Texture2D.ResourceMinLODClamp = 0.0;
+            unsafe {
+                *(raw.as_mut_ptr() as *mut u32).add(3) = pad_u32;
+            }
+            raw[4] = tail_u64;
+            raw[5] = addr;
+            raw
+        };
+
+        let srv_a = make_srv_raw(0xAAAA_BBBB, 0x1122_3344_5566_7788);
+        let srv_b = make_srv_raw(0xCCCC_DDDD, 0x99AA_BBCC_DDEE_FF00);
+        assert_ne!(srv_a, srv_b);
+        assert_eq!(canonicalize_view(srv_a, false), canonicalize_view(srv_b, false));
+
+        // Same canonical view in the same epoch reuses the exact same `pid`.
+        forget(h1);
+        forget(h2);
+        made_over(h1, res, srv_a, false);
+        made_over(h2, res, srv_b, false);
+        let pid_ep1 = load_pid(h1);
+        assert_ne!(pid_ep1, 0);
+        assert_eq!(load_pid(h2), pid_ep1, "padding/tail garbage must not split interned SRV slots");
+
+        // Null `keep` also canonicalizes UAV padding/tail bytes.
+        let make_uav_raw = |tail1: u64, tail2: u64| -> [u64; 6] {
+            let mut raw = [0u64; 6];
+            let d = unsafe { &mut *(raw.as_mut_ptr() as *mut D3D12_UNORDERED_ACCESS_VIEW_DESC) };
+            d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28);
+            d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            d.Anonymous.Texture2D.MipSlice = 2;
+            d.Anonymous.Texture2D.PlaneSlice = 0;
+            raw[2] = tail1;
+            raw[3] = tail2;
+            raw[4] = tail1 ^ tail2;
+            raw[5] = addr + 0x10000;
+            raw
+        };
+        let uav_a = make_uav_raw(0xDEAD_BEEF, 0xCAFE_BABE);
+        let uav_b = make_uav_raw(0x1234_5678, 0x9ABC_DEF0);
+        assert_eq!(canonicalize_view(uav_a, true), canonicalize_view(uav_b, true));
+        keep(h3, res, uav_a, true);
+        let null_pid = load_pid(h3);
+        keep(h3, res, uav_b, true);
+        assert_eq!(load_pid(h3), null_pid, "padding/tail garbage must not split null UAV slots");
+
+        // After `homes_changed`, old `pid_ep1` becomes replaced/due and active dedup is cleared so
+        // the next epoch gets a fresh live `pid_ep2` without touching old `pid_ep1`.
+        homes_changed(addr as usize, 0x10000);
+        assert!(kept(h1) && needs_check(pid_ep1));
+        made_over(h2, res, srv_a, false);
+        let pid_ep2 = load_pid(h2);
+        assert_ne!(pid_ep2, 0);
+        assert_ne!(pid_ep2, pid_ep1, "new epoch must allocate a fresh live pid");
+        assert!(!needs_check(pid_ep2) && noted(h2));
+        assert!(kept(h1) && needs_check(pid_ep1), "old epoch pid remains invalidated");
+
+        forget(h1);
+        forget(h2);
+        forget(h3);
     }
 }
