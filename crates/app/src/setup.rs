@@ -88,6 +88,29 @@ fn run() -> Result<(), String> {
         println!("native_16bit={}", u8::from(g.native_16bit_ops));
         println!("max_view_heap={}", g.max_view_heap);
         println!("gpu_upload_heap={}", u8::from(g.gpu_upload_heap));
+        println!("uav_of_depth_stencil={}", u8::from(g.uav_of_depth_stencil));
+        println!("d32s8_interleaved={}", u8::from(g.d32s8_interleaved));
+        println!("uav_of_d32s8_planar={}", u8::from(g.uav_of_d32s8_planar));
+        println!(
+            "async_commands={} ({})",
+            g.async_commands_impl,
+            match g.async_commands_impl {
+                2 => "native",
+                1 => "fallback",
+                _ => "none",
+            }
+        );
+        println!("tight_alignment_tier={}", g.tight_alignment_tier);
+        println!("byte_offset_views={}", u8::from(g.byte_offset_views));
+        println!("ser_actually_reorders={}", u8::from(g.ser_actually_reorders));
+        println!("tiled_resources_tier={}", g.tiled_resources_tier);
+        // WS5.6: ExecuteTileMappings requires TiledResourcesTier >= 5 and the
+        // D3D12_FEATURE_EXECUTE_TILE_MAPPINGS query, which is not yet exposed in the
+        // current windows (0.62.2) / D3D12 SDK bindings (do not guess unpublished constants).
+        println!("execute_tile_mappings_tier5={}", u8::from(g.tiled_resources_tier >= 5));
+        println!(
+            "execute_tile_mappings_feature=unavailable (D3D12_FEATURE_EXECUTE_TILE_MAPPINGS not exposed in windows 0.62.2 / current SDK bindings)"
+        );
         let missing = g.missing_hardware_features();
         println!("missing={}", missing.join("; "));
         return Ok(());

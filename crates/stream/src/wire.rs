@@ -597,6 +597,11 @@ impl Drop for WireGuard {
     /// after (the meter takes locks of its own, which the next taker's hold would wait behind).
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
+        if !std::thread::panicking() {
+            if let Some(c) = self.live.as_mut().and_then(|l| l.card.as_mut()) {
+                c.flush_hold_marks();
+            }
+        }
         let held = self.since.elapsed().as_nanos() as u64;
         let held_us = held / 1000;
         let slot = &HOLD_RING[(self.seq as usize) & (HOLD_RING_LEN - 1)];
@@ -1445,6 +1450,7 @@ pub fn start() {
         host::on_closing(crate::card::quiesce_on_close);
         host::on_write(crate::ledger::write);
         host::on_write(write_holds);
+        host::on_write(crate::submit::write_utm_summary);
         host::on_write(write_reserved_shells);
         // Every DirectStorage request not finished, by queue (the game's load watchdog, X-695).
         host::on_write(crate::dstorage::write_pending);
@@ -1605,6 +1611,9 @@ fn ensure_card_ready() {
                 l.card = Some(c);
                 for (va, d, min_mip) in std::mem::take(&mut l.early) {
                     early_work.push(describe_texture(l, va, d, min_mip, None));
+                }
+                if let Some(c) = l.card.as_mut() {
+                    c.flush_hold_marks();
                 }
             }
         }
@@ -3408,6 +3417,54 @@ mod tests {
             }
         }
         assert!(GAME_SPIN_WON.get() > before, "Caller::Game should win a ~5 us contended hold in its brief spin");
+    }
+
+    /// WS5.1 Step 1 end-to-end: multiple window tile unmaps within one `wire_lock` hold stage
+    /// zero marks until `WireGuard::drop`, which flushes all of them with **exactly one**
+    /// `gfx::card_mark()` before releasing `LIVE`.
+    #[test]
+    fn wire_guard_drop_flushes_coalesced_hold_marks_once_before_unlock() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = pool_up();
+        let dev = crate::testdev::warp();
+        let mut card = D3dCard::new(dev.clone(), |_, _| {}).unwrap();
+        card.add_heap(crate::card::make_heap(&dev, 8, crate::card::WINDOW_HEAP).unwrap(), 8, true);
+        {
+            let mut g = wire_lock!();
+            let l = live(&mut g).expect("the pool");
+            card.make_window(l.gpu, l.window).unwrap();
+            assert!(l.card.replace(card).is_none());
+            for tile_idx in 30u32..33u32 {
+                l.pool.map(tile_idx, &[0], View::Gpu, &at, l.card.as_mut().unwrap());
+                let va = l.gpu + tile_idx as u64 * TILE;
+                assert!(l.pool.fill_range(va, TILE, l.card.as_mut().unwrap()));
+            }
+        }
+        struct Out;
+        impl Drop for Out {
+            fn drop(&mut self) {
+                drop(wire_lock!().as_mut().and_then(|l| l.card.take()));
+            }
+        }
+        let _out = Out;
+
+        // Unmap 3 filled window tiles in a single `wire_lock` hold: entries stay staged during
+        // the hold (`hold_marks_minted == 0`) and flush on `WireGuard::drop` with 1 mark.
+        {
+            let mut g = wire_lock!();
+            let l = live(&mut g).unwrap();
+            let c = l.card.as_mut().unwrap();
+            assert_eq!(c.hold_marks_minted(), 0);
+            l.pool.unmap(30, 3, View::Gpu, c);
+            assert!(c.has_pending_hold_retire(), "window unmaps staged until WireGuard::drop");
+            assert_eq!(c.hold_marks_minted(), 0, "no mark minted mid-hold");
+        }
+        {
+            let mut g = wire_lock!();
+            let c = live(&mut g).unwrap().card.as_mut().unwrap();
+            assert!(!c.has_pending_hold_retire(), "WireGuard::drop flushed staged entries before unlock");
+            assert_eq!(c.hold_marks_minted(), 1, "3 window unmaps in one hold minted exactly 1 mark");
+        }
     }
 }
 

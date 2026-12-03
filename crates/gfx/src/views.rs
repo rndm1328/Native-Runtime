@@ -399,6 +399,7 @@ static TWIN_COPY_RACES: host::Counter = host::Counter::new("gfx: VICTORY_DESC_TW
 /// (skips the intermediate `mirror_cpu[dhs]` write when `!truth::on()`; opt-out `VICTORY_DESC_DIRECT_RING=0`).
 static DIRECT_RING_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static RING_DIRECT_COPIES: host::Counter = host::Counter::new("gfx: ring descriptor copies written directly to shader-visible host slot (single CopyDescriptorsSimple)");
+static RING_COPY_SRC_HITS: host::Counter = host::Counter::new("gfx: CopyDescriptors reading from a ring descriptor slot");
 static RING_SRC_AFTER_DIRECT: host::Counter = host::Counter::new("gfx: descriptor copies reading from a ring slot while direct ring copy is active (must stay 0)");
 
 #[inline]
@@ -3414,12 +3415,15 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
     let eng = crate::engine::on();
     let flat_on = flat::mode() == flat::FlatMode::On;
     let keep_facts = rems.is_none_or(Remainders::has_facts_shadow);
+    let src_is_ring = src_slot.is_some_and(|ss| v.is_ring_slot(ss));
+    if src_is_ring {
+        RING_COPY_SRC_HITS.hit();
+    }
 
     // Phase 2C (`VICTORY_DESC_ALIAS=on`): zero-`CopyDescriptorsSimple` COW slot aliasing across
     // all `{persistent, cpu_heap} -> {ring, persistent, cpu_heap}` copy paths.
     if alias_on() {
         let dst_ring_hs = dst_slot.and_then(|ds| v.in_ring(ds).map(|dhs| (ds, dhs)));
-        let src_is_ring = src_slot.is_some_and(|ss| v.is_ring_slot(ss));
 
         if let (Some((ds, dhs)), false) = (dst_ring_hs, src_is_ring) {
             match (src_slot, src_heap) {
@@ -3623,8 +3627,7 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
             // A source in the table that gfx never made a view in: the game wrote that record itself
             // (the constants function's no-call path writes card address + tag and size + tag, X-569).
             if !v.was_written(hs) {
-                UNWRITTEN_SOURCES.hit();
-                if UNWRITTEN_SOURCES.get() <= 8 {
+                if UNWRITTEN_SOURCES.hit() <= 8 {
                     let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(src as *const [u64; 4]) };
                     host::log!("gfx: a descriptor copy {src:#x} -> {dst:#x} from a slot gfx never wrote; the game's record there: {rec:x?}");
                 }
@@ -3635,7 +3638,6 @@ fn copy_descriptor_with_guard(dst: usize, src: usize, desc_outer: crate::descdia
         (None, None) => unreachable!(),
     };
     let dst_is_ring = dst_res.is_some_and(|(ds, _)| v.is_ring_slot(ds));
-    let src_is_ring = src_res.is_some_and(|(ss, _)| v.is_ring_slot(ss));
     // Direct ring copy: transient ring slots are never read back as descriptor copy sources (0 of
     // 139M live copies), so copy `s -> host_cpu[dhs]` in a single `CopyDescriptorsSimple` inside
     // `publish_resolved_inner` instead of copying `s -> mirror_cpu[dhs] -> host_cpu[dhs]`.

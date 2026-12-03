@@ -5,8 +5,10 @@
 //! The first failure of each kind for a pipeline also writes the list's call trace (trace.rs).
 
 use super::{get, Access, Bind, Entry, Form, Layout, ListState, UserKind};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering::Acquire};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -59,23 +61,107 @@ pub(crate) static LAYOUT_NOT_KNOWN: host::Counter = host::Counter::new("gfx: con
 pub(crate) static SHORT_STRUCTURED: host::Counter = host::Counter::new("gfx: contract: buffer entries with fewer bytes than the program reads whose view is structured (the console checks only the index there: it reads the bytes after the view, ours 0)");
 pub(crate) static SHORT_TYPED: host::Counter = host::Counter::new("gfx: contract: buffer entries with fewer bytes than the program reads whose view is typed (the console's range check for it not traced)");
 static CHECKS: host::Counter = host::Counter::new("gfx: contract: pipelines and binding sets checked");
-static SEEN: Mutex<Option<HashMap<u64, u8>>> = Mutex::new(None);
+static SEEN: Mutex<Option<crate::fxhash::FxMap<ShapeKey, u8>>> = Mutex::new(None);
+/// Generation counter bumped by [`reset`] so every thread invalidates its `LOCAL_SEEN` TLS cache.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Upper bound per thread for the TLS exhausted-shape cache (shapes beyond it fall back to `SEEN`).
+const LOCAL_SEEN_CAP: usize = 65_536;
+
+struct LocalSeen {
+    generation: u64,
+    done: crate::fxhash::FxSet<ShapeKey>,
+}
+
+thread_local! {
+    static LOCAL_SEEN: RefCell<LocalSeen> = RefCell::new(LocalSeen {
+        generation: 0,
+        done: crate::fxhash::FxSet::default(),
+    });
+}
+
 static LOGGED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 /// The (pipeline, kind) pairs whose list trace was written, and how many were (at most 60 a run).
 static TRACED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 const TRACES: usize = 60;
 
-/// A draw's shape: the pipeline's layout, which tables, root views and title memory the title
-/// bound (not their values: the ring hands out new tables every draw), and which are read through
-/// an earlier signature's place or another kind's.
-fn shape(st: &ListState, layout: &Layout) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (layout.id, st.tables.set, st.views.set, st.memory.is_some(), st.carried_bits(), st.other_bits()).hash(&mut h);
-    h.finish()
+/// Full draw shape tuple: the pipeline's layout, which tables, root views and title memory the
+/// title bound (not their values: the ring hands out new tables every draw), and which are read
+/// through an earlier signature's place or another kind's.
+/// Keyed by full tuple (never hash-only) so a hash collision can never skip a contract check.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct ShapeKey {
+    layout_id: u64,
+    tables_set: u64,
+    views_set: u64,
+    has_memory: bool,
+    carried_bits: u64,
+    other_bits: u64,
+}
+
+fn shape(st: &ListState, layout: &Layout) -> ShapeKey {
+    ShapeKey {
+        layout_id: layout.id,
+        tables_set: st.tables.set,
+        views_set: st.views.set,
+        has_memory: st.memory.is_some(),
+        carried_bits: st.carried_bits(),
+        other_bits: st.other_bits(),
+    }
 }
 
 /// The draws of each shape checked (the owner: the first few times, never every call).
 const FEW: u8 = 4;
+
+/// Decide whether this draw's shape still needs a contract check, consulting a thread-local
+/// full-tuple cache (`LOCAL_SEEN`) before taking the shared `SEEN` mutex.
+fn should_check(key: ShapeKey) -> bool {
+    let g_now = GENERATION.load(Acquire);
+    let cached = LOCAL_SEEN.with(|cell| {
+        let mut local = cell.borrow_mut();
+        if local.generation != g_now {
+            local.done.clear();
+            local.generation = g_now;
+            return false;
+        }
+        local.done.contains(&key)
+    });
+    if cached {
+        return false;
+    }
+    let (run, exhausted) = {
+        let mut g = SEEN.lock().unwrap();
+        let n = g.get_or_insert_with(crate::fxhash::FxMap::default).entry(key).or_insert(0);
+        if *n >= FEW {
+            (false, true)
+        } else {
+            *n += 1;
+            (true, *n >= FEW)
+        }
+    };
+    if exhausted {
+        LOCAL_SEEN.with(|cell| {
+            let mut local = cell.borrow_mut();
+            if local.generation != g_now {
+                local.done.clear();
+                local.generation = g_now;
+            }
+            if GENERATION.load(Acquire) == g_now && local.done.len() < LOCAL_SEEN_CAP {
+                local.done.insert(key);
+            }
+        });
+    }
+    run
+}
+
+/// Clear the global seen-shape map and invalidate every thread's `LOCAL_SEEN` cache.
+#[cfg(test)]
+pub(crate) fn reset() {
+    let mut g = SEEN.lock().unwrap();
+    if let Some(m) = g.as_mut() {
+        m.clear();
+    }
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
 
 struct Ctx<'a> {
     program: u32,
@@ -86,11 +172,11 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn fail(&self, kind: &'static host::Counter, binding: &str, expected: &str, found: &str) {
-        kind.hit();
+        let count = kind.hit();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (self.layout, kind.name, binding).hash(&mut h);
         let first = LOGGED.lock().unwrap().get_or_insert_with(HashSet::new).insert(h.finish());
-        if first && kind.get() <= 64 {
+        if first && count <= 64 {
             host::log!("{}: pipeline {} program {} ({}): {binding}: expected {expected}, found {found}", kind.name, self.program, self.bind.key, self.bind.stage);
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -114,13 +200,8 @@ pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64,
     if !on() {
         return;
     }
-    {
-        let mut g = SEEN.lock().unwrap();
-        let n = g.get_or_insert_with(HashMap::new).entry(shape(st, layout)).or_insert(0);
-        if *n >= FEW {
-            return;
-        }
-        *n += 1;
+    if !should_check(shape(st, layout)) {
+        return;
     }
     CHECKS.hit();
     let lay = layout.id as usize;
@@ -486,4 +567,104 @@ fn a_layout_at_a_freed_layouts_address_is_a_new_shape() {
     let first = shape(&st, &l);
     *l = Layout { id: 2, ..Layout::default() };
     assert_ne!(first, shape(&st, &l), "the same address, another layout");
+}
+
+#[cfg(test)]
+#[test]
+fn tls_seen_cache_hits_avoids_hash_conflation_and_honors_reset() {
+    fn fx_hash(k: &ShapeKey) -> u64 {
+        let mut h = crate::fxhash::FxHasher::default();
+        k.hash(&mut h);
+        h.finish()
+    }
+
+    let k1 = ShapeKey {
+        layout_id: 0xDEAD_0001,
+        tables_set: 0b1011,
+        views_set: 0b0101,
+        has_memory: true,
+        carried_bits: 0x1234,
+        other_bits: 0x5678,
+    };
+
+    // (a) First FEW calls run the check; subsequent identical calls hit TLS without re-checking.
+    for i in 0..FEW {
+        assert!(should_check(k1), "call {i} should run check");
+    }
+    assert!(LOCAL_SEEN.with(|c| c.borrow().done.contains(&k1)), "exhausted key must be cached in TLS");
+    assert!(!should_check(k1), "call past FEW must skip check");
+
+    // Prove the fast path really answers from TLS without consulting SEEN: removing k1 from SEEN
+    // without calling reset() must still return false on this thread.
+    if let Some(m) = SEEN.lock().unwrap().as_mut() {
+        m.remove(&k1);
+    }
+    assert!(!should_check(k1), "TLS cache must short-circuit before SEEN mutex");
+
+    // (b) Distinct full tuples NEVER conflate: vary every single field, plus craft an exact
+    //     64-bit FxHasher collision against k1!
+    let mut prefix_a = crate::fxhash::FxHasher::default();
+    k1.layout_id.hash(&mut prefix_a);
+    k1.tables_set.hash(&mut prefix_a);
+    k1.views_set.hash(&mut prefix_a);
+    k1.has_memory.hash(&mut prefix_a);
+    k1.carried_bits.hash(&mut prefix_a);
+    let h5_a = prefix_a.finish();
+
+    let alt_carried = k1.carried_bits ^ 1;
+    let mut prefix_b = crate::fxhash::FxHasher::default();
+    k1.layout_id.hash(&mut prefix_b);
+    k1.tables_set.hash(&mut prefix_b);
+    k1.views_set.hash(&mut prefix_b);
+    k1.has_memory.hash(&mut prefix_b);
+    alt_carried.hash(&mut prefix_b);
+    let h5_b = prefix_b.finish();
+
+    let colliding_other = h5_b.rotate_left(5) ^ h5_a.rotate_left(5) ^ k1.other_bits;
+    let k_collide = ShapeKey { carried_bits: alt_carried, other_bits: colliding_other, ..k1 };
+    assert_ne!(k1, k_collide, "crafted collision keys must be distinct tuples");
+    assert_eq!(fx_hash(&k1), fx_hash(&k_collide), "crafted keys must produce an exact 64-bit FxHash collision");
+
+    let distinct = [
+        ShapeKey { layout_id: k1.layout_id + 1, ..k1 },
+        ShapeKey { tables_set: k1.tables_set ^ 1, ..k1 },
+        ShapeKey { views_set: k1.views_set ^ 1, ..k1 },
+        ShapeKey { has_memory: !k1.has_memory, ..k1 },
+        ShapeKey { carried_bits: k1.carried_bits ^ 2, ..k1 },
+        ShapeKey { other_bits: k1.other_bits ^ 2, ..k1 },
+        k_collide,
+    ];
+    for (idx, kd) in distinct.into_iter().enumerate() {
+        for i in 0..FEW {
+            assert!(should_check(kd), "distinct key #{idx} call {i} must not conflate with k1");
+        }
+        assert!(!should_check(kd), "distinct key #{idx} should cache after FEW");
+    }
+
+    // (c) reset() invalidates TLS on both this thread and another worker thread.
+    let k_worker = ShapeKey { layout_id: 0xDEAD_0099, ..k1 };
+    let (tx_ready, rx_ready) = std::sync::mpsc::channel::<()>();
+    let (tx_go, rx_go) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        for _ in 0..FEW {
+            assert!(should_check(k_worker));
+        }
+        assert!(!should_check(k_worker), "worker must hit its own TLS before reset");
+        tx_ready.send(()).unwrap();
+        rx_go.recv().unwrap();
+        for i in 0..FEW {
+            assert!(should_check(k_worker), "worker call {i} after reset must re-check");
+        }
+        assert!(!should_check(k_worker));
+    });
+
+    rx_ready.recv().unwrap();
+    reset();
+    tx_go.send(()).unwrap();
+    worker.join().unwrap();
+
+    for i in 0..FEW {
+        assert!(should_check(k1), "main thread call {i} after reset must re-check");
+    }
+    assert!(!should_check(k1));
 }

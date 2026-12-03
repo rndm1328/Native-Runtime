@@ -193,11 +193,30 @@ struct Meter {
     cpu0: f64,
 }
 
+#[repr(C)]
+struct ThreadEntry32 {
+    size: u32,
+    usage: u32,
+    tid: u32,
+    owner_pid: u32,
+    base_pri: i32,
+    delta_pri: i32,
+    flags: u32,
+}
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
     fn GetCurrentProcess() -> isize;
     fn GetProcessTimes(p: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     fn GetSystemTimePreciseAsFileTime(t: *mut u64);
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+    fn Thread32First(snap: isize, e: *mut ThreadEntry32) -> i32;
+    fn Thread32Next(snap: isize, e: *mut ThreadEntry32) -> i32;
+    fn OpenThread(access: u32, inherit: i32, tid: u32) -> isize;
+    fn GetThreadTimes(h: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    fn GetThreadDescription(h: isize, desc: *mut *mut u16) -> i32;
+    fn LocalFree(ptr: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn CloseHandle(h: isize) -> i32;
 }
 
 /// Processor time of the whole process (every thread: the game's and ours), milliseconds.
@@ -205,6 +224,237 @@ fn process_ms() -> f64 {
     let (mut a, mut b, mut k, mut u) = (0, 0, 0, 0);
     unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) };
     (k + u) as f64 / 1e4
+}
+
+// --- Per-thread-class CPU accounting (GetThreadTimes, zero cost on game threads) ---------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThreadClass {
+    Game = 0,
+    StreamSubmit = 1,
+    StreamConvert = 2,
+    StreamWorkers = 3,
+    Rt = 4,
+    HostOther = 5,
+}
+
+const THREAD_CLASS_COUNT: usize = 6;
+const THREAD_CLASS_NAMES: [&str; THREAD_CLASS_COUNT] = [
+    "game",
+    "stream-submit",
+    "stream-convert",
+    "stream-workers",
+    "rt",
+    "host-other",
+];
+
+fn classify_thread_name(name: Option<&str>) -> ThreadClass {
+    let Some(raw) = name else { return ThreadClass::Game };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ThreadClass::Game;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("stream") {
+        if lower.contains("conv") {
+            return ThreadClass::StreamConvert;
+        }
+        if lower.contains("submit") || lower.contains("copy") || lower.contains("unmap") || lower.contains("slot") {
+            return ThreadClass::StreamSubmit;
+        }
+        return ThreadClass::StreamWorkers;
+    }
+    if lower.starts_with("dstorage") {
+        return ThreadClass::StreamWorkers;
+    }
+    if lower == "rt" || lower.starts_with("rt-") || lower.starts_with("rt ") {
+        return ThreadClass::Rt;
+    }
+    if lower == "host"
+        || lower.starts_with("host ")
+        || lower.starts_with("host-")
+        || lower.starts_with("victory-")
+        || lower.starts_with("victory ")
+        || lower.starts_with("gfx")
+        || lower.starts_with("mem ")
+        || lower.starts_with("mem-")
+        || lower.starts_with("sys ")
+        || lower.starts_with("sys-")
+        || lower.starts_with("sound ")
+        || lower.starts_with("sound-")
+        || lower == "view write watch"
+        || lower.contains("pipelib")
+    {
+        return ThreadClass::HostOther;
+    }
+    ThreadClass::Game
+}
+
+fn read_thread_description(handle: isize) -> Option<String> {
+    let mut ptr: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe { GetThreadDescription(handle, &mut ptr) };
+    if ptr.is_null() {
+        return None;
+    }
+    let res = if hr >= 0 {
+        let mut len = 0usize;
+        unsafe {
+            while *ptr.add(len) != 0 && len < 256 {
+                len += 1;
+            }
+        }
+        let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    } else {
+        None
+    };
+    unsafe { LocalFree(ptr as *mut std::ffi::c_void) };
+    res
+}
+
+fn enumerate_thread_cpu() -> Vec<(u32, u64, ThreadClass, u64)> {
+    const TH32CS_SNAPTHREAD: u32 = 0x4;
+    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+    let pid = std::process::id();
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snap == 0 || snap == -1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut e = ThreadEntry32 {
+        size: std::mem::size_of::<ThreadEntry32>() as u32,
+        usage: 0,
+        tid: 0,
+        owner_pid: 0,
+        base_pri: 0,
+        delta_pri: 0,
+        flags: 0,
+    };
+    let mut more = unsafe { Thread32First(snap, &mut e) } != 0;
+    while more {
+        if e.owner_pid == pid {
+            let h = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, e.tid) };
+            if h != 0 {
+                let (mut created, mut exited, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+                let ok = unsafe { GetThreadTimes(h, &mut created, &mut exited, &mut kernel, &mut user) } != 0;
+                let name = if ok { read_thread_description(h) } else { None };
+                unsafe { CloseHandle(h) };
+                if ok {
+                    let class = classify_thread_name(name.as_deref());
+                    out.push((e.tid, created, class, kernel.saturating_add(user)));
+                }
+            }
+        }
+        e.size = std::mem::size_of::<ThreadEntry32>() as u32;
+        more = unsafe { Thread32Next(snap, &mut e) } != 0;
+    }
+    unsafe { CloseHandle(snap) };
+    out
+}
+
+/// Tracks per-thread cumulative CPU (kernel + user in 100 ns units) keyed by `(tid, created)`
+/// so TID reuse after a thread exits never corrupts deltas and exited threads' last seen totals
+/// remain in `totals_100ns` for the exit summary.
+struct ThreadCpuTracker {
+    seen: HashMap<(u32, u64), u64>,
+    totals_100ns: [u64; THREAD_CLASS_COUNT],
+    last_at: Option<Instant>,
+}
+
+impl ThreadCpuTracker {
+    fn new() -> Self {
+        Self {
+            seen: HashMap::new(),
+            totals_100ns: [0; THREAD_CLASS_COUNT],
+            last_at: None,
+        }
+    }
+
+    fn seed(&mut self, samples: &[(u32, u64, ThreadClass, u64)], now: Instant) {
+        self.seen.clear();
+        self.totals_100ns = [0; THREAD_CLASS_COUNT];
+        for &(tid, created, _, cpu_100ns) in samples {
+            self.seen.insert((tid, created), cpu_100ns);
+        }
+        self.last_at = Some(now);
+    }
+
+    fn record_sample(&mut self, samples: &[(u32, u64, ThreadClass, u64)]) -> [u64; THREAD_CLASS_COUNT] {
+        let mut delta = [0u64; THREAD_CLASS_COUNT];
+        for &(tid, created, class, cpu_100ns) in samples {
+            let key = (tid, created);
+            let prev = self.seen.get(&key).copied().unwrap_or(0);
+            let d = cpu_100ns.saturating_sub(prev);
+            if cpu_100ns >= prev {
+                self.seen.insert(key, cpu_100ns);
+            }
+            let idx = class as usize;
+            delta[idx] = delta[idx].saturating_add(d);
+            self.totals_100ns[idx] = self.totals_100ns[idx].saturating_add(d);
+        }
+        delta
+    }
+
+    fn sample_ms_per_s(&mut self, samples: &[(u32, u64, ThreadClass, u64)], now: Instant) -> [f64; THREAD_CLASS_COUNT] {
+        let dt = self.last_at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
+        self.last_at = Some(now);
+        let delta = self.record_sample(samples);
+        if dt <= 0.0 {
+            return [0.0; THREAD_CLASS_COUNT];
+        }
+        std::array::from_fn(|i| (delta[i] as f64 / 1e4) / dt)
+    }
+
+    fn totals_ms(&self) -> [f64; THREAD_CLASS_COUNT] {
+        std::array::from_fn(|i| self.totals_100ns[i] as f64 / 1e4)
+    }
+}
+
+static THREAD_CPU: Mutex<Option<ThreadCpuTracker>> = Mutex::new(None);
+
+fn thread_cpu_start() {
+    let samples = enumerate_thread_cpu();
+    let now = Instant::now();
+    let mut g = THREAD_CPU.lock().unwrap_or_else(|e| e.into_inner());
+    let t = g.get_or_insert_with(ThreadCpuTracker::new);
+    t.seed(&samples, now);
+}
+
+fn log_thread_cpu() {
+    let samples = enumerate_thread_cpu();
+    let now = Instant::now();
+    let rates = {
+        let mut g = THREAD_CPU.lock().unwrap_or_else(|e| e.into_inner());
+        let t = g.get_or_insert_with(ThreadCpuTracker::new);
+        t.sample_ms_per_s(&samples, now)
+    };
+    let total: f64 = rates.iter().sum();
+    let parts: Vec<String> = THREAD_CLASS_NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("{name}={:.0}", rates[i]))
+        .collect();
+    crate::log!(
+        "cpu-by-class: {:.1} s, present {}: {} (total {:.0} ms/s)",
+        since_launch(),
+        presents(),
+        parts.join(" "),
+        total
+    );
+}
+
+fn thread_cpu_finish(secs: f64) -> [f64; THREAD_CLASS_COUNT] {
+    let samples = enumerate_thread_cpu();
+    let now = Instant::now();
+    let totals_ms = {
+        let mut g = THREAD_CPU.lock().unwrap_or_else(|e| e.into_inner());
+        let t = g.get_or_insert_with(ThreadCpuTracker::new);
+        let _ = t.sample_ms_per_s(&samples, now);
+        t.totals_ms()
+    };
+    let denom = secs.max(1e-9);
+    std::array::from_fn(|i| totals_ms[i] / denom)
 }
 
 static METER: Mutex<Option<Meter>> = Mutex::new(None);
@@ -352,6 +602,22 @@ static METER_META: Mutex<Vec<(&'static str, bool)>> = Mutex::new(Vec::new());
 /// Fallback for distinct names beyond `METER_SLOTS` (256): never hit in practice.
 static METER_OVERFLOW: Mutex<Vec<(&'static str, u64, u64, bool)>> = Mutex::new(Vec::new());
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static ON_TICK: std::sync::RwLock<Vec<fn()>> = std::sync::RwLock::new(Vec::new());
+
+/// Register a lightweight callback to run at every 1 Hz tick (before per-second counts are
+/// drained) and before exit scorecards/reports snapshot counts. Callbacks must be fast and must
+/// not take locks that could deadlock with stopped threads.
+pub fn on_tick(f: fn()) {
+    ON_TICK.write().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
+pub(crate) fn run_tick_hooks() {
+    if let Ok(hooks) = ON_TICK.try_read() {
+        for &f in hooks.iter() {
+            f();
+        }
+    }
+}
 
 #[inline]
 fn meter_hash_idx(ptr: usize, len: usize) -> usize {
@@ -470,6 +736,25 @@ fn snapshot_named_counts() -> Vec<(&'static str, u64, bool)> {
     out
 }
 
+/// Total count recorded so far for the named meter `name` (0 if never counted).
+/// Intended for reports and tests.
+pub fn count_total(name: &str) -> u64 {
+    let idx_opt = METER_META
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .position(|x| x.0 == name);
+    if let Some(idx) = idx_opt {
+        return METER_SLOTS_DATA[idx].total(idx);
+    }
+    METER_OVERFLOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|x| x.0 == name)
+        .map_or(0, |x| x.1)
+}
+
 /// Named levels: (name, latest, maximum).
 static GAUGES: Mutex<Vec<(&'static str, f64, f64)>> = Mutex::new(Vec::new());
 
@@ -539,7 +824,7 @@ fn summary(fs: &[Frame]) -> String {
     }).collect();
     let n = |l| fs.iter().filter(|f| f.label() == l).count();
     let paced = fs.iter().map(|f| f.paced).sum::<f64>() / fs.len().max(1) as f64;
-    format!("{} frames, frame ms median {:.1} worst {:.1}, card ms median {:.1}, ours ms/frame [{}] working, paced wait ms/frame {paced:.2}, labels card {} processor {} ours {}",
+    format!("{} frames, frame ms median {:.1} worst {:.1}, card ms, summed over submissions, median {:.1}, ours ms/frame [{}] working, paced wait ms/frame {paced:.2}, labels card {} processor {} ours {}",
         fs.len(), pct(&mut ms, 0.5), worst, pct(&mut card, 0.5), ours.join(", "), n(Label::Card), n(Label::Processor), n(Label::Ours))
 }
 
@@ -557,7 +842,7 @@ fn headline(fs: &[Frame], display: Option<f64>) -> String {
     let display = display.map_or(String::new(), |d| format!(", display {d:.1}"));
     let us = PACING_US.load(Ordering::Relaxed);
     let pacing = if us > 0 { format!(" ({:.0} fps pacing)", 1e6 / us as f64) } else { String::new() };
-    format!("frame {frame:.1} ms = game {:.1} + ours {ours:.1} + paced wait {paced:.1}; card {card:.1}{display}{pacing}", (frame - ours - paced).max(0.0))
+    format!("frame {frame:.1} ms = game {:.1} + ours {ours:.1} + paced wait {paced:.1}; card ms, summed over submissions {card:.1}{display}{pacing}", (frame - ours - paced).max(0.0))
 }
 
 /// Start the instruments: a line a second in the log once presents begin.
@@ -567,8 +852,9 @@ pub(crate) fn start() {
     }
     crate::overlay::start();
     crate::hud::start();
+    thread_cpu_start();
     *meter() = Some(Meter { start: Instant::now(), last: None, card: 0.0, rt: 0.0, card_reports: 0, frames: Vec::new(), line_from: 0, cpu0: process_ms() });
-    std::thread::spawn(|| {
+    let _ = std::thread::Builder::new().name("host meter".into()).spawn(|| {
         let mut sec = 0u64;
         let mut cpu = process_ms();
         loop {
@@ -587,6 +873,7 @@ pub(crate) fn start() {
                 crate::stop_counts();
                 crate::exit(0);
             }
+            run_tick_hooks();
             let line = {
                 let mut g = meter();
                 let Some(m) = g.as_mut() else { return };
@@ -607,6 +894,7 @@ pub(crate) fn start() {
             };
             if sec % 5 == 0 {
                 totals();
+                log_thread_cpu();
             }
             if let Some((head, l)) = line {
                 crate::log!("sec {sec}: {l}, in words: {head}");
@@ -671,6 +959,21 @@ pub(crate) fn scorecard() {
     if WRITTEN.swap(true, Ordering::AcqRel) {
         return;
     }
+    run_tick_hooks();
+    let cpu_by_class = thread_cpu_finish(secs);
+    {
+        let parts: Vec<String> = THREAD_CLASS_NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("{name}={:.0}", cpu_by_class[i]))
+            .collect();
+        crate::log!(
+            "cpu-by-class (run total, {:.1} s): {} (total {:.0} ms/s)",
+            secs,
+            parts.join(" "),
+            cpu_by_class.iter().sum::<f64>(),
+        );
+    }
     let fw = first_world_present();
     let (all, world) = split_frame_stats(&fs, fw);
     let (fps_scope, fps) = if world.frames > 0 { ("world", world) } else { ("all", all) };
@@ -690,13 +993,25 @@ pub(crate) fn scorecard() {
     let sl = crate::timer::totals();
     let gauges: Vec<(&'static str, f64, f64)> = GAUGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let counts = crate::counters();
-    let (frames_md, frames_json) = crate::frames::score();
+    let (frames_md, frames_json) = crate::frames::score(fw);
     let num = |x: f64| if x.is_finite() { format!("{x:.3}") } else { "null".into() };
     let fw_json = fw.map_or_else(|| "null".into(), |p| p.to_string());
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let cpu_class_json = THREAD_CLASS_NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, k)| format!("\"{k}\": {}", num(cpu_by_class[i])))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cpu_class_md = THREAD_CLASS_NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, k)| format!("{k} {}", num(cpu_by_class[i])))
+        .collect::<Vec<_>>()
+        .join(", ");
     let json = format!(
-        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"p999\": {}, \"worst\": {} }},\n  \"world\": {{ \"first_present\": {}, \"frames\": {}, \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"p999\": {}, \"worst\": {} }}, \"fps\": {{ \"median\": {}, \"low_1_percent\": {}, \"low_0_1_percent\": {} }} }},\n  \"fps\": {{ \"scope\": \"{}\", \"median\": {}, \"low_1_percent\": {}, \"low_0_1_percent\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"target_frame_ms\": {},\n  \"slow_threshold_ms\": {},\n  \"share_within_budget\": {},\n  \"pacing_share_target\": {},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"game_sleeps\": {{ \"calls\": {}, \"of_0_ms\": {}, \"asked_ms\": {:.1}, \"took_ms\": {:.1} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"gauges\": {{ {} }},\n{}  \"counts\": {{ {} }}\n}}\n",
-        esc(&run.to_string_lossy()), secs, num(cpu / secs.max(1e-9)), fs.len(),
+        "{{\n  \"run\": \"{}\",\n  \"seconds\": {:.1},\n  \"process_processor_ms_per_s\": {},\n  \"processor_ms_per_s_by_class\": {{ {} }},\n  \"frames\": {},\n  \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"p999\": {}, \"worst\": {} }},\n  \"world\": {{ \"first_present\": {}, \"frames\": {}, \"frame_ms\": {{ \"median\": {}, \"p99\": {}, \"p999\": {}, \"worst\": {} }}, \"fps\": {{ \"median\": {}, \"low_1_percent\": {}, \"low_0_1_percent\": {} }} }},\n  \"fps\": {{ \"scope\": \"{}\", \"median\": {}, \"low_1_percent\": {}, \"low_0_1_percent\": {} }},\n  \"settled\": {{ \"first_half_median\": {}, \"second_half_median\": {}, \"within_5_percent\": {} }},\n  \"target_frame_ms\": {},\n  \"slow_threshold_ms\": {},\n  \"share_within_budget\": {},\n  \"pacing_share_target\": {},\n  \"share_within_40ms\": {},\n  \"pacing_share_33ms_2ms\": {},\n  \"card_reports\": {},\n  \"card_ms\": {{ \"median\": {}, \"rt_median\": {} }},\n  \"ours_ms_per_frame\": {{ {} }},\n  \"labels\": {{ \"card\": {}, \"processor\": {}, \"ours\": {} }},\n  \"game_sleeps\": {{ \"calls\": {}, \"of_0_ms\": {}, \"asked_ms\": {:.1}, \"took_ms\": {:.1} }},\n  \"left_out\": {{ \"total\": {}, \"frames\": {}, \"complete\": {} }},\n  \"named\": {{ {} }},\n  \"gauges\": {{ {} }},\n{}  \"counts\": {{ {} }}\n}}\n",
+        esc(&run.to_string_lossy()), secs, num(cpu / secs.max(1e-9)), cpu_class_json, fs.len(),
         num(all.median), num(all.p99), num(all.p999), num(all.worst),
         fw_json, world.frames, num(world.median), num(world.p99), num(world.p999), num(world.worst),
         num(world.fps_median), num(world.fps_low_1pct), num(world.fps_low_0_1pct),
@@ -725,7 +1040,7 @@ pub(crate) fn scorecard() {
         String::new()
     };
     let md = format!(
-        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / p99.9 / worst (all {} frames) | {} / {} / {} / {} |\n{}| Frame rate median / 1% low / 0.1% low (fps, {}) | {} / {} / {} |\n{}| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at {:.1} ms or less | {} |\n| Presents within {:.1} ms of {:.1} ms | {} |\n| Card ms median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n| Game sleeps (of 0 ms; asked, took) | {} ({}; {:.1} ms, {:.1} ms) |\n\n## Named counts\n\n{}\n\n## Gauges (last, max)\n\n{}\n\n## Counts\n\n{}\n",
+        "# Scorecard: {}\n\n{:.1} s, {} frames presented; card times reported {} times.\n\n| What | Value |\n|---|---|\n| Frame ms median / p99 / p99.9 / worst (all {} frames) | {} / {} / {} / {} |\n{}| Frame rate median / 1% low / 0.1% low (fps, {}) | {} / {} / {} |\n{}| Settled (median of each half within 5 %) | {} ({} / {}) |\n| Frames at {:.1} ms or less | {} |\n| Presents within {:.1} ms of {:.1} ms | {} |\n| Card ms, summed over submissions, median (ray tracing) | {} ({}) |\n| Ours, ms a frame | {} |\n| Processor ms a second, whole process (game and ours, every thread) | {} |\n| Processor ms a second, by thread class | {} |\n| Labels card / processor / ours | {} / {} / {} |\n| Complete (0 left out) | {} ({} left out in {} frames) |\n| Game sleeps (of 0 ms; asked, took) | {} ({}; {:.1} ms, {:.1} ms) |\n\n## Named counts\n\n{}\n\n## Gauges (last, max)\n\n{}\n\n## Counts\n\n{}\n",
         run.to_string_lossy(), secs, fs.len(), card_reports,
         all.frames, num(all.median), num(all.p99), num(all.p999), num(all.worst),
         world_md,
@@ -734,6 +1049,7 @@ pub(crate) fn scorecard() {
         num(pct(&mut card, 0.5)), num(pct(&mut rt, 0.5)),
         ours.iter().map(|(k, v)| format!("{k} {}", num(*v))).collect::<Vec<_>>().join(", "),
         num(cpu / secs.max(1e-9)),
+        cpu_class_md,
         num(share(Label::Card)), num(share(Label::Processor)), num(share(Label::Ours)),
         if left_total == 0 { "yes" } else { "no" }, left_total, left_frames,
         sl.0, sl.1, sl.2, sl.3,
@@ -817,7 +1133,8 @@ mod tests {
         let (o, p) = (take(&OURS[Layer::Shader as usize]), take(&PACED));
         assert!(o < 5.0 && p >= 30.0, "ours {o} ms, paced {p} ms");
         let f = Frame { ms: 33.3, card: 0.4, ours: [0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], paced: 0.8, ..Default::default() };
-        assert_eq!(headline(&[f], Some(5.1)), "frame 33.3 ms = game 31.9 + ours 0.6 + paced wait 0.8; card 0.4, display 5.1");
+        assert_eq!(headline(&[f], Some(5.1)), "frame 33.3 ms = game 31.9 + ours 0.6 + paced wait 0.8; card ms, summed over submissions 0.4, display 5.1");
+        assert!(summary(&[f]).contains("card ms, summed over submissions, median 0.4"));
     }
 
     #[test]
@@ -934,5 +1251,92 @@ mod tests {
         assert_eq!(frame_budget_ms(), (16.667, 20.0, 2.0));
         TARGET_US.store(prev_t, Ordering::Relaxed);
         PACING_US.store(prev_p, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn thread_cpu_classification_and_delta_accounting_handle_exits_and_tid_reuse() {
+        // Classification covers all actual runtime thread names and unnamed/game threads.
+        assert_eq!(classify_thread_name(Some("stream card submitter")), ThreadClass::StreamSubmit);
+        assert_eq!(classify_thread_name(Some("stream tex submitter")), ThreadClass::StreamSubmit);
+        assert_eq!(classify_thread_name(Some("stream unmap submitter")), ThreadClass::StreamSubmit);
+        assert_eq!(classify_thread_name(Some("stream slot reset")), ThreadClass::StreamSubmit);
+        assert_eq!(classify_thread_name(Some("stream converter 0")), ThreadClass::StreamConvert);
+        assert_eq!(classify_thread_name(Some("stream tex-conv 2")), ThreadClass::StreamConvert);
+        assert_eq!(classify_thread_name(Some("stream worker 3")), ThreadClass::StreamWorkers);
+        assert_eq!(classify_thread_name(Some("stream urgent 1")), ThreadClass::StreamWorkers);
+        assert_eq!(classify_thread_name(Some("stream flusher")), ThreadClass::StreamWorkers);
+        assert_eq!(classify_thread_name(Some("stream maintainer")), ThreadClass::StreamWorkers);
+        assert_eq!(classify_thread_name(Some("stream prewarmer")), ThreadClass::StreamWorkers);
+        assert_eq!(classify_thread_name(Some("stream com drop")), ThreadClass::StreamWorkers);
+        assert_eq!(classify_thread_name(Some("rt-prewarmer")), ThreadClass::Rt);
+        assert_eq!(classify_thread_name(Some("rt-pool-warm")), ThreadClass::Rt);
+        assert_eq!(classify_thread_name(Some("rt")), ThreadClass::Rt);
+        assert_eq!(classify_thread_name(Some("host meter")), ThreadClass::HostOther);
+        assert_eq!(classify_thread_name(Some("victory-hud")), ThreadClass::HostOther);
+        assert_eq!(classify_thread_name(Some("gfx pipelib warmup")), ThreadClass::HostOther);
+        assert_eq!(classify_thread_name(Some("gfx-dropper")), ThreadClass::HostOther);
+        assert_eq!(classify_thread_name(Some("view write watch")), ThreadClass::HostOther);
+        assert_eq!(classify_thread_name(Some("mem budget")), ThreadClass::HostOther);
+        assert_eq!(classify_thread_name(Some("sys sound meter")), ThreadClass::HostOther);
+        assert_eq!(classify_thread_name(Some("sound decode")), ThreadClass::HostOther);
+        assert_eq!(classify_thread_name(None), ThreadClass::Game);
+        assert_eq!(classify_thread_name(Some("")), ThreadClass::Game);
+        assert_eq!(classify_thread_name(Some("MainThread")), ThreadClass::Game);
+        assert_eq!(classify_thread_name(Some("JobWorker 0")), ThreadClass::Game);
+
+        // Delta accounting: 100 ns units -> 1 ms = 10_000 units.
+        let ms = |m: u64| m * 10_000;
+        let mut tr = ThreadCpuTracker::new();
+        let t0 = Instant::now();
+        // Seed baseline: TID 10 (created=100) already has 50 ms of boot CPU (not counted in run deltas).
+        tr.seed(&[(10, 100, ThreadClass::Game, ms(50))], t0);
+        assert_eq!(tr.totals_ms(), [0.0; THREAD_CLASS_COUNT]);
+
+        // Sample 1: TID 10 grows 50 -> 150 ms (+100 ms); TID 20 (stream worker) appears at 40 ms;
+        // TID 30 (stream converter) appears at 25 ms.
+        let d1 = tr.record_sample(&[
+            (10, 100, ThreadClass::Game, ms(150)),
+            (20, 200, ThreadClass::StreamWorkers, ms(40)),
+            (30, 300, ThreadClass::StreamConvert, ms(25)),
+        ]);
+        assert_eq!(d1[ThreadClass::Game as usize], ms(100));
+        assert_eq!(d1[ThreadClass::StreamWorkers as usize], ms(40));
+        assert_eq!(d1[ThreadClass::StreamConvert as usize], ms(25));
+
+        // Sample 2: TID 20 exited (absent); TID 30 exited and Windows reused TID 30 for a new RT
+        // thread (created=999) with 15 ms; TID 10 grows 150 -> 210 ms (+60 ms).
+        let d2 = tr.record_sample(&[
+            (10, 100, ThreadClass::Game, ms(210)),
+            (30, 999, ThreadClass::Rt, ms(15)),
+        ]);
+        assert_eq!(d2[ThreadClass::Game as usize], ms(60));
+        assert_eq!(d2[ThreadClass::StreamWorkers as usize], 0);
+        assert_eq!(d2[ThreadClass::StreamConvert as usize], 0);
+        assert_eq!(d2[ThreadClass::Rt as usize], ms(15));
+
+        // Cumulative totals keep exited threads' last seen totals (40 ms worker, 25 ms converter).
+        let tot = tr.totals_ms();
+        assert!((tot[ThreadClass::Game as usize] - 160.0).abs() < 1e-6);
+        assert!((tot[ThreadClass::StreamWorkers as usize] - 40.0).abs() < 1e-6);
+        assert!((tot[ThreadClass::StreamConvert as usize] - 25.0).abs() < 1e-6);
+        assert!((tot[ThreadClass::Rt as usize] - 15.0).abs() < 1e-6);
+
+        // Live Win32 enumeration smoke test: finds at least the running test thread cleanly.
+        let live = enumerate_thread_cpu();
+        assert!(!live.is_empty(), "Win32 thread enumeration must see at least this thread");
+    }
+
+    #[test]
+    fn on_tick_callback_publishes_to_count_total() {
+        static TICK_CALLS: AtomicU64 = AtomicU64::new(0);
+        fn hook() {
+            let n = TICK_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            count("host test: on_tick hook", n, false);
+        }
+        on_tick(hook);
+        let before = count_total("host test: on_tick hook");
+        run_tick_hooks();
+        let after = count_total("host test: on_tick hook");
+        assert!(after > before, "on_tick hook must run and update count_total ({before} -> {after})");
     }
 }

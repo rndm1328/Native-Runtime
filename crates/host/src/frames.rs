@@ -18,6 +18,7 @@
 //! frame, written at exit), the per-second line and the scorecard carry it. Per frame it costs
 //! counter reads and a few uncontended locks; the file is written once.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock};
 
@@ -88,6 +89,137 @@ static LAST_SUBMIT: AtomicU64 = AtomicU64::new(0);
 static SUBMITS: AtomicU64 = AtomicU64::new(0);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static ROWS: Mutex<Vec<Row>> = Mutex::new(Vec::new());
+
+// --- Per-frame GPU busy time (sorted interval union across concurrent queues, QPC ticks) -------
+
+/// Compact per-frame sorted, disjoint union of GPU submission intervals `[start_qpc, end_qpc)`.
+/// Most busy GPU frames collapse into a single contiguous interval with zero heap allocations.
+#[derive(Clone, Debug)]
+enum CardSpan {
+    One(u64, u64),
+    Many(Vec<(u64, u64)>),
+}
+
+/// Sort and merge overlapping or touching `[start, end)` intervals in place, dropping degenerate
+/// entries (`end <= start`).
+fn merge_intervals(intervals: &mut Vec<(u64, u64)>) {
+    intervals.retain(|&(s, e)| e > s);
+    if intervals.len() <= 1 {
+        return;
+    }
+    intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut write = 0usize;
+    for i in 1..intervals.len() {
+        let (s, e) = intervals[i];
+        if s <= intervals[write].1 {
+            if e > intervals[write].1 {
+                intervals[write].1 = e;
+            }
+        } else {
+            write += 1;
+            intervals[write] = (s, e);
+        }
+    }
+    intervals.truncate(write + 1);
+}
+
+impl CardSpan {
+    fn insert(&mut self, s: u64, e: u64) {
+        match self {
+            CardSpan::One(a, b) => {
+                if s <= *b && e >= *a {
+                    if s < *a {
+                        *a = s;
+                    }
+                    if e > *b {
+                        *b = e;
+                    }
+                } else {
+                    let v = if s < *a { vec![(s, e), (*a, *b)] } else { vec![(*a, *b), (s, e)] };
+                    *self = CardSpan::Many(v);
+                }
+            }
+            CardSpan::Many(v) => {
+                if let Some(last) = v.last_mut() {
+                    if s >= last.0 {
+                        if s <= last.1 {
+                            if e > last.1 {
+                                last.1 = e;
+                            }
+                        } else {
+                            v.push((s, e));
+                        }
+                        return;
+                    }
+                }
+                v.push((s, e));
+                merge_intervals(v);
+            }
+        }
+    }
+
+    fn ticks(&self) -> u64 {
+        match self {
+            CardSpan::One(a, b) => b.saturating_sub(*a),
+            CardSpan::Many(v) => v.iter().fold(0u64, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s))),
+        }
+    }
+}
+
+/// Per-present (1-based frame number) merged GPU busy intervals on the QPC clock. Keyed by
+/// present number so out-of-order and late timestamp completions after `present_called()` still
+/// attach to their owning frame.
+static CARD_INTERVALS: Mutex<BTreeMap<u64, CardSpan>> = Mutex::new(BTreeMap::new());
+
+/// Record one timed GPU submission's interval `[start_qpc, end_qpc)` on the QPC clock for the
+/// 1-based frame `present` (from `host::frames::current_frame()`). Degenerate intervals
+/// (`end_qpc <= start_qpc`) and `present == 0` are ignored. Safe to call out of order or after
+/// `present_called()` once the submission's timestamp query completes.
+pub fn card_interval(present: u64, start_qpc: u64, end_qpc: u64) {
+    if present == 0 || end_qpc <= start_qpc {
+        return;
+    }
+    let mut map = CARD_INTERVALS.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get_mut(&present) {
+        Some(span) => span.insert(start_qpc, end_qpc),
+        None => {
+            map.insert(present, CardSpan::One(start_qpc, end_qpc));
+        }
+    }
+}
+
+/// Merged wall-clock GPU busy time for 1-based frame `present` in milliseconds (0.0 if none).
+pub fn card_busy_ms(present: u64) -> f64 {
+    if present == 0 {
+        return 0.0;
+    }
+    let ticks = CARD_INTERVALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&present)
+        .map_or(0, CardSpan::ticks);
+    ticks as f64 * ms_per_tick()
+}
+
+/// `(frames, p50, p90, p99, mean)` of `card_busy_ms` over all frames with `present >= min_present`
+/// that have recorded intervals.
+fn card_busy_stats(map: &BTreeMap<u64, CardSpan>, min_present: u64) -> (usize, f64, f64, f64, f64) {
+    let mpt = ms_per_tick();
+    let mut vals: Vec<f64> = map
+        .range(min_present..)
+        .map(|(_, sp)| sp.ticks() as f64 * mpt)
+        .filter(|&v| v > 0.0)
+        .collect();
+    let n = vals.len();
+    if n == 0 {
+        return (0, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let mean = vals.iter().sum::<f64>() / n as f64;
+    let p50 = pct(&mut vals, 0.50);
+    let p90 = pct(&mut vals, 0.90);
+    let p99 = pct(&mut vals, 0.99);
+    (n, p50, p90, p99, mean)
+}
 
 // --- Deterministic per-frame sync & copy-fence stage diagnostics -------------------------------
 
@@ -1229,41 +1361,121 @@ fn stats(rows: &[Row]) -> Option<(usize, [f64; 3], [f64; 3])> {
 static LINE_FROM: AtomicU64 = AtomicU64::new(0);
 
 /// The per-second line's part: frames since the last line whose screen moment is in (the two
-/// newest wait for theirs).
+/// newest wait for theirs), plus median `card_busy_ms` when timed intervals arrived for them.
 /// With the display's median part (present call to screen, less ours and the card).
 pub(crate) fn line() -> (String, Option<f64>) {
-    let r = rows();
-    let to = r.len().saturating_sub(2);
-    let from = (LINE_FROM.swap(to as u64, Relaxed) as usize).min(to);
-    match stats(&r[from..to]) {
-        Some((n, c, p)) => (format!(", call to screen ms median {:.1} p99 {:.1} worst {:.1} (issuing {:.1} + ours and card {:.1} + display {:.1}; {n} frames)", c[0], c[1], c[2], p[0], p[1], p[2]), Some(p[2])),
-        None => (String::new(), None),
+    let (from, to, st) = {
+        let r = rows();
+        let to = r.len().saturating_sub(2);
+        let from = (LINE_FROM.swap(to as u64, Relaxed) as usize).min(to);
+        (from, to, stats(&r[from..to]))
+    };
+    let busy_part = if to > from {
+        let map = CARD_INTERVALS.lock().unwrap_or_else(|e| e.into_inner());
+        let mpt = ms_per_tick();
+        let mut busy: Vec<f64> = map
+            .range((from as u64 + 1)..=(to as u64))
+            .map(|(_, sp)| sp.ticks() as f64 * mpt)
+            .filter(|&v| v > 0.0)
+            .collect();
+        if !busy.is_empty() {
+            format!(", card busy ms median {:.1}", pct(&mut busy, 0.5))
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    match st {
+        Some((n, c, p)) => (
+            format!(
+                ", call to screen ms median {:.1} p99 {:.1} worst {:.1} (issuing {:.1} + ours and card {:.1} + display {:.1}; {n} frames){busy_part}",
+                c[0], c[1], c[2], p[0], p[1], p[2]
+            ),
+            Some(p[2]),
+        ),
+        None => (busy_part, None),
     }
 }
 
 /// The scorecard's rows (markdown) and JSON members.
-pub(crate) fn score() -> (String, String) {
-    let r = rows();
+pub(crate) fn score(first_world: Option<u64>) -> (String, String) {
+    let (row_len, st) = {
+        let r = rows();
+        (r.len(), stats(&r))
+    };
+    let (all_busy, world_busy) = {
+        let map = CARD_INTERVALS.lock().unwrap_or_else(|e| e.into_inner());
+        let all = card_busy_stats(&map, 1);
+        let world = match first_world {
+            Some(fw) => card_busy_stats(&map, fw.saturating_add(1)),
+            None => (0, f64::NAN, f64::NAN, f64::NAN, f64::NAN),
+        };
+        (all, world)
+    };
     let num = |x: f64| if x.is_finite() { format!("{x:.3}") } else { "null".into() };
     let src = source_line();
-    match stats(&r) {
+    let (mut md, mut json) = match st {
         Some((n, c, p)) => (
             format!("| Engine call to screen ms median / p99 / worst ({n} frames; {src}) | {} / {} / {} |\n| ... issuing / ours and the card / the display (medians) | {} / {} / {} |\n", num(c[0]), num(c[1]), num(c[2]), num(p[0]), num(p[1]), num(p[2])),
             format!("  \"call_to_screen_ms\": {{ \"frames\": {n}, \"refresh_ms\": {}, \"median\": {}, \"p99\": {}, \"worst\": {}, \"issuing_median\": {}, \"ours_and_card_median\": {}, \"display_median\": {}, \"source\": \"{}\" }},\n", num(dwm_period() as f64 * ms_per_tick()), num(c[0]), num(c[1]), num(c[2]), num(p[0]), num(p[1]), num(p[2]), src.replace('"', "'")),
         ),
-        None => (format!("| Engine call to screen | no frame with all its moments ({} frames; {}) |\n", r.len(), if src.is_empty() { "no on-screen source" } else { &src }), String::new()),
+        None => (format!("| Engine call to screen | no frame with all its moments ({row_len} frames; {}) |\n", if src.is_empty() { "no on-screen source" } else { &src }), String::new()),
+    };
+    if all_busy.0 > 0 {
+        md.push_str(&format!(
+            "| Card busy ms p50 / p90 / p99 / mean (union over queues, {} frames) | {} / {} / {} / {} |\n",
+            all_busy.0,
+            num(all_busy.1),
+            num(all_busy.2),
+            num(all_busy.3),
+            num(all_busy.4),
+        ));
+    } else {
+        md.push_str("| Card busy ms (union over queues) | no timed intervals reported |\n");
     }
+    if world_busy.0 > 0 {
+        md.push_str(&format!(
+            "| World card busy ms p50 / p90 / p99 / mean ({} frames after present {}) | {} / {} / {} / {} |\n",
+            world_busy.0,
+            first_world.unwrap_or(0),
+            num(world_busy.1),
+            num(world_busy.2),
+            num(world_busy.3),
+            num(world_busy.4),
+        ));
+    }
+    json.push_str(&format!(
+        "  \"card_busy_ms\": {{ \"frames\": {}, \"p50\": {}, \"p90\": {}, \"p99\": {}, \"mean\": {}, \"world\": {{ \"frames\": {}, \"p50\": {}, \"p90\": {}, \"p99\": {}, \"mean\": {} }} }},\n",
+        all_busy.0,
+        num(all_busy.1),
+        num(all_busy.2),
+        num(all_busy.3),
+        num(all_busy.4),
+        world_busy.0,
+        num(world_busy.1),
+        num(world_busy.2),
+        num(world_busy.3),
+        num(world_busy.4),
+    ));
+    (md, json)
 }
 
 /// `<run>.frames.tsv`: one row a frame, the moments in milliseconds from the first frame's call.
 pub(crate) fn write(path: &std::path::Path) {
-    let r = rows();
+    let r = rows().clone();
+    let busy_map = CARD_INTERVALS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mpt = ms_per_tick();
     let t0 = r.iter().find(|x| x.call != 0).map_or(0, |x| x.call);
-    let ms = |t: u64| if t == 0 { "-".to_string() } else { format!("{:.3}", (t as f64 - t0 as f64) * ms_per_tick()) };
-    let mut s = format!("# frames: moments in ms from frame 1's present call; on-screen source: {}\nframe\tfirst\tfirst_submit\tlast_submit\tsubmits\tcall\tcard\tout\tscreen\tdxgi_present\tcall_to_screen\tissuing\tours_and_card\tdisplay\n", source_line());
+    let ms = |t: u64| if t == 0 { "-".to_string() } else { format!("{:.3}", (t as f64 - t0 as f64) * mpt) };
+    let mut s = format!("# frames: moments in ms from frame 1's present call; on-screen source: {}\nframe\tfirst\tfirst_submit\tlast_submit\tsubmits\tcall\tcard\tout\tscreen\tdxgi_present\tcall_to_screen\tissuing\tours_and_card\tdisplay\tcard_busy_ms\n", source_line());
     for (i, x) in r.iter().enumerate() {
         let p = x.parts().map_or(["-".to_string(), "-".to_string(), "-".to_string(), "-".to_string()], |p| p.map(|v| format!("{v:.3}")));
-        s.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", i + 1, ms(x.first), ms(x.first_submit), ms(x.last_submit), x.submits, ms(x.call), ms(x.card), ms(x.out), ms(x.screen), x.dxgi, p[0], p[1], p[2], p[3]));
+        let busy = match busy_map.get(&(i as u64 + 1)).map(CardSpan::ticks).filter(|&t| t > 0) {
+            Some(t) => format!("{:.3}", t as f64 * mpt),
+            None => "-".to_string(),
+        };
+        s.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", i + 1, ms(x.first), ms(x.first_submit), ms(x.last_submit), x.submits, ms(x.call), ms(x.card), ms(x.out), ms(x.screen), x.dxgi, p[0], p[1], p[2], p[3], busy));
     }
     if let Err(e) = std::fs::write(path, s) {
         crate::log!("frames: {}: {e}", path.display());
@@ -1277,6 +1489,7 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
     let r = rows().clone();
     let sr = SYNC_ROWS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let samples = COPY_SAMPLES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let busy_map = CARD_INTERVALS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if r.is_empty() {
         return;
     }
@@ -1348,6 +1561,7 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
         rec_ms: f64,
         iss_ms: f64,
         card_lag_ms: f64,
+        card_busy_ms: f64,
         sync: SyncRow,
     }
     let mut all_scope: Vec<SlowRow> = Vec::new();
@@ -1367,6 +1581,7 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
         let rec_ms = dms(cur.first, cur.last_submit);
         let iss_ms = dms(cur.first, cur.call);
         let card_lag_ms = dms(cur.call, cur.card);
+        let card_busy_ms = busy_map.get(&(frame as u64)).map_or(0.0, |sp| sp.ticks() as f64 * mpt);
         let sync = sr.get(i).copied().unwrap_or_default();
         all_scope.push(SlowRow {
             frame,
@@ -1377,6 +1592,7 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
             rec_ms,
             iss_ms,
             card_lag_ms,
+            card_busy_ms,
             sync,
         });
     }
@@ -1514,9 +1730,9 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
         header.push('\t');
         header.push_str(name);
     }
-    header.push_str("\twire_game_waits\twire_game_max_site");
+    header.push_str("\twire_game_waits\twire_game_max_site\tcard_busy_ms");
     header.push('\n');
-    let added = |s: &SyncRow| -> String {
+    let added = |s: &SyncRow, card_busy_ms: f64| -> String {
         let ms = |us: u64| format!("\t{:.3}", us as f64 / 1000.0);
         let mut t = ms(s.rt_max_call_us);
         for (stage, _) in RT_STAGE_COLUMNS {
@@ -1534,7 +1750,7 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
         for us in s.gap_rise_us {
             t.push_str(&ms(us));
         }
-        t.push_str(&format!("\t{}\t{}", s.wire_game_waits, short_site(s.wire_game_max_site)));
+        t.push_str(&format!("\t{}\t{}\t{:.3}", s.wire_game_waits, short_site(s.wire_game_max_site), card_busy_ms));
         t
     };
     let line = |x: &SlowRow| -> String {
@@ -1599,7 +1815,7 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
             s.dxgi_present_us as f64 / 1000.0,
             s.o3_present_us as f64 / 1000.0,
         );
-        l.push_str(&added(s));
+        l.push_str(&added(s, x.card_busy_ms));
         l.push('\n');
         l
     };
@@ -1651,7 +1867,7 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
         for x in top {
             let s = &x.sync;
             crate::log!(
-                "  frame {:>5} t={:>7.1}ms d_call={:>6.1}ms (ap={:>5.1} rec={:>5.1} iss={:>5.1} card={:>5.1}) copy_max={:>5.1}ms[{} A={:.1} B={:.1} C={:.1} {}] wire_g={:.1}(max={:.1}) wire_bg={:.1} hold_max={:.1}[{}] tex_mk={:.1} settle={:.1} rb={:.1} wb={:.1} ran={:.1} bg_pace={:.1} sub={:.1}(n={} max={:.1} bef={:.1} rng={:.1} lay={:.1} ex={:.1} dr={:.1}) desc_thr={:.1}(cp={:.1} mk={:.1} o3={:.1} sw={:.1}) pso={:.1}(n={}) rt={:.1}(lk={:.1} rd={:.1} n={} al={}) utm={:.1}(n={} t={}) mem={:.1}(w={:.1}) pr(f={:.1} dx={:.1} o3={:.1})",
+                "  frame {:>5} t={:>7.1}ms d_call={:>6.1}ms (ap={:>5.1} rec={:>5.1} iss={:>5.1} card={:>5.1} busy={:>5.1}) copy_max={:>5.1}ms[{} A={:.1} B={:.1} C={:.1} {}] wire_g={:.1}(max={:.1}) wire_bg={:.1} hold_max={:.1}[{}] tex_mk={:.1} settle={:.1} rb={:.1} wb={:.1} ran={:.1} bg_pace={:.1} sub={:.1}(n={} max={:.1} bef={:.1} rng={:.1} lay={:.1} ex={:.1} dr={:.1}) desc_thr={:.1}(cp={:.1} mk={:.1} o3={:.1} sw={:.1}) pso={:.1}(n={}) rt={:.1}(lk={:.1} rd={:.1} n={} al={}) utm={:.1}(n={} t={}) mem={:.1}(w={:.1}) pr(f={:.1} dx={:.1} o3={:.1})",
                 x.frame,
                 x.t_call_ms,
                 x.d_call_ms,
@@ -1659,6 +1875,7 @@ pub(crate) fn write_sync_report(path: &std::path::Path, first_world: Option<u64>
                 x.rec_ms,
                 x.iss_ms,
                 x.card_lag_ms,
+                x.card_busy_ms,
                 s.copy_max_us as f64 / 1000.0,
                 if s.copy_max_us > 0 { copy_queue_name(s.copy_max_kind) } else { "-" },
                 s.copy_max_a_us as f64 / 1000.0,
@@ -1966,8 +2183,8 @@ mod tests {
         assert_eq!(o.lines().next().unwrap(), header);
         let names: Vec<&str> = header.split('\t').collect();
         assert_eq!((names[0], names[44], names[56], names[57]), ("frame", "rt_ms", "o3_present_ms", "rt_max_call_ms"));
-        assert_eq!(names.len(), 57 + 1 + RT_STAGE_COLUMNS.len() + 7 + GAP_SUMS + 2);
-        assert!(names.contains(&"rt_unpack_ms") && names.contains(&"gap_thr_wait_on") && names.contains(&"gap_pso_wait_ms") && names.contains(&"gap_dstorage_io_ms") && names.contains(&"gap_dstorage_decode_ms") && names.last() == Some(&"wire_game_max_site"));
+        assert_eq!(names.len(), 57 + 1 + RT_STAGE_COLUMNS.len() + 7 + GAP_SUMS + 3);
+        assert!(names.contains(&"rt_unpack_ms") && names.contains(&"gap_thr_wait_on") && names.contains(&"gap_pso_wait_ms") && names.contains(&"gap_dstorage_io_ms") && names.contains(&"gap_dstorage_decode_ms") && names.contains(&"wire_game_max_site") && names.last() == Some(&"card_busy_ms"));
         let d_call = names.iter().position(|n| *n == "d_call_ms").unwrap();
         assert!(s.lines().count() >= 2 && o.lines().count() >= 2);
         for (file, late) in [(&s, true), (&o, false)] {
@@ -2002,5 +2219,92 @@ mod tests {
                 assert_eq!(cells[d_call].parse::<f64>().unwrap() >= 20.0, late, "{l}");
             }
         }
+    }
+
+    #[test]
+    fn card_interval_merges_overlaps_sums_disjoint_and_ignores_degenerate() {
+        let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let tick = (1.0 / ms_per_tick()).round() as u64; // ~1 ms in QPC ticks
+
+        // (a) Overlapping intervals across concurrent queues merge into union (NOT sum),
+        //     including out-of-order late completions after present_called().
+        issuing();
+        let f_overlap = present_called();
+        let base = 500_000 * tick;
+        // Direct queue: [0, 10) ms; async compute queue: [3, 12) ms; RT queue: [8, 15) ms;
+        // contained interval: [4, 7) ms. Sum would be 10+9+7+3 = 29 ms; union is [0, 15) = 15 ms.
+        card_interval(f_overlap, base + 8 * tick, base + 15 * tick); // out of order!
+        card_interval(f_overlap, base, base + 10 * tick);
+        card_interval(f_overlap, base + 3 * tick, base + 12 * tick);
+        card_interval(f_overlap, base + 4 * tick, base + 7 * tick);
+        let got_overlap = card_busy_ms(f_overlap);
+        assert!(
+            (got_overlap - 15.0).abs() < 0.05,
+            "overlapping intervals must merge into 15.0 ms union, got {got_overlap}"
+        );
+
+        // (b) Disjoint intervals sum properly, and a later bridging interval collapses them.
+        issuing();
+        let f_disjoint = present_called();
+        card_interval(f_disjoint, base, base + 4 * tick);
+        card_interval(f_disjoint, base + 10 * tick, base + 16 * tick);
+        card_interval(f_disjoint, base + 20 * tick, base + 22 * tick);
+        let got_disjoint = card_busy_ms(f_disjoint);
+        assert!(
+            (got_disjoint - 12.0).abs() < 0.05,
+            "disjoint intervals 4 + 6 + 2 ms must sum to 12.0 ms, got {got_disjoint}"
+        );
+        // Late interval bridging [0, 4) and [10, 16) via [3, 11) -> [0, 16) + [20, 22) = 18 ms.
+        card_interval(f_disjoint, base + 3 * tick, base + 11 * tick);
+        let got_bridged = card_busy_ms(f_disjoint);
+        assert!(
+            (got_bridged - 18.0).abs() < 0.05,
+            "bridging interval must merge to 18.0 ms union, got {got_bridged}"
+        );
+
+        // (c) Empty / degenerate intervals yield 0.0.
+        issuing();
+        let f_empty = present_called();
+        assert_eq!(card_busy_ms(f_empty), 0.0);
+        card_interval(0, base, base + 5 * tick); // present == 0 ignored
+        assert_eq!(card_busy_ms(0), 0.0);
+        card_interval(f_empty, base + 5 * tick, base + 5 * tick); // end == start ignored
+        card_interval(f_empty, base + 10 * tick, base + 5 * tick); // end < start ignored
+        assert_eq!(card_busy_ms(f_empty), 0.0);
+
+        // Pure helper `merge_intervals` directly tested on degenerate + unsorted input.
+        let mut raw = vec![(20, 10), (5, 5), (10, 20), (15, 25), (30, 35), (1, 10)];
+        merge_intervals(&mut raw);
+        assert_eq!(raw, vec![(1, 25), (30, 35)]);
+
+        // frames.tsv includes `card_busy_ms` column with values for timed frames and `-` for empty.
+        let ft = std::env::temp_dir().join(format!("victory-host-busy-{}.frames.tsv", std::process::id()));
+        write(&ft);
+        let text = std::fs::read_to_string(&ft).unwrap();
+        let _ = std::fs::remove_file(&ft);
+        let mut lines = text.lines().skip(1); // skip comment line
+        let hdr = lines.next().unwrap();
+        assert!(hdr.ends_with("\tcard_busy_ms"), "header: {hdr}");
+        let mut found_overlap = false;
+        let mut found_empty = false;
+        for row in lines {
+            let cols: Vec<&str> = row.split('\t').collect();
+            let fnum: u64 = cols[0].parse().unwrap();
+            let busy_col = *cols.last().unwrap();
+            if fnum == f_overlap {
+                let v: f64 = busy_col.parse().unwrap();
+                assert!((v - 15.0).abs() < 0.05, "frames.tsv row: {row}");
+                found_overlap = true;
+            } else if fnum == f_empty {
+                assert_eq!(busy_col, "-", "empty frame should write `-` in frames.tsv: {row}");
+                found_empty = true;
+            }
+        }
+        assert!(found_overlap && found_empty);
+
+        // Scorecard JSON & markdown include card_busy_ms p50/p90/p99/mean.
+        let (md, json) = score(None);
+        assert!(md.contains("Card busy ms p50 / p90 / p99 / mean"), "{md}");
+        assert!(json.contains("\"card_busy_ms\":") && json.contains("\"p50\":") && json.contains("\"p90\":") && json.contains("\"p99\":") && json.contains("\"mean\":"), "{json}");
     }
 }

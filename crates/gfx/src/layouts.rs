@@ -44,50 +44,20 @@
 //! of the game's last barrier recorded at record time, the old present and read-back barriers,
 //! buffers returned to COMMON at every close.
 
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
+use crate::fxhash::FxMap;
+
 const UNDEF: u32 = u32::MAX;
 /// Sentinel inside [`SubTouch`] meaning "this list has not touched this subresource" (distinct
 /// from `UNDEF = u32::MAX` and every valid `D3D12_BARRIER_LAYOUT` value `0..=31`).
 const UNTOUCHED: u32 = u32::MAX - 1;
-
-#[derive(Default)]
-struct FxHasher(u64);
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-    }
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    #[inline]
-    fn write_u8(&mut self, i: u8) {
-        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
-type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// Whether the model is on: unless `VICTORY_LAYOUTS=0` (read once).
 pub fn on() -> bool {
@@ -114,6 +84,8 @@ static OWN_UNSURE: host::Counter = host::Counter::new("gfx layouts: own moves of
 static NOT_MADE: host::Counter = host::Counter::new("gfx layouts: textures first met at a submission that no creation path told the model of (taken as made in COMMON)");
 static ONE_QUEUE: host::Counter = host::Counter::new("gfx layouts: fix-ups sent before a list behind a queue wait on a texture subresource only its own queue ever touched (its before is the one its queue's earlier lists left)");
 static OWN: host::Counter = host::Counter::new("gfx layouts: texture subresources gfx or stream moved for its own copy and returned (the present, the read-backs)");
+static ORDER_CONTENTIONS: host::Counter = host::Counter::new("gfx layouts: ORDER lock contentions");
+static SIXTH_QUEUE_FIXUPS: host::Counter = host::Counter::new("gfx layouts: 6th-queue (layout moves direct) fixup submissions");
 
 /// A texture's subresource shape: index = mip + slice * mips + plane * mips * slices.
 #[derive(Clone, Copy)]
@@ -1420,8 +1392,10 @@ pub(crate) fn run_across(work: AcrossWork) -> Option<(ID3D12Fence, u64)> {
         host::log!("gfx layouts: a move list's close failed: {e}");
         return None;
     }
+    let cmd: ID3D12CommandList = list.cast().ok()?;
     ACROSS.hit();
-    unsafe { q.ExecuteCommandLists(&[Some(list.cast().ok()?)]) };
+    SIXTH_QUEUE_FIXUPS.hit();
+    unsafe { q.ExecuteCommandLists(&[Some(cmd)]) };
     *v += 1;
     unsafe { q.Signal(&*f, *v) }.ok()?;
     Some((f.clone(), *v))
@@ -1478,7 +1452,18 @@ fn this_device_slow(now: usize) {
 }
 
 pub fn layout_order() -> std::sync::MutexGuard<'static, ()> {
-    ORDER.lock().unwrap_or_else(|p| p.into_inner())
+    match ORDER.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            ORDER_CONTENTIONS.hit();
+            let t0 = std::time::Instant::now();
+            let g = ORDER.lock().unwrap_or_else(|p| p.into_inner());
+            let us = t0.elapsed().as_micros() as u64;
+            host::meter::count("gfx layouts: ORDER lock wait microseconds", us, false);
+            g
+        }
+    }
 }
 
 pub struct OwnMove {
@@ -1665,5 +1650,32 @@ mod unit_tests {
         assert!(t.one_queue(5, 0x1000, 128), "second touch by same queue is alone");
         assert!(!t.one_queue(5, 0x2000, 128), "second queue marks MANY");
         assert!(!t.one_queue(5, 0x1000, 128), "stays MANY");
+    }
+
+    #[test]
+    fn layout_order_records_contention_and_wait_microseconds() {
+        let contentions0 = ORDER_CONTENTIONS.get();
+        let wait_us0 = host::meter::count_total("gfx layouts: ORDER lock wait microseconds");
+
+        let guard = layout_order();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            let _g = layout_order();
+        });
+        rx.recv().unwrap();
+        // Hold ORDER long enough for the spawned thread to hit `TryLockError::WouldBlock` and block.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        drop(guard);
+        handle.join().unwrap();
+
+        assert!(
+            ORDER_CONTENTIONS.get() >= contentions0 + 1,
+            "expected ORDER contention counter to increment"
+        );
+        assert!(
+            host::meter::count_total("gfx layouts: ORDER lock wait microseconds") > wait_us0,
+            "expected ORDER lock wait microseconds to be recorded"
+        );
     }
 }

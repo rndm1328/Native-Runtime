@@ -154,6 +154,8 @@ pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_vo
                 crate::states::read(this, sr, D3D12_RESOURCE_STATE_COPY_SOURCE.0);
                 crate::states::write(this, dr, D3D12_RESOURCE_STATE_COPY_DEST.0);
                 crate::writers::touch(r, dr);
+                crate::invalidate_twin_state(this, dr as usize);
+                crate::clear_twin_dsw_leave(this, sr as usize);
                 crate::note_list_alias_command(this, sr as usize, D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32);
                 crate::note_list_alias_command(this, dr as usize, D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32);
                 if !crate::depth_alias::is_tracked(dr as usize) {
@@ -179,8 +181,7 @@ pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, ds
     // texture's recorded layout and whether it has a twin (lane H: did the twin's sync back
     // come first).
     if dst == src {
-        SELF_COPIES.hit();
-        if SELF_COPIES.get() <= 8 {
+        if SELF_COPIES.hit() <= 8 {
             host::log!("gfx: a copy of {dst:p} onto itself, flags {flags:#x} (left out): recorded layout {:?}, twin {}", crate::texture_layout(dst), crate::twin::of(real_of(dst) as usize).is_some());
         }
         return;
@@ -206,6 +207,8 @@ pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, ds
         crate::states::read(this, sr, D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         crate::states::write(this, dr, D3D12_RESOURCE_STATE_COPY_DEST.0);
         crate::writers::touch(r, dr);
+        crate::invalidate_twin_state(this, dr as usize);
+        crate::clear_twin_dsw_leave(this, sr as usize);
         (v.CopyResource)(r, dr, sr);
     }
 }

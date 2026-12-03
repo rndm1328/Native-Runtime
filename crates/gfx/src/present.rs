@@ -819,9 +819,9 @@ enum Late {
 static LATE_MOVED: host::Counter = host::Counter::new("gfx: late frame-event waits returned at once, the interval grid moved to now (VICTORY_LATE_FRAME=1)");
 
 /// `VICTORY_LATE_FRAME=1|0`: when enabled, a frame-event wait that comes after its boundary
-/// returns at once and restarts the interval grid at `now` (`pace`). Defaults to `false` at stock
-/// 30 fps (every wait held to the next boundary) and `true` whenever `VICTORY_FPS` is active or
-/// the interval is `<= 20 ms` (preventing 60->30 fps double-buffer cadence cliffs).
+/// returns at once and restarts the interval grid at `now` (`pace`). Defaults to `false` across
+/// all frame rates (every wait held to the next boundary unless explicitly opted in; defaulting it
+/// on under `VICTORY_FPS` crashed at world entry).
 fn late_override() -> Option<bool> {
     static OVR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *OVR.get_or_init(|| match std::env::var("VICTORY_LATE_FRAME").ok().as_deref().map(str::trim) {
@@ -831,11 +831,8 @@ fn late_override() -> Option<bool> {
     })
 }
 
-fn late_enabled(override_val: Option<bool>, fps_active: bool, len_us: u64) -> bool {
-    if let Some(v) = override_val {
-        return v;
-    }
-    fps_active || (len_us > 0 && len_us <= 20_000)
+fn late_enabled(override_val: Option<bool>, _fps_active: bool, _len_us: u64) -> bool {
+    override_val.unwrap_or(false)
 }
 
 fn late_on(len_us: u64) -> bool {
@@ -1611,12 +1608,14 @@ fn vsync_late_frame_and_waitable_policies_scale_for_60_120_and_unlocked() {
     assert_eq!(present_args(VsyncMode::On, true, true), (1, DXGI_PRESENT(0)));
     assert_eq!(present_args(VsyncMode::Off, false, true), (0, DXGI_PRESENT_ALLOW_TEARING));
 
-    // Late-frame re-anchoring defaults off at stock 30 fps, on for <=20 ms or VICTORY_FPS, and respects overrides.
+    // Late-frame re-anchoring defaults off everywhere (including VICTORY_FPS and <=20 ms) and respects overrides.
     assert!(!late_enabled(None, false, 33_333));
-    assert!(late_enabled(None, false, 16_667));
-    assert!(late_enabled(None, true, 33_333));
+    assert!(!late_enabled(None, false, 16_667));
+    assert!(!late_enabled(None, true, 33_333));
+    assert!(!late_enabled(None, true, 16_667));
     assert!(!late_enabled(Some(false), true, 16_667));
     assert!(late_enabled(Some(true), false, 33_333));
+    assert!(late_enabled(Some(true), true, 16_667));
 
     // Waitable drain timeout scales down below 16 ms for 120/240 fps and is 0 when unlocked+immediate.
     assert_eq!(waitable_cap_ms(33_333, INFINITE, false), 33);

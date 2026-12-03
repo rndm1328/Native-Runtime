@@ -321,6 +321,13 @@ static PLACED_2D_REUSED: host::Counter = host::Counter::new("stream: 2D streamed
 static PRE_HEAP_MADE: host::Counter = host::Counter::new("stream: shared texture heaps made off wire_lock via Pre::Heap (small/placed)");
 static FINISH_HEAP_OFFLOCK: host::Counter = host::Counter::new("stream: texture tile heaps made off wire_lock before convert_batch finish");
 static HEAP_RACE_SAVED: host::Counter = host::Counter::new("stream: duplicate off-lock CreateHeap calls avoided by single-flight re-check");
+static RETIRE_MARKS_COALESCED: host::Counter = host::Counter::new("stream: retire entries sharing a coalesced card mark");
+static SLOT_RECYCLER_HIT_SYNC: host::Counter = host::Counter::new("stream: sync copy slots served from off-lock SlotRecycler");
+static SLOT_RECYCLER_HIT_TEX: host::Counter = host::Counter::new("stream: tex copy slots served from off-lock SlotRecycler");
+static SLOT_FALLBACK_SYNC_RESET: host::Counter = host::Counter::new("stream: SlotRecycler misses on sync queue falling back to inline Reset under wire lock");
+static SLOT_FALLBACK_SYNC_CREATE: host::Counter = host::Counter::new("stream: SlotRecycler misses on sync queue falling back to inline Create under wire lock");
+static SLOT_FALLBACK_TEX_RESET: host::Counter = host::Counter::new("stream: SlotRecycler misses on tex queue falling back to inline Reset under wire lock");
+static SLOT_FALLBACK_TEX_CREATE: host::Counter = host::Counter::new("stream: SlotRecycler misses on tex queue falling back to inline Create under wire lock");
 
 /// Which shared card-heap pool an off-lock `CreateHeap` serves (indexes `wire`'s single-flight
 /// serializer so at most one thread per kind creates a 64 MiB heap at a time).
@@ -1267,6 +1274,42 @@ struct UnmapQueue {
     pending_tex: u64,
 }
 
+/// Retire entries produced during the current `wire_lock` hold, waiting to share a single
+/// `gfx::card_mark()` minted once at `D3dCard::flush_hold_marks()` (called in `WireGuard::drop`
+/// before releasing `LIVE`, and at the start of `reclaim()`).
+///
+/// Invariants:
+/// 1. Every `mem::clear_home` / unmap runs BEFORE its retire entry is staged here, so the mark
+///    taken at `flush_hold_marks()` is strictly after every home clear and unmap.
+/// 2. Staged entries are not visible in `retire_*` until `flush_hold_marks()` stamps them with a
+///    `CardMark`, so `reclaim()` never consumes an entry before its mark exists.
+/// 3. One mark taken at or after a set of frees makes every entry wait at least as long as a
+///    per-entry mark (never shorter).
+#[derive(Default)]
+struct HoldRetire {
+    tiles: Vec<(FenceVals, bool, Run)>,
+    pages: Vec<(u64, Run)>,
+    small: Vec<(FenceVals, Run)>,
+    placed: Vec<(FenceVals, Run)>,
+    reserved: Vec<(FenceVals, ReservedKey, ID3D12Resource)>,
+}
+
+impl HoldRetire {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+            && self.pages.is_empty()
+            && self.small.is_empty()
+            && self.placed.is_empty()
+            && self.reserved.is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.tiles.len() + self.pages.len() + self.small.len() + self.placed.len() + self.reserved.len()
+    }
+}
+
 pub struct D3dCard {
     /// Descriptions answered "there already" (`Known`), dropped when the texture at their
     /// address is made, made anew or dropped.
@@ -1418,6 +1461,13 @@ pub struct D3dCard {
     /// Window tiles' card memory given back once the copy queue passes a value and the card is
     /// past every game list recorded before (they may read the tiles).
     retire_pages: VecDeque<(u64, gfx::CardMark, Run)>,
+    /// Retire entries accumulated during the current `wire_lock` hold, stamped together with one
+    /// shared `gfx::CardMark` at `flush_hold_marks()`.
+    hold_retire: HoldRetire,
+    #[cfg(test)]
+    hold_marks_minted: u64,
+    #[cfg(test)]
+    hold_entries_coalesced: u64,
     /// Lazy 64 MiB reserved scratch buffer for card-to-card window tile compaction (0 VRAM).
     compact_buf: Option<ID3D12Resource>,
     /// Last steady-state compaction check (`VICTORY_HEAP_COMPACT=1`).
@@ -3120,7 +3170,7 @@ impl D3dCard {
 
         let has_tex = tex.is_some();
         let slot_recycler = SlotRecycler::new(device.clone(), has_tex);
-        Ok(D3dCard { sub, tex, unmap, tile_buf: Vec::new(), sync_waited_tex: 0, sync_waited_unmap: 0, sync_gpu_waited_tex: 0, sync_gpu_waited_unmap: 0, staging_last_over1: None, staging_idle_grace: std::time::Duration::from_secs(10), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, reserved_seen: HashMap::new(), open: None, batched: 0, open_wait: false, open_class: 0, open_tiles: 0, open_since: None, open_res: Vec::new(), open_win_tiles: Vec::new(), open_win_parts: Vec::new(), open_unknown: false, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_by_base_tile: HashMap::new(), evicted_pending: Vec::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), tex_chunk_live: Vec::new(), tex_chunk_items: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), last_page_chunk: None, urgent_gate, page_queue: Vec::new(), retire_pages: VecDeque::new(), compact_buf: None, last_compact: None, last_empty_compact: None, compact_turn: false, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_fits_cache: HashMap::new(), small_ok: small_on(), placed_tiles: Runs::new(TILE_CHUNK), placed_heaps: Vec::new(), placed_fits_cache: HashMap::new(), placed_ok: placed_on(), shape_cache: HashMap::new(), tiling_cache: HashMap::new(), mapped_seen: [0; 3], stale_jobs: 0, #[cfg(test)] heaps_inline: std::sync::atomic::AtomicU64::new(0), retire_small: VecDeque::new(), retire_placed: VecDeque::new(), known: Known::default(), slot_recycler, dropper: Dropper::new() })
+        Ok(D3dCard { sub, tex, unmap, tile_buf: Vec::new(), sync_waited_tex: 0, sync_waited_unmap: 0, sync_gpu_waited_tex: 0, sync_gpu_waited_unmap: 0, staging_last_over1: None, staging_idle_grace: std::time::Duration::from_secs(10), retire_reserved: VecDeque::new(), free_reserved: HashMap::new(), free_reserved_order: VecDeque::new(), free_reserved_count: 0, reserved_seen: HashMap::new(), open: None, batched: 0, open_wait: false, open_class: 0, open_tiles: 0, open_since: None, open_res: Vec::new(), open_win_tiles: Vec::new(), open_win_parts: Vec::new(), open_unknown: false, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_by_base_tile: HashMap::new(), evicted_pending: Vec::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), tex_chunk_live: Vec::new(), tex_chunk_items: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), last_page_chunk: None, urgent_gate, page_queue: Vec::new(), retire_pages: VecDeque::new(), hold_retire: HoldRetire::default(), #[cfg(test)] hold_marks_minted: 0, #[cfg(test)] hold_entries_coalesced: 0, compact_buf: None, last_compact: None, last_empty_compact: None, compact_turn: false, compacting: false, small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_fits_cache: HashMap::new(), small_ok: small_on(), placed_tiles: Runs::new(TILE_CHUNK), placed_heaps: Vec::new(), placed_fits_cache: HashMap::new(), placed_ok: placed_on(), shape_cache: HashMap::new(), tiling_cache: HashMap::new(), mapped_seen: [0; 3], stale_jobs: 0, #[cfg(test)] heaps_inline: std::sync::atomic::AtomicU64::new(0), retire_small: VecDeque::new(), retire_placed: VecDeque::new(), known: Known::default(), slot_recycler, dropper: Dropper::new() })
     }
 
     pub(crate) fn urgent_gate(&self) -> std::sync::Arc<crate::submit::UrgentGate> {
@@ -3356,6 +3406,7 @@ impl D3dCard {
     fn new_slot(&mut self) -> windows::core::Result<Slot> {
         self.reclaim();
         if let Some(s) = self.slot_recycler.pop_ready(false) {
+            SLOT_RECYCLER_HIT_SYNC.hit();
             self.slot_recycler.ensure_depth(false, self.slots.len());
             return Ok(s);
         }
@@ -3365,6 +3416,7 @@ impl D3dCard {
             if !s.held.is_empty() {
                 self.dropper.send_many(std::mem::take(&mut s.held));
             }
+            SLOT_FALLBACK_SYNC_RESET.hit();
             let t = std::time::Instant::now();
             let res = unsafe {
                 s.alloc.Reset()?;
@@ -3375,6 +3427,7 @@ impl D3dCard {
             self.slot_recycler.ensure_depth(false, self.slots.len());
             return Ok(s);
         }
+        SLOT_FALLBACK_SYNC_CREATE.hit();
         let t = std::time::Instant::now();
         let s = create_copy_slot(&self.device, false)?;
         host::meter::count("stream: microseconds in slot alloc/list Reset or Create (under the wire lock)", t.elapsed().as_micros() as u64, false);
@@ -3394,6 +3447,7 @@ impl D3dCard {
             s
         } else {
             let mut s = if let Some(s) = slot_recycler.pop_ready(true) {
+                SLOT_RECYCLER_HIT_TEX.hit();
                 slot_recycler.ensure_depth(true, tq.slots.len());
                 s
             } else {
@@ -3403,6 +3457,7 @@ impl D3dCard {
                     if !s.held.is_empty() {
                         dropper.send_many(std::mem::take(&mut s.held));
                     }
+                    SLOT_FALLBACK_TEX_RESET.hit();
                     let tm = std::time::Instant::now();
                     let res = unsafe {
                         s.alloc.Reset()?;
@@ -3412,6 +3467,7 @@ impl D3dCard {
                     res?;
                     s
                 } else {
+                    SLOT_FALLBACK_TEX_CREATE.hit();
                     let tm = std::time::Instant::now();
                     let s = create_copy_slot(device, true)?;
                     host::meter::count("stream: microseconds in slot alloc/list Reset or Create (under the wire lock)", tm.elapsed().as_micros() as u64, false);
@@ -4058,6 +4114,9 @@ impl D3dCard {
     /// handed to `self.dropper` so `IUnknown::Release()` never runs under `wire_lock`.
     fn reclaim(&mut self) {
         let t = std::time::Instant::now();
+        // Stamp any retire entries produced earlier in this lock hold with one shared `CardMark`
+        // before inspecting or draining the retire queues (no entry is consumable without a mark).
+        self.flush_hold_marks();
         // If `q_unmap` has un-signalled NULL unmaps and the oldest retirement entry has already
         // passed its card mark and is actually ready to reclaim once `q_unmap` signals, emit one
         // coalesced signal (avoids chopping `q_unmap` with barriers while CardMarks are still live).
@@ -4231,7 +4290,8 @@ impl D3dCard {
     /// Proactive periodic reclaim invoked by `wire`'s maintainer thread under `try_lock` so
     /// evacuated heaps return to Windows promptly even when streaming goes quiet.
     pub(crate) fn tick_reclaim(&mut self) {
-        let any = !self.retire.is_empty()
+        let any = !self.hold_retire.is_empty()
+            || !self.retire.is_empty()
             || !self.retire_pages.is_empty()
             || !self.retire_small.is_empty()
             || !self.retire_placed.is_empty()
@@ -4620,20 +4680,75 @@ impl D3dCard {
         }
     }
 
+    /// Stamp every retire entry staged during the current `wire_lock` hold with one shared
+    /// `gfx::CardMark` and move them into their real retire queues. Safe because every
+    /// `mem::clear_home` and tile unmap in this hold ran before this mark is taken, so sharing one
+    /// later mark can only make entries wait as long or longer (never shorter).
+    pub(crate) fn flush_hold_marks(&mut self) {
+        if self.flush_hold_marks_from(gfx::card_mark) {
+            #[cfg(test)]
+            {
+                self.hold_marks_minted += 1;
+            }
+        }
+    }
+
+    fn flush_hold_marks_from(&mut self, make_mark: impl FnOnce() -> gfx::CardMark) -> bool {
+        let n = self.hold_retire.len();
+        if n == 0 {
+            return false;
+        }
+        let mark = make_mark();
+        if n > 1 {
+            let extra = (n - 1) as u64;
+            RETIRE_MARKS_COALESCED.add(extra);
+            #[cfg(test)]
+            {
+                self.hold_entries_coalesced += extra;
+            }
+        }
+        for (fences, tile, run) in self.hold_retire.tiles.drain(..) {
+            self.retire.push_back((fences, mark.clone(), tile, run));
+        }
+        for (val, run) in self.hold_retire.pages.drain(..) {
+            self.retire_pages.push_back((val, mark.clone(), run));
+        }
+        for (fences, run) in self.hold_retire.small.drain(..) {
+            self.retire_small.push_back((fences, mark.clone(), run));
+        }
+        for (fences, run) in self.hold_retire.placed.drain(..) {
+            self.retire_placed.push_back((fences, mark.clone(), run));
+        }
+        for (fences, key, res) in self.hold_retire.reserved.drain(..) {
+            self.retire_reserved.push_back((fences, mark.clone(), key, res));
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_hold_retire(&self) -> bool {
+        !self.hold_retire.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_marks_minted(&self) -> u64 {
+        self.hold_marks_minted
+    }
+
     /// A tile run given back after every copy queue that touched it has passed its fence and
     /// every list of the game's recorded so far has run (they may read the tiles). Staging runs
     /// wait on `retire_uploads` for the copy queue only so upload memory returns promptly.
     #[cfg(test)]
     fn retire_run(&mut self, tile: bool, run: Run) {
         if tile {
-            self.retire.push_back((FenceVals { sync: self.value + 1, tex: 0, unmap: 0 }, gfx::card_mark(), tile, run));
+            self.hold_retire.tiles.push((FenceVals { sync: self.value + 1, tex: 0, unmap: 0 }, tile, run));
         } else {
             self.retire_uploads.push_back((self.value + 1, run));
         }
     }
 
     fn retire_tile_fences(&mut self, fences: FenceVals, run: Run) {
-        self.retire.push_back((fences, gfx::card_mark(), true, run));
+        self.hold_retire.tiles.push((fences, true, run));
     }
 
     /// A card resource of ours let go: kept to the copy queue's next fence (`dropped`) and until
@@ -5668,8 +5783,8 @@ impl D3dCard {
                     retire_fences.sync = retire_fences.sync.max(self.value + 1);
                 }
             }
-            if self.retire_reserved.len() < MAX_RESERVED_POOL {
-                self.retire_reserved.push_back((retire_fences, gfx::card_mark(), reserved_key(&t.desc), t.res));
+            if self.retire_reserved.len() + self.hold_retire.reserved.len() < MAX_RESERVED_POOL {
+                self.hold_retire.reserved.push((retire_fences, reserved_key(&t.desc), t.res));
             } else {
                 self.let_go(t.res);
             }
@@ -5683,10 +5798,10 @@ impl D3dCard {
             self.let_go(t.res);
         }
         if let Some(run) = t.small {
-            self.retire_small.push_back((retire_fences, gfx::card_mark(), run));
+            self.hold_retire.small.push((retire_fences, run));
         }
         if let Some(run) = t.placed {
-            self.retire_placed.push_back((retire_fences, gfx::card_mark(), run));
+            self.hold_retire.placed.push((retire_fences, run));
         }
         for (sub, runs) in t.heaps {
             self.tex_index_remove(va, TexSlot::Std(sub), &runs);
@@ -6449,13 +6564,13 @@ impl D3dCard {
                     t.last_sync_val = t.last_sync_val.max(val);
                 }
             }
-            if self.retire_reserved.len() < MAX_RESERVED_POOL {
-                self.retire_reserved.push_back((retire_fences, gfx::card_mark(), reserved_key(&m.desc), m.dst));
+            if self.retire_reserved.len() + self.hold_retire.reserved.len() < MAX_RESERVED_POOL {
+                self.hold_retire.reserved.push((retire_fences, reserved_key(&m.desc), m.dst));
             } else {
                 self.let_go(m.dst);
             }
             for old in m.old_runs {
-                self.retire.push_back((retire_fences, gfx::card_mark(), true, old));
+                self.hold_retire.tiles.push((retire_fences, true, old));
             }
         }
         // Keep `evac` chunks marked `draining` across bounded micro-slices so new allocations
@@ -6575,7 +6690,7 @@ impl D3dCard {
                 w.index_remove(old_run.0, tile);
                 w.index_add(new_run.0, tile);
                 w.runs.insert(tile, new_run);
-                self.retire_pages.push_back((val, gfx::card_mark(), old_run));
+                self.hold_retire.pages.push((val, old_run));
                 total_moved += 1;
             }
         }
@@ -6604,12 +6719,16 @@ impl D3dCard {
         let tile = crate::pool::TILE;
         let staging_waiting: u64 = self.retire_uploads.iter().map(|r| r.1 .2).sum::<u64>()
             + self.tex.as_ref().map_or(0, |tq| tq.retire_uploads.iter().map(|r| r.1 .2).sum::<u64>());
+        let hold_tex: u64 = self.hold_retire.tiles.iter().map(|r| r.2 .2).sum();
+        let hold_win: u64 = self.hold_retire.pages.iter().map(|r| r.1 .2).sum();
+        let hold_small: u64 = self.hold_retire.small.iter().map(|r| r.1 .2).sum();
+        let hold_placed: u64 = self.hold_retire.placed.iter().map(|r| r.1 .2).sum();
         // (held, free) of a kind; (waiting, of them past the copy fence: on a card mark) of its queue.
         let kinds: [(&'static str, &Runs, u64, (u64, u64)); 5] = [
-            ("textures", &self.tiles, tile, self.retire.iter().fold((0, 0), |a, r| (a.0 + r.3 .2, a.1 + if r.0.passed(sync_done, tex_done, unmap_done) && !r.1.passed() { r.3 .2 } else { 0 }))),
-            ("window", &self.page_tiles, tile, self.retire_pages.iter().fold((0, 0), |a, r| (a.0 + r.2 .2, a.1 + if r.0 <= sync_done && !r.1.passed() { r.2 .2 } else { 0 }))),
-            ("small textures", &self.small_tiles, 4096, self.retire_small.iter().fold((0, 0), |a, r| (a.0 + r.2 .2, a.1 + if r.0.passed(sync_done, tex_done, unmap_done) && !r.1.passed() { r.2 .2 } else { 0 }))),
-            ("placed textures", &self.placed_tiles, tile, self.retire_placed.iter().fold((0, 0), |a, r| (a.0 + r.2 .2, a.1 + if r.0.passed(sync_done, tex_done, unmap_done) && !r.1.passed() { r.2 .2 } else { 0 }))),
+            ("textures", &self.tiles, tile, self.retire.iter().fold((hold_tex, 0), |a, r| (a.0 + r.3 .2, a.1 + if r.0.passed(sync_done, tex_done, unmap_done) && !r.1.passed() { r.3 .2 } else { 0 }))),
+            ("window", &self.page_tiles, tile, self.retire_pages.iter().fold((hold_win, 0), |a, r| (a.0 + r.2 .2, a.1 + if r.0 <= sync_done && !r.1.passed() { r.2 .2 } else { 0 }))),
+            ("small textures", &self.small_tiles, 4096, self.retire_small.iter().fold((hold_small, 0), |a, r| (a.0 + r.2 .2, a.1 + if r.0.passed(sync_done, tex_done, unmap_done) && !r.1.passed() { r.2 .2 } else { 0 }))),
+            ("placed textures", &self.placed_tiles, tile, self.retire_placed.iter().fold((hold_placed, 0), |a, r| (a.0 + r.2 .2, a.1 + if r.0.passed(sync_done, tex_done, unmap_done) && !r.1.passed() { r.2 .2 } else { 0 }))),
             ("staging", &staging.uploads, 1, (staging_waiting, 0)),
         ];
         for (kind, runs, unit, (waiting, on_mark)) in kinds {
@@ -7505,7 +7624,7 @@ impl Card for D3dCard {
         set_filled(filled, tile, false);
         WINDOW_TILES_BACK.hit();
         self.on_card -= crate::pool::TILE;
-        self.retire_pages.push_back((self.value + 1, gfx::card_mark(), run));
+        self.hold_retire.pages.push((self.value + 1, run));
     }
 
     fn tile_unmapped(&mut self, tile_va: u64) -> Vec<u64> {
@@ -8302,6 +8421,7 @@ mod tests {
         // Described again at another format family: the old one dropped, its run retired.
         let d2 = D3D12_RESOURCE_DESC1 { Format: DXGI_FORMAT_R16_UNORM, ..d };
         card.texture(va, &d2, &mut |_, _| { ids += 1; ids });
+        card.flush_hold_marks();
         assert_eq!(card.retire_small.len(), 1, "the old run retired");
         let big = va + 0x40000;
         let d3 = D3D12_RESOURCE_DESC1 { Width: 1024, Height: 1024, MipLevels: 1, ..d };
@@ -9219,6 +9339,7 @@ mod fill_tests {
         assert!(card.textures[&va1].reserved);
         assert_eq!(card.tiling_cache.len(), 1, "first reserved texture caches GetResourceTiling result");
         card.drop_texture(va1);
+        card.flush_hold_marks();
         assert_eq!(card.retire_reserved.len(), 1);
         // Advance copy fence past retire point and reclaim.
         card.value += 1;
@@ -10229,6 +10350,7 @@ mod fill_tests {
             assert!(used_before > 0);
             card.drop_texture(va_cube);
             card.drop_texture(va_vol);
+            card.flush_hold_marks();
             assert_eq!(card.retire_placed.len(), 2, "[{label}] both placed runs queued for retire");
             wait_idle(&mut card);
             card.reclaim();
@@ -10568,6 +10690,7 @@ mod fill_tests {
 
         // Dropping the placed 2D texture retires its placed run cleanly without any UpdateTileMappings.
         card.drop_texture(va_single_mip);
+        card.flush_hold_marks();
         assert_eq!(card.retire_placed.len(), 1);
         mem::clear_home(0, 0);
     }
@@ -11388,5 +11511,204 @@ mod fill_tests {
         unsafe { fence.Signal(1) }.unwrap();
         pacer.wait_for_headroom_for(false, || {});
         assert_eq!(pacer.in_flight_count(), 0);
+    }
+
+    /// WS5.1 Step 1: multiple retire entries queued within one hold (across reserved shells,
+    /// placed textures, texture tile runs, and window pages) mint **exactly one** `CardMark`,
+    /// share that exact `CardMark` state, cannot be reclaimed before `flush_hold_marks()` or
+    /// before the shared mark passes, and reclaim together once it passes.
+    #[test]
+    fn hold_retire_coalesces_to_one_card_mark_and_blocks_reclaim_until_flushed_and_passed() {
+        use super::tests::{wait_idle, WINDOW_TESTS};
+        let _one = WINDOW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = crate::testdev::warp();
+        let mut card = D3dCard::new(dev, |_, _| {}).unwrap();
+        let va1 = 0x7770_0000_0000u64;
+        let va2 = va1 + 0x0200_0000;
+        let va_placed = va1 + 0x0400_0000;
+        let d_res = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 4,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        let d_cube = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 128,
+            Height: 128,
+            DepthOrArraySize: 6,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        let mut ids = 0u64;
+        card.texture(va1, &d_res, &mut |_, _| { ids += 1; ids });
+        card.texture(va2, &d_res, &mut |_, _| { ids += 1; ids });
+        card.texture(va_placed, &d_cube, &mut |_, _| { ids += 1; ids });
+        assert!(card.textures[&va1].reserved && card.textures[&va2].reserved);
+        assert!(card.textures[&va_placed].placed.is_some());
+
+        let r1 = card.tile_run(1).unwrap()[0];
+        let r2 = card.tile_run(1).unwrap()[0];
+        let coalesced_before = RETIRE_MARKS_COALESCED.get();
+
+        // Queue 5 retire entries across 3 distinct queues in one hold: NO mark minted yet, and
+        // NO entry is visible in any real retire queue.
+        card.drop_texture(va1);
+        card.drop_texture(va2);
+        card.drop_texture(va_placed);
+        card.retire_tile_fences(FenceVals::default(), r1);
+        card.retire_tile_fences(FenceVals::default(), r2);
+
+        assert_eq!(card.hold_marks_minted, 0, "no card_mark called while entries are staged");
+        assert!(card.retire.is_empty(), "tile runs must not enter retire queue before flush_hold_marks");
+        assert!(card.retire_reserved.is_empty(), "reserved shells must not enter retire queue before flush_hold_marks");
+        assert!(card.retire_placed.is_empty(), "placed runs must not enter retire queue before flush_hold_marks");
+        assert_eq!(card.hold_retire.len(), 5);
+
+        // Flush once with a controllable `CardMark`: factory must be invoked exactly ONCE.
+        let (mark, pass) = gfx::card_mark_until();
+        let mut mark_calls = 0usize;
+        card.flush_hold_marks_from(|| {
+            mark_calls += 1;
+            mark
+        });
+        assert_eq!(mark_calls, 1, "all 5 entries in one hold must mint exactly 1 CardMark");
+        assert!(card.hold_retire.is_empty());
+        assert_eq!(card.hold_entries_coalesced, 4);
+        assert!(RETIRE_MARKS_COALESCED.get() >= coalesced_before + 4);
+        assert_eq!(card.retire_reserved.len(), 2);
+        assert_eq!(card.retire_placed.len(), 1);
+        assert_eq!(card.retire.len(), 2);
+
+        // Even once all copy fences finish, nothing reclaims while the shared mark has not passed.
+        wait_idle(&mut card);
+        card.reclaim();
+        assert_eq!(card.retire_reserved.len(), 2, "reserved shells wait for shared mark");
+        assert_eq!(card.retire_placed.len(), 1, "placed run waits for shared mark");
+        assert_eq!(card.retire.len(), 2, "tile runs wait for shared mark");
+        assert!(card.tiles.free_now() < card.tiles.held());
+
+        // Passing the single mark flips every entry across all queues simultaneously.
+        pass();
+        assert!(card.retire_reserved.iter().all(|e| e.1.passed()), "reserved entries share the same mark");
+        assert!(card.retire_placed.iter().all(|e| e.1.passed()), "placed entry shares the same mark");
+        assert!(card.retire.iter().all(|e| e.1.passed()), "tile entries share the same mark");
+
+        card.reclaim();
+        assert!(card.retire_reserved.is_empty());
+        assert!(card.retire_placed.is_empty());
+        assert!(card.retire.is_empty());
+        assert_eq!(card.free_reserved_count, 2);
+        assert_eq!(card.tiles.free_now(), card.tiles.held());
+        assert_eq!(card.placed_tiles.free_now(), card.placed_tiles.held());
+        mem::clear_home(0, 0);
+    }
+
+    /// WS5.1 Step 1 invariant check: `mem::clear_home` always completes strictly BEFORE the
+    /// coalesced `CardMark` is minted, and calling `reclaim()` directly auto-flushes staged entries
+    /// with a single mark.
+    #[test]
+    fn clear_home_runs_before_hold_card_mark_is_minted_and_reclaim_flushes_staged() {
+        use super::tests::WINDOW_TESTS;
+        let _one = WINDOW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = crate::testdev::warp();
+        let mut card = D3dCard::new(dev, |_, _| {}).unwrap();
+        let va1 = 0x7780_0000_0000u64;
+        let va2 = va1 + 0x0200_0000;
+        let va3 = va1 + 0x0400_0000;
+        let d = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 4,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        let mut ids = 0u64;
+        card.texture(va1, &d, &mut |_, _| { ids += 1; ids });
+        card.texture(va2, &d, &mut |_, _| { ids += 1; ids });
+        assert!(mem::home(va1).is_some() && mem::home(va2).is_some());
+
+        card.drop_texture(va1);
+        card.drop_texture(va2);
+        assert!(mem::home(va1).is_none() && mem::home(va2).is_none(), "homes cleared before any mark is taken");
+        assert_eq!(card.hold_marks_minted, 0);
+        assert!(card.retire_reserved.is_empty());
+
+        let mut verified_before_mark = false;
+        card.flush_hold_marks_from(|| {
+            assert!(mem::home(va1).is_none(), "va1 home must be cleared before mark mint");
+            assert!(mem::home(va2).is_none(), "va2 home must be cleared before mark mint");
+            verified_before_mark = true;
+            gfx::card_mark()
+        });
+        assert!(verified_before_mark);
+        assert_eq!(card.retire_reserved.len(), 2);
+
+        // Calling `reclaim()` directly while entries are staged flushes them with exactly 1 mark.
+        card.texture(va3, &d, &mut |_, _| { ids += 1; ids });
+        assert!(mem::home(va3).is_some());
+        card.drop_texture(va3);
+        assert!(mem::home(va3).is_none());
+        assert_eq!(card.hold_marks_minted, 0);
+        card.reclaim();
+        assert_eq!(card.hold_marks_minted, 1, "reclaim() must flush staged entries with 1 mark");
+        assert!(card.hold_retire.is_empty());
+        // Flushing an empty staging buffer must not mint another mark.
+        card.flush_hold_marks();
+        assert_eq!(card.hold_marks_minted, 1);
+        mem::clear_home(0, 0);
+    }
+
+    /// I3: `SlotRecycler` fallback counters record inline `Create` misses under `wire_lock` when
+    /// the ready pools are drained, and hit counters record ready-pool hits once refilled.
+    #[test]
+    fn slot_recycler_counters_track_hits_and_inline_fallbacks() {
+        let dev = crate::testdev::warp();
+        let mut card = D3dCard::new(dev, |_, _| {}).unwrap();
+
+        // Drain pre-seeded slots once so both `ready_sync` and `ready_tex` start empty.
+        card.slot_recycler.drain();
+        let sync_create_before = SLOT_FALLBACK_SYNC_CREATE.get();
+        let s_sync = card.new_slot().unwrap();
+        assert!(SLOT_FALLBACK_SYNC_CREATE.get() > sync_create_before, "sync miss must increment inline Create counter");
+        drop(s_sync);
+
+        let has_tex = card.tex.is_some();
+        if has_tex {
+            let tex_create_before = SLOT_FALLBACK_TEX_CREATE.get();
+            let s_tex = card.slot_tex(OpenTouch::Unknown).unwrap();
+            assert!(SLOT_FALLBACK_TEX_CREATE.get() > tex_create_before, "tex miss must increment inline Create counter");
+            drop(s_tex);
+        }
+
+        // Wait for `ensure_depth`'s off-lock background creations to populate `ready_sync` (and
+        // `ready_tex` when enabled), then confirm pops increment the ready-pool hit counters.
+        let t = std::time::Instant::now();
+        while card.slot_recycler.ready_sync.lock().unwrap().is_empty()
+            || (has_tex && card.slot_recycler.ready_tex.lock().unwrap().is_empty())
+        {
+            assert!(t.elapsed().as_secs() < 5, "SlotRecycler did not refill ready pools");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let sync_hit_before = SLOT_RECYCLER_HIT_SYNC.get();
+        let _s_hit = card.new_slot().unwrap();
+        assert!(SLOT_RECYCLER_HIT_SYNC.get() > sync_hit_before, "ready pop must increment sync hit counter");
+        if has_tex {
+            let tex_hit_before = SLOT_RECYCLER_HIT_TEX.get();
+            let _t_hit = card.slot_tex(OpenTouch::Unknown).unwrap();
+            assert!(SLOT_RECYCLER_HIT_TEX.get() > tex_hit_before, "ready pop must increment tex hit counter");
+        }
     }
 }

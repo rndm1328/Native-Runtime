@@ -5,10 +5,54 @@
 //! translation settings.
 
 use std::ffi::c_void;
-use windows::core::Interface;
+use windows::core::{Interface, BOOL};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+};
 use windows::Win32::Graphics::Dxgi::*;
+
+/// DirectX 12 Agility SDK 1.618–1.621 retail feature enum values (`d3d12.h`), not yet exposed
+/// in `windows 0.62.2`.
+pub(crate) const D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT: D3D12_FEATURE = D3D12_FEATURE(54);
+pub(crate) const D3D12_FEATURE_ASYNC_COMMANDS: D3D12_FEATURE = D3D12_FEATURE(63);
+pub(crate) const D3D12_FEATURE_D3D12_OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
+pub(crate) const D3D12_FEATURE_UAV_OF_DEPTH_STENCIL: D3D12_FEATURE = D3D12_FEATURE(81);
+
+/// DirectX 12 Agility SDK retail `D3D12_FEATURE_DATA_TIGHT_ALIGNMENT` (`d3d12.h`).
+/// `support_tier`: `0` = NOT_SUPPORTED, `1` = TIER_1.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct D3D12FeatureDataTightAlignment {
+    pub support_tier: u32,
+}
+
+/// DirectX 12 Agility SDK retail `D3D12_FEATURE_DATA_ASYNC_COMMANDS` (`d3d12.h`).
+/// `impl_kind`: `0` = NOT_SUPPORTED, `1` = FALLBACK, `2` = NATIVE.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct D3D12FeatureDataAsyncCommands {
+    pub impl_kind: u32,
+}
+
+/// DirectX 12 Agility SDK retail `D3D12_FEATURE_DATA_D3D12_OPTIONS22` (`d3d12.h`).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct D3D12FeatureDataOptions22 {
+    pub shader_execution_reordering_actually_reorders: BOOL,
+    pub create_byte_offset_views_supported: BOOL,
+    pub max_1d_dispatch_size: u32,
+    pub max_1d_dispatch_mesh_size: u32,
+}
+
+/// DirectX 12 Agility SDK 1.621.0 retail `D3D12_FEATURE_DATA_UAV_OF_DEPTH_STENCIL` (`d3d12.h`).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct D3D12FeatureDataUavOfDepthStencil {
+    pub uav_of_depth_stencil_supported: BOOL,
+    pub d32s8_interleaved: BOOL,
+}
 
 static UNMET: host::Counter = host::Counter::new("gfx: card contract: assumptions the card does not meet (named in the log)");
 
@@ -21,6 +65,7 @@ pub struct GpuCaps {
     pub dedicated_vram_mb: u64,
     pub shader_model: u32,
     pub resource_binding_tier: u32,
+    pub tiled_resources_tier: u32,
     pub root_sig_version: u32,
     pub enhanced_barriers: bool,
     pub mesh_shader_tier: u32,
@@ -32,6 +77,20 @@ pub struct GpuCaps {
     pub typed_uav_loads: bool,
     pub gpu_upload_heap: bool,
     pub max_view_heap: u32,
+    pub uav_of_depth_stencil: bool,
+    pub d32s8_interleaved: bool,
+    /// True when `uav_of_depth_stencil && !d32s8_interleaved` AND `D3D12_FEATURE_FORMAT_SUPPORT`
+    /// reports `D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW` for both
+    /// `R32_FLOAT_X8X24_TYPELESS` (plane 0) and `X32_TYPELESS_G8X24_UINT` (plane 1).
+    pub uav_of_d32s8_planar: bool,
+    /// `D3D12_FEATURE_ASYNC_COMMANDS` (63): `0` = not supported, `1` = fallback, `2` = native.
+    pub async_commands_impl: u32,
+    /// `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT` (54): `0` = not supported, `1` = tier 1.
+    pub tight_alignment_tier: u32,
+    /// `D3D12_FEATURE_D3D12_OPTIONS22` (65): `CreateByteOffsetViewsSupported`.
+    pub byte_offset_views: bool,
+    /// `D3D12_FEATURE_D3D12_OPTIONS22` (65): `ShaderExecutionReorderingActuallyReorders`.
+    pub ser_actually_reorders: bool,
 }
 
 impl GpuCaps {
@@ -146,6 +205,33 @@ pub(crate) fn query(dev: &ID3D12Device) -> GpuCaps {
     let o12 = ask(dev, D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12::default()).unwrap_or_default();
     let o16 = ask(dev, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16::default());
     let o19 = ask(dev, D3D12_FEATURE_D3D12_OPTIONS19, D3D12_FEATURE_DATA_D3D12_OPTIONS19::default());
+    let uav_ds = ask(dev, D3D12_FEATURE_UAV_OF_DEPTH_STENCIL, D3D12FeatureDataUavOfDepthStencil::default());
+    let (uav_of_depth_stencil, d32s8_interleaved) = uav_ds.map_or((false, false), |u| {
+        (u.uav_of_depth_stencil_supported.as_bool(), u.d32s8_interleaved.as_bool())
+    });
+    let fmt_typed_uav = |fmt: DXGI_FORMAT| -> bool {
+        ask(
+            dev,
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: fmt, ..Default::default() },
+        )
+        .is_some_and(|fs| fs.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0)
+    };
+    let uav_of_d32s8_planar = uav_of_depth_stencil
+        && !d32s8_interleaved
+        && fmt_typed_uav(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        && fmt_typed_uav(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT);
+    let async_commands_impl = ask(dev, D3D12_FEATURE_ASYNC_COMMANDS, D3D12FeatureDataAsyncCommands::default())
+        .map_or(0, |a| a.impl_kind);
+    let tight_alignment_tier = ask(dev, D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT, D3D12FeatureDataTightAlignment::default())
+        .map_or(0, |t| t.support_tier);
+    let o22 = ask(dev, D3D12_FEATURE_D3D12_OPTIONS22, D3D12FeatureDataOptions22::default());
+    let (byte_offset_views, ser_actually_reorders) = o22.map_or((false, false), |x| {
+        (
+            x.create_byte_offset_views_supported.as_bool(),
+            x.shader_execution_reordering_actually_reorders.as_bool(),
+        )
+    });
     let sm = ask(dev, D3D12_FEATURE_SHADER_MODEL, D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_8 })
         .or_else(|| ask(dev, D3D12_FEATURE_SHADER_MODEL, D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 }))
         .map_or(0, |s| s.HighestShaderModel.0 as u32);
@@ -170,6 +256,7 @@ pub(crate) fn query(dev: &ID3D12Device) -> GpuCaps {
         dedicated_vram_mb,
         shader_model: sm,
         resource_binding_tier: o.ResourceBindingTier.0 as u32,
+        tiled_resources_tier: o.TiledResourcesTier.0 as u32,
         root_sig_version: rs,
         enhanced_barriers,
         mesh_shader_tier: o7.MeshShaderTier.0 as u32,
@@ -181,6 +268,13 @@ pub(crate) fn query(dev: &ID3D12Device) -> GpuCaps {
         typed_uav_loads: o.TypedUAVLoadAdditionalFormats.as_bool(),
         gpu_upload_heap: o16.is_some_and(|x| x.GPUUploadHeapSupported.as_bool()),
         max_view_heap: o19.map_or(0, |x| x.MaxViewDescriptorHeapSize),
+        uav_of_depth_stencil,
+        d32s8_interleaved,
+        uav_of_d32s8_planar,
+        async_commands_impl,
+        tight_alignment_tier,
+        byte_offset_views,
+        ser_actually_reorders,
     }
 }
 
@@ -200,6 +294,43 @@ fn need(what: &str, needs: impl std::fmt::Display, gives: impl std::fmt::Display
 
 pub(crate) fn check(dev: &ID3D12Device) {
     let caps = query(dev);
+    crate::twin::set_native_depth_uav_caps(
+        caps.uav_of_depth_stencil,
+        caps.d32s8_interleaved,
+        caps.uav_of_d32s8_planar,
+    );
+    host::log!(
+        "gfx: agility features: uav_of_depth_stencil={} (d32s8_interleaved={}, d32s8_planar_uav={}), async_commands={} ({}), tight_alignment_tier={}, byte_offset_views={}, ser_reorders={}",
+        caps.uav_of_depth_stencil,
+        caps.d32s8_interleaved,
+        caps.uav_of_d32s8_planar,
+        caps.async_commands_impl,
+        match caps.async_commands_impl {
+            2 => "native",
+            1 => "fallback",
+            _ => "none",
+        },
+        caps.tight_alignment_tier,
+        caps.byte_offset_views,
+        caps.ser_actually_reorders,
+    );
+    if crate::twin::native_depth_uav_env_on() {
+        host::log!(
+            "gfx: VICTORY_NATIVE_DEPTH_UAV=1: UAVOfDepthStencilSupported={}, D32S8Interleaved={}, D32S8PlanarTypedUAV={} -> {}",
+            caps.uav_of_depth_stencil,
+            caps.d32s8_interleaved,
+            caps.uav_of_d32s8_planar,
+            if caps.uav_of_depth_stencil {
+                if caps.uav_of_d32s8_planar {
+                    "native depth/stencil UAVs active (D16/D32/D32S8)"
+                } else {
+                    "native depth UAVs active for D16/D32 (D32S8 falling back to colour twins)"
+                }
+            } else {
+                "not supported on active runtime/driver; falling back to colour twins"
+            },
+        );
+    }
     // Hard check: in real runs with engine shaders enabled, refuse a cache compiled for wider
     // waves (e.g. max_wave=64 on a 32-lane NVIDIA GPU) or AMD RDNA float mode on non-AMD hardware.
     if !cfg!(test) && crate::engine::on() {
@@ -243,7 +374,7 @@ pub(crate) fn check(dev: &ID3D12Device) {
     let views = caps.max_view_heap;
     need("shader-visible view heap", "1,000,000 slots", views, views == 0 || views >= 1_000_000);
     host::log!(
-        "gfx: card contract: asked: shader model {:#x}, binding tier {}, tiled tier {}, root signature {}, enhanced barriers {}, mesh tier {}, ray tracing tier {}, waves {} ({}..{} lanes, {} in all), int64 ops {}, native 16-bit ops {}, typed UAV loads {}, GPU upload heaps {}, view heap {views}, sampler heap {}",
+        "gfx: card contract: asked: shader model {:#x}, binding tier {}, tiled tier {}, root signature {}, enhanced barriers {}, mesh tier {}, ray tracing tier {}, waves {} ({}..{} lanes, {} in all), int64 ops {}, native 16-bit ops {}, typed UAV loads {}, GPU upload heaps {}, view heap {views}, sampler heap {}, uav_of_depth_stencil {} (d32s8_interleaved {}, d32s8_planar_uav {})",
         caps.shader_model,
         caps.resource_binding_tier,
         o.TiledResourcesTier.0,
@@ -260,6 +391,9 @@ pub(crate) fn check(dev: &ID3D12Device) {
         caps.typed_uav_loads,
         o16.map_or("not said".to_string(), |o| o.GPUUploadHeapSupported.as_bool().to_string()),
         o19.map_or("not said".to_string(), |o| o.MaxSamplerDescriptorHeapSize.to_string()),
+        caps.uav_of_depth_stencil,
+        caps.d32s8_interleaved,
+        caps.uav_of_d32s8_planar,
     );
 }
 
@@ -282,6 +416,7 @@ mod tests {
             dedicated_vram_mb: 16384,
             shader_model: 0x66,
             resource_binding_tier: 3,
+            tiled_resources_tier: 4,
             root_sig_version: 2,
             enhanced_barriers: true,
             mesh_shader_tier: mesh_tier,
@@ -293,7 +428,32 @@ mod tests {
             typed_uav_loads: true,
             gpu_upload_heap: true,
             max_view_heap: 1_000_000,
+            uav_of_depth_stencil: false,
+            d32s8_interleaved: false,
+            uav_of_d32s8_planar: false,
+            async_commands_impl: 0,
+            tight_alignment_tier: 0,
+            byte_offset_views: false,
+            ser_actually_reorders: false,
         }
+    }
+
+    #[test]
+    fn agility_1621_feature_struct_layouts() {
+        assert_eq!(D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT, D3D12_FEATURE(54));
+        assert_eq!(std::mem::size_of::<D3D12FeatureDataTightAlignment>(), 4);
+        assert_eq!(D3D12_FEATURE_ASYNC_COMMANDS, D3D12_FEATURE(63));
+        assert_eq!(std::mem::size_of::<D3D12FeatureDataAsyncCommands>(), 4);
+        assert_eq!(D3D12_FEATURE_D3D12_OPTIONS22, D3D12_FEATURE(65));
+        assert_eq!(std::mem::size_of::<D3D12FeatureDataOptions22>(), 16);
+        assert_eq!(std::mem::offset_of!(D3D12FeatureDataOptions22, create_byte_offset_views_supported), 4);
+        assert_eq!(std::mem::offset_of!(D3D12FeatureDataOptions22, max_1d_dispatch_size), 8);
+        assert_eq!(std::mem::offset_of!(D3D12FeatureDataOptions22, max_1d_dispatch_mesh_size), 12);
+        assert_eq!(D3D12_FEATURE_UAV_OF_DEPTH_STENCIL, D3D12_FEATURE(81));
+        assert_eq!(std::mem::size_of::<D3D12FeatureDataUavOfDepthStencil>(), 8);
+        assert_eq!(std::mem::align_of::<D3D12FeatureDataUavOfDepthStencil>(), 4);
+        assert_eq!(std::mem::offset_of!(D3D12FeatureDataUavOfDepthStencil, uav_of_depth_stencil_supported), 0);
+        assert_eq!(std::mem::offset_of!(D3D12FeatureDataUavOfDepthStencil, d32s8_interleaved), 4);
     }
 
     #[test]

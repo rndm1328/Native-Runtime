@@ -26,12 +26,12 @@ pub(crate) enum Mode {
     Unlocked,
 }
 
-/// Offset of the 32-bit `frameRateLimit` word in the startup option block and live settings
-/// collection (adjacent to `tripleBuffered` at `+0x20c`, which must remain untouched).
+/// Offset of the 32-bit frame-rate limit word in the startup option block and live settings
+/// collection (adjacent to the triple-buffer flag at `+0x20c`, which must remain untouched).
 pub(crate) const LIMIT_OFFSET: usize = 0x210;
 
 /// Engine limit written in unlocked mode so the timestep floor drops to `1 ms` without triggering
-/// the `frameRateLimit == 0` fallback to `30.0` fps.
+/// the zero-limit fallback to `30.0` fps.
 pub(crate) const UNLOCKED_TITLE_FPS: u32 = 1000;
 
 #[cfg(test)]
@@ -93,7 +93,7 @@ pub(crate) const fn interval_us_for(fps: u32) -> u32 {
     (1_000_000 + fps / 2) / fps
 }
 
-/// Value to write into the title's `frameRateLimit` field (`+0x210`), or `None` in stock mode.
+/// Value to write into the settings frame-rate limit word (`+0x210`), or `None` in stock mode.
 #[inline]
 pub(crate) fn title_fps() -> Option<u32> {
     title_fps_for(mode())
@@ -163,8 +163,8 @@ pub(crate) const fn advertise_120hz_for(m: Mode) -> bool {
     }
 }
 
-/// Override the 32-bit `frameRateLimit` word at `base + 0x210` when `VICTORY_FPS` is active.
-/// Leaves `tripleBuffered` (`+0x20c`) and all neighboring fields untouched.
+/// Override the 32-bit frame-rate limit word at `base + 0x210` when `VICTORY_FPS` is active.
+/// Leaves the triple-buffer flag (`+0x20c`) and all neighboring fields untouched.
 ///
 /// # Safety
 /// `base` must point to a valid startup option block or live settings collection (or be `0`).
@@ -241,9 +241,9 @@ mod tests {
         let put = |v: &mut [u8], at: usize, x: u32| v[at..at + 4].copy_from_slice(&x.to_le_bytes());
 
         let mut buf = vec![0u8; 0x240];
-        buf[0x20c] = 0; // tripleBuffered must stay 0
+        buf[0x20c] = 0; // triple-buffer flag must stay 0
         put(&mut buf, 0x210, 30);
-        put(&mut buf, 0x214, 2); // vSync must stay untouched
+        put(&mut buf, 0x214, 2); // neighboring vsync word must stay untouched
 
         // Stock mode writes nothing.
         TEST_MODE.with(|t| t.set(Some(Mode::Stock)));

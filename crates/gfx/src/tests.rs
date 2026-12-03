@@ -8287,3 +8287,922 @@ fn ia_index_buffer_draw_transitions_and_batch_split_on_warp() {
     }
     assert_eq!(debug_errors(), errors_before, "IA index buffer draw transitions produced D3D12 debug errors: {:?}", d3d_ledger::rows_with(""));
 }
+
+/// WS3 Track 3B live verification on WARP (+ D3D12 debug layer):
+/// - 3B.1: narrowed sync scopes (`ALL_SHADING`, `DEPTH_STENCIL`, `COPY`, `ALL` on `UNDEFINED`) on
+///   both DIRECT and COMPUTE command lists produce zero D3D12 debug errors.
+/// - 3B.2: 6-slice cube `enter_batch` / `leave_batch` coalesce into 1 whole-resource `CopyResource`
+///   (`BATCH_COALESCED`), while 5-of-6 slices do not.
+/// - 3B.3: ranged per-slice `in_step` elision leaves both depth and twin in valid D3D12 states.
+/// - 3B.4: console copy slots 85 (`list_copy_texture_region_85`) and 86 (`list_copy_resource_86`)
+///   invalidate `twin_state` on the copy destination.
+#[test]
+fn twin_track_3b_narrow_sync_coalesce_and_slot85_86_invalidation_on_warp() {
+    let _one = DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    use_warp();
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| make_device().unwrap()).unwrap().join().unwrap();
+    let dev: ID3D12Device10 = dev.cast().unwrap();
+    let errors = || d3d_ledger::rows_with("").iter().filter(|r| r.0 == "ERROR").map(|r| r.2).sum::<u64>();
+    let was = errors();
+
+    let make_depth = |initial_layout: D3D12_BARRIER_LAYOUT| -> (ID3D12Resource, twin::Twin) {
+        let d = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 6,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R16_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        };
+        let depth: ID3D12Resource = unsafe {
+            let mut r = std::ptr::null_mut();
+            let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            (Interface::vtable(&dev).CreateCommittedResource3)(
+                dev.as_raw(),
+                &p,
+                D3D12_HEAP_FLAG_NONE,
+                &d,
+                initial_layout,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                &ID3D12Resource::IID,
+                &mut r,
+            )
+            .unwrap();
+            ID3D12Resource::from_raw(r)
+        };
+        let tw = twin::make(&dev, &d).expect("twin made");
+        (depth, tw)
+    };
+    let slice = |s: u32| [0u64 | (1u64 << 32), s as u64 | (1u64 << 32), 0u64 | (1u64 << 32)];
+    let whole = [u32::MAX as u64, 0, 0];
+    let w = |lo: i32, hi: i32| lo as u32 as u64 | (hi as u32 as u64) << 32;
+    let send_tex = |l: &ID3D12GraphicsCommandList7, e: &[u64; 8]| unsafe {
+        let g = [1u64 | (1u64 << 32), e.as_ptr() as u64];
+        (Interface::vtable(l).Barrier)(l.as_raw(), 1, g.as_ptr() as *const D3D12_BARRIER_GROUP);
+    };
+
+    // --- 1. DIRECT queue: coalesced 6-slice vs uncoalesced 5-slice + every sync_for_access layout + in_step elision ---
+    let (depth, tw) = make_depth(D3D12_BARRIER_LAYOUT_COMMON);
+    unsafe {
+        let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList7 = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+
+        // Coalesced 6-slice Enter & Leave.
+        let c0 = twin::BATCH_COALESCED.get();
+        let enter6: Vec<(&ID3D12Resource, &twin::Twin, [u64; 3])> = (0..6u32).map(|s| (&depth, &tw, slice(s))).collect();
+        twin::enter_batch(l.as_raw(), &l, &enter6);
+        assert_eq!(twin::BATCH_COALESCED.get(), c0 + 1, "6 cube slices coalesce in enter_batch");
+
+        // In-place non-planar UAV -> UAV barrier narrowed to ALL_SHADING.
+        let mut e = [
+            w(D3D12_BARRIER_SYNC_ALL.0, D3D12_BARRIER_SYNC_ALL.0),
+            w(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0),
+            0,
+            depth.as_raw() as u64,
+            whole[0],
+            whole[1],
+            whole[2],
+            0,
+        ];
+        let (mut b, mut af) = (D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32, D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32);
+        assert_eq!(twin::rewrite_tracked(&mut e, depth.as_raw() as usize, &tw, &mut b, &mut af, None), None);
+        e[2] = b as u64 | (af as u64) << 32;
+        send_tex(&l, &e);
+        twin::inside(l.as_raw(), &l, &tw);
+
+        let common_u = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+        let bsubs: Vec<[([u64; 3], u32); 1]> = (0..6u32).map(|s| [(slice(s), common_u)]).collect();
+        let leave6: Vec<(&ID3D12Resource, &twin::Twin, [u64; 3], &[([u64; 3], u32)], bool)> =
+            (0..6u32).map(|s| (&depth, &tw, slice(s), bsubs[s as usize].as_slice(), false)).collect();
+        twin::leave_batch(l.as_raw(), &l, &leave6);
+        assert_eq!(twin::BATCH_COALESCED.get(), c0 + 2, "6 cube slices coalesce in leave_batch");
+
+        // Uncoalesced 5-of-6 slices must NOT increment BATCH_COALESCED.
+        twin::enter_batch(l.as_raw(), &l, &enter6[..5]);
+        twin::leave_batch(l.as_raw(), &l, &leave6[..5]);
+        assert_eq!(twin::BATCH_COALESCED.get(), c0 + 2, "5 of 6 slices must not coalesce");
+
+        // Exercise every sync_for_access layout in twin::leave (DSW, DSR, SR, CS, UNDEFINED).
+        let transition_depth = |from_s: D3D12_BARRIER_SYNC, to_s: D3D12_BARRIER_SYNC, from_a: D3D12_BARRIER_ACCESS, to_a: D3D12_BARRIER_ACCESS, from_l: D3D12_BARRIER_LAYOUT, to_l: D3D12_BARRIER_LAYOUT| {
+            let entry = [w(from_s.0, to_s.0), w(from_a.0, to_a.0), w(from_l.0, to_l.0), depth.as_raw() as u64, whole[0], whole[1], whole[2], 0];
+            send_tex(&l, &entry);
+        };
+        for (layout, acc, sync) in [
+            (D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_SYNC_DEPTH_STENCIL),
+            (D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_SYNC_DEPTH_STENCIL),
+            (D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_SYNC_ALL_SHADING),
+            (D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_SYNC_COPY),
+        ] {
+            transition_depth(D3D12_BARRIER_SYNC_COPY, sync, D3D12_BARRIER_ACCESS_COPY_DEST, acc, D3D12_BARRIER_LAYOUT_COMMON, layout);
+            twin::leave(&l, &depth, &tw, whole, &[(whole, layout.0 as u32)]);
+        }
+        // UNDEFINED before_sub (NO_ACCESS -> SYNC_ALL, preventing error 1417 after prior access).
+        twin::leave(&l, &depth, &tw, whole, &[(whole, u32::MAX)]);
+
+        // Ranged per-slice in_step elision round-trip: Leave(UA->SR) -> elided Enter(SR->UA) -> Leave(UA->SR).
+        let st = twin::ListState::default();
+        let u = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32;
+        let sr = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
+        for s in 0..6u32 {
+            let mut e = [
+                w(D3D12_BARRIER_SYNC_ALL_SHADING.0, D3D12_BARRIER_SYNC_ALL_SHADING.0),
+                w(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0, D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0),
+                0,
+                depth.as_raw() as u64,
+                slice(s)[0],
+                slice(s)[1],
+                slice(s)[2],
+                0,
+            ];
+            let (mut b, mut af) = (u, sr);
+            assert_eq!(twin::rewrite_tracked(&mut e, depth.as_raw() as usize, &tw, &mut b, &mut af, Some(&st)), Some(twin::Op::Leave));
+            e[2] = b as u64 | (af as u64) << 32;
+            twin::leave(&l, &depth, &tw, slice(s), &[(slice(s), common_u)]);
+            send_tex(&l, &e);
+        }
+        for s in 0..6u32 {
+            let mut e = [
+                w(D3D12_BARRIER_SYNC_ALL_SHADING.0, D3D12_BARRIER_SYNC_ALL_SHADING.0),
+                w(D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0),
+                0,
+                depth.as_raw() as u64,
+                slice(s)[0],
+                slice(s)[1],
+                slice(s)[2],
+                0,
+            ];
+            let (mut b, mut af) = (sr, u);
+            assert_eq!(twin::rewrite_tracked(&mut e, depth.as_raw() as usize, &tw, &mut b, &mut af, Some(&st)), None, "slice {s} elided");
+            e[2] = b as u64 | (af as u64) << 32;
+            send_tex(&l, &e);
+        }
+        twin::leave_batch(l.as_raw(), &l, &leave6);
+
+        l.Close().unwrap();
+        q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+        let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        q.Signal(&f, 1).unwrap();
+        while f.GetCompletedValue() < 1 {
+            std::thread::yield_now();
+        }
+    }
+
+    // --- 2. COMPUTE queue: verify ALL_SHADING / COPY / ALL narrowed syncs are 100% legal on COMPUTE lists ---
+    let (cdepth, ctw) = make_depth(D3D12_BARRIER_LAYOUT_COMMON);
+    unsafe {
+        let cq: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).unwrap();
+        let ca: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+        let cl: ID3D12GraphicsCommandList7 = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &ca, None).unwrap();
+
+        let enter6: Vec<(&ID3D12Resource, &twin::Twin, [u64; 3])> = (0..6u32).map(|s| (&cdepth, &ctw, slice(s))).collect();
+        twin::enter_batch(cl.as_raw(), &cl, &enter6);
+        twin::inside(cl.as_raw(), &cl, &ctw);
+        let common_u = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+        let bsubs: Vec<[([u64; 3], u32); 1]> = (0..6u32).map(|s| [(slice(s), common_u)]).collect();
+        let leave6: Vec<(&ID3D12Resource, &twin::Twin, [u64; 3], &[([u64; 3], u32)], bool)> =
+            (0..6u32).map(|s| (&cdepth, &ctw, slice(s), bsubs[s as usize].as_slice(), false)).collect();
+        twin::leave_batch(cl.as_raw(), &cl, &leave6);
+        // Compute leave from UNDEFINED (NO_ACCESS -> SYNC_ALL, preventing error 1417 after prior access).
+        twin::leave(&cl, &cdepth, &ctw, whole, &[(whole, u32::MAX)]);
+
+        cl.Close().unwrap();
+        cq.ExecuteCommandLists(&[Some(cl.cast().unwrap())]);
+        let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        cq.Signal(&f, 1).unwrap();
+        while f.GetCompletedValue() < 1 {
+            std::thread::yield_now();
+        }
+    }
+
+    // --- 3. 3B.4: slots 85 and 86 invalidate twin_state on copy destination ---
+    let (dst_res, dst_tw) = make_depth(D3D12_BARRIER_LAYOUT_COMMON);
+    let (src_res, _src_tw) = make_depth(D3D12_BARRIER_LAYOUT_COMMON);
+    let dst_raw = dst_res.as_raw() as usize;
+    unsafe {
+        let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList7 = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+        let wrapped_list = wrap(Kind::List, l) as P;
+        let wrapped_dst = wrap(Kind::Resource, dst_res) as P;
+        let wrapped_src = wrap(Kind::Resource, src_res) as P;
+
+        // Slot 86 (list_copy_resource_86) invalidates dst twin_state.
+        pre_list(wrapped_list).twin_state.mark_in_step_sub(dst_raw, &dst_tw, whole);
+        assert!(pre_list(wrapped_list).twin_state.is_in_step(dst_raw));
+        textures::list_copy_resource_86(wrapped_list, wrapped_dst, wrapped_src, 0);
+        assert!(!pre_list(wrapped_list).twin_state.is_in_step(dst_raw), "slot 86 must invalidate dst twin_state");
+
+        // Slot 85 (list_copy_texture_region_85) invalidates dst twin_state.
+        pre_list(wrapped_list).twin_state.mark_in_step_sub(dst_raw, &dst_tw, whole);
+        assert!(pre_list(wrapped_list).twin_state.is_in_step(dst_raw));
+        let make_loc = |game_obj: P, sub: u32| -> D3D12_TEXTURE_COPY_LOCATION {
+            let mut loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(None),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+            };
+            *(&mut loc.pResource as *mut _ as *mut P) = game_obj;
+            loc
+        };
+        let dloc = make_loc(wrapped_dst, 0);
+        let sloc = make_loc(wrapped_src, 0);
+        textures::list_copy_texture_region_85(wrapped_list, &dloc, 0, 0, 0, &sloc, std::ptr::null(), 0);
+        assert!(!pre_list(wrapped_list).twin_state.is_in_step(dst_raw), "slot 85 must invalidate dst twin_state");
+        std::mem::forget(dloc);
+        std::mem::forget(sloc);
+
+        for o in [wrapped_dst, wrapped_src, wrapped_list] {
+            call!(o, 2, fn() -> u32,);
+        }
+    }
+
+    if debug_layer_on() {
+        assert_eq!(errors(), was, "WS3 Track 3B barriers/copies raised D3D12 debug errors: {:?}", d3d_ledger::rows_with(""));
+    }
+}
+
+/// WS3 Track 3A unit test: verifies `pc_desc1` preserves `ALLOW_UNORDERED_ACCESS` alongside
+/// `ALLOW_DEPTH_STENCIL` ONLY when `VICTORY_NATIVE_DEPTH_UAV=1` AND hardware supports it for an
+/// eligible format (stripping `ALLOW_RENDER_TARGET` and `ALLOW_SIMULTANEOUS_ACCESS`, and falling
+/// back cleanly to colour twins for `D24S8`, MSAA, and interleaved `D32S8`).
+#[test]
+fn native_depth_uav_pc_desc1_preserves_uav_only_when_active_and_eligible() {
+    let _guard = twin::TEST_NATIVE_DEPTH_UAV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            twin::set_native_depth_uav_caps(false, false, false);
+            twin::test_set_native_depth_uav(None);
+        }
+    }
+    let _reset = ResetGuard;
+
+    let all_flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+    let ds_uav = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let mk = |fmt: DXGI_FORMAT, samples: u32| D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: fmt,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+        Flags: all_flags,
+        ..Default::default()
+    };
+
+    // 1. Opt-in off (even with hw supported) -> UAV stripped (100% unchanged Track 3B path).
+    twin::set_native_depth_uav_caps(true, false, true);
+    twin::test_set_native_depth_uav(Some(false));
+    for fmt in [DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS] {
+        let p = pc_desc1(&mk(fmt, 1));
+        assert_eq!(p.Flags, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, "opt-in off must strip UAV for format {}", fmt.0);
+    }
+
+    // 2. Opt-in on + hw supported + separate-plane D32S8 with planar typed-UAV format support.
+    twin::set_native_depth_uav_caps(true, false, true);
+    twin::test_set_native_depth_uav(Some(true));
+    for fmt in [
+        DXGI_FORMAT_R16_TYPELESS,
+        DXGI_FORMAT_D16_UNORM,
+        DXGI_FORMAT_R32_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT,
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT(118), // console D16S8 -> PC D32_FLOAT_S8X24_UINT
+    ] {
+        let p = pc_desc1(&mk(fmt, 1));
+        assert_eq!(
+            p.Flags, ds_uav,
+            "format {} must keep DS|UAV and strip RT|SIMULTANEOUS (got {:#x})",
+            fmt.0, p.Flags.0
+        );
+        // Legacy state legality keeps UNORDERED_ACCESS and strips RENDER_TARGET.
+        let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0;
+        let rt = D3D12_RESOURCE_STATE_RENDER_TARGET.0;
+        assert_eq!(pcrange::legal_for(ua, p.Flags.0, false), ua);
+        assert_eq!(pcrange::legal_for(rt, p.Flags.0, false), 0);
+    }
+
+    // D24S8 / R24G8 and MSAA MUST still strip UAV so they fall back cleanly to twin.rs.
+    for fmt in [DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT] {
+        let p = pc_desc1(&mk(fmt, 1));
+        assert_eq!(p.Flags, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, "format {} must strip UAV", fmt.0);
+    }
+    let msaa = pc_desc1(&mk(DXGI_FORMAT_R16_TYPELESS, 4));
+    assert_eq!(msaa.Flags, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, "MSAA must strip UAV");
+
+    // 3. Separate-plane D32S8 reported, but CheckFormatSupport lacks TYPED_UNORDERED_ACCESS_VIEW
+    //    on formats 21/22 -> D16/D32 keep UAV, D32S8/R32G8X24/118 strip UAV (fall back to twin).
+    twin::set_native_depth_uav_caps(true, false, false);
+    assert_eq!(pc_desc1(&mk(DXGI_FORMAT_R16_TYPELESS, 1)).Flags, ds_uav);
+    assert_eq!(pc_desc1(&mk(DXGI_FORMAT_R32_TYPELESS, 1)).Flags, ds_uav);
+    assert_eq!(pc_desc1(&mk(DXGI_FORMAT_R32G8X24_TYPELESS, 1)).Flags, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    assert_eq!(pc_desc1(&mk(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 1)).Flags, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    assert_eq!(pc_desc1(&mk(DXGI_FORMAT(118), 1)).Flags, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+
+    // 4. Interleaved D32S8 -> D32S8/R32G8X24 strips UAV (falls back to twin), D16/D32 keep UAV.
+    twin::set_native_depth_uav_caps(true, true, false);
+    assert_eq!(pc_desc1(&mk(DXGI_FORMAT_R16_TYPELESS, 1)).Flags, ds_uav);
+    assert_eq!(pc_desc1(&mk(DXGI_FORMAT_R32_TYPELESS, 1)).Flags, ds_uav);
+    assert_eq!(pc_desc1(&mk(DXGI_FORMAT_R32G8X24_TYPELESS, 1)).Flags, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    assert_eq!(pc_desc1(&mk(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 1)).Flags, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+}
+
+/// CARD (`VICTORY_CARD=1`, Agility SDK 1.621.0 + supporting driver): proves all 5 WS3 Track 3A
+/// native depth/stencil UAV verification points on the active hardware adapter with 0 D3D12 Debug
+/// Layer errors (committed 2D/2DArray R16_TYPELESS, placed tier-2 DEFAULT heap R16_TYPELESS,
+/// planar R32G8X24_TYPELESS + D32_FLOAT_S8X24_UINT plane 0 & 1 UAVs when `!d32s8_interleaved`,
+/// and DIRECT + COMPUTE Enhanced Barriers with `ClearDepthStencilView`).
+#[test]
+#[ignore]
+fn native_depth_uav_debug_layer_on_card() {
+    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+        return;
+    }
+    unsafe {
+        let mut dbg: Option<ID3D12Debug> = None;
+        let dbg_ok = D3D12GetDebugInterface(&mut dbg).is_ok();
+        if let Some(d) = dbg {
+            d.EnableDebugLayer();
+            eprintln!("native_depth_uav_debug_layer_on_card: D3D12 debug layer enabled");
+        } else {
+            eprintln!("native_depth_uav_debug_layer_on_card: D3D12 debug layer unavailable (dbg_ok={dbg_ok})");
+        }
+
+        let dev = adapter::create_probe_device().expect("hardware D3D12 device");
+        let mut feat = card::D3D12FeatureDataUavOfDepthStencil::default();
+        let query_ok = dev
+            .CheckFeatureSupport(
+                card::D3D12_FEATURE_UAV_OF_DEPTH_STENCIL,
+                (&mut feat as *mut card::D3D12FeatureDataUavOfDepthStencil).cast(),
+                std::mem::size_of::<card::D3D12FeatureDataUavOfDepthStencil>() as u32,
+            )
+            .is_ok();
+        let supported = query_ok && feat.uav_of_depth_stencil_supported.as_bool();
+        let interleaved = query_ok && feat.d32s8_interleaved.as_bool();
+        eprintln!(
+            "native_depth_uav_debug_layer_on_card: query_ok={query_ok} UAVOfDepthStencilSupported={supported} D32S8Interleaved={interleaved}"
+        );
+        for (name, fmt) in [
+            ("R16_TYPELESS(53)", DXGI_FORMAT_R16_TYPELESS),
+            ("D16_UNORM(55)", DXGI_FORMAT_D16_UNORM),
+            ("R16_UNORM(56)", DXGI_FORMAT_R16_UNORM),
+            ("R32_TYPELESS(39)", DXGI_FORMAT_R32_TYPELESS),
+            ("D32_FLOAT(40)", DXGI_FORMAT_D32_FLOAT),
+            ("R32_FLOAT(41)", DXGI_FORMAT_R32_FLOAT),
+            ("R32G8X24_TYPELESS(19)", DXGI_FORMAT_R32G8X24_TYPELESS),
+            ("D32_FLOAT_S8X24_UINT(20)", DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+            ("R32_FLOAT_X8X24_TYPELESS(21)", DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
+            ("X32_TYPELESS_G8X24_UINT(22)", DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+            ("R32G32_UINT(17)", DXGI_FORMAT_R32G32_UINT),
+        ] {
+            let mut fs = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: fmt, ..Default::default() };
+            let ok = dev
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&mut fs as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+                )
+                .is_ok();
+            let typed_uav = fs.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
+            let uav_load = fs.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 != 0;
+            let uav_store = fs.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0;
+            eprintln!(
+                "  format_support {name}: ok={ok} s1={:#010x} s2={:#010x} typed_uav={typed_uav} load={uav_load} store={uav_store}",
+                fs.Support1.0 as u32, fs.Support2.0 as u32
+            );
+        }
+        if !supported {
+            eprintln!("SKIPPED: active runtime/driver reported UAVOfDepthStencilSupported=false");
+            return;
+        }
+
+        let iq = dev.cast::<ID3D12InfoQueue>().ok();
+        if let Some(q) = &iq {
+            q.ClearStoredMessages();
+        }
+        let drain_iq = |stage: &str| -> Vec<String> {
+            let mut err_msgs = Vec::new();
+            if let Some(q) = &iq {
+                let n = q.GetNumStoredMessages();
+                for i in 0..n {
+                    let mut len = 0usize;
+                    if q.GetMessage(i, None, &mut len).is_err() || len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; len];
+                    let m = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
+                    if q.GetMessage(i, Some(m), &mut len).is_ok() {
+                        let sev = (*m).Severity;
+                        let text = if !(*m).pDescription.is_null() && (*m).DescriptionByteLength > 0 {
+                            let bytes = std::slice::from_raw_parts((*m).pDescription, (*m).DescriptionByteLength.saturating_sub(1));
+                            String::from_utf8_lossy(bytes).into_owned()
+                        } else {
+                            String::new()
+                        };
+                        eprintln!("  [{stage} {sev:?} id={}] {text}", (*m).ID.0);
+                        if sev == D3D12_MESSAGE_SEVERITY_ERROR || sev == D3D12_MESSAGE_SEVERITY_CORRUPTION {
+                            err_msgs.push(format!("[{stage} {sev:?} id={}] {text}", (*m).ID.0));
+                        }
+                    }
+                }
+                q.ClearStoredMessages();
+            }
+            err_msgs
+        };
+        let mut all_errors: Vec<String> = Vec::new();
+
+        let dev10: ID3D12Device10 = dev.cast().expect("ID3D12Device10");
+        let dev12: ID3D12Device12 = dev.cast().expect("ID3D12Device12");
+        let ds_uav = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        let make_committed = |fmt: DXGI_FORMAT, w: u64, h: u32, slices: u16, clear: Option<DXGI_FORMAT>| -> ID3D12Resource {
+            let d = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: w,
+                Height: h,
+                DepthOrArraySize: slices,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: ds_uav,
+                ..Default::default()
+            };
+            let cast = casts(&d);
+            let cv = clear.map(|cf| D3D12_CLEAR_VALUE {
+                Format: cf,
+                Anonymous: D3D12_CLEAR_VALUE_0 {
+                    DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 1.0, Stencil: 0 },
+                },
+            });
+            let p = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut raw = std::ptr::null_mut();
+            let hr = (Interface::vtable(&dev10).CreateCommittedResource3)(
+                dev10.as_raw(),
+                &p,
+                D3D12_HEAP_FLAG_NONE,
+                &d,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                cv.as_ref().map_or(std::ptr::null(), |c| c as *const _),
+                std::ptr::null_mut(),
+                cast.len() as u32,
+                cast_ptr(&cast),
+                &ID3D12Resource::IID,
+                &mut raw,
+            );
+            assert!(hr.is_ok(), "CreateCommittedResource3 failed for fmt={} {w}x{h}x{slices}: {hr:?}", fmt.0);
+            ID3D12Resource::from_raw(raw)
+        };
+
+        // Descriptors: CBV/SRV/UAV heap (16 slots) + DSV heap (8 slots).
+        let view_heap: ID3D12DescriptorHeap = dev
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 16,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+            .unwrap();
+        let dsv_heap: ID3D12DescriptorHeap = dev
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                NumDescriptors: 8,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+            .unwrap();
+        let view_inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let dsv_inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
+        let view_base = view_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        let dsv_base = dsv_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        let vslot = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: view_base + i * view_inc };
+        let dslot = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dsv_base + i * dsv_inc };
+
+        // 1. Committed R16_TYPELESS 2D (256x256x1), 2DArray (128x128x6), and R32_TYPELESS 2D (256x256x1)
+        //    with R16_UNORM / R32_FLOAT UAV, D16_UNORM / D32_FLOAT DSV, and SRV.
+        let r16_2d = make_committed(DXGI_FORMAT_R16_TYPELESS, 256, 256, 1, Some(DXGI_FORMAT_D16_UNORM));
+        let r16_arr = make_committed(DXGI_FORMAT_R16_TYPELESS, 128, 128, 6, Some(DXGI_FORMAT_D16_UNORM));
+        let r32_2d = make_committed(DXGI_FORMAT_R32_TYPELESS, 256, 256, 1, Some(DXGI_FORMAT_D32_FLOAT));
+        dev.CreateUnorderedAccessView(
+            &r32_2d,
+            None,
+            Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                },
+            }),
+            vslot(10),
+        );
+        dev.CreateShaderResourceView(
+            &r32_2d,
+            Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            }),
+            vslot(11),
+        );
+        dev.CreateDepthStencilView(
+            &r32_2d,
+            Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: DXGI_FORMAT_D32_FLOAT,
+                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                Flags: D3D12_DSV_FLAG_NONE,
+                Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+                },
+            }),
+            dslot(5),
+        );
+        dev.CreateUnorderedAccessView(
+            &r16_2d,
+            None,
+            Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R16_UNORM,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                },
+            }),
+            vslot(0),
+        );
+        dev.CreateShaderResourceView(
+            &r16_2d,
+            Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R16_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            }),
+            vslot(1),
+        );
+        dev.CreateDepthStencilView(
+            &r16_2d,
+            Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: DXGI_FORMAT_D16_UNORM,
+                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                Flags: D3D12_DSV_FLAG_NONE,
+                Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+                },
+            }),
+            dslot(0),
+        );
+
+        dev.CreateUnorderedAccessView(
+            &r16_arr,
+            None,
+            Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R16_UNORM,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                        MipSlice: 0,
+                        FirstArraySlice: 0,
+                        ArraySize: 6,
+                        PlaneSlice: 0,
+                    },
+                },
+            }),
+            vslot(2),
+        );
+        dev.CreateShaderResourceView(
+            &r16_arr,
+            Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R16_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        FirstArraySlice: 0,
+                        ArraySize: 6,
+                        PlaneSlice: 0,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            }),
+            vslot(3),
+        );
+        dev.CreateDepthStencilView(
+            &r16_arr,
+            Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: DXGI_FORMAT_D16_UNORM,
+                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+                Flags: D3D12_DSV_FLAG_NONE,
+                Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
+                        MipSlice: 0,
+                        FirstArraySlice: 0,
+                        ArraySize: 6,
+                    },
+                },
+            }),
+            dslot(1),
+        );
+
+        // 2. Placed resource in a tier-2 DEFAULT heap (CreatePlacedResource2) for R16_TYPELESS.
+        all_errors.extend(drain_iq("step1_r16_committed"));
+        let placed_desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R16_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: ds_uav,
+            ..Default::default()
+        };
+        let placed_cast = casts(&placed_desc);
+        let placed_cast_len = placed_cast.len() as u32;
+        let placed_cast_ptr = cast_ptr(&placed_cast);
+        let alloc = dev12.GetResourceAllocationInfo3(
+            0,
+            1,
+            &placed_desc,
+            Some(&placed_cast_len),
+            Some(&placed_cast_ptr),
+            None,
+        );
+        assert!(alloc.SizeInBytes > 0 && alloc.SizeInBytes != u64::MAX);
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: alloc.SizeInBytes.max(64 * 1024),
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: alloc.Alignment.max(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64),
+            Flags: D3D12_HEAP_FLAG_NONE,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&heap_desc, &mut heap).expect("tier-2 DEFAULT heap");
+        let heap = heap.unwrap();
+        let placed_cv = D3D12_CLEAR_VALUE {
+            Format: DXGI_FORMAT_D16_UNORM,
+            Anonymous: D3D12_CLEAR_VALUE_0 {
+                DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 1.0, Stencil: 0 },
+            },
+        };
+        let mut placed_raw = std::ptr::null_mut();
+        let hr = (Interface::vtable(&dev10).CreatePlacedResource2)(
+            dev10.as_raw(),
+            heap.as_raw(),
+            0,
+            &placed_desc,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            &placed_cv,
+            placed_cast_len,
+            placed_cast_ptr,
+            &ID3D12Resource::IID,
+            &mut placed_raw,
+        );
+        assert!(hr.is_ok(), "CreatePlacedResource2 failed for R16_TYPELESS DS|UAV: {hr:?}");
+        let r16_placed = ID3D12Resource::from_raw(placed_raw);
+        dev.CreateUnorderedAccessView(
+            &r16_placed,
+            None,
+            Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R16_UNORM,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                },
+            }),
+            vslot(4),
+        );
+        dev.CreateDepthStencilView(
+            &r16_placed,
+            Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: DXGI_FORMAT_D16_UNORM,
+                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                Flags: D3D12_DSV_FLAG_NONE,
+                Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+                },
+            }),
+            dslot(2),
+        );
+
+        // 3. Committed planar R32G8X24_TYPELESS (19) and D32_FLOAT_S8X24_UINT (20) when !d32s8_interleaved
+        //    AND driver CheckFormatSupport reports TYPED_UNORDERED_ACCESS_VIEW for both plane view formats.
+        all_errors.extend(drain_iq("step2_r16_placed"));
+        let fmt_supports_uav = |fmt: DXGI_FORMAT| -> bool {
+            let mut fs = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: fmt, ..Default::default() };
+            dev.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&mut fs as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+            )
+            .is_ok()
+                && (fs.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0)
+        };
+        let d32s8_planar_uav_ok = !interleaved
+            && fmt_supports_uav(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+            && fmt_supports_uav(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT);
+        eprintln!("  d32s8_planar_uav_ok={d32s8_planar_uav_ok} (interleaved={interleaved})");
+        let mut planar_targets: Vec<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE)> = Vec::new();
+        if d32s8_planar_uav_ok {
+            let r32s8_typeless = make_committed(DXGI_FORMAT_R32G8X24_TYPELESS, 256, 256, 1, None);
+            let d32s8_concrete = make_committed(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 256, 256, 1, Some(DXGI_FORMAT_D32_FLOAT_S8X24_UINT));
+            for (res, idx) in [(&r32s8_typeless, 0usize), (&d32s8_concrete, 1usize)] {
+                // Plane 0 (Depth): R32_FLOAT_X8X24_TYPELESS, PlaneSlice = 0
+                dev.CreateUnorderedAccessView(
+                    res,
+                    None,
+                    Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                        },
+                    }),
+                    vslot(6 + idx * 2),
+                );
+                // Plane 1 (Stencil): X32_TYPELESS_G8X24_UINT, PlaneSlice = 1
+                dev.CreateUnorderedAccessView(
+                    res,
+                    None,
+                    Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 1 },
+                        },
+                    }),
+                    vslot(7 + idx * 2),
+                );
+                // DSV: D32_FLOAT_S8X24_UINT
+                let dh = dslot(3 + idx);
+                dev.CreateDepthStencilView(
+                    res,
+                    Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                        Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                        Flags: D3D12_DSV_FLAG_NONE,
+                        Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+                        },
+                    }),
+                    dh,
+                );
+            }
+            planar_targets.push((r32s8_typeless, dslot(3)));
+            planar_targets.push((d32s8_concrete, dslot(4)));
+        }
+
+        // 4. Enhanced Barriers on DIRECT (UA -> DSW -> ClearDepthStencilView -> SR -> UA -> COMMON)
+        //    and COMPUTE (COMMON -> COMPUTE_QUEUE_UNORDERED_ACCESS -> COMMON).
+        all_errors.extend(drain_iq("step3_d32s8_planar"));
+        assert!(
+            all_errors.is_empty(),
+            "native_depth_uav_debug_layer_on_card failed before step 4 (GetDeviceRemovedReason={:?}):\n{}",
+            dev.GetDeviceRemovedReason(),
+            all_errors.join("\n")
+        );
+        let w = |lo: i32, hi: i32| lo as u32 as u64 | (hi as u32 as u64) << 32;
+        let whole = [u32::MAX as u64, 0, 0];
+        let emit_barrier = |l: &ID3D12GraphicsCommandList7,
+                            r: &ID3D12Resource,
+                            sb: D3D12_BARRIER_SYNC,
+                            sa: D3D12_BARRIER_SYNC,
+                            ab: D3D12_BARRIER_ACCESS,
+                            aa: D3D12_BARRIER_ACCESS,
+                            lb: D3D12_BARRIER_LAYOUT,
+                            la: D3D12_BARRIER_LAYOUT| {
+            let e = [w(sb.0, sa.0), w(ab.0, aa.0), w(lb.0, la.0), r.as_raw() as u64, whole[0], whole[1], whole[2], 0];
+            let g = [1u64 | (1u64 << 32), e.as_ptr() as u64];
+            (Interface::vtable(l).Barrier)(l.as_raw(), 1, g.as_ptr() as *const D3D12_BARRIER_GROUP);
+        };
+
+        let dq: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+            .unwrap();
+        let da: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let dl: ID3D12GraphicsCommandList7 = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &da, None).unwrap();
+
+        let mut direct_items: Vec<(&ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS)> = vec![
+            (&r16_2d, dslot(0), D3D12_CLEAR_FLAG_DEPTH),
+            (&r16_arr, dslot(1), D3D12_CLEAR_FLAG_DEPTH),
+            (&r16_placed, dslot(2), D3D12_CLEAR_FLAG_DEPTH),
+            (&r32_2d, dslot(5), D3D12_CLEAR_FLAG_DEPTH),
+        ];
+        for (res, dh) in &planar_targets {
+            direct_items.push((res, *dh, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL));
+        }
+
+        for &(res, dh, cflags) in &direct_items {
+            emit_barrier(
+                &dl,
+                res,
+                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+            );
+            dl.ClearDepthStencilView(dh, cflags, 1.0, 0, None);
+            emit_barrier(
+                &dl,
+                res,
+                D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            );
+            emit_barrier(
+                &dl,
+                res,
+                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            );
+            emit_barrier(
+                &dl,
+                res,
+                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_SYNC_ALL,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_COMMON,
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                D3D12_BARRIER_LAYOUT_COMMON,
+            );
+        }
+        dl.Close().unwrap();
+        dq.ExecuteCommandLists(&[Some(dl.cast().unwrap())]);
+        let df: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        dq.Signal(&df, 1).unwrap();
+        while df.GetCompletedValue() < 1 {
+            std::thread::yield_now();
+        }
+
+        let cq: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() })
+            .unwrap();
+        let ca: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+        let cl: ID3D12GraphicsCommandList7 = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &ca, None).unwrap();
+        for &(res, _, _) in &direct_items {
+            emit_barrier(
+                &cl,
+                res,
+                D3D12_BARRIER_SYNC_ALL,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_COMMON,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+            );
+            emit_barrier(
+                &cl,
+                res,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_ALL,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_COMMON,
+                D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+                D3D12_BARRIER_LAYOUT_COMMON,
+            );
+        }
+        cl.Close().unwrap();
+        cq.ExecuteCommandLists(&[Some(cl.cast().unwrap())]);
+        let cf: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        cq.Signal(&cf, 1).unwrap();
+        while cf.GetCompletedValue() < 1 {
+            std::thread::yield_now();
+        }
+
+        // 5. Assert 0 D3D12 Debug Layer errors or corruptions.
+        all_errors.extend(drain_iq("step4_barriers"));
+        assert!(
+            all_errors.is_empty(),
+            "native_depth_uav_debug_layer_on_card raised {} D3D12 debug error(s):\n{}",
+            all_errors.len(),
+            all_errors.join("\n")
+        );
+        if iq.is_some() {
+            eprintln!("native_depth_uav_debug_layer_on_card: PASSED with 0 D3D12 Debug Layer errors");
+        }
+    }
+}

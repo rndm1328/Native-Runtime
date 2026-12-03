@@ -403,11 +403,10 @@ fn made(va: u64, raw_len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Res
             }
         }
         if pieces.range(va..va + len).next().is_some() || pieces.range(..va).next_back().is_some_and(|(&b, p)| b + p.len > va) {
-            STRADDLES.hit();
             // A limit of ours: pieces cannot merge, since a released heap's address comes back
             // only some time later (the driver's deferred free); moving whole regions instead
             // would cost card memory for space the game never uses.
-            if STRADDLES.get() <= 16 {
+            if STRADDLES.hit() <= 16 {
                 host::log!("mem: a placeholder-area resource of {} KiB at {va:#x} reaches past a moved piece: PC memory (slow form)", len >> 10);
             }
             return ResourceHome::PcMemory;

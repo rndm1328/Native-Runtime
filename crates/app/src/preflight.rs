@@ -600,6 +600,7 @@ mod tests {
             dedicated_vram_mb: 16384,
             shader_model: 0x66,
             resource_binding_tier: 3,
+            tiled_resources_tier: 4,
             root_sig_version: 2,
             enhanced_barriers: true,
             mesh_shader_tier: mesh_tier,
@@ -611,6 +612,13 @@ mod tests {
             typed_uav_loads: true,
             gpu_upload_heap: true,
             max_view_heap: if vendor_id == 0x10DE { 1_000_000 } else { 33_554_432 },
+            uav_of_depth_stencil: false,
+            d32s8_interleaved: false,
+            uav_of_d32s8_planar: false,
+            async_commands_impl: 0,
+            tight_alignment_tier: 0,
+            byte_offset_views: false,
+            ser_actually_reorders: false,
         }
     }
 

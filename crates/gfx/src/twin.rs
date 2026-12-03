@@ -26,11 +26,15 @@ pub(crate) static NO_PLANE: host::Counter = host::Counter::new("gfx: unordered-a
 static ENTERED: host::Counter = host::Counter::new("gfx: depth-twin copies depth -> twin (a barrier into the unordered or target layout)");
 pub(crate) static ENTER_ELIDED_IN_STEP: host::Counter = host::Counter::new("gfx: depth-twin depth -> twin copies elided because depth remained read-only since Leave (VICTORY_TWIN_IN_STEP)");
 static LEFT: host::Counter = host::Counter::new("gfx: depth-twin copies twin -> depth (a barrier out of the unordered or target layout)");
+pub(crate) static BATCH_COALESCED: host::Counter = host::Counter::new("gfx: depth-twin per-slice barrier batches coalesced into whole-resource CopyResource (WS3B.2)");
+pub(crate) static LEAVE_THEN_WHOLE_CLEAR: host::Counter = host::Counter::new("gfx: depth-twin Leave -> DSW followed immediately by ClearDepthStencilView (counted only, WS3B.5)");
 static SEEN: [host::Counter; 2] = [
     host::Counter::new("gfx: depth textures with a twin given an unordered-access view (each counted once: the rest need no twin)"),
     host::Counter::new("gfx: depth textures with a twin given a depth-stencil view (each counted once: the rest need no depth form)"),
 ];
 static INSIDE: host::Counter = host::Counter::new("gfx: barriers between the unordered and target layouts on a depth texture with a twin (made on the twin)");
+pub(crate) static NATIVE_DEPTH_UAV_RESOURCES: host::Counter = host::Counter::new("gfx: depth textures created with native D3D12 UAV support (VICTORY_NATIVE_DEPTH_UAV=1, no colour twin)");
+pub(crate) static NATIVE_DEPTH_UAV_VIEWS: host::Counter = host::Counter::new("gfx: native depth/stencil UAVs created directly on depth textures (VICTORY_NATIVE_DEPTH_UAV=1)");
 
 /// One colour plane twin with cached format/dimensions/bpp so view/copy paths never call `GetDesc()`.
 struct PlaneTwin {
@@ -133,6 +137,107 @@ pub(crate) fn view_format_for(f: DXGI_FORMAT, twin_fmt: DXGI_FORMAT) -> DXGI_FOR
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn view_format(f: DXGI_FORMAT, t: &ID3D12Resource) -> DXGI_FORMAT {
     view_format_for(f, unsafe { t.GetDesc() }.Format)
+}
+
+/// Active D3D12 device's `D3D12_FEATURE_UAV_OF_DEPTH_STENCIL` + planar `FORMAT_SUPPORT` probe result (WS3 Track 3A).
+static NATIVE_DEPTH_UAV_SUPPORTED: AtomicBool = AtomicBool::new(false);
+static NATIVE_DEPTH_UAV_D32S8_INTERLEAVED: AtomicBool = AtomicBool::new(false);
+static NATIVE_DEPTH_UAV_D32S8_PLANAR: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) static TEST_NATIVE_DEPTH_UAV_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static TEST_NATIVE_DEPTH_UAV: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=env, 1=off, 2=on
+
+#[cfg(test)]
+pub(crate) fn test_set_native_depth_uav(enabled: Option<bool>) {
+    TEST_NATIVE_DEPTH_UAV.store(
+        match enabled {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Release,
+    );
+}
+
+/// Record the active device's `D3D12_FEATURE_UAV_OF_DEPTH_STENCIL` and planar `D32S8` typed-UAV
+/// format-support probe result (called on device init in `card::check` before any resource creation).
+pub(crate) fn set_native_depth_uav_caps(supported: bool, d32s8_interleaved: bool, d32s8_planar_uav: bool) {
+    NATIVE_DEPTH_UAV_SUPPORTED.store(supported, Release);
+    NATIVE_DEPTH_UAV_D32S8_INTERLEAVED.store(d32s8_interleaved, Release);
+    NATIVE_DEPTH_UAV_D32S8_PLANAR.store(d32s8_planar_uav, Release);
+}
+
+/// Returns `(uav_of_depth_stencil_supported, d32s8_interleaved, d32s8_planar_uav)` reported by the
+/// active device.
+pub(crate) fn native_depth_uav_caps() -> (bool, bool, bool) {
+    (
+        NATIVE_DEPTH_UAV_SUPPORTED.load(Acquire),
+        NATIVE_DEPTH_UAV_D32S8_INTERLEAVED.load(Acquire),
+        NATIVE_DEPTH_UAV_D32S8_PLANAR.load(Acquire),
+    )
+}
+
+/// Whether the explicit opt-in switch `VICTORY_NATIVE_DEPTH_UAV=1` (or alias `VICTORY_DEPTH_UAV=1`)
+/// is enabled (default off).
+pub(crate) fn native_depth_uav_env_on() -> bool {
+    #[cfg(test)]
+    match TEST_NATIVE_DEPTH_UAV.load(Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_NATIVE_DEPTH_UAV").as_deref() == Ok("1")
+            || std::env::var("VICTORY_DEPTH_UAV").as_deref() == Ok("1")
+    })
+}
+
+/// Map `(parent_resource_format, plane)` to the exact Direct3D 12 native depth/stencil UAV view
+/// format (Agility SDK 1.621.0 specification, separate-plane D32S8 mode). Returns `None` for
+/// unsupported formats (including `D24_UNORM_S8_UINT` / `R24G8_TYPELESS`) or invalid planes.
+pub(crate) fn native_depth_uav_format(res_fmt: DXGI_FORMAT, plane: u32) -> Option<DXGI_FORMAT> {
+    match (res_fmt, plane) {
+        (DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM, 0) => Some(DXGI_FORMAT_R16_UNORM),
+        (DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT, 0) => Some(DXGI_FORMAT_R32_FLOAT),
+        (DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 0) => {
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        }
+        (DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 1) => {
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a depth texture with game flags `game_flags` and PC description `d` should use native
+/// Direct3D 12 depth/stencil UAVs instead of allocating a colour twin (`VICTORY_NATIVE_DEPTH_UAV=1`
+/// AND active device reports `UAVOfDepthStencilSupported`). `D24_UNORM_S8_UINT` / `R24G8_TYPELESS`,
+/// multisampled textures, non-2D textures, and `D32S8` when `D32S8Interleaved == true` are NOT
+/// eligible and fall back cleanly to colour twins.
+pub(crate) fn native_depth_uav_supports(game_flags: i32, d: &D3D12_RESOURCE_DESC1) -> bool {
+    if !native_depth_uav_env_on() {
+        return false;
+    }
+    let (supported, d32s8_interleaved, d32s8_planar_uav) = native_depth_uav_caps();
+    if !supported {
+        return false;
+    }
+    let fmt_ok = match d.Format {
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM => true,
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT => true,
+        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+            !d32s8_interleaved && d32s8_planar_uav
+        }
+        _ => false,
+    };
+    fmt_ok
+        && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.SampleDesc.Count.max(1) == 1
+        && game_flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+        && game_flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
 }
 
 /// Whether a texture of the game's flags and this PC description gets a twin.
@@ -307,47 +412,222 @@ pub(crate) fn is_read_only_access(a: u32) -> bool {
     a == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 || (a != 0 && (a & !READ_ONLY_ACCESS_MASK) == 0)
 }
 
+/// Map a single `D3D12_BARRIER_ACCESS` to its narrowest legal `D3D12_BARRIER_SYNC` scope for
+/// Enhanced Barriers, falling back to `D3D12_BARRIER_SYNC_ALL` for `COMMON`, `NO_ACCESS`, or any
+/// combined/unlisted access bitmask (WS3B.1).
+///
+/// Note on `NO_ACCESS`: D3D12 Enhanced Barrier validation (error 1417) forbids `SYNC_NONE` on
+/// `SyncBefore` if the subresource was accessed earlier in the same `ExecuteCommandLists` (even
+/// when transitioning from `UNDEFINED`), so `NO_ACCESS` maps to `SYNC_ALL`, matching `lib.rs`'s
+/// `UNDEFINED_SYNCED` invariant.
 #[inline]
-fn is_whole_subresource(sub: [u64; 3]) -> bool {
-    sub[0] as u32 == u32::MAX && (sub[0] >> 32) as u32 == 0
+pub(crate) fn sync_for_access(access: D3D12_BARRIER_ACCESS) -> D3D12_BARRIER_SYNC {
+    match access {
+        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ => {
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL
+        }
+        D3D12_BARRIER_ACCESS_RENDER_TARGET => D3D12_BARRIER_SYNC_RENDER_TARGET,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS => {
+            D3D12_BARRIER_SYNC_ALL_SHADING
+        }
+        D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST => {
+            D3D12_BARRIER_SYNC_COPY
+        }
+        D3D12_BARRIER_ACCESS_RESOLVE_SOURCE | D3D12_BARRIER_ACCESS_RESOLVE_DEST => {
+            D3D12_BARRIER_SYNC_RESOLVE
+        }
+        D3D12_BARRIER_ACCESS_NO_ACCESS => D3D12_BARRIER_SYNC_ALL,
+        _ => D3D12_BARRIER_SYNC_ALL,
+    }
 }
 
-/// Per-command-list tracking of whole-resource twinned depth textures whose depth plane and colour
-/// UAV twin are currently proven byte-identical (`in_step`) after a whole-resource `Leave` copy
-/// into a strictly read-only layout, with no intervening write/discard/clear/copy.
+/// Queue-type-safe wrapper around [`sync_for_access`]: graphics-only sync scopes (`DEPTH_STENCIL`,
+/// `RENDER_TARGET`, `RESOLVE`) are forbidden on `COMPUTE` command lists and fall back to
+/// `SYNC_ALL` there.
+#[inline]
+fn sync_for_access_on_list(access: D3D12_BARRIER_ACCESS, is_direct: bool) -> D3D12_BARRIER_SYNC {
+    let s = sync_for_access(access);
+    if !is_direct
+        && matches!(
+            s,
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL
+                | D3D12_BARRIER_SYNC_RENDER_TARGET
+                | D3D12_BARRIER_SYNC_RESOLVE
+        )
+    {
+        return D3D12_BARRIER_SYNC_ALL;
+    }
+    s
+}
+
+/// Compute `[plane0_mask, plane1_mask]` of subresources (`mip + slice * mips`, `0..64`) named by
+/// an Enhanced Barrier subresource descriptor `sub`. Returns `None` if `mips * slices` is 0 or
+/// exceeds 64, or if a ranged descriptor exceeds `(mips, slices)` (callers treat `None`
+/// conservatively: never elide, whole-resource invalidate on writes).
+fn sub_masks(mips: u32, slices: u32, planar: bool, sub: [u64; 3]) -> Option<[u64; 2]> {
+    let per_plane = mips.checked_mul(slices)?;
+    if per_plane == 0 || per_plane > 64 {
+        return None;
+    }
+    let all_plane = if per_plane == 64 { u64::MAX } else { (1u64 << per_plane) - 1 };
+    let (first, mips_n) = (sub[0] as u32, (sub[0] >> 32) as u32);
+    if mips_n == 0 {
+        if first == u32::MAX {
+            return Some([all_plane, if planar { all_plane } else { 0 }]);
+        }
+        let plane = first / per_plane;
+        let idx = first % per_plane;
+        return match plane {
+            0 => Some([1u64 << idx, 0]),
+            1 if planar => Some([0, 1u64 << idx]),
+            _ => Some([0, 0]),
+        };
+    }
+    let fm = first;
+    let nm = mips_n;
+    let fs = sub[1] as u32;
+    let ns = ((sub[1] >> 32) as u32).max(1);
+    let fp = sub[2] as u32;
+    let np = ((sub[2] >> 32) as u32).max(1);
+    if fm.checked_add(nm).is_none_or(|end| end > mips)
+        || fs.checked_add(ns).is_none_or(|end| end > slices)
+    {
+        return None;
+    }
+    let mut mask = 0u64;
+    for s in fs..fs + ns {
+        for m in fm..fm + nm {
+            mask |= 1u64 << (m + s * mips);
+        }
+    }
+    let fp_end = fp.saturating_add(np);
+    let m0 = if fp == 0 && fp_end > 0 { mask } else { 0 };
+    let m1 = if planar && fp <= 1 && fp_end > 1 { mask } else { 0 };
+    Some([m0, m1])
+}
+
+struct InStepEntry {
+    real: usize,
+    mips: u32,
+    slices: u32,
+    planar: bool,
+    /// Per-plane bitmasks of subresources (`mip + slice * mips`, `0..64`) currently proven
+    /// byte-identical between depth and colour twin.
+    masks: [u64; 2],
+}
+
+/// Per-command-list tracking of twinned depth textures whose subresources are currently proven
+/// byte-identical (`in_step`) between the depth plane and colour UAV twin after a `Leave` copy
+/// into a strictly read-only layout, with no intervening write/discard/clear/copy (WS3B.3); plus
+/// per-list detection of `Leave -> DEPTH_STENCIL_WRITE` followed immediately by a whole
+/// `ClearDepthStencilView` (WS3B.5).
 #[derive(Default)]
 pub(crate) struct ListState {
     any: AtomicBool,
-    in_step: Mutex<Vec<usize>>,
+    in_step: Mutex<Vec<InStepEntry>>,
+    any_pending_dsw_leave: AtomicBool,
+    pending_dsw_leave: Mutex<Vec<usize>>,
 }
 
 impl ListState {
+    /// True if any subresource of `real` is currently tracked `in_step`.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn is_in_step(&self, real: usize) -> bool {
         if real == 0 || !self.any.load(Acquire) {
             return false;
         }
-        self.in_step.lock().unwrap_or_else(|e| e.into_inner()).contains(&real)
+        self.in_step.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.real == real && e.masks != [0, 0])
     }
 
-    pub(crate) fn mark_in_step(&self, real: usize) {
+    /// True iff every subresource named by `sub` on `real` is currently tracked `in_step`.
+    #[inline]
+    pub(crate) fn is_in_step_sub(&self, real: usize, twin: &Twin, sub: [u64; 3]) -> bool {
+        if real == 0 || !self.any.load(Acquire) {
+            return false;
+        }
+        let Some(req) = sub_masks(twin.mips, twin.slices, twin.planar, sub) else {
+            return false;
+        };
+        if req == [0, 0] {
+            return false;
+        }
+        let g = self.in_step.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().any(|e| {
+            e.real == real
+                && e.mips == twin.mips
+                && e.slices == twin.slices
+                && e.planar == twin.planar
+                && (e.masks[0] & req[0]) == req[0]
+                && (e.masks[1] & req[1]) == req[1]
+        })
+    }
+
+    /// Mark every subresource named by `sub` on `real` as `in_step`.
+    pub(crate) fn mark_in_step_sub(&self, real: usize, twin: &Twin, sub: [u64; 3]) {
         if real == 0 {
             return;
         }
+        let Some(m) = sub_masks(twin.mips, twin.slices, twin.planar, sub) else {
+            self.invalidate(real);
+            return;
+        };
+        if m == [0, 0] {
+            return;
+        }
         let mut g = self.in_step.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.contains(&real) {
-            g.push(real);
+        if let Some(e) = g.iter_mut().find(|e| e.real == real) {
+            if e.mips != twin.mips || e.slices != twin.slices || e.planar != twin.planar {
+                *e = InStepEntry { real, mips: twin.mips, slices: twin.slices, planar: twin.planar, masks: m };
+            } else {
+                e.masks[0] |= m[0];
+                e.masks[1] |= m[1];
+            }
+        } else {
+            g.push(InStepEntry { real, mips: twin.mips, slices: twin.slices, planar: twin.planar, masks: m });
         }
         self.any.store(true, Release);
     }
 
+    /// Clear `in_step` for only the subresources named by `sub` on `real` (or whole resource if
+    /// `sub` cannot be represented in the 64-subresource bitmask).
+    #[inline]
+    pub(crate) fn invalidate_sub(&self, real: usize, twin: &Twin, sub: [u64; 3]) {
+        if real == 0 || !self.any.load(Acquire) {
+            return;
+        }
+        let Some(m) = sub_masks(twin.mips, twin.slices, twin.planar, sub) else {
+            self.invalidate(real);
+            return;
+        };
+        if m == [0, 0] {
+            return;
+        }
+        let mut g = self.in_step.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = g.iter().position(|e| e.real == real) {
+            if g[pos].mips != twin.mips || g[pos].slices != twin.slices || g[pos].planar != twin.planar {
+                g.swap_remove(pos);
+            } else {
+                g[pos].masks[0] &= !m[0];
+                g[pos].masks[1] &= !m[1];
+                if g[pos].masks == [0, 0] {
+                    g.swap_remove(pos);
+                }
+            }
+            if g.is_empty() {
+                self.any.store(false, Release);
+            }
+        }
+    }
+
+    /// Conservatively invalidate all subresources of `real`.
     #[inline]
     pub(crate) fn invalidate(&self, real: usize) {
         if real == 0 || !self.any.load(Acquire) {
             return;
         }
         let mut g = self.in_step.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = g.iter().position(|&r| r == real) {
+        if let Some(pos) = g.iter().position(|e| e.real == real) {
             g.swap_remove(pos);
             if g.is_empty() {
                 self.any.store(false, Release);
@@ -356,19 +636,90 @@ impl ListState {
     }
 
     #[inline]
-    pub(crate) fn clear(&self) {
-        if !self.any.load(Acquire) {
+    pub(crate) fn note_dsw_leave(&self, real: usize) {
+        if real == 0 {
             return;
         }
-        let mut g = self.in_step.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.pending_dsw_leave.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.contains(&real) {
+            g.push(real);
+        }
+        self.any_pending_dsw_leave.store(true, Release);
+    }
+
+    #[inline]
+    pub(crate) fn clear_dsw_leave(&self, real: usize) {
+        if real == 0 || !self.any_pending_dsw_leave.load(Acquire) {
+            return;
+        }
+        let mut g = self.pending_dsw_leave.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = g.iter().position(|&r| r == real) {
+            g.swap_remove(pos);
+            if g.is_empty() {
+                self.any_pending_dsw_leave.store(false, Release);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_all_dsw_leaves(&self) {
+        if !self.any_pending_dsw_leave.load(Acquire) {
+            return;
+        }
+        let mut g = self.pending_dsw_leave.lock().unwrap_or_else(|e| e.into_inner());
         g.clear();
-        self.any.store(false, Release);
+        self.any_pending_dsw_leave.store(false, Release);
+    }
+
+    /// Record a `ClearDepthStencilView` on `real` (`whole` = no partial clip rects): hits
+    /// `LEAVE_THEN_WHOLE_CLEAR` if `real` had an immediately preceding `Op::Leave -> DSW`, and
+    /// invalidates all `in_step` subresources of `real`.
+    #[inline]
+    pub(crate) fn note_clear_depth(&self, real: usize, whole: bool) {
+        if real != 0 && self.any_pending_dsw_leave.load(Acquire) {
+            let mut hit = false;
+            {
+                let mut g = self.pending_dsw_leave.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = g.iter().position(|&r| r == real) {
+                    g.swap_remove(pos);
+                    hit = true;
+                    if g.is_empty() {
+                        self.any_pending_dsw_leave.store(false, Release);
+                    }
+                }
+            }
+            if hit && whole {
+                LEAVE_THEN_WHOLE_CLEAR.hit();
+            }
+        }
+        self.invalidate(real);
+    }
+
+    #[inline]
+    pub(crate) fn clear(&self) {
+        if self.any.load(Acquire) {
+            let mut g = self.in_step.lock().unwrap_or_else(|e| e.into_inner());
+            g.clear();
+            self.any.store(false, Release);
+        }
+        self.clear_all_dsw_leaves();
     }
 
     /// Update `in_step` for a non-twin -> non-twin texture barrier on `real`: keep `in_step` only
-    /// across strictly read-only layouts and accesses with no `DISCARD` flag; invalidate otherwise.
+    /// across strictly read-only layouts and accesses with no `DISCARD` flag; invalidate touched
+    /// subresources otherwise. Always clears any pending `Leave -> DSW` flag on `real`.
     #[inline]
-    pub(crate) fn note_non_twin_barrier(&self, real: usize, before: u32, after: u32, acc_before: u32, acc_after: u32, discard: bool) {
+    pub(crate) fn note_non_twin_barrier(
+        &self,
+        real: usize,
+        before: u32,
+        after: u32,
+        acc_before: u32,
+        acc_after: u32,
+        discard: bool,
+        sub: [u64; 3],
+    ) {
+        self.clear_dsw_leave(real);
         if real == 0 || !self.any.load(Acquire) {
             return;
         }
@@ -380,7 +731,24 @@ impl ListState {
         {
             return;
         }
-        self.invalidate(real);
+        let mut g = self.in_step.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = g.iter().position(|e| e.real == real) {
+            match sub_masks(g[pos].mips, g[pos].slices, g[pos].planar, sub) {
+                Some(m) => {
+                    g[pos].masks[0] &= !m[0];
+                    g[pos].masks[1] &= !m[1];
+                    if g[pos].masks == [0, 0] {
+                        g.swap_remove(pos);
+                    }
+                }
+                None => {
+                    g.swap_remove(pos);
+                }
+            }
+            if g.is_empty() {
+                self.any.store(false, Release);
+            }
+        }
     }
 }
 
@@ -388,8 +756,9 @@ impl ListState {
 /// `after` already the PC's numbers) on a depth texture with twin `twin`: rewritten in place.
 /// Between the unordered and target layouts it is the twin's; into them the depth texture goes to
 /// the common layout as a copy source, out of them it leaves the common layout as a copy dest.
-/// When `state` is provided, tracks whole-resource read-only `in_step` state to elide redundant
-/// `depth -> twin` `Enter` copies when the depth plane stayed read-only since `Leave`.
+/// When `state` is provided, tracks per-subresource read-only `in_step` state to elide redundant
+/// `depth -> twin` `Enter` copies when the touched subresources stayed read-only since `Leave`,
+/// and records `Leave -> DEPTH_STENCIL_WRITE` for `LEAVE_THEN_WHOLE_CLEAR`.
 pub(crate) fn rewrite_tracked(
     e: &mut [u64],
     real: usize,
@@ -401,10 +770,11 @@ pub(crate) fn rewrite_tracked(
     let (b, a) = (IN.contains(before), IN.contains(after));
     let common = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
     let undef = D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32;
+    let dsw = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
     let acc_before = e[1] as u32;
     let acc_after = (e[1] >> 32) as u32;
     let discard = (e[7] as u32 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32) != 0;
-    let whole = is_whole_subresource([e[4], e[5], e[6]]);
+    let sub = [e[4], e[5], e[6]];
     let can_track = state.is_some() && in_step_on() && !twin.aliased;
     if b || a {
         // The discard flag names layouts the twin now takes.
@@ -413,12 +783,13 @@ pub(crate) fn rewrite_tracked(
     match (b, a) {
         (true, true) if !twin.planar => {
             if let Some(st) = state {
-                st.invalidate(real);
+                st.invalidate_sub(real, twin, sub);
+                st.clear_dsw_leave(real);
             }
             INSIDE.hit();
             e[3] = twin.planes[0].res.as_raw() as u64;
             for side in [0, 32] {
-                set(&mut e[0], side, D3D12_BARRIER_SYNC_ALL.0);
+                set(&mut e[0], side, D3D12_BARRIER_SYNC_ALL_SHADING.0);
                 set(&mut e[1], side, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0);
             }
             (*before, *after) = (IN[1], IN[1]);
@@ -426,7 +797,8 @@ pub(crate) fn rewrite_tracked(
         }
         (true, true) => {
             if let Some(st) = state {
-                st.invalidate(real);
+                st.invalidate_sub(real, twin, sub);
+                st.clear_dsw_leave(real);
             }
             // The depth texture rests in the common layout; the twins get their barrier after.
             INSIDE.hit();
@@ -437,9 +809,12 @@ pub(crate) fn rewrite_tracked(
             Some(Op::Inside)
         }
         (false, true) => {
+            if let Some(st) = state {
+                st.clear_dsw_leave(real);
+            }
             if discard || *before == undef {
                 if let Some(st) = state {
-                    st.invalidate(real);
+                    st.invalidate_sub(real, twin, sub);
                 }
                 // Contents are explicitly undefined/discarded: transition depth to COMMON with no copy.
                 set(&mut e[0], 32, D3D12_BARRIER_SYNC_ALL.0);
@@ -447,15 +822,14 @@ pub(crate) fn rewrite_tracked(
                 *after = common;
                 if twin.aliased { Some(Op::ActivateTwin) } else { None }
             } else if can_track
-                && whole
-                && state.is_some_and(|st| st.is_in_step(real))
+                && state.is_some_and(|st| st.is_in_step_sub(real, twin, sub))
                 && is_read_only_layout(*before)
                 && is_read_only_access(acc_before)
             {
-                // Depth stayed strictly read-only since `Leave` copied `twin -> depth`: the twin
-                // already holds identical bytes, so park depth in COMMON and elide `Enter` copy.
+                // Subresources stayed strictly read-only since `Leave` copied `twin -> depth`: the
+                // twin already holds identical bytes, so park depth in COMMON and elide `Enter` copy.
                 if let Some(st) = state {
-                    st.invalidate(real);
+                    st.invalidate_sub(real, twin, sub);
                 }
                 ENTER_ELIDED_IN_STEP.hit();
                 set(&mut e[0], 32, D3D12_BARRIER_SYNC_ALL.0);
@@ -464,7 +838,7 @@ pub(crate) fn rewrite_tracked(
                 None
             } else {
                 if let Some(st) = state {
-                    st.invalidate(real);
+                    st.invalidate_sub(real, twin, sub);
                 }
                 set(&mut e[0], 32, D3D12_BARRIER_SYNC_COPY.0);
                 set(&mut e[1], 32, D3D12_BARRIER_ACCESS_COPY_SOURCE.0);
@@ -475,7 +849,8 @@ pub(crate) fn rewrite_tracked(
         (true, false) => {
             if discard || *after == undef {
                 if let Some(st) = state {
-                    st.invalidate(real);
+                    st.invalidate_sub(real, twin, sub);
+                    st.clear_dsw_leave(real);
                 }
                 // Leaving into UNDEFINED or with DISCARD: no live bytes to carry back to depth.
                 set(&mut e[0], 0, D3D12_BARRIER_SYNC_ALL.0);
@@ -484,10 +859,15 @@ pub(crate) fn rewrite_tracked(
                 None
             } else {
                 if let Some(st) = state {
-                    if can_track && whole && is_read_only_layout(*after) && is_read_only_access(acc_after) {
-                        st.mark_in_step(real);
+                    if can_track && is_read_only_layout(*after) && is_read_only_access(acc_after) {
+                        st.mark_in_step_sub(real, twin, sub);
                     } else {
-                        st.invalidate(real);
+                        st.invalidate_sub(real, twin, sub);
+                    }
+                    if *after == dsw {
+                        st.note_dsw_leave(real);
+                    } else {
+                        st.clear_dsw_leave(real);
                     }
                 }
                 set(&mut e[0], 0, D3D12_BARRIER_SYNC_COPY.0);
@@ -498,7 +878,7 @@ pub(crate) fn rewrite_tracked(
         }
         (false, false) => {
             if let Some(st) = state {
-                st.note_non_twin_barrier(real, *before, *after, acc_before, acc_after, discard);
+                st.note_non_twin_barrier(real, *before, *after, acc_before, acc_after, discard, sub);
             }
             None
         }
@@ -555,14 +935,34 @@ fn named(t: &Twin, plane: u32, sub: [u64; 3]) -> Vec<u32> {
     (fs..fs + ns).flat_map(|s| (first..first + mips_n).map(move |m| m + s * t.mips)).collect()
 }
 
-/// Subresources `idx` of one plane between the depth texture and its twin (`to_twin`: depth ->
-/// twin), whole as CopyResource for a one-plane texture's every subresource.
-fn copy(l: &ID3D12GraphicsCommandList7, t: &Twin, depth: &ID3D12Resource, pt: &PlaneTwin, idx: &[u32], to_twin: bool) {
+enum CopySubs {
+    Whole,
+    List(Vec<u32>),
+}
+
+/// Subresources of one plane between the depth texture and its twin (`to_twin`: depth -> twin),
+/// whole as `CopyResource` for a one-plane texture's every subresource.
+fn copy_subs(l: &ID3D12GraphicsCommandList7, t: &Twin, depth: &ID3D12Resource, pt: &PlaneTwin, subs: CopySubs, to_twin: bool) {
     // lane H: syncs and their bytes, per second in the meter's lines (one card copy per subresource).
-    let bytes: u64 = idx.iter().map(|&i| (pt.width >> (i % t.mips)).max(1) * ((pt.height >> (i % t.mips)).max(1) as u64) * pt.bpp).sum();
-    host::meter::count(SYNCS[to_twin as usize], idx.len() as u64, false);
+    let (sub_count, bytes, is_whole, list) = match subs {
+        CopySubs::Whole => {
+            let one_slice: u64 = (0..t.mips)
+                .map(|m| (pt.width >> m).max(1) * ((pt.height >> m).max(1) as u64) * pt.bpp)
+                .sum();
+            ((t.mips * t.slices) as u64, one_slice * t.slices as u64, !t.planar, None)
+        }
+        CopySubs::List(idx) => {
+            let b: u64 = idx
+                .iter()
+                .map(|&i| (pt.width >> (i % t.mips)).max(1) * ((pt.height >> (i % t.mips)).max(1) as u64) * pt.bpp)
+                .sum();
+            let whole = !t.planar && idx.len() as u32 == t.mips * t.slices;
+            (idx.len() as u64, b, whole, Some(idx))
+        }
+    };
+    host::meter::count(SYNCS[to_twin as usize], sub_count, false);
     host::meter::count(SYNC_KB[to_twin as usize], bytes.div_ceil(1024), false);
-    if !t.planar && idx.len() as u32 == t.mips * t.slices {
+    if is_whole {
         return unsafe { if to_twin { l.CopyResource(&pt.res, depth) } else { l.CopyResource(depth, &pt.res) } };
     }
     let loc = |r: &ID3D12Resource, i: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -571,16 +971,24 @@ fn copy(l: &ID3D12GraphicsCommandList7, t: &Twin, depth: &ID3D12Resource, pt: &P
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i },
     };
-    for &i in idx {
-        let d = i + pt.plane * t.mips * t.slices;
-        unsafe {
-            if to_twin {
-                l.CopyTextureRegion(&loc(&pt.res, i), 0, 0, 0, &loc(depth, d), None)
-            } else {
-                l.CopyTextureRegion(&loc(depth, d), 0, 0, 0, &loc(&pt.res, i), None)
-            }
-        };
+    if let Some(idx) = list {
+        for i in idx {
+            let d = i + pt.plane * t.mips * t.slices;
+            unsafe {
+                if to_twin {
+                    l.CopyTextureRegion(&loc(&pt.res, i), 0, 0, 0, &loc(depth, d), None)
+                } else {
+                    l.CopyTextureRegion(&loc(depth, d), 0, 0, 0, &loc(&pt.res, i), None)
+                }
+            };
+        }
     }
+}
+
+/// Subresources `idx` of one plane between the depth texture and its twin (`to_twin`: depth ->
+/// twin), whole as CopyResource for a one-plane texture's every subresource.
+fn copy(l: &ID3D12GraphicsCommandList7, t: &Twin, depth: &ID3D12Resource, pt: &PlaneTwin, idx: &[u32], to_twin: bool) {
+    copy_subs(l, t, depth, pt, CopySubs::List(idx.to_vec()), to_twin);
 }
 
 /// A twin's own subresource range for a game range: plane 0 of the twin.
@@ -631,8 +1039,186 @@ use D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE as LDSW;
 use D3D12_BARRIER_LAYOUT_UNDEFINED as LUNDEF;
 use D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS as LU;
 use D3D12_BARRIER_SYNC_ALL as ALL;
+use D3D12_BARRIER_SYNC_ALL_SHADING as ALL_SHADING;
 use D3D12_BARRIER_SYNC_COPY as COPY;
+use D3D12_BARRIER_SYNC_DEPTH_STENCIL as DS_SYNC;
 use D3D12_TEXTURE_BARRIER_FLAG_DISCARD as FDISCARD;
+
+/// Check whether `subs` (all targeting the same non-planar, single-plane texture of shape
+/// `(mips, slices)`) partition `0..(mips * slices)` with zero missing and zero duplicate
+/// subresources across `subs.len() >= 2` ops (WS3B.2).
+fn can_coalesce_subs(mips: u32, slices: u32, planar: bool, plane: u32, subs: &[[u64; 3]]) -> bool {
+    if planar || subs.len() < 2 {
+        return false;
+    }
+    let Some(per_plane) = mips.checked_mul(slices) else {
+        return false;
+    };
+    if per_plane < 2 {
+        return false;
+    }
+    let named_raw = |sub: [u64; 3]| -> Option<Vec<u32>> {
+        let (first, mips_n) = (sub[0] as u32, (sub[0] >> 32) as u32);
+        if mips_n == 0 {
+            if first == u32::MAX {
+                return Some((0..per_plane).collect());
+            }
+            return if first / per_plane == plane {
+                Some(vec![first % per_plane])
+            } else {
+                Some(Vec::new())
+            };
+        }
+        let (fp, np) = (sub[2] as u32, ((sub[2] >> 32) as u32).max(1));
+        if !(fp..fp.saturating_add(np)).contains(&plane) {
+            return Some(Vec::new());
+        }
+        let (fs, ns) = (sub[1] as u32, ((sub[1] >> 32) as u32).max(1));
+        if first.checked_add(mips_n).is_none_or(|e| e > mips)
+            || fs.checked_add(ns).is_none_or(|e| e > slices)
+        {
+            return None;
+        }
+        Some((fs..fs + ns).flat_map(|s| (first..first + mips_n).map(move |m| m + s * mips)).collect())
+    };
+    if per_plane <= 64 {
+        let full = if per_plane == 64 { u64::MAX } else { (1u64 << per_plane) - 1 };
+        let mut seen = 0u64;
+        for &sub in subs {
+            let Some(idx) = named_raw(sub) else {
+                return false;
+            };
+            if idx.is_empty() {
+                return false;
+            }
+            for i in idx {
+                if i >= per_plane {
+                    return false;
+                }
+                let bit = 1u64 << i;
+                if (seen & bit) != 0 {
+                    return false;
+                }
+                seen |= bit;
+            }
+        }
+        seen == full
+    } else {
+        let mut seen = vec![false; per_plane as usize];
+        let mut count = 0u32;
+        for &sub in subs {
+            let Some(idx) = named_raw(sub) else {
+                return false;
+            };
+            if idx.is_empty() {
+                return false;
+            }
+            for i in idx {
+                let Some(slot) = seen.get_mut(i as usize) else {
+                    return false;
+                };
+                if *slot {
+                    return false;
+                }
+                *slot = true;
+                count += 1;
+            }
+        }
+        count == per_plane
+    }
+}
+
+/// Unified `before` layout for a coalesced `leave_batch` resource:
+/// - `Some(None)`: every op had empty `before_subs` (assume `COMMON`)
+/// - `Some(Some(layout))`: every op had non-empty `before_subs` all agreeing on `layout`
+/// - `None`: incompatible/heterogeneous `before_subs` (cannot coalesce into one whole barrier)
+fn unified_leave_before(before_lists: &[&[([u64; 3], u32)]]) -> Option<Option<u32>> {
+    if before_lists.is_empty() {
+        return None;
+    }
+    if before_lists.iter().all(|b| b.is_empty()) {
+        return Some(None);
+    }
+    if before_lists.iter().any(|b| b.is_empty()) {
+        return None;
+    }
+    let first = before_lists[0][0].1;
+    if before_lists.iter().all(|b| b.iter().all(|&(_, l)| l == first)) {
+        Some(Some(first))
+    } else {
+        None
+    }
+}
+
+fn plan_enter_coalesce(ops: &[(&ID3D12Resource, &Twin, [u64; 3])]) -> Vec<usize> {
+    if ops.len() < 2 {
+        return Vec::new();
+    }
+    let mut checked: Vec<usize> = Vec::new();
+    let mut coalesced: Vec<usize> = Vec::new();
+    for &(depth, t, _) in ops {
+        let raw = depth.as_raw() as usize;
+        if checked.contains(&raw) {
+            continue;
+        }
+        checked.push(raw);
+        if t.planar || t.planes.len() != 1 {
+            continue;
+        }
+        let subs: Vec<[u64; 3]> = ops
+            .iter()
+            .filter(|&&(d, _, _)| d.as_raw() as usize == raw)
+            .map(|&(_, _, s)| s)
+            .collect();
+        if can_coalesce_subs(t.mips, t.slices, t.planar, t.planes[0].plane, &subs) {
+            coalesced.push(raw);
+        }
+    }
+    coalesced
+}
+
+fn plan_leave_coalesce(
+    ops: &[(&ID3D12Resource, &Twin, [u64; 3], &[([u64; 3], u32)], bool)],
+) -> Vec<(usize, Option<u32>)> {
+    if ops.len() < 2 {
+        return Vec::new();
+    }
+    let mut checked: Vec<usize> = Vec::new();
+    let mut coalesced: Vec<(usize, Option<u32>)> = Vec::new();
+    for &(depth, t, ..) in ops {
+        let raw = depth.as_raw() as usize;
+        if checked.contains(&raw) {
+            continue;
+        }
+        checked.push(raw);
+        if t.planar || t.planes.len() != 1 {
+            continue;
+        }
+        let mut subs: Vec<[u64; 3]> = Vec::new();
+        let mut before_lists: Vec<&[([u64; 3], u32)]> = Vec::new();
+        let mut any_intra = false;
+        for &(d, _, sub, before_subs, depth_intra) in ops {
+            if d.as_raw() as usize == raw {
+                if depth_intra {
+                    any_intra = true;
+                    break;
+                }
+                subs.push(sub);
+                before_lists.push(before_subs);
+            }
+        }
+        if any_intra || subs.len() < 2 {
+            continue;
+        }
+        let Some(unified_before) = unified_leave_before(&before_lists) else {
+            continue;
+        };
+        if can_coalesce_subs(t.mips, t.slices, t.planar, t.planes[0].plane, &subs) {
+            coalesced.push((raw, unified_before));
+        }
+    }
+    coalesced
+}
 
 /// After a batch with a barrier into the unordered or target layout: depth -> twin.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -644,29 +1230,33 @@ pub(crate) fn enter(l: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, t: &
             continue;
         }
         let ts = twin_sub(t, sub);
-        barrier(l, &[entry(&pt.res, (ALL, COPY), (UA, CD), (LU, LC), ts)]);
+        barrier(l, &[entry(&pt.res, (ALL_SHADING, COPY), (UA, CD), (LU, LC), ts)]);
         copy(l, t, depth, pt, &idx, true);
-        barrier(l, &[entry(&pt.res, (COPY, ALL), (CD, UA), (LC, LU), ts)]);
+        barrier(l, &[entry(&pt.res, (COPY, ALL_SHADING), (CD, UA), (LC, LU), ts)]);
     }
 }
 
 /// Batched `enter`: merges non-overlapping twin pre-barriers, copies, and post-barriers across
 /// all `Op::Enter` ops from one `Barrier()` call into a single pre-barrier + parallel copies +
-/// single post-barrier (cuts per-slice GPU flushes on cube/array shadow maps by 6x-30x).
+/// single post-barrier (cuts per-slice GPU flushes on cube/array shadow maps by 6x-30x), and
+/// coalesces full-slice sets of a non-planar texture into 1 whole-resource pre-barrier + 1
+/// `CopyResource` + 1 whole-resource post-barrier (WS3B.2).
 pub(crate) fn enter_batch(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandList7, ops: &[(&ID3D12Resource, &Twin, [u64; 3])]) {
     if ops.is_empty() {
         return;
     }
+    let coalesced = plan_enter_coalesce(ops);
+    let mut emitted_coalesced: Vec<usize> = Vec::new();
     let mut pre: Vec<[u64; 8]> = Vec::new();
     let mut post: Vec<[u64; 8]> = Vec::new();
-    let mut copies: Vec<(&ID3D12Resource, &Twin, usize, Vec<u32>)> = Vec::new();
-    let flush = |pre: &mut Vec<[u64; 8]>, copies: &mut Vec<(&ID3D12Resource, &Twin, usize, Vec<u32>)>, post: &mut Vec<[u64; 8]>| {
+    let mut copies: Vec<(&ID3D12Resource, &Twin, usize, CopySubs)> = Vec::new();
+    let flush = |pre: &mut Vec<[u64; 8]>, copies: &mut Vec<(&ID3D12Resource, &Twin, usize, CopySubs)>, post: &mut Vec<[u64; 8]>| {
         if !pre.is_empty() {
             barrier(l, pre);
             pre.clear();
         }
-        for (depth, t, pi, idx) in copies.drain(..) {
-            copy(l, t, depth, &t.planes[pi], &idx, true);
+        for (depth, t, pi, subs) in copies.drain(..) {
+            copy_subs(l, t, depth, &t.planes[pi], subs, true);
         }
         if !post.is_empty() {
             barrier(l, post);
@@ -675,6 +1265,33 @@ pub(crate) fn enter_batch(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandLi
     };
     let whole = [u32::MAX as u64, 0, 0];
     for &(depth, t, sub) in ops {
+        let depth_raw = depth.as_raw() as usize;
+        if coalesced.contains(&depth_raw) {
+            if emitted_coalesced.contains(&depth_raw) {
+                continue;
+            }
+            emitted_coalesced.push(depth_raw);
+            BATCH_COALESCED.hit();
+            ENTERED.hit();
+            let pt = &t.planes[0];
+            if conflicts_with(&pre, pt.res.as_raw() as u64, whole) {
+                flush(&mut pre, &mut copies, &mut post);
+            }
+            if t.aliased {
+                let raw = pt.res.as_raw() as usize;
+                let twin_intra = crate::depth_alias::record_touch(pc as usize, raw, LU.0 as u32, false).is_some_and(|(_, intra)| intra);
+                if twin_intra {
+                    flush(&mut pre, &mut copies, &mut post);
+                    crate::depth_alias::emit_global_flush(l);
+                    barrier(l, &[entry(&pt.res, (ALL, ALL_SHADING), (NA, UA), (LUNDEF, LU), whole)]);
+                    crate::layouts::note_intra_reinit(pc, pt.res.as_raw(), LU.0 as u32);
+                }
+            }
+            pre.push(entry(&pt.res, (ALL_SHADING, COPY), (UA, CD), (LU, LC), whole));
+            post.push(entry(&pt.res, (COPY, ALL_SHADING), (CD, UA), (LC, LU), whole));
+            copies.push((depth, t, 0, CopySubs::Whole));
+            continue;
+        }
         ENTERED.hit();
         let ts = twin_sub(t, sub);
         for (pi, pt) in t.planes.iter().enumerate() {
@@ -691,13 +1308,13 @@ pub(crate) fn enter_batch(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandLi
                 if twin_intra {
                     flush(&mut pre, &mut copies, &mut post);
                     crate::depth_alias::emit_global_flush(l);
-                    barrier(l, &[entry(&pt.res, (ALL, ALL), (NA, UA), (LUNDEF, LU), whole)]);
+                    barrier(l, &[entry(&pt.res, (ALL, ALL_SHADING), (NA, UA), (LUNDEF, LU), whole)]);
                     crate::layouts::note_intra_reinit(pc, pt.res.as_raw(), LU.0 as u32);
                 }
             }
-            pre.push(entry(&pt.res, (ALL, COPY), (UA, CD), (LU, LC), ts));
-            post.push(entry(&pt.res, (COPY, ALL), (CD, UA), (LC, LU), ts));
-            copies.push((depth, t, pi, idx));
+            pre.push(entry(&pt.res, (ALL_SHADING, COPY), (UA, CD), (LU, LC), ts));
+            post.push(entry(&pt.res, (COPY, ALL_SHADING), (CD, UA), (LC, LU), ts));
+            copies.push((depth, t, pi, CopySubs::List(idx)));
         }
     }
     flush(&mut pre, &mut copies, &mut post);
@@ -710,6 +1327,7 @@ pub(crate) fn enter_batch(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandLi
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn leave(l: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, t: &Twin, sub: [u64; 3], before_subs: &[([u64; 3], u32)]) {
     LEFT.hit();
+    let is_direct = unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT;
     if before_subs.is_empty() {
         barrier(l, &[entry(depth, (COPY, COPY), (CS, CD), (LC, LC), sub)]);
     } else {
@@ -724,7 +1342,8 @@ pub(crate) fn leave(l: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, t: &
                     } else {
                         crate::layout_access(b).unwrap_or(D3D12_BARRIER_ACCESS_COMMON)
                     };
-                    entry(depth, (ALL, COPY), (acc, CD), (D3D12_BARRIER_LAYOUT(b as i32), LC), s)
+                    let sb = sync_for_access_on_list(acc, is_direct);
+                    entry(depth, (sb, COPY), (acc, CD), (D3D12_BARRIER_LAYOUT(b as i32), LC), s)
                 }
             })
             .collect();
@@ -736,28 +1355,32 @@ pub(crate) fn leave(l: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, t: &
             continue;
         }
         let ts = twin_sub(t, sub);
-        barrier(l, &[entry(&pt.res, (ALL, COPY), (UA, CS), (LU, LC), ts)]);
+        barrier(l, &[entry(&pt.res, (ALL_SHADING, COPY), (UA, CS), (LU, LC), ts)]);
         copy(l, t, depth, pt, &idx, false);
-        barrier(l, &[entry(&pt.res, (COPY, ALL), (CS, UA), (LC, LU), ts)]);
+        barrier(l, &[entry(&pt.res, (COPY, ALL_SHADING), (CS, UA), (LC, LU), ts)]);
     }
 }
 
 /// Batched `leave`: merges all non-overlapping depth + twin pre-barriers, copies, and twin
-/// post-barriers across all `Op::Leave` ops from one `Barrier()` call.
+/// post-barriers across all `Op::Leave` ops from one `Barrier()` call, and coalesces full-slice
+/// sets of a non-planar texture into 1 whole-resource pre-barrier pair + 1 `CopyResource` + 1
+/// whole-resource twin post-barrier (WS3B.2).
 pub(crate) fn leave_batch(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandList7, ops: &[(&ID3D12Resource, &Twin, [u64; 3], &[([u64; 3], u32)], bool)]) {
     if ops.is_empty() {
         return;
     }
+    let coalesced = plan_leave_coalesce(ops);
+    let mut emitted_coalesced: Vec<usize> = Vec::new();
     let mut pre: Vec<[u64; 8]> = Vec::new();
     let mut post: Vec<[u64; 8]> = Vec::new();
-    let mut copies: Vec<(&ID3D12Resource, &Twin, usize, Vec<u32>)> = Vec::new();
-    let flush = |pre: &mut Vec<[u64; 8]>, copies: &mut Vec<(&ID3D12Resource, &Twin, usize, Vec<u32>)>, post: &mut Vec<[u64; 8]>| {
+    let mut copies: Vec<(&ID3D12Resource, &Twin, usize, CopySubs)> = Vec::new();
+    let flush = |pre: &mut Vec<[u64; 8]>, copies: &mut Vec<(&ID3D12Resource, &Twin, usize, CopySubs)>, post: &mut Vec<[u64; 8]>| {
         if !pre.is_empty() {
             barrier(l, pre);
             pre.clear();
         }
-        for (depth, t, pi, idx) in copies.drain(..) {
-            copy(l, t, depth, &t.planes[pi], &idx, false);
+        for (depth, t, pi, subs) in copies.drain(..) {
+            copy_subs(l, t, depth, &t.planes[pi], subs, false);
         }
         if !post.is_empty() {
             barrier(l, post);
@@ -767,6 +1390,47 @@ pub(crate) fn leave_batch(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandLi
     let whole = [u32::MAX as u64, 0, 0];
     let is_direct = unsafe { l.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT;
     for &(depth, t, sub, before_subs, depth_intra) in ops {
+        let depth_raw_usize = depth.as_raw() as usize;
+        if let Some(&(_, unified_before)) = coalesced.iter().find(|&&(r, _)| r == depth_raw_usize) {
+            if emitted_coalesced.contains(&depth_raw_usize) {
+                continue;
+            }
+            emitted_coalesced.push(depth_raw_usize);
+            BATCH_COALESCED.hit();
+            LEFT.hit();
+            let depth_raw = depth_raw_usize as u64;
+            let pt = &t.planes[0];
+            if conflicts_with(&pre, depth_raw, whole) || conflicts_with(&pre, pt.res.as_raw() as u64, whole) {
+                flush(&mut pre, &mut copies, &mut post);
+            }
+            match unified_before {
+                None => pre.push(entry(depth, (COPY, COPY), (CS, CD), (LC, LC), whole)),
+                Some(b) if b == LC.0 as u32 => pre.push(entry(depth, (COPY, COPY), (CS, CD), (LC, LC), whole)),
+                Some(b) => {
+                    let acc = if b == u32::MAX {
+                        D3D12_BARRIER_ACCESS_NO_ACCESS
+                    } else {
+                        crate::layout_access(b).unwrap_or(D3D12_BARRIER_ACCESS_COMMON)
+                    };
+                    let sb = sync_for_access_on_list(acc, is_direct);
+                    pre.push(entry(depth, (sb, COPY), (acc, CD), (D3D12_BARRIER_LAYOUT(b as i32), LC), whole));
+                }
+            }
+            if t.aliased {
+                let raw = pt.res.as_raw() as usize;
+                let twin_intra = crate::depth_alias::record_touch(pc as usize, raw, LU.0 as u32, false).is_some_and(|(_, intra)| intra);
+                if twin_intra {
+                    flush(&mut pre, &mut copies, &mut post);
+                    crate::depth_alias::emit_global_flush(l);
+                    barrier(l, &[entry(&pt.res, (ALL, ALL_SHADING), (NA, UA), (LUNDEF, LU), whole)]);
+                    crate::layouts::note_intra_reinit(pc, pt.res.as_raw(), LU.0 as u32);
+                }
+            }
+            pre.push(entry(&pt.res, (ALL_SHADING, COPY), (UA, CS), (LU, LC), whole));
+            post.push(entry(&pt.res, (COPY, ALL_SHADING), (CS, UA), (LC, LU), whole));
+            copies.push((depth, t, 0, CopySubs::Whole));
+            continue;
+        }
         LEFT.hit();
         let depth_raw = depth.as_raw() as u64;
         let ts = twin_sub(t, sub);
@@ -784,8 +1448,8 @@ pub(crate) fn leave_batch(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandLi
             if is_direct {
                 // Stage 1: whole-resource UNDEFINED -> DEPTH_STENCIL_WRITE (DISCARD) clears HTILE;
                 // Stage 2: DSW -> COMMON (COPY_DEST) ahead of twin -> depth copy.
-                barrier(l, &[entry_flags(depth, (ALL, ALL), (NA, DSW_ACC), (LUNDEF, LDSW), whole, FDISCARD)]);
-                pre.push(entry(depth, (ALL, COPY), (DSW_ACC, CD), (LDSW, LC), whole));
+                barrier(l, &[entry_flags(depth, (ALL, DS_SYNC), (NA, DSW_ACC), (LUNDEF, LDSW), whole, FDISCARD)]);
+                pre.push(entry(depth, (DS_SYNC, COPY), (DSW_ACC, CD), (LDSW, LC), whole));
             } else {
                 crate::depth_alias::COMPUTE_INTRA_SKIP.hit();
                 pre.push(entry(depth, (ALL, COPY), (NA, CD), (LUNDEF, LC), whole));
@@ -802,7 +1466,8 @@ pub(crate) fn leave_batch(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandLi
                     } else {
                         crate::layout_access(b).unwrap_or(D3D12_BARRIER_ACCESS_COMMON)
                     };
-                    pre.push(entry(depth, (ALL, COPY), (acc, CD), (D3D12_BARRIER_LAYOUT(b as i32), LC), s));
+                    let sb = sync_for_access_on_list(acc, is_direct);
+                    pre.push(entry(depth, (sb, COPY), (acc, CD), (D3D12_BARRIER_LAYOUT(b as i32), LC), s));
                 }
             }
         }
@@ -817,13 +1482,13 @@ pub(crate) fn leave_batch(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandLi
                 if twin_intra {
                     flush(&mut pre, &mut copies, &mut post);
                     crate::depth_alias::emit_global_flush(l);
-                    barrier(l, &[entry(&pt.res, (ALL, ALL), (NA, UA), (LUNDEF, LU), whole)]);
+                    barrier(l, &[entry(&pt.res, (ALL, ALL_SHADING), (NA, UA), (LUNDEF, LU), whole)]);
                     crate::layouts::note_intra_reinit(pc, pt.res.as_raw(), LU.0 as u32);
                 }
             }
-            pre.push(entry(&pt.res, (ALL, COPY), (UA, CS), (LU, LC), ts));
-            post.push(entry(&pt.res, (COPY, ALL), (CS, UA), (LC, LU), ts));
-            copies.push((depth, t, pi, idx));
+            pre.push(entry(&pt.res, (ALL_SHADING, COPY), (UA, CS), (LU, LC), ts));
+            post.push(entry(&pt.res, (COPY, ALL_SHADING), (CS, UA), (LC, LU), ts));
+            copies.push((depth, t, pi, CopySubs::List(idx)));
         }
     }
     flush(&mut pre, &mut copies, &mut post);
@@ -838,7 +1503,7 @@ pub(crate) fn inside(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandList7, 
         for pt in &t.planes {
             let raw = pt.res.as_raw() as usize;
             if crate::depth_alias::record_touch(pc as usize, raw, LU.0 as u32, false).is_some_and(|(_, intra)| intra) {
-                reinits.push(entry(&pt.res, (ALL, ALL), (NA, UA), (LUNDEF, LU), whole));
+                reinits.push(entry(&pt.res, (ALL, ALL_SHADING), (NA, UA), (LUNDEF, LU), whole));
                 crate::layouts::note_intra_reinit(pc, pt.res.as_raw(), LU.0 as u32);
             }
         }
@@ -847,7 +1512,7 @@ pub(crate) fn inside(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommandList7, 
             barrier(l, &reinits);
         }
     }
-    let es: Vec<[u64; 8]> = t.planes.iter().map(|pt| entry(&pt.res, (ALL, ALL), (UA, UA), (LU, LU), whole)).collect();
+    let es: Vec<[u64; 8]> = t.planes.iter().map(|pt| entry(&pt.res, (ALL_SHADING, ALL_SHADING), (UA, UA), (LU, LU), whole)).collect();
     barrier(l, &es);
 }
 
@@ -863,7 +1528,7 @@ pub(crate) fn activate_twin(pc: *mut std::ffi::c_void, l: &ID3D12GraphicsCommand
     for pt in &t.planes {
         let raw = pt.res.as_raw() as usize;
         if crate::depth_alias::record_touch(pc as usize, raw, LU.0 as u32, false).is_some_and(|(_, intra)| intra) {
-            es.push(entry(&pt.res, (ALL, ALL), (NA, UA), (LUNDEF, LU), whole));
+            es.push(entry(&pt.res, (ALL, ALL_SHADING), (NA, UA), (LUNDEF, LU), whole));
             crate::layouts::note_intra_reinit(pc, pt.res.as_raw(), LU.0 as u32);
         }
     }
@@ -933,8 +1598,11 @@ mod tests {
         assert!(subs_may_overlap(whole, slice(3)));
     }
 
+    static TEST_IN_STEP_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn in_step_elides_readonly_reenter_and_invalidates_on_every_hazard() {
+        let _guard = TEST_IN_STEP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let u = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32;
         let sr = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
         let dsr = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ.0 as u32;
@@ -948,13 +1616,13 @@ mod tests {
         let acc_cs = D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32;
         let acc_common = D3D12_BARRIER_ACCESS_COMMON.0 as u32;
         let whole = [u32::MAX as u64, 0, 0];
-        let partial = [0u64, 0, 0];
         let mk = |ab: u32, aa: u32, sub: [u64; 3], flags: u32| -> [u64; 8] {
             [0, ab as u64 | (aa as u64) << 32, 0, 0, sub[0], sub[1], sub[2], flags as u64]
         };
 
         let dummy = Twin { planes: Vec::new(), mips: 1, slices: 1, planar: false, aliased: false, seen: std::sync::atomic::AtomicU8::new(0) };
         let aliased = Twin { planes: Vec::new(), mips: 1, slices: 1, planar: false, aliased: true, seen: std::sync::atomic::AtomicU8::new(0) };
+        let huge = Twin { planes: Vec::new(), mips: 1, slices: 65, planar: false, aliased: false, seen: std::sync::atomic::AtomicU8::new(0) };
         let res = 0x1000usize;
         test_set_in_step(Some(true));
 
@@ -967,9 +1635,9 @@ mod tests {
         assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
         assert!(st.is_in_step(res));
 
-        st.note_non_twin_barrier(res, sr, dsr, acc_sr, acc_dsr, false);
+        st.note_non_twin_barrier(res, sr, dsr, acc_sr, acc_dsr, false, whole);
         assert!(st.is_in_step(res));
-        st.note_non_twin_barrier(res, dsr, cs, acc_dsr, acc_cs, false);
+        st.note_non_twin_barrier(res, dsr, cs, acc_dsr, acc_cs, false, whole);
         assert!(st.is_in_step(res));
 
         let mut e = mk(acc_cs, acc_ua, whole, 0);
@@ -984,24 +1652,24 @@ mod tests {
         let (mut b, mut a) = (u, sr);
         assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
         assert!(st.is_in_step(res));
-        st.note_non_twin_barrier(res, sr, dsw, acc_sr, acc_dsw, false);
+        st.note_non_twin_barrier(res, sr, dsw, acc_sr, acc_dsw, false, whole);
         assert!(!st.is_in_step(res));
         let mut e = mk(acc_dsw, acc_ua, whole, 0);
         let (mut b, mut a) = (dsw, u);
         assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Enter));
 
-        // 3. COMMON layout/access, DISCARD, Clear/Copy invalidate, Reset, partial subresource,
+        // 3. COMMON layout/access, DISCARD, Clear/Copy invalidate, Reset, >64 subresources,
         //    aliased twin, and VICTORY_TWIN_IN_STEP=0 all prevent elision.
         let mut e = mk(acc_ua, acc_sr, whole, 0);
         let (mut b, mut a) = (u, sr);
         assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
-        st.note_non_twin_barrier(res, sr, common, acc_sr, acc_common, false);
+        st.note_non_twin_barrier(res, sr, common, acc_sr, acc_common, false, whole);
         assert!(!st.is_in_step(res), "COMMON invalidates in_step");
 
         let mut e = mk(acc_ua, acc_sr, whole, 0);
         let (mut b, mut a) = (u, sr);
         assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
-        st.note_non_twin_barrier(res, sr, sr, acc_sr, acc_sr, true);
+        st.note_non_twin_barrier(res, sr, sr, acc_sr, acc_sr, true, whole);
         assert!(!st.is_in_step(res), "DISCARD invalidates in_step");
 
         let mut e = mk(acc_ua, acc_sr, whole, 0);
@@ -1016,10 +1684,10 @@ mod tests {
         st.clear(); // Reset
         assert!(!st.is_in_step(res));
 
-        // Partial subresource never marks or elides.
-        let mut e = mk(acc_ua, acc_sr, partial, 0);
+        // >64 subresources per plane falls back conservatively to non-elision.
+        let mut e = mk(acc_ua, acc_sr, whole, 0);
         let (mut b, mut a) = (u, sr);
-        assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        assert_eq!(rewrite_tracked(&mut e, res, &huge, &mut b, &mut a, Some(&st)), Some(Op::Leave));
         assert!(!st.is_in_step(res));
 
         // Aliased twin never elides.
@@ -1035,5 +1703,352 @@ mod tests {
         assert_eq!(rewrite_tracked(&mut e, res, &dummy, &mut b, &mut a, Some(&st)), Some(Op::Leave));
         assert!(!st.is_in_step(res));
         test_set_in_step(None);
+    }
+
+    #[test]
+    fn per_subresource_in_step_elides_ranged_cube_slices_and_handles_partial_invalidation() {
+        let _guard = TEST_IN_STEP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let u = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32;
+        let sr = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
+        let dsw = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
+        let common = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+        let acc_ua = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+        let acc_sr = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+        let acc_dsw = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32;
+        let whole = [u32::MAX as u64, 0, 0];
+        let slice_range = |s: u32| [0u64 | (1u64 << 32), s as u64 | (1u64 << 32), 0u64 | (1u64 << 32)];
+        let slice_index = |s: u32| [s as u64, 0, 0];
+        let mk = |ab: u32, aa: u32, sub: [u64; 3], flags: u32| -> [u64; 8] {
+            [0, ab as u64 | (aa as u64) << 32, 0, 0, sub[0], sub[1], sub[2], flags as u64]
+        };
+
+        let cube = Twin { planes: Vec::new(), mips: 1, slices: 6, planar: false, aliased: false, seen: std::sync::atomic::AtomicU8::new(0) };
+        let res = 0x2000usize;
+        test_set_in_step(Some(true));
+
+        // 1. Ranged Leave (UA -> SR) on all 6 cube faces followed by ranged Enter (SR -> UA) elides all 6!
+        let st = ListState::default();
+        for s in 0..6u32 {
+            let mut e = mk(acc_ua, acc_sr, slice_range(s), 0);
+            let (mut b, mut a) = (u, sr);
+            assert_eq!(rewrite_tracked(&mut e, res, &cube, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        }
+        for s in 0..6u32 {
+            assert!(st.is_in_step_sub(res, &cube, slice_range(s)));
+        }
+        assert!(st.is_in_step_sub(res, &cube, whole));
+
+        let before = ENTER_ELIDED_IN_STEP.get();
+        for s in 0..6u32 {
+            let mut e = mk(acc_sr, acc_ua, slice_range(s), 0);
+            let (mut b, mut a) = (sr, u);
+            assert_eq!(rewrite_tracked(&mut e, res, &cube, &mut b, &mut a, Some(&st)), None, "slice {s} elided");
+            assert_eq!(a, common);
+        }
+        assert_eq!(ENTER_ELIDED_IN_STEP.get(), before + 6);
+        assert!(!st.is_in_step(res));
+
+        // 2. Partial invalidation: Leave slices 0..6, write slice 2 (SR -> DSW) -> slice 2 is NOT
+        //    elided, whole Enter is NOT elided, while slices 0,1,3,4,5 STAY elidable!
+        for s in 0..6u32 {
+            let mut e = mk(acc_ua, acc_sr, slice_range(s), 0);
+            let (mut b, mut a) = (u, sr);
+            assert_eq!(rewrite_tracked(&mut e, res, &cube, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        }
+        st.note_non_twin_barrier(res, sr, dsw, acc_sr, acc_dsw, false, slice_range(2));
+        assert!(!st.is_in_step_sub(res, &cube, slice_range(2)), "slice 2 invalidated");
+        assert!(!st.is_in_step_sub(res, &cube, whole), "whole resource cannot elide when slice 2 is dirty");
+        for s in [0u32, 1, 3, 4, 5] {
+            assert!(st.is_in_step_sub(res, &cube, slice_range(s)), "untouched slice {s} stays in_step");
+            // Single-index subresource query matches ranged mark identically.
+            assert!(st.is_in_step_sub(res, &cube, slice_index(s)));
+        }
+        // Slice 2 Enter MUST copy.
+        let mut e = mk(acc_dsw, acc_ua, slice_range(2), 0);
+        let (mut b, mut a) = (dsw, u);
+        assert_eq!(rewrite_tracked(&mut e, res, &cube, &mut b, &mut a, Some(&st)), Some(Op::Enter));
+        // Slices 0, 1, 3, 4, 5 Enter ELIDE.
+        for s in [0u32, 1, 3, 4, 5] {
+            let mut e = mk(acc_sr, acc_ua, slice_range(s), 0);
+            let (mut b, mut a) = (sr, u);
+            assert_eq!(rewrite_tracked(&mut e, res, &cube, &mut b, &mut a, Some(&st)), None, "slice {s} still elides");
+        }
+        assert!(!st.is_in_step(res));
+
+        // 3. Conservative whole-resource invalidation (Clear/Copy/DSV) clears ALL slices.
+        for s in 0..6u32 {
+            let mut e = mk(acc_ua, acc_sr, slice_range(s), 0);
+            let (mut b, mut a) = (u, sr);
+            assert_eq!(rewrite_tracked(&mut e, res, &cube, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        }
+        st.invalidate(res);
+        for s in 0..6u32 {
+            assert!(!st.is_in_step_sub(res, &cube, slice_range(s)));
+        }
+
+        // 4. Planar D32S8: plane 0 Leave does NOT mark plane 1 or whole resource.
+        let planar = Twin { planes: Vec::new(), mips: 1, slices: 2, planar: true, aliased: false, seen: std::sync::atomic::AtomicU8::new(0) };
+        let p0_s0 = [0u64 | (1u64 << 32), 0u64 | (1u64 << 32), 0u64 | (1u64 << 32)];
+        let p1_s0 = [0u64 | (1u64 << 32), 0u64 | (1u64 << 32), 1u64 | (1u64 << 32)];
+        let both_s0 = [0u64 | (1u64 << 32), 0u64 | (1u64 << 32), 0u64 | (2u64 << 32)];
+        let mut e = mk(acc_ua, acc_sr, p0_s0, 0);
+        let (mut b, mut a) = (u, sr);
+        assert_eq!(rewrite_tracked(&mut e, res, &planar, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        assert!(st.is_in_step_sub(res, &planar, p0_s0));
+        assert!(!st.is_in_step_sub(res, &planar, p1_s0));
+        assert!(!st.is_in_step_sub(res, &planar, both_s0));
+        assert!(!st.is_in_step_sub(res, &planar, whole));
+
+        test_set_in_step(None);
+    }
+
+    #[test]
+    fn coalesce_full_slice_sets_and_reject_partial_duplicate_planar_and_heterogeneous() {
+        let slice = |s: u32| [0u64 | (1u64 << 32), s as u64 | (1u64 << 32), 0u64 | (1u64 << 32)];
+        let all6: Vec<[u64; 3]> = (0..6u32).map(slice).collect();
+        let five: Vec<[u64; 3]> = (0..5u32).map(slice).collect();
+        let dup6 = vec![slice(0), slice(1), slice(2), slice(3), slice(4), slice(4)];
+        let out_of_order = vec![slice(5), slice(2), slice(0), slice(4), slice(1), slice(3)];
+        let single_idx: Vec<[u64; 3]> = (0..6u32).map(|s| [s as u64, 0, 0]).collect();
+
+        // 6 per-slice cube ops coalesce to 1 whole-resource op; 5 of 6 do NOT.
+        assert!(can_coalesce_subs(1, 6, false, 0, &all6));
+        assert!(can_coalesce_subs(1, 6, false, 0, &out_of_order));
+        assert!(can_coalesce_subs(1, 6, false, 0, &single_idx));
+        assert!(!can_coalesce_subs(1, 6, false, 0, &five), "5 of 6 slices must NOT coalesce");
+        assert!(!can_coalesce_subs(1, 6, false, 0, &dup6), "duplicate slices must NOT coalesce");
+        assert!(!can_coalesce_subs(1, 6, true, 0, &all6), "planar texture must NOT coalesce");
+        assert!(!can_coalesce_subs(1, 1, false, 0, &[slice(0)]), "single op needs no coalescing");
+
+        // Multi-mip + multi-slice: 2 mips x 3 slices covered across 6 ops coalesces.
+        let mip_slice = |m: u32, s: u32| [m as u64 | (1u64 << 32), s as u64 | (1u64 << 32), 0u64 | (1u64 << 32)];
+        let all_2x3: Vec<[u64; 3]> = (0..3).flat_map(|s| (0..2).map(move |m| mip_slice(m, s))).collect();
+        assert!(can_coalesce_subs(2, 3, false, 0, &all_2x3));
+        assert!(!can_coalesce_subs(2, 3, false, 0, &all_2x3[..5]));
+
+        // Leave before_subs compatibility checks.
+        let common = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+        let dsw = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
+        let empty: &[([u64; 3], u32)] = &[];
+        let b_common_0 = [(slice(0), common)];
+        let b_common_1 = [(slice(1), common)];
+        let b_dsw_1 = [(slice(1), dsw)];
+        assert_eq!(unified_leave_before(&[empty, empty]), Some(None));
+        assert_eq!(unified_leave_before(&[&b_common_0, &b_common_1]), Some(Some(common)));
+        assert_eq!(unified_leave_before(&[&b_common_0, &b_dsw_1]), None, "mixed layouts cannot coalesce");
+        assert_eq!(unified_leave_before(&[empty, &b_common_1]), None, "mixed empty/non-empty cannot coalesce");
+    }
+
+    #[test]
+    fn sync_for_access_maps_every_access_kind_legally() {
+        assert_eq!(sync_for_access(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE), D3D12_BARRIER_SYNC_DEPTH_STENCIL);
+        assert_eq!(sync_for_access(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ), D3D12_BARRIER_SYNC_DEPTH_STENCIL);
+        assert_eq!(sync_for_access(D3D12_BARRIER_ACCESS_RENDER_TARGET), D3D12_BARRIER_SYNC_RENDER_TARGET);
+        assert_eq!(sync_for_access(D3D12_BARRIER_ACCESS_SHADER_RESOURCE), D3D12_BARRIER_SYNC_ALL_SHADING);
+        assert_eq!(sync_for_access(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS), D3D12_BARRIER_SYNC_ALL_SHADING);
+        assert_eq!(sync_for_access(D3D12_BARRIER_ACCESS_COPY_SOURCE), D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(sync_for_access(D3D12_BARRIER_ACCESS_COPY_DEST), D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(sync_for_access(D3D12_BARRIER_ACCESS_RESOLVE_SOURCE), D3D12_BARRIER_SYNC_RESOLVE);
+        assert_eq!(sync_for_access(D3D12_BARRIER_ACCESS_RESOLVE_DEST), D3D12_BARRIER_SYNC_RESOLVE);
+        assert_eq!(sync_for_access(D3D12_BARRIER_ACCESS_NO_ACCESS), D3D12_BARRIER_SYNC_ALL);
+        assert_eq!(sync_for_access(D3D12_BARRIER_ACCESS_COMMON), D3D12_BARRIER_SYNC_ALL);
+        assert_eq!(
+            sync_for_access(D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0)),
+            D3D12_BARRIER_SYNC_ALL
+        );
+        // Compute command list safety: graphics-only sync scopes fall back to SYNC_ALL.
+        assert_eq!(sync_for_access_on_list(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, true), D3D12_BARRIER_SYNC_DEPTH_STENCIL);
+        assert_eq!(sync_for_access_on_list(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, false), D3D12_BARRIER_SYNC_ALL);
+        assert_eq!(sync_for_access_on_list(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, false), D3D12_BARRIER_SYNC_ALL_SHADING);
+        assert_eq!(sync_for_access_on_list(D3D12_BARRIER_ACCESS_COPY_SOURCE, false), D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(sync_for_access_on_list(D3D12_BARRIER_ACCESS_NO_ACCESS, false), D3D12_BARRIER_SYNC_ALL);
+    }
+
+    #[test]
+    fn leave_then_whole_clear_counts_only_uninterrupted_dsw_leave_to_clear() {
+        let _guard = TEST_IN_STEP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let u = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32;
+        let dsw = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
+        let sr = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
+        let acc_ua = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+        let acc_dsw = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32;
+        let acc_sr = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+        let whole = [u32::MAX as u64, 0, 0];
+        let slice = |s: u32| [0u64 | (1u64 << 32), s as u64 | (1u64 << 32), 0u64 | (1u64 << 32)];
+        let mk = |ab: u32, aa: u32, sub: [u64; 3]| -> [u64; 8] {
+            [0, ab as u64 | (aa as u64) << 32, 0, 0, sub[0], sub[1], sub[2], 0]
+        };
+        let cube = Twin { planes: Vec::new(), mips: 1, slices: 6, planar: false, aliased: false, seen: std::sync::atomic::AtomicU8::new(0) };
+        let res = 0x3000usize;
+        let st = ListState::default();
+
+        // 1. Multi-slice Leave -> DSW followed immediately by whole ClearDepthStencilView hits ONCE.
+        let before = LEAVE_THEN_WHOLE_CLEAR.get();
+        for s in 0..6u32 {
+            let mut e = mk(acc_ua, acc_dsw, slice(s));
+            let (mut b, mut a) = (u, dsw);
+            assert_eq!(rewrite_tracked(&mut e, res, &cube, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        }
+        // OMSetRenderTargets binds writable DSV (invalidate in_step) before ClearDepthStencilView.
+        st.invalidate(res);
+        st.note_clear_depth(res, true);
+        assert_eq!(LEAVE_THEN_WHOLE_CLEAR.get(), before + 1);
+        // Second clear without another Leave -> DSW does not double-count.
+        st.note_clear_depth(res, true);
+        assert_eq!(LEAVE_THEN_WHOLE_CLEAR.get(), before + 1);
+
+        // 2. Intervening draw/dispatch clears pending flag -> does NOT count.
+        let mut e = mk(acc_ua, acc_dsw, whole);
+        let (mut b, mut a) = (u, dsw);
+        assert_eq!(rewrite_tracked(&mut e, res, &cube, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        st.clear_all_dsw_leaves();
+        st.note_clear_depth(res, true);
+        assert_eq!(LEAVE_THEN_WHOLE_CLEAR.get(), before + 1);
+
+        // 3. Intervening barrier clears pending flag -> does NOT count.
+        let mut e = mk(acc_ua, acc_dsw, whole);
+        let (mut b, mut a) = (u, dsw);
+        assert_eq!(rewrite_tracked(&mut e, res, &cube, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        st.note_non_twin_barrier(res, dsw, sr, acc_dsw, acc_sr, false, whole);
+        st.note_clear_depth(res, true);
+        assert_eq!(LEAVE_THEN_WHOLE_CLEAR.get(), before + 1);
+
+        // 4. Intervening Reset clears pending flag -> does NOT count.
+        let mut e = mk(acc_ua, acc_dsw, whole);
+        let (mut b, mut a) = (u, dsw);
+        assert_eq!(rewrite_tracked(&mut e, res, &cube, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        st.clear();
+        st.note_clear_depth(res, true);
+        assert_eq!(LEAVE_THEN_WHOLE_CLEAR.get(), before + 1);
+
+        // 5. Leave -> SR (not DSW) does NOT count.
+        let mut e = mk(acc_ua, acc_sr, whole);
+        let (mut b, mut a) = (u, sr);
+        assert_eq!(rewrite_tracked(&mut e, res, &cube, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        st.note_clear_depth(res, true);
+        assert_eq!(LEAVE_THEN_WHOLE_CLEAR.get(), before + 1);
+
+        // 6. Partial-rect clear (whole=false) consumes flag without hitting counter.
+        let mut e = mk(acc_ua, acc_dsw, whole);
+        let (mut b, mut a) = (u, dsw);
+        assert_eq!(rewrite_tracked(&mut e, res, &cube, &mut b, &mut a, Some(&st)), Some(Op::Leave));
+        st.note_clear_depth(res, false);
+        assert_eq!(LEAVE_THEN_WHOLE_CLEAR.get(), before + 1);
+        st.note_clear_depth(res, true);
+        assert_eq!(LEAVE_THEN_WHOLE_CLEAR.get(), before + 1);
+    }
+
+    #[test]
+    fn native_depth_uav_format_and_eligibility_matrix() {
+        let _guard = TEST_NATIVE_DEPTH_UAV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                set_native_depth_uav_caps(false, false, false);
+                test_set_native_depth_uav(None);
+            }
+        }
+        let _reset = ResetGuard;
+
+        // 1. Exact Agility SDK 1.621.0 view format mapping table.
+        assert_eq!(native_depth_uav_format(DXGI_FORMAT_R16_TYPELESS, 0), Some(DXGI_FORMAT_R16_UNORM));
+        assert_eq!(native_depth_uav_format(DXGI_FORMAT_D16_UNORM, 0), Some(DXGI_FORMAT_R16_UNORM));
+        assert_eq!(native_depth_uav_format(DXGI_FORMAT_R16_TYPELESS, 1), None);
+        assert_eq!(native_depth_uav_format(DXGI_FORMAT_R32_TYPELESS, 0), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(native_depth_uav_format(DXGI_FORMAT_D32_FLOAT, 0), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(native_depth_uav_format(DXGI_FORMAT_R32_TYPELESS, 1), None);
+        assert_eq!(
+            native_depth_uav_format(DXGI_FORMAT_R32G8X24_TYPELESS, 0),
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        );
+        assert_eq!(
+            native_depth_uav_format(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 0),
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        );
+        assert_eq!(
+            native_depth_uav_format(DXGI_FORMAT_R32G8X24_TYPELESS, 1),
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        );
+        assert_eq!(
+            native_depth_uav_format(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 1),
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+        );
+        assert_eq!(native_depth_uav_format(DXGI_FORMAT_R32G8X24_TYPELESS, 2), None);
+        // D24S8 / R24G8 and colour formats are never eligible.
+        assert_eq!(native_depth_uav_format(DXGI_FORMAT_R24G8_TYPELESS, 0), None);
+        assert_eq!(native_depth_uav_format(DXGI_FORMAT_R24G8_TYPELESS, 1), None);
+        assert_eq!(native_depth_uav_format(DXGI_FORMAT_D24_UNORM_S8_UINT, 0), None);
+        assert_eq!(native_depth_uav_format(DXGI_FORMAT_D24_UNORM_S8_UINT, 1), None);
+        assert_eq!(native_depth_uav_format(DXGI_FORMAT_R8G8B8A8_UNORM, 0), None);
+
+        let ds_uav = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+        let desc = |fmt: DXGI_FORMAT, dim: D3D12_RESOURCE_DIMENSION, samples: u32| D3D12_RESOURCE_DESC1 {
+            Dimension: dim,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAGS(ds_uav),
+            ..Default::default()
+        };
+
+        // 2. Opt-in gate off -> always false even when hardware reports support.
+        set_native_depth_uav_caps(true, false, true);
+        test_set_native_depth_uav(Some(false));
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_R16_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+
+        // 3. Opt-in gate on + hardware unsupported -> always false.
+        set_native_depth_uav_caps(false, false, false);
+        test_set_native_depth_uav(Some(true));
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_R16_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+
+        // 4. Opt-in gate on + hardware supported, separate-plane D32S8 with planar typed-UAV format support.
+        set_native_depth_uav_caps(true, false, true);
+        assert_eq!(native_depth_uav_caps(), (true, false, true));
+        for fmt in [
+            DXGI_FORMAT_R16_TYPELESS,
+            DXGI_FORMAT_D16_UNORM,
+            DXGI_FORMAT_R32_TYPELESS,
+            DXGI_FORMAT_D32_FLOAT,
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        ] {
+            assert!(
+                native_depth_uav_supports(ds_uav, &desc(fmt, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)),
+                "format {} should be eligible",
+                fmt.0
+            );
+            // SampleDesc.Count == 0 normalizes to 1 in pc_desc1.
+            assert!(native_depth_uav_supports(ds_uav, &desc(fmt, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0)));
+        }
+        // D24S8 / R24G8, MSAA, non-2D, and missing flags fall back cleanly.
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_R24G8_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_D24_UNORM_S8_UINT, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_R16_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4)));
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_R16_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1)));
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_R16_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1)));
+        assert!(!native_depth_uav_supports(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0, &desc(DXGI_FORMAT_R16_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+        assert!(!native_depth_uav_supports(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, &desc(DXGI_FORMAT_R16_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+
+        // 5. Driver reports !d32s8_interleaved but lacks TYPED_UNORDERED_ACCESS_VIEW on formats 21/22
+        //    -> D16/D32 stay native while D32S8/R32G8X24 falls back cleanly to colour twins.
+        set_native_depth_uav_caps(true, false, false);
+        assert_eq!(native_depth_uav_caps(), (true, false, false));
+        assert!(native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_R16_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+        assert!(native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+
+        // 6. Hardware reports d32s8_interleaved == true -> D32S8/R32G8X24 falls back to twin while D16/D32 stay native.
+        set_native_depth_uav_caps(true, true, false);
+        assert_eq!(native_depth_uav_caps(), (true, true, false));
+        assert!(native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_R16_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+        assert!(native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+        assert!(!native_depth_uav_supports(ds_uav, &desc(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
     }
 }

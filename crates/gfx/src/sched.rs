@@ -53,6 +53,9 @@ static GATE_HOOKS: host::Counter = host::Counter::new("gfx: frame-gate writer ho
 static REPLAYED: host::Counter = host::Counter::new("gfx: state calls set again on the PC list after a cut");
 pub(crate) static RAN_BEFORE: host::Counter = host::Counter::new("gfx: lists submitted again before their last run ended (waited for it, no limit: the PC runs a list once at a time)");
 static LOWER: host::Counter = host::Counter::new("gfx: value writes lower than their cell's last (a fence only rises: later waits on it may pass early)");
+static WAITS_BATCH_SPLIT_SAVED: host::Counter = host::Counter::new("gfx sched: ExecuteCommandLists batch splits saved (every wait already satisfied at submit)");
+static CUTS_FOR_SATISFIED_WAIT: host::Counter = host::Counter::new("gfx sched: list cuts made solely for a wait already true at record time (counted only, I3)");
+static SELF_WAIT_ELIGIBLE: host::Counter = host::Counter::new("gfx sched: same-queue self waits eligible for elision (counted only, I3)");
 
 // --- Cells. ---------------------------------------------------------------------------------
 
@@ -60,10 +63,27 @@ struct Cell {
     fence: ID3D12Fence,
     /// A list writes it (slot 72): only queues signal it.
     gpu: bool,
+    /// Set if any value write lower than the cell's previous write (or completed fence) was ever
+    /// seen (monotonicity guard for wait/cut elision analyses).
+    ever_lower: bool,
+    /// Set if the processor (`cpu_cells`) ever signalled this cell's fence.
+    ever_cpu: bool,
     /// The last value a queue was told to signal, and that queue (the stall report's other end).
     last: Option<(usize, u64)>,
     /// Queue waits issued on it: (queue, value), pruned once passed.
     waits: Vec<(usize, u64)>,
+}
+
+impl Cell {
+    /// Whether an unsatisfied queue wait by `q` for `value` is eligible for same-queue self-wait
+    /// elision (WS4.1b, I3 counted only): the cell's last GPU signal was on `q` with a value at
+    /// least `value`, the cell was never written lower, and it was never CPU-signalled.
+    #[inline]
+    fn self_wait_eligible(&self, q: usize, value: u64) -> bool {
+        !self.ever_lower
+            && !self.ever_cpu
+            && matches!(self.last, Some((wq, wv)) if wq == q && wv >= value)
+    }
 }
 
 static CELLS: Mutex<Option<HashMap<usize, Cell>>> = Mutex::new(None);
@@ -88,7 +108,7 @@ fn with_cell<R>(at: usize, f: impl FnOnce(&mut Cell) -> R) -> Option<R> {
         if CELLS_MADE.hit() <= 64 {
             host::log!("gfx: cell {at:#x} first seen with {} in it", bytes(at));
         }
-        m.insert(at, Cell { fence, gpu: false, last: None, waits: Vec::new() });
+        m.insert(at, Cell { fence, gpu: false, ever_lower: false, ever_cpu: false, last: None, waits: Vec::new() });
         static REPORT: std::sync::Once = std::sync::Once::new();
         REPORT.call_once(|| crate::add_report(report));
     }
@@ -99,11 +119,12 @@ fn with_cell<R>(at: usize, f: impl FnOnce(&mut Cell) -> R) -> Option<R> {
 /// has its fence signalled with them. Cheap (a handful of cells); called at the writer's hook and
 /// at every submit and signal of the game's.
 pub(crate) fn cpu_cells() {
-    let g = CELLS.lock().unwrap();
-    let Some(m) = g.as_ref() else { return };
-    for (&at, c) in m.iter().filter(|(_, c)| !c.gpu) {
+    let mut g = CELLS.lock().unwrap();
+    let Some(m) = g.as_mut() else { return };
+    for (&at, c) in m.iter_mut().filter(|(_, c)| !c.gpu) {
         let v = bytes(at);
         if v > unsafe { c.fence.GetCompletedValue() } && v != u64::MAX {
+            c.ever_cpu = true;
             CPU_SIGNALS.hit();
             if let Err(e) = unsafe { c.fence.Signal(v) } {
                 host::log!("gfx: signalling the cell at {at:#x} with {v} failed: {e}");
@@ -374,18 +395,41 @@ fn set_real(l: *mut c_void, x: usize) {
     unsafe { std::sync::atomic::AtomicPtr::from_ptr(&raw mut (*(l as *mut Obj)).real).store(x as *mut c_void, Release) };
 }
 
+/// Check whether cell `at` already compares `>= value` at record time (either in memory or on
+/// its fence) and has never been written lower, without creating a fence if unseen (I3, WS4.1a+).
+fn wait_satisfied_at_record(at: usize, value: u64) -> bool {
+    let mem_true = bytes(at) >= value;
+    let g = CELLS.lock().unwrap();
+    match g.as_ref().and_then(|m| m.get(&at)) {
+        Some(c) => {
+            if c.ever_lower {
+                return false;
+            }
+            mem_true || unsafe { c.fence.GetCompletedValue() } >= value
+        }
+        None => mem_true,
+    }
+}
+
 /// List slot 74 at its place in the list: the part recorded so far is cut off, the wait stands
 /// before the rest. When the current PC list has neither recorded GPU work nor pending writes yet
 /// (`SCHED_CLEAN`), the wait attaches directly without cutting an empty PC list.
 pub(crate) unsafe fn wait(l: *mut c_void, at: usize, value: u64) {
     let p = crate::pre_list(l);
-    if p.sched_state.load(Relaxed) == SCHED_CLEAN {
+    let st = p.sched_state.load(Relaxed);
+    if st == SCHED_CLEAN {
         p.sched.lock().unwrap().waits.push((at, value));
         crate::passes::gate(l, at, value, true); // lane I2 (diag): the gate's cell
         CUTS_SKIPPED.hit();
         return;
     }
+    // I3 (WS4.1a+, MEASURE FIRST): count cuts triggered solely by a wait whose cell already
+    // compares true at record time (still perform the cut — do not elide yet).
+    let satisfied_at_record = st == SCHED_DIRTY && wait_satisfied_at_record(at, value);
     if unsafe { cut(l) } {
+        if satisfied_at_record {
+            CUTS_FOR_SATISFIED_WAIT.hit();
+        }
         p.sched.lock().unwrap().waits.push((at, value));
         crate::passes::gate(l, at, value, true); // lane I2 (diag): the gate's cell
     }
@@ -557,9 +601,11 @@ pub(crate) unsafe fn run(q: *mut c_void, parts: &[Part], begin: Option<*mut c_vo
     };
     for p in parts {
         if !p.waits.is_empty() {
-            flush(&mut batch, &mut left, &mut layout_ticks, &mut exec_ticks, false);
-            for &(at, value) in &p.waits {
-                wait_cell(q, queue, at, value);
+            if let WaitAction::FlushAndWait(pending) = prepare_part_waits(q as usize, &p.waits, run, !batch.is_empty()) {
+                flush(&mut batch, &mut left, &mut layout_ticks, &mut exec_ticks, false);
+                for w in &pending {
+                    issue_wait(q, queue, w);
+                }
             }
         }
         if carry && !crate::states::joins(p.list, &mut left) {
@@ -702,38 +748,103 @@ unsafe fn execute_alone(queue: &ID3D12CommandQueue, lists: &[*mut c_void]) {
     }
 }
 
-fn wait_cell(q: *mut c_void, queue: &ID3D12CommandQueue, at: usize, value: u64) {
+struct PendingWait {
+    at: usize,
+    value: u64,
+    fence: ID3D12Fence,
+    gpu: bool,
+    self_wait_eligible: bool,
+}
+
+enum WaitAction {
+    KeepBatch,
+    FlushAndWait(Vec<PendingWait>),
+}
+
+/// Check every wait in `waits` against its cell BEFORE splitting the current command-list batch
+/// (WS4.1a). Already-satisfied waits (`done >= value || bytes(at) >= value`) bump `PASSED` once
+/// and are omitted; only genuinely unsatisfied waits are returned.
+fn filter_unsatisfied_waits(q: usize, waits: &[(usize, u64)]) -> Vec<PendingWait> {
     cpu_cells();
-    let fence = with_cell(at, |c| {
-        // Bytes that already compare true let the console's wait through, whoever wrote them.
-        let done = unsafe { c.fence.GetCompletedValue() };
-        if done >= value || bytes(at) >= value {
-            return None;
+    let mut pending = Vec::new();
+    for &(at, value) in waits {
+        let item = with_cell(at, |c| {
+            // Bytes that already compare true let the console's wait through, whoever wrote them.
+            let done = unsafe { c.fence.GetCompletedValue() };
+            if done >= value || bytes(at) >= value {
+                return None;
+            }
+            let self_wait_eligible = c.self_wait_eligible(q, value);
+            c.waits.retain(|&(_, v)| v > done);
+            c.waits.push((q, value));
+            Some(PendingWait {
+                at,
+                value,
+                fence: c.fence.clone(),
+                gpu: c.gpu,
+                self_wait_eligible,
+            })
+        });
+        match item {
+            Some(Some(w)) => pending.push(w),
+            _ => {
+                PASSED.hit();
+            }
         }
-        c.waits.retain(|&(_, v)| v > done);
-        c.waits.push((q as usize, value));
-        Some((c.fence.clone(), c.gpu))
-    });
-    let Some(Some((fence, gpu))) = fence else {
-        PASSED.hit();
-        return;
-    };
+    }
+    pending
+}
+
+/// Decide whether `waits` require flushing `batch` (WS4.1a). When every wait is already satisfied
+/// and `run && batch_non_empty`, counts the avoided `ExecuteCommandLists` batch split.
+fn prepare_part_waits(q: usize, waits: &[(usize, u64)], run: bool, batch_non_empty: bool) -> WaitAction {
+    let pending = filter_unsatisfied_waits(q, waits);
+    if pending.is_empty() {
+        if run && batch_non_empty {
+            WAITS_BATCH_SPLIT_SAVED.hit();
+        }
+        WaitAction::KeepBatch
+    } else {
+        WaitAction::FlushAndWait(pending)
+    }
+}
+
+fn issue_wait(q: *mut c_void, queue: &ID3D12CommandQueue, w: &PendingWait) {
+    if w.self_wait_eligible {
+        SELF_WAIT_ELIGIBLE.hit();
+    }
     QUEUE_WAITS.hit();
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if crate::first(&N, 32) {
-        host::log!("gfx: queue {} waits for cell {at:#x} >= {value} (reads {}; {})", crate::object_name(crate::real_of(q)), bytes(at), if gpu { "a list writes it" } else { "the processor writes it: it opens at its writer hook or the game's next submit or signal" });
+        host::log!(
+            "gfx: queue {} waits for cell {:#x} >= {} (reads {}; {})",
+            crate::object_name(crate::real_of(q)),
+            w.at,
+            w.value,
+            bytes(w.at),
+            if w.gpu {
+                "a list writes it"
+            } else {
+                "the processor writes it: it opens at its writer hook or the game's next submit or signal"
+            }
+        );
     }
-    if let Err(e) = unsafe { queue.Wait(&fence, value) } {
-        host::log!("gfx: a queue wait on the cell at {at:#x} failed: {e}");
+    if let Err(e) = unsafe { queue.Wait(&w.fence, w.value) } {
+        host::log!("gfx: a queue wait on the cell at {:#x} failed: {e}", w.at);
     }
-    crate::layouts::waited(queue, &fence, value);
+    crate::layouts::waited(queue, &w.fence, w.value);
 }
 
 fn signal_cell(q: *mut c_void, queue: &ID3D12CommandQueue, at: usize, value: u64) {
     let fence = with_cell(at, |c| {
         c.gpu = true;
-        if c.last.is_some_and(|(_, v)| value < v) && LOWER.hit() <= 4 {
-            host::log!("gfx: cell {at:#x} written {value} after {}", c.last.unwrap().1);
+        if c.last.is_some_and(|(_, v)| value < v) {
+            c.ever_lower = true;
+            if LOWER.hit() <= 4 {
+                host::log!("gfx: cell {at:#x} written {value} after {}", c.last.unwrap().1);
+            }
+        } else if unsafe { c.fence.GetCompletedValue() } > value {
+            c.ever_lower = true;
         }
         c.last = Some((q as usize, value));
         c.fence.clone()
@@ -1005,4 +1116,267 @@ unsafe extern "system" fn k29(l: P, heap: P, ty: i32, i: u32) {
         s.open_queries = (s.open_queries - 1).max(0);
     }
     unsafe { orig::<unsafe extern "system" fn(P, P, i32, u32)>(29)(l, heap, ty, i) }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use windows::core::{GUID, HRESULT};
+
+    struct CellGuard(Vec<usize>);
+    impl Drop for CellGuard {
+        fn drop(&mut self) {
+            if let Ok(mut g) = CELLS.lock() {
+                if let Some(m) = g.as_mut() {
+                    for &at in &self.0 {
+                        m.remove(&at);
+                    }
+                }
+            }
+        }
+    }
+
+    fn ensure_warp_device() -> ID3D12Device {
+        if let Some(d) = crate::device() {
+            return d;
+        }
+        crate::use_warp();
+        let vm: unsafe extern "system" fn(*const u32) -> HRESULT = unsafe {
+            std::mem::transmute(
+                crate::exports()
+                    .iter()
+                    .find(|e| e.name == "D3D12ConfigureVirtualMemoryX")
+                    .unwrap()
+                    .addr,
+            )
+        };
+        assert!(unsafe { vm([0u32; 4].as_ptr()) }.is_ok());
+        crate::device().expect("WARP device initialized")
+    }
+
+    unsafe fn vtable_slot(obj: P, s: usize) -> usize {
+        unsafe { *(*(obj as *const *const usize)).add(s) }
+    }
+
+    fn make_game_device_and_queues() -> (P, P, P) {
+        crate::use_warp();
+        let create: unsafe extern "system" fn(P, *const c_void, *const GUID, *mut P) -> HRESULT = unsafe {
+            std::mem::transmute(
+                crate::exports()
+                    .iter()
+                    .find(|e| e.name == "D3D12XboxCreateDevice")
+                    .unwrap()
+                    .addr,
+            )
+        };
+        let params = [0u8; 0x40];
+        let no_iid = GUID::zeroed();
+        let mut dev: P = std::ptr::null_mut();
+        assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &no_iid, &mut dev) }.is_ok());
+        let create_queue = |d: P| -> P {
+            let mut q: P = std::ptr::null_mut();
+            let f: unsafe extern "system" fn(P, *const [u32; 4], *const GUID, *mut P) -> HRESULT =
+                unsafe { std::mem::transmute(vtable_slot(d, 8)) };
+            assert!(unsafe { f(d, &[0u32, 0, 0, 1], &no_iid, &mut q) }.is_ok());
+            q
+        };
+        let q1 = create_queue(dev);
+        let q2 = create_queue(dev);
+        (dev, q1, q2)
+    }
+
+    fn release_obj(obj: P) {
+        let f: unsafe extern "system" fn(P) -> u32 = unsafe { std::mem::transmute(vtable_slot(obj, 2)) };
+        unsafe { f(obj) };
+    }
+
+    fn drain_queue(dev: &ID3D12Device, queue: &ID3D12CommandQueue) {
+        let f: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let ev = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        unsafe { queue.Signal(&f, 1) }.unwrap();
+        unsafe { f.SetEventOnCompletion(1, ev) }.unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(ev, 10_000) }, WAIT_OBJECT_0);
+        let _ = unsafe { CloseHandle(ev) };
+    }
+
+    #[test]
+    fn ws4_1a_satisfied_waits_skip_batch_split_and_unsatisfied_flushes() {
+        let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = ensure_warp_device();
+        let (dev_obj, q1_obj, q2_obj) = make_game_device_and_queues();
+        let queue1 = unsafe { ID3D12CommandQueue::from_raw_borrowed(&(*(q1_obj as *const Obj)).real) }.unwrap().clone();
+
+        // Keep Boxes alive longer than `_cells` so Drop removes them from `CELLS` before freeing.
+        let cell_mem = Box::new(AtomicU64::new(5));
+        let cell_fence = Box::new(AtomicU64::new(0));
+        let cell_unsat = Box::new(AtomicU64::new(0));
+        let a_mem = cell_mem.as_ptr() as usize;
+        let a_fence = cell_fence.as_ptr() as usize;
+        let a_unsat = cell_unsat.as_ptr() as usize;
+        let _cells = CellGuard(vec![a_mem, a_fence, a_unsat]);
+
+        // Advance `cell_fence`'s D3D12 fence to 10 while leaving its memory at 0.
+        with_cell(a_fence, |c| unsafe { c.fence.Signal(10) }.unwrap()).unwrap();
+
+        let saved0 = WAITS_BATCH_SPLIT_SAVED.get();
+        let passed0 = PASSED.get();
+        let qwaits0 = QUEUE_WAITS.get();
+
+        // 1) All waits already satisfied (one via memory bytes >= value, one via fence done >= value):
+        //    must keep the batch unsplit, emit 0 queue waits, and bump WAITS_BATCH_SPLIT_SAVED once.
+        let action = prepare_part_waits(q1_obj as usize, &[(a_mem, 5), (a_fence, 7)], true, true);
+        assert!(matches!(action, WaitAction::KeepBatch), "all-satisfied waits must keep batch");
+        assert_eq!(WAITS_BATCH_SPLIT_SAVED.get(), saved0 + 1);
+        assert_eq!(PASSED.get(), passed0 + 2);
+        assert_eq!(QUEUE_WAITS.get(), qwaits0);
+
+        // 2) Empty batch (`batch_non_empty == false`): still KeepBatch, must NOT bump split-saved counter.
+        let action_empty = prepare_part_waits(q1_obj as usize, &[(a_mem, 5)], true, false);
+        assert!(matches!(action_empty, WaitAction::KeepBatch));
+        assert_eq!(WAITS_BATCH_SPLIT_SAVED.get(), saved0 + 1);
+        assert_eq!(PASSED.get(), passed0 + 3);
+
+        // 3) End-to-end `sched::run` with two closed PC lists where part 2 has already-satisfied waits:
+        //    must NOT split batch and must emit 0 queue waits.
+        let alloc: ID3D12CommandAllocator = unsafe { dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let l1: List = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+        unsafe { l1.Close() }.unwrap();
+        let l2: List = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+        unsafe { l2.Close() }.unwrap();
+        let parts_sat = [
+            Part { waits: Vec::new(), list: l1.as_raw(), writes: Vec::new() },
+            Part { waits: vec![(a_mem, 5), (a_fence, 7)], list: l2.as_raw(), writes: Vec::new() },
+        ];
+        unsafe { run(q1_obj, &parts_sat, None, None, true) };
+        assert_eq!(WAITS_BATCH_SPLIT_SAVED.get(), saved0 + 2, "sched::run skips split when all waits satisfied");
+        assert_eq!(PASSED.get(), passed0 + 5, "each satisfied wait counted once (no double count)");
+        assert_eq!(QUEUE_WAITS.get(), qwaits0, "no queue.Wait emitted when all waits satisfied");
+        drain_queue(&dev, &queue1);
+
+        // 4) Negative control: one satisfied wait + one unsatisfied wait -> MUST flush batch and emit
+        //    only the unsatisfied wait (no double count of the satisfied wait).
+        let saved1 = WAITS_BATCH_SPLIT_SAVED.get();
+        let passed1 = PASSED.get();
+        let qwaits1 = QUEUE_WAITS.get();
+        let action_mixed = prepare_part_waits(q1_obj as usize, &[(a_mem, 5), (a_unsat, 3)], true, true);
+        let pending = match action_mixed {
+            WaitAction::FlushAndWait(v) => v,
+            WaitAction::KeepBatch => panic!("unsatisfied wait must request batch flush"),
+        };
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].at, pending[0].value), (a_unsat, 3));
+        assert_eq!(WAITS_BATCH_SPLIT_SAVED.get(), saved1, "unsatisfied wait must not count as split saved");
+        assert_eq!(PASSED.get(), passed1 + 1, "only the satisfied wait counted in PASSED");
+        issue_wait(q1_obj, &queue1, &pending[0]);
+        assert_eq!(QUEUE_WAITS.get(), qwaits1 + 1, "unsatisfied wait emitted one queue.Wait");
+
+        // Unblock queue1 by signalling the unsatisfied cell's fence so drain completes cleanly.
+        with_cell(a_unsat, |c| unsafe { c.fence.Signal(3) }.unwrap()).unwrap();
+        drain_queue(&dev, &queue1);
+
+        release_obj(q2_obj);
+        release_obj(q1_obj);
+        release_obj(dev_obj);
+    }
+
+    #[test]
+    fn i3_4_1b_self_wait_eligibility_and_negative_controls() {
+        let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = ensure_warp_device();
+        let (dev_obj, q1_obj, q2_obj) = make_game_device_and_queues();
+        let queue1 = unsafe { ID3D12CommandQueue::from_raw_borrowed(&(*(q1_obj as *const Obj)).real) }.unwrap().clone();
+
+        // Hold queue1 behind a blocker fence so GPU `signal_cell` calls stay in-flight (`done < value`)
+        // while we inspect wait eligibility.
+        let blocker: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        unsafe { queue1.Wait(&blocker, 1) }.unwrap();
+
+        let cell_clean = Box::new(AtomicU64::new(0));
+        let cell_lower = Box::new(AtomicU64::new(0));
+        let cell_cpu = Box::new(AtomicU64::new(0));
+        let a_clean = cell_clean.as_ptr() as usize;
+        let a_lower = cell_lower.as_ptr() as usize;
+        let a_cpu = cell_cpu.as_ptr() as usize;
+        let _cells = CellGuard(vec![a_clean, a_lower, a_cpu]);
+
+        // Positive control: q1 signals 10 (still in-flight because of `blocker`).
+        signal_cell(q1_obj, &queue1, a_clean, 10);
+        let elig0 = SELF_WAIT_ELIGIBLE.get();
+        let qwaits0 = QUEUE_WAITS.get();
+
+        // Same queue, value == 10 (<= last 10), never lower, never CPU -> eligible, still emits wait.
+        let p_same = filter_unsatisfied_waits(q1_obj as usize, &[(a_clean, 10)]);
+        assert_eq!(p_same.len(), 1);
+        assert!(p_same[0].self_wait_eligible, "clean same-queue self wait must be eligible");
+        issue_wait(q1_obj, &queue1, &p_same[0]);
+        assert_eq!(SELF_WAIT_ELIGIBLE.get(), elig0 + 1);
+        assert_eq!(QUEUE_WAITS.get(), qwaits0 + 1, "I3 counts only and still emits queue.Wait");
+
+        // Negative control 1: different queue (q2) waiting on q1's write -> NOT eligible.
+        let p_other_q = filter_unsatisfied_waits(q2_obj as usize, &[(a_clean, 10)]);
+        assert_eq!(p_other_q.len(), 1);
+        assert!(!p_other_q[0].self_wait_eligible, "cross-queue wait is not a self-wait");
+
+        // Negative control 2: same queue waiting for value > last (11 > 10) -> NOT eligible.
+        let p_higher = filter_unsatisfied_waits(q1_obj as usize, &[(a_clean, 11)]);
+        assert_eq!(p_higher.len(), 1);
+        assert!(!p_higher[0].self_wait_eligible, "wait above last signalled value is not eligible");
+
+        // Negative control 3 (`ever_lower`): q1 writes 10, then 8 (lower!), then 12 -> NOT eligible.
+        signal_cell(q1_obj, &queue1, a_lower, 10);
+        signal_cell(q1_obj, &queue1, a_lower, 8);
+        signal_cell(q1_obj, &queue1, a_lower, 12);
+        let elig1 = SELF_WAIT_ELIGIBLE.get();
+        let p_lower = filter_unsatisfied_waits(q1_obj as usize, &[(a_lower, 12)]);
+        assert_eq!(p_lower.len(), 1);
+        assert!(!p_lower[0].self_wait_eligible, "cell ever written lower must never be eligible");
+        issue_wait(q1_obj, &queue1, &p_lower[0]);
+        assert_eq!(SELF_WAIT_ELIGIBLE.get(), elig1, "ever_lower cell must not bump SELF_WAIT_ELIGIBLE");
+
+        // Negative control 4 (`ever_cpu`): CPU signals cell via `cpu_cells`, then q1 writes 10 -> NOT eligible.
+        with_cell(a_cpu, |_| {}).unwrap(); // creates cell with gpu=false, fence=0
+        cell_cpu.store(2, Release);
+        cpu_cells(); // signals fence to 2 and sets `ever_cpu = true`
+        signal_cell(q1_obj, &queue1, a_cpu, 10);
+        let elig2 = SELF_WAIT_ELIGIBLE.get();
+        let p_cpu = filter_unsatisfied_waits(q1_obj as usize, &[(a_cpu, 10)]);
+        assert_eq!(p_cpu.len(), 1);
+        assert!(!p_cpu[0].self_wait_eligible, "CPU-signalled cell must never be eligible");
+        issue_wait(q1_obj, &queue1, &p_cpu[0]);
+        assert_eq!(SELF_WAIT_ELIGIBLE.get(), elig2, "ever_cpu cell must not bump SELF_WAIT_ELIGIBLE");
+
+        // Release `blocker` so queue1 drains cleanly (note: p_clean waited for 10, which q1 already
+        // signalled before the wait; p_lower waited for 12 after q1 signalled 12; p_cpu waited for
+        // 10 after q1 signalled 10, so every wait on queue1 is satisfied once blocker releases!).
+        unsafe { blocker.Signal(1) }.unwrap();
+        drain_queue(&dev, &queue1);
+
+        release_obj(q2_obj);
+        release_obj(q1_obj);
+        release_obj(dev_obj);
+    }
+
+    #[test]
+    fn i3_4_1a_plus_wait_satisfied_at_record_checks_memory_fence_and_ever_lower() {
+        let _one = crate::tests::DEBUG_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let _dev = ensure_warp_device();
+
+        let unseen = Box::new(AtomicU64::new(4));
+        let a_unseen = unseen.as_ptr() as usize;
+        assert!(wait_satisfied_at_record(a_unseen, 4));
+        assert!(!wait_satisfied_at_record(a_unseen, 5));
+
+        let fenced = Box::new(AtomicU64::new(0));
+        let a_fenced = fenced.as_ptr() as usize;
+        let _cells = CellGuard(vec![a_fenced]);
+        with_cell(a_fenced, |c| unsafe { c.fence.Signal(9) }.unwrap()).unwrap();
+        assert!(wait_satisfied_at_record(a_fenced, 9), "completed fence satisfies wait at record time");
+        assert!(!wait_satisfied_at_record(a_fenced, 10));
+
+        // Negative control: once `ever_lower` is set, never reported as elidable at record time.
+        with_cell(a_fenced, |c| c.ever_lower = true).unwrap();
+        fenced.store(100, Release);
+        assert!(!wait_satisfied_at_record(a_fenced, 1), "ever_lower cell is disqualified at record time");
+    }
 }

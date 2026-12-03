@@ -284,6 +284,7 @@ pub fn stop_now(name: &str) -> ! {
 }
 
 pub(crate) fn stop_counts() {
+    meter::run_tick_hooks();
     listen::write();
     verdict::write();
     for (n, c) in counters() {

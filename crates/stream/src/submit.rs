@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use windows::core::Interface;
@@ -248,6 +248,8 @@ struct Shared {
     /// How long barrier-free pure tile ops linger to coalesce before draining (`500 us` for
     /// latency-sensitive queues; `2 ms` for background NULL unmaps).
     linger_timeout: std::time::Duration,
+    /// Short queue label (`q_sync`, `q_tex`, `q_unmap`) for slow-call logging.
+    queue_tag: &'static str,
     /// Per-queue diagnostic counter name for `Op::WaitComplete` CPU wait time.
     wait_metric: &'static str,
     /// Per-submitter lock-free diagnostics for hang/removal reports.
@@ -402,12 +404,12 @@ impl Submitter {
         urgent_gate: Option<Arc<UrgentGate>>,
     ) -> Submitter {
         let is_unmap = thread_name.contains("unmap");
-        let wait_metric = if is_primary_sync {
-            "stream: microseconds q_sync submitter waited for cross-queue fence completion"
+        let (queue_tag, wait_metric) = if is_primary_sync {
+            ("q_sync", "stream: microseconds q_sync submitter waited for cross-queue fence completion")
         } else if thread_name.contains("tex") {
-            "stream: microseconds q_tex submitter waited for cross-queue fence completion"
+            ("q_tex", "stream: microseconds q_tex submitter waited for cross-queue fence completion")
         } else {
-            "stream: microseconds q_unmap submitter waited for cross-queue fence completion"
+            ("q_unmap", "stream: microseconds q_unmap submitter waited for cross-queue fence completion")
         };
         // The unmap queue waits longer for more of a burst's ops than the copy queues: nothing
         // waits for an unmap, and ops of one resource gathered into one batch make fewer calls.
@@ -427,6 +429,7 @@ impl Submitter {
             is_unmap,
             urgent_gate,
             linger_timeout,
+            queue_tag,
             wait_metric,
             queued: AtomicUsize::new(0),
             in_kind: AtomicU8::new(0),
@@ -831,8 +834,14 @@ fn sweep_chunk(
     }
     // Hold `WINDOW_PART_GATE` across the check, UpdateTileMappings, and fence publication so a
     // game queue cannot concurrently submit a write to this window part (D3D12 error 1047).
+    let t_gate = std::time::Instant::now();
     let _win_gate = gfx::lock_window_part_gate();
+    let gate_us = t_gate.elapsed().as_micros() as u64;
     if !gfx::last_writes_with_sync(&part.res).is_empty() {
+        drop(_win_gate);
+        if gate_us > 0 {
+            record_utm_gate_only(s, UtmKind::Zeros, gate_us);
+        }
         return;
     }
     let start_idx = part.cursor;
@@ -882,7 +891,7 @@ fn sweep_chunk(
     part.cursor = end_idx;
     if !coords.is_empty() {
         let n = coords.len() as u32;
-        let t = std::time::Instant::now();
+        let t_drv = std::time::Instant::now();
         unsafe {
             q.UpdateTileMappings(
                 &part.res,
@@ -897,6 +906,7 @@ fn sweep_chunk(
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         }
+        let driver_us = t_drv.elapsed().as_micros() as u64;
         if let Some(uf) = win_utm_fence {
             *win_utm_val += 1;
             if unsafe { q.Signal(uf, *win_utm_val) }.is_ok() {
@@ -904,17 +914,15 @@ fn sweep_chunk(
             }
         }
         drop(_win_gate);
-        let us = t.elapsed().as_micros() as u64;
-        s.utm_us.fetch_add(us, Ordering::Relaxed);
         SWEEP_CALLS.hit();
         SWEEP_TILES.add(total_tiles);
         crate::card::WINDOW_ZEROED.add(total_tiles);
-        count_mapping(1, us, total_tiles);
-        host::meter::count("stream: microseconds in UpdateTileMappings (the card submitter; no lock held)", us, false);
-        host::meter::count("stream: UpdateTileMappings calls made", 1, false);
-        host::meter::count("stream: tiles passed to UpdateTileMappings", total_tiles, false);
+        record_utm_call(s, UtmKind::Zeros, UtmTiming { is_win: true, gate_us, driver_us }, total_tiles);
     } else {
         drop(_win_gate);
+        if gate_us > 0 {
+            record_utm_gate_only(s, UtmKind::Zeros, gate_us);
+        }
     }
 
     if part.cursor >= part.tiles {
@@ -1066,7 +1074,7 @@ fn run(q: &ID3D12CommandQueue, s: &Shared) {
                 let kind = op.kind();
                 set_in(s, kind);
                 let t = std::time::Instant::now();
-                make(q, op, s, wait_ev.0, win_utm_fence.as_ref(), &mut win_utm_val);
+                let _ = make(q, op, s, wait_ev.0, win_utm_fence.as_ref(), &mut win_utm_val);
                 let us = t.elapsed().as_micros() as u64;
                 if kind == 2 {
                     host::meter::count("stream: microseconds in ExecuteCommandLists and Signal (the card submitter; no lock held)", us, false);
@@ -1151,6 +1159,77 @@ fn entries_overlap(
     })
 }
 
+/// Kind of an `UpdateTileMappings` call, matching `MAPPING_*` indices:
+/// 0 = to card memory, 1 = to the tile of zeros, 2 = to no memory, 3 = whole resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum UtmKind {
+    CardMemory = 0,
+    Zeros = 1,
+    NoMemory = 2,
+    WholeResource = 3,
+}
+
+impl UtmKind {
+    const ALL: [UtmKind; 4] = [
+        UtmKind::CardMemory,
+        UtmKind::Zeros,
+        UtmKind::NoMemory,
+        UtmKind::WholeResource,
+    ];
+
+    #[inline]
+    fn as_index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Zeros,
+            2 => Self::NoMemory,
+            3 => Self::WholeResource,
+            _ => Self::CardMemory,
+        }
+    }
+
+    #[inline]
+    fn classify_op(op: &Op) -> Self {
+        match op {
+            Op::Tiles { region: None, .. } => Self::WholeResource,
+            Op::Tiles { heap: None, .. } => Self::NoMemory,
+            Op::OneTile { .. } | Op::Zeros { .. } => Self::Zeros,
+            _ => Self::CardMemory,
+        }
+    }
+
+    #[inline]
+    fn label(self) -> &'static str {
+        match self {
+            Self::CardMemory => "to card memory",
+            Self::Zeros => "to tile of zeros",
+            Self::NoMemory => "to no memory",
+            Self::WholeResource => "whole resource",
+        }
+    }
+}
+
+/// Split timing for a single `UpdateTileMappings` execution: waiting for `WINDOW_PART_GATE`
+/// vs the driver `UpdateTileMappings` call itself, tagged with whether the resource is a window part.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UtmTiming {
+    is_win: bool,
+    gate_us: u64,
+    driver_us: u64,
+}
+
+impl UtmTiming {
+    #[inline]
+    fn total_us(self) -> u64 {
+        self.gate_us.saturating_add(self.driver_us)
+    }
+}
+
 /// UpdateTileMappings calls by what the tiles are mapped to: 0 card memory of their own, 1 the
 /// shared tile of zeros, 2 no memory, 3 a whole resource in one range.
 const MAPPING_CALLS: [&str; 4] = [
@@ -1172,6 +1251,143 @@ const MAPPING_US: [&str; 4] = [
     "stream: microseconds in UpdateTileMappings, a whole resource",
 ];
 const MAPPING_SLOW: &str = "stream: microseconds in UpdateTileMappings calls that took over a millisecond";
+const MAPPING_TOTAL_GATE_US: &str = "stream: microseconds waiting for window-part gate before UpdateTileMappings";
+const MAPPING_TOTAL_DRIVER_US: &str = "stream: microseconds in driver UpdateTileMappings (excluding window-part gate wait)";
+/// Split driver `UpdateTileMappings` time by `[is_win][kind]` (0 = tex/non-window, 1 = window part).
+const MAPPING_DRIVER_US: [[&str; 4]; 2] = [
+    [
+        "stream: microseconds in driver UpdateTileMappings, tex, to card memory",
+        "stream: microseconds in driver UpdateTileMappings, tex, to the tile of zeros",
+        "stream: microseconds in driver UpdateTileMappings, tex, to no memory",
+        "stream: microseconds in driver UpdateTileMappings, tex, for a whole resource",
+    ],
+    [
+        "stream: microseconds in driver UpdateTileMappings, win, to card memory",
+        "stream: microseconds in driver UpdateTileMappings, win, to the tile of zeros",
+        "stream: microseconds in driver UpdateTileMappings, win, to no memory",
+        "stream: microseconds in driver UpdateTileMappings, win, for a whole resource",
+    ],
+];
+/// Window-part gate wait time before `UpdateTileMappings` by kind (`is_win == true`).
+const MAPPING_GATE_US: [&str; 4] = [
+    "stream: microseconds waiting for window-part gate before UpdateTileMappings, win, to card memory",
+    "stream: microseconds waiting for window-part gate before UpdateTileMappings, win, to the tile of zeros",
+    "stream: microseconds waiting for window-part gate before UpdateTileMappings, win, to no memory",
+    "stream: microseconds waiting for window-part gate before UpdateTileMappings, win, for a whole resource",
+];
+/// Call count split by `[is_win][kind]` (0 = tex/non-window, 1 = window part).
+const MAPPING_SPLIT_CALLS: [[&str; 4]; 2] = [
+    [
+        "stream: UpdateTileMappings calls, tex, to card memory",
+        "stream: UpdateTileMappings calls, tex, to the tile of zeros",
+        "stream: UpdateTileMappings calls, tex, to no memory",
+        "stream: UpdateTileMappings calls, tex, for a whole resource",
+    ],
+    [
+        "stream: UpdateTileMappings calls, win, to card memory",
+        "stream: UpdateTileMappings calls, win, to the tile of zeros",
+        "stream: UpdateTileMappings calls, win, to no memory",
+        "stream: UpdateTileMappings calls, win, for a whole resource",
+    ],
+];
+
+const UTM_SLOW_LOG_US: u64 = 5_000;
+const UTM_SLOW_LOG_LIMIT: u32 = 256;
+static UTM_SLOW_LOGGED: AtomicU32 = AtomicU32::new(0);
+static UTM_OVER_5MS: host::Counter = host::Counter::new("stream: UpdateTileMappings calls taking over 5 ms (gate + driver)");
+static UTM_GATE_OVER_5MS: host::Counter = host::Counter::new("stream: UpdateTileMappings window-part gate waits over 5 ms");
+static UTM_DRIVER_OVER_5MS: host::Counter = host::Counter::new("stream: UpdateTileMappings driver calls over 5 ms");
+
+struct UtmBucket {
+    calls: AtomicU64,
+    tiles: AtomicU64,
+    gate_us: AtomicU64,
+    driver_us: AtomicU64,
+    over_5ms: AtomicU64,
+    max_total_us: AtomicU64,
+    max_gate_us: AtomicU64,
+    max_driver_us: AtomicU64,
+}
+
+impl UtmBucket {
+    const fn new() -> Self {
+        Self {
+            calls: AtomicU64::new(0),
+            tiles: AtomicU64::new(0),
+            gate_us: AtomicU64::new(0),
+            driver_us: AtomicU64::new(0),
+            over_5ms: AtomicU64::new(0),
+            max_total_us: AtomicU64::new(0),
+            max_gate_us: AtomicU64::new(0),
+            max_driver_us: AtomicU64::new(0),
+        }
+    }
+
+    fn record_call(&self, timing: UtmTiming, tiles: u64) {
+        let total = timing.total_us();
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if tiles > 0 {
+            self.tiles.fetch_add(tiles, Ordering::Relaxed);
+        }
+        if timing.gate_us > 0 {
+            self.gate_us.fetch_add(timing.gate_us, Ordering::Relaxed);
+            self.max_gate_us.fetch_max(timing.gate_us, Ordering::Relaxed);
+        }
+        if timing.driver_us > 0 {
+            self.driver_us.fetch_add(timing.driver_us, Ordering::Relaxed);
+            self.max_driver_us.fetch_max(timing.driver_us, Ordering::Relaxed);
+        }
+        if total > 0 {
+            self.max_total_us.fetch_max(total, Ordering::Relaxed);
+        }
+        if total > UTM_SLOW_LOG_US {
+            self.over_5ms.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_gate_only(&self, gate_us: u64) {
+        if gate_us == 0 {
+            return;
+        }
+        self.gate_us.fetch_add(gate_us, Ordering::Relaxed);
+        self.max_gate_us.fetch_max(gate_us, Ordering::Relaxed);
+        self.max_total_us.fetch_max(gate_us, Ordering::Relaxed);
+        if gate_us > UTM_SLOW_LOG_US {
+            self.over_5ms.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Lock-free aggregate split of `UpdateTileMappings` timings across `[is_win as usize][kind]`.
+struct UtmSplitStats {
+    buckets: [[UtmBucket; 4]; 2],
+}
+
+impl UtmSplitStats {
+    const fn new() -> Self {
+        Self {
+            buckets: [
+                [const { UtmBucket::new() }; 4],
+                [const { UtmBucket::new() }; 4],
+            ],
+        }
+    }
+
+    #[inline]
+    fn bucket(&self, is_win: bool, kind: UtmKind) -> &UtmBucket {
+        &self.buckets[is_win as usize][kind.as_index()]
+    }
+
+    fn record(&self, kind: UtmKind, timing: UtmTiming, tiles: u64) {
+        self.bucket(timing.is_win, kind).record_call(timing, tiles);
+    }
+
+    fn record_gate_only(&self, kind: UtmKind, gate_us: u64) {
+        self.bucket(true, kind).record_gate_only(gate_us);
+    }
+}
+
+static UTM_SPLIT: UtmSplitStats = UtmSplitStats::new();
 
 fn mapping_kind(flag: D3D12_TILE_RANGE_FLAGS, whole: bool) -> usize {
     if whole {
@@ -1185,16 +1401,128 @@ fn mapping_kind(flag: D3D12_TILE_RANGE_FLAGS, whole: bool) -> usize {
     }
 }
 
-/// One UpdateTileMappings call of `kind` (`mapping_kind`) counted: its time and its tiles.
-fn count_mapping(kind: usize, us: u64, tiles: u64) {
-    host::frames::add_utm_us(us, tiles);
-    host::meter::count(MAPPING_CALLS[kind], 1, false);
-    host::meter::count(MAPPING_US[kind], us, false);
+/// Record one executed `UpdateTileMappings` call with split window-part gate wait (`gate_us`) vs
+/// driver call (`driver_us`), broken down by kind and window-part flag, and log any call > 5 ms.
+fn record_utm_call(s: &Shared, kind: UtmKind, timing: UtmTiming, tiles: u64) {
+    let total_us = timing.total_us();
+    let k = kind.as_index();
+    let w = timing.is_win as usize;
+
+    s.utm_us.fetch_add(total_us, Ordering::Relaxed);
+    UTM_SPLIT.record(kind, timing, tiles);
+
+    host::frames::add_utm_us(total_us, tiles);
+    host::meter::count(MAPPING_CALLS[k], 1, false);
+    host::meter::count(MAPPING_US[k], total_us, false);
     if tiles > 0 {
-        host::meter::count(MAPPING_TILES[kind], tiles, false);
+        host::meter::count(MAPPING_TILES[k], tiles, false);
+        host::meter::count("stream: tiles passed to UpdateTileMappings", tiles, false);
     }
-    if us > 1000 {
-        host::meter::count(MAPPING_SLOW, us, false);
+    if total_us > 1000 {
+        host::meter::count(MAPPING_SLOW, total_us, false);
+    }
+    host::meter::count("stream: microseconds in UpdateTileMappings (the card submitter; no lock held)", total_us, false);
+    host::meter::count("stream: UpdateTileMappings calls made", 1, false);
+
+    host::meter::count(MAPPING_SPLIT_CALLS[w][k], 1, false);
+    if timing.gate_us > 0 {
+        host::meter::count(MAPPING_TOTAL_GATE_US, timing.gate_us, false);
+        if timing.is_win {
+            host::meter::count(MAPPING_GATE_US[k], timing.gate_us, false);
+        }
+    }
+    if timing.driver_us > 0 {
+        host::meter::count(MAPPING_TOTAL_DRIVER_US, timing.driver_us, false);
+        host::meter::count(MAPPING_DRIVER_US[w][k], timing.driver_us, false);
+    }
+
+    if total_us > UTM_SLOW_LOG_US {
+        UTM_OVER_5MS.hit();
+        if timing.gate_us > UTM_SLOW_LOG_US {
+            UTM_GATE_OVER_5MS.hit();
+        }
+        if timing.driver_us > UTM_SLOW_LOG_US {
+            UTM_DRIVER_OVER_5MS.hit();
+        }
+        if UTM_SLOW_LOGGED.fetch_add(1, Ordering::Relaxed) < UTM_SLOW_LOG_LIMIT {
+            host::log!(
+                "stream: slow UpdateTileMappings {:.2} ms (gate {:.2} ms, driver {:.2} ms) on {} [{} {}], {} tiles (frame {})",
+                total_us as f64 / 1000.0,
+                timing.gate_us as f64 / 1000.0,
+                timing.driver_us as f64 / 1000.0,
+                s.queue_tag,
+                if timing.is_win { "win" } else { "tex" },
+                kind.label(),
+                tiles,
+                host::frames::current_frame(),
+            );
+        }
+    }
+}
+
+/// Record a window-part gate wait that occurred when every tile op under the hoisted gate (or
+/// sweep chunk) was skipped without issuing `UpdateTileMappings`.
+fn record_utm_gate_only(s: &Shared, kind: UtmKind, gate_us: u64) {
+    if gate_us == 0 {
+        return;
+    }
+    let k = kind.as_index();
+    s.utm_us.fetch_add(gate_us, Ordering::Relaxed);
+    UTM_SPLIT.record_gate_only(kind, gate_us);
+    host::frames::add_utm_us(gate_us, 0);
+    host::meter::count(MAPPING_US[k], gate_us, false);
+    host::meter::count("stream: microseconds in UpdateTileMappings (the card submitter; no lock held)", gate_us, false);
+    host::meter::count(MAPPING_TOTAL_GATE_US, gate_us, false);
+    host::meter::count(MAPPING_GATE_US[k], gate_us, false);
+    if gate_us > 1000 {
+        host::meter::count(MAPPING_SLOW, gate_us, false);
+    }
+    if gate_us > UTM_SLOW_LOG_US {
+        UTM_OVER_5MS.hit();
+        UTM_GATE_OVER_5MS.hit();
+        if UTM_SLOW_LOGGED.fetch_add(1, Ordering::Relaxed) < UTM_SLOW_LOG_LIMIT {
+            host::log!(
+                "stream: slow UpdateTileMappings {:.2} ms (gate {:.2} ms, driver 0.00 ms; no call) on {} [win {}], 0 tiles (frame {})",
+                gate_us as f64 / 1000.0,
+                gate_us as f64 / 1000.0,
+                s.queue_tag,
+                kind.label(),
+                host::frames::current_frame(),
+            );
+        }
+    }
+}
+
+/// Log the split `UpdateTileMappings` summary (window-part gate wait vs driver call, by `win`/`tex`
+/// and operation kind) at exit, stop, crash, or stall (`host::on_write`).
+pub(crate) fn write_utm_summary() {
+    for (w, scope) in [(0usize, "tex"), (1usize, "win")] {
+        for kind in UtmKind::ALL {
+            let b = &UTM_SPLIT.buckets[w][kind.as_index()];
+            let calls = b.calls.load(Ordering::Relaxed);
+            let gate_us = b.gate_us.load(Ordering::Relaxed);
+            let driver_us = b.driver_us.load(Ordering::Relaxed);
+            if calls == 0 && gate_us == 0 && driver_us == 0 {
+                continue;
+            }
+            let tiles = b.tiles.load(Ordering::Relaxed);
+            let over_5ms = b.over_5ms.load(Ordering::Relaxed);
+            let max_total_us = b.max_total_us.load(Ordering::Relaxed);
+            let max_gate_us = b.max_gate_us.load(Ordering::Relaxed);
+            let max_driver_us = b.max_driver_us.load(Ordering::Relaxed);
+            host::log!(
+                "stream: UpdateTileMappings split [{scope} {}]: {} calls, {} tiles, gate {:.1} ms (max {:.2} ms), driver {:.1} ms (max {:.2} ms), max_total {:.2} ms, >5 ms: {}",
+                kind.label(),
+                calls,
+                tiles,
+                gate_us as f64 / 1000.0,
+                max_gate_us as f64 / 1000.0,
+                driver_us as f64 / 1000.0,
+                max_driver_us as f64 / 1000.0,
+                max_total_us as f64 / 1000.0,
+                over_5ms,
+            );
+        }
     }
 }
 
@@ -1276,22 +1604,10 @@ fn make_tile_batch(
             Op::OneTile { tiles, .. } | Op::Zeros { tiles, .. } => *tiles as u64,
             _ => 0,
         };
-        let kind = match &op {
-            Op::Tiles { region: None, .. } => 3,
-            Op::Tiles { heap: None, .. } => 2,
-            Op::OneTile { .. } | Op::Zeros { .. } => 1,
-            _ => 0,
-        };
-        let t = std::time::Instant::now();
-        make(q, op, s, wait_ev, win_utm_fence, win_utm_val);
-        let us = t.elapsed().as_micros() as u64;
-        s.utm_us.fetch_add(us, Ordering::Relaxed);
-        SINGLE_OP_BATCH.hit();
-        count_mapping(kind, us, tiles);
-        host::meter::count("stream: microseconds in UpdateTileMappings (the card submitter; no lock held)", us, false);
-        host::meter::count("stream: UpdateTileMappings calls made", 1, false);
-        if tiles > 0 {
-            host::meter::count("stream: tiles passed to UpdateTileMappings", tiles, false);
+        let kind = UtmKind::classify_op(&op);
+        if let Some(timing) = make(q, op, s, wait_ev, win_utm_fence, win_utm_val) {
+            SINGLE_OP_BATCH.hit();
+            record_utm_call(s, kind, timing, tiles);
         }
         return;
     }
@@ -1327,7 +1643,7 @@ fn make_tile_batch(
     let mut counts: Vec<u32> = Vec::new();
     let mut entries: Vec<TileEntry> = Vec::new();
 
-    let flush_run = |res: &ID3D12Resource, heap: &Option<ID3D12Heap>, entries: &mut Vec<TileEntry>, coords: &mut Vec<D3D12_TILED_RESOURCE_COORDINATE>, sizes: &mut Vec<D3D12_TILE_REGION_SIZE>, flags: &mut Vec<D3D12_TILE_RANGE_FLAGS>, starts: &mut Vec<u32>, counts: &mut Vec<u32>, merged_ops: usize, win_utm_val: &mut u64, hoisted_win_gate: bool, did_win_utm: &mut bool| {
+    let flush_run = |res: &ID3D12Resource, heap: &Option<ID3D12Heap>, entries: &mut Vec<TileEntry>, coords: &mut Vec<D3D12_TILED_RESOURCE_COORDINATE>, sizes: &mut Vec<D3D12_TILE_REGION_SIZE>, flags: &mut Vec<D3D12_TILE_RANGE_FLAGS>, starts: &mut Vec<u32>, counts: &mut Vec<u32>, merged_ops: usize, win_utm_val: &mut u64, hoisted_win_gate: bool, pending_gate_us: &mut u64, did_win_utm: &mut bool| {
         if entries.is_empty() {
             return;
         }
@@ -1341,10 +1657,12 @@ fn make_tile_batch(
         starts.clear();
         counts.clear();
         let mut total_tiles = 0u64;
-        let kind = entries
-            .iter()
-            .find(|e| e.flag != D3D12_TILE_RANGE_FLAG_SKIP)
-            .map_or(0, |e| if e.zeros != 0 { 1 } else { mapping_kind(e.flag, false) });
+        let kind = UtmKind::from_index(
+            entries
+                .iter()
+                .find(|e| e.flag != D3D12_TILE_RANGE_FLAG_SKIP)
+                .map_or(0, |e| if e.zeros != 0 { 1 } else { mapping_kind(e.flag, false) }),
+        );
         for e in entries.drain(..) {
             if e.flag != D3D12_TILE_RANGE_FLAG_SKIP {
                 total_tiles += e.count as u64;
@@ -1356,7 +1674,6 @@ fn make_tile_batch(
             counts.push(e.count);
         }
         let n = coords.len() as u32;
-        let t = std::time::Instant::now();
         let call_utm = || unsafe {
             q.UpdateTileMappings(
                 res,
@@ -1371,20 +1688,17 @@ fn make_tile_batch(
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         };
-        if hoisted_win_gate {
+        let timing = if hoisted_win_gate {
+            let gate_us = std::mem::take(pending_gate_us);
+            let td = std::time::Instant::now();
             call_utm();
+            let driver_us = td.elapsed().as_micros() as u64;
             *did_win_utm = true;
+            UtmTiming { is_win: true, gate_us, driver_us }
         } else {
-            exec_utm_on_resource(q, res, win_utm_fence, win_utm_val, call_utm);
-        }
-        let us = t.elapsed().as_micros() as u64;
-        s.utm_us.fetch_add(us, Ordering::Relaxed);
-        count_mapping(kind, us, total_tiles);
-        host::meter::count("stream: microseconds in UpdateTileMappings (the card submitter; no lock held)", us, false);
-        host::meter::count("stream: UpdateTileMappings calls made", 1, false);
-        if total_tiles > 0 {
-            host::meter::count("stream: tiles passed to UpdateTileMappings", total_tiles, false);
-        }
+            exec_utm_on_resource(q, res, win_utm_fence, win_utm_val, call_utm)
+        };
+        record_utm_call(s, kind, timing, total_tiles);
         if merged_ops > 1 {
             host::meter::count("stream: UpdateTileMappings ops batched", (merged_ops - 1) as u64, false);
         }
@@ -1415,6 +1729,7 @@ fn make_tile_batch(
                          counts: &mut Vec<u32>,
                          win_utm_val: &mut u64,
                          hoisted_win_gate: bool,
+                         pending_gate_us: &mut u64,
                          did_win_utm: &mut bool| {
         if seg.is_empty() {
             return;
@@ -1463,7 +1778,7 @@ fn make_tile_batch(
                 }
                 entries.push(e);
             }
-            flush_run(&res, &heap, entries, coords, sizes, flags, starts, counts, merged_ops, win_utm_val, hoisted_win_gate, did_win_utm);
+            flush_run(&res, &heap, entries, coords, sizes, flags, starts, counts, merged_ops, win_utm_val, hoisted_win_gate, pending_gate_us, did_win_utm);
         }
     };
 
@@ -1491,7 +1806,13 @@ fn make_tile_batch(
             })
             .filter(|r| gfx::is_window_part(r));
         let hoisted_win_gate = win_res.is_some();
-        let _win_gate = hoisted_win_gate.then(gfx::lock_window_part_gate);
+        let mut pending_gate_us = 0u64;
+        let _win_gate = hoisted_win_gate.then(|| {
+            let tg = std::time::Instant::now();
+            let g = gfx::lock_window_part_gate();
+            pending_gate_us = tg.elapsed().as_micros() as u64;
+            g
+        });
         let mut did_win_utm = false;
         seg.clear();
         seg_spans_1d.clear();
@@ -1500,7 +1821,7 @@ fn make_tile_batch(
         for op in ops {
             match op {
                 Op::Tiles { res, region: None, heap, .. } => {
-                    flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut did_win_utm);
+                    flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut pending_gate_us, &mut did_win_utm);
                     if track_nulls || heap.is_some() {
                         let red = tracker.apply_whole(rptr, heap.is_some());
                         if red && opt {
@@ -1509,23 +1830,22 @@ fn make_tile_batch(
                         }
                     }
                     let flag = if heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
-                    let t = std::time::Instant::now();
                     if !heap.as_ref().is_some_and(foreign) {
                         let call_utm = || unsafe {
                             q.UpdateTileMappings(&res, 1, None, None, None::<&ID3D12Heap>, 1, Some(&flag), None, None, D3D12_TILE_MAPPING_FLAG_NONE);
                         };
-                        if hoisted_win_gate {
+                        let timing = if hoisted_win_gate {
+                            let gate_us = std::mem::take(&mut pending_gate_us);
+                            let td = std::time::Instant::now();
                             call_utm();
+                            let driver_us = td.elapsed().as_micros() as u64;
                             did_win_utm = true;
+                            UtmTiming { is_win: true, gate_us, driver_us }
                         } else {
-                            exec_utm_on_resource(q, &res, win_utm_fence, win_utm_val, call_utm);
-                        }
+                            exec_utm_on_resource(q, &res, win_utm_fence, win_utm_val, call_utm)
+                        };
+                        record_utm_call(s, UtmKind::WholeResource, timing, 0);
                     }
-                    let us = t.elapsed().as_micros() as u64;
-                    s.utm_us.fetch_add(us, Ordering::Relaxed);
-                    count_mapping(3, us, 0);
-                    host::meter::count("stream: microseconds in UpdateTileMappings (the card submitter; no lock held)", us, false);
-                    host::meter::count("stream: UpdateTileMappings calls made", 1, false);
                 }
                 Op::Tiles { res, region: Some((at, size)), heap, start, linear_span } => {
                     if track_nulls || heap.is_some() {
@@ -1557,7 +1877,7 @@ fn make_tile_batch(
                         if !seg.is_empty() {
                             if linear_1d { SPLIT_OVERLAP_1D.hit(); } else { SPLIT_OVERLAP_ND.hit(); }
                         }
-                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut did_win_utm);
+                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut pending_gate_us, &mut did_win_utm);
                     }
                     let entry = TileEntry { coord: at, size, flag, start, count, linear_1d, linear_span: eff_span, zeros: 0 };
                     if linear_1d {
@@ -1583,7 +1903,7 @@ fn make_tile_batch(
                         if !seg.is_empty() {
                             SPLIT_OVERLAP_1D.hit();
                         }
-                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut did_win_utm);
+                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut pending_gate_us, &mut did_win_utm);
                     }
                     spans_insert(&mut seg_spans_1d, at, at.saturating_add(tiles));
                     let entry = TileEntry {
@@ -1611,7 +1931,7 @@ fn make_tile_batch(
                         if !seg.is_empty() {
                             SPLIT_OVERLAP_1D.hit();
                         }
-                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut did_win_utm);
+                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut pending_gate_us, &mut did_win_utm);
                     }
                     spans_insert(&mut seg_spans_1d, at, at.saturating_add(tiles));
                     // One entry a run: each is an ordinary heap range, so pieces that follow one
@@ -1637,7 +1957,7 @@ fn make_tile_batch(
                     let overlaps = spans_overlap(&seg_spans_1d, at, at.saturating_add(tiles))
                         || (!seg_nd.is_empty() && entries_overlap(&seg_nd, &coord, &size, true, eff_span));
                     if overlaps {
-                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut did_win_utm);
+                        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut pending_gate_us, &mut did_win_utm);
                     }
                     spans_insert(&mut seg_spans_1d, at, at.saturating_add(tiles));
                     // Reuse the first existing heap in `seg` (or NULL if empty) so `Skip` never
@@ -1658,7 +1978,7 @@ fn make_tile_batch(
                 _ => {}
             }
         }
-        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut did_win_utm);
+        flush_segment(&mut seg, &mut seg_spans_1d, &mut seg_nd, &mut entries, &mut coords, &mut sizes, &mut flags, &mut starts, &mut counts, win_utm_val, hoisted_win_gate, &mut pending_gate_us, &mut did_win_utm);
         if did_win_utm {
             if let (Some(res), Some(uf)) = (win_res.as_ref(), win_utm_fence) {
                 *win_utm_val += 1;
@@ -1666,6 +1986,10 @@ fn make_tile_batch(
                     gfx::note_window_part_sync(res, uf, *win_utm_val);
                 }
             }
+        }
+        drop(_win_gate);
+        if pending_gate_us > 0 {
+            record_utm_gate_only(s, UtmKind::CardMemory, pending_gate_us);
         }
     }
 }
@@ -1775,30 +2099,39 @@ fn wait_fence_complete(
     }
 }
 
-/// Execute `UpdateTileMappings` on `res`. For regular textures (not a streaming window part),
-/// runs directly with zero lock overhead. For streaming window parts, acquires
-/// `WINDOW_PART_GATE`, runs `UpdateTileMappings`, and publishes a `win_utm_fence` signal so
-/// subsequent game-queue writes GPU-wait strictly one-way (`q_sync -> game queue`, never adding a
-/// reverse `q_sync -> game queue` wait that could cycle with cross-queue game cell fences).
+/// Execute `UpdateTileMappings` on `res`, returning split timing for window-part gate wait
+/// (`gate_us`) vs the driver call itself (`driver_us`). For regular textures (not a streaming
+/// window part), runs directly with zero lock overhead (`is_win: false, gate_us: 0`). For
+/// streaming window parts, acquires `WINDOW_PART_GATE`, runs `UpdateTileMappings`, and publishes
+/// a `win_utm_fence` signal so subsequent game-queue writes GPU-wait strictly one-way (`q_sync ->
+/// game queue`, never adding a reverse `q_sync -> game queue` wait that could cycle with
+/// cross-queue game cell fences).
 fn exec_utm_on_resource(
     q: &ID3D12CommandQueue,
     res: &ID3D12Resource,
     win_utm_fence: Option<&ID3D12Fence>,
     win_utm_val: &mut u64,
     do_utm: impl FnOnce(),
-) {
+) -> UtmTiming {
     if !gfx::is_window_part(res) {
+        let td = std::time::Instant::now();
         do_utm();
-        return;
+        let driver_us = td.elapsed().as_micros() as u64;
+        return UtmTiming { is_win: false, gate_us: 0, driver_us };
     }
+    let tg = std::time::Instant::now();
     let _gate = gfx::lock_window_part_gate();
+    let gate_us = tg.elapsed().as_micros() as u64;
+    let td = std::time::Instant::now();
     do_utm();
+    let driver_us = td.elapsed().as_micros() as u64;
     if let Some(uf) = win_utm_fence {
         *win_utm_val += 1;
         if unsafe { q.Signal(uf, *win_utm_val) }.is_ok() {
             gfx::note_window_part_sync(res, uf, *win_utm_val);
         }
     }
+    UtmTiming { is_win: true, gate_us, driver_us }
 }
 
 fn exec_run_list(
@@ -1851,7 +2184,7 @@ fn make(
     wait_ev: Option<windows::Win32::Foundation::HANDLE>,
     win_utm_fence: Option<&ID3D12Fence>,
     win_utm_val: &mut u64,
-) {
+) -> Option<UtmTiming> {
     match op {
         Op::Tiles { res, region, heap, start, .. } => {
             #[cfg(test)]
@@ -1864,35 +2197,39 @@ fn make(
                 b.1 = false;
             }
             if heap.as_ref().is_some_and(foreign) {
-                return;
+                return None;
             }
             let flag = if heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
-            exec_utm_on_resource(q, &res, win_utm_fence, win_utm_val, || match region {
+            Some(exec_utm_on_resource(q, &res, win_utm_fence, win_utm_val, || match region {
                 Some((at, size)) => {
                     let n = size.NumTiles;
                     unsafe { q.UpdateTileMappings(&res, 1, Some(&at), Some(&size), heap.as_ref(), 1, Some(&flag), Some(&start), Some(&n), D3D12_TILE_MAPPING_FLAG_NONE) }
                 }
                 None => unsafe { q.UpdateTileMappings(&res, 1, None, None, None::<&ID3D12Heap>, 1, Some(&flag), None, None, D3D12_TILE_MAPPING_FLAG_NONE) },
-            });
+            }))
         }
         Op::OneTile { res, at, tiles, heap, start } => {
             let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: tiles, ..Default::default() });
             if foreign(&heap) {
-                return;
+                return None;
             }
             let flag = D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE;
-            exec_utm_on_resource(q, &res, win_utm_fence, win_utm_val, || unsafe {
+            Some(exec_utm_on_resource(q, &res, win_utm_fence, win_utm_val, || unsafe {
                 q.UpdateTileMappings(&res, 1, Some(&coord), Some(&size), &heap, 1, Some(&flag), Some(&start), Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE);
-            });
+            }))
         }
         Op::Skip { res, at, tiles } => {
             let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: tiles, ..Default::default() });
             let flag = D3D12_TILE_RANGE_FLAG_SKIP;
+            let is_win = gfx::is_window_part(&res);
+            let td = std::time::Instant::now();
             unsafe { q.UpdateTileMappings(&res, 1, Some(&coord), Some(&size), None::<&ID3D12Heap>, 1, Some(&flag), None, Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE) }
+            let driver_us = td.elapsed().as_micros() as u64;
+            Some(UtmTiming { is_win, gate_us: 0, driver_us })
         }
         Op::Zeros { res, at, tiles, heap, run, first } => {
             if tiles == 0 || foreign(&heap) {
-                return;
+                return None;
             }
             let (coord, size) = (D3D12_TILED_RESOURCE_COORDINATE { X: at, ..Default::default() }, D3D12_TILE_REGION_SIZE { NumTiles: tiles, ..Default::default() });
             let (mut starts, mut counts) = (Vec::new(), Vec::new());
@@ -1901,49 +2238,60 @@ fn make(
                 counts.push(n);
             }
             let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; starts.len()];
-            exec_utm_on_resource(q, &res, win_utm_fence, win_utm_val, || unsafe {
+            Some(exec_utm_on_resource(q, &res, win_utm_fence, win_utm_val, || unsafe {
                 q.UpdateTileMappings(&res, 1, Some(&coord), Some(&size), &heap, flags.len() as u32, Some(flags.as_ptr()), Some(starts.as_ptr()), Some(counts.as_ptr()), D3D12_TILE_MAPPING_FLAG_NONE);
-            });
+            }))
         }
-        Op::ZeroSweepInit { .. } => {}
+        Op::ZeroSweepInit { .. } => None,
         Op::Run { list, fence, value, window_parts } => {
             exec_run_list(q, list, fence, value, window_parts, s);
+            None
         }
-        Op::CloseAndRun { list, fence, value, window_parts } => unsafe {
-            if let Err(e) = list.Close() {
-                host::log!("stream: copy command list Close() failed for {value}: {e}");
-                return;
+        Op::CloseAndRun { list, fence, value, window_parts } => {
+            unsafe {
+                if let Err(e) = list.Close() {
+                    host::log!("stream: copy command list Close() failed for {value}: {e}");
+                    return None;
+                }
+                match list.cast::<ID3D12CommandList>() {
+                    Ok(cmd) => exec_run_list(q, cmd, fence, value, window_parts, s),
+                    Err(e) => host::log!("stream: copy command list cast failed for {value}: {e}"),
+                }
             }
-            match list.cast::<ID3D12CommandList>() {
-                Ok(cmd) => exec_run_list(q, cmd, fence, value, window_parts, s),
-                Err(e) => host::log!("stream: copy command list cast failed for {value}: {e}"),
+            None
+        }
+        Op::Signal { fence, value } => {
+            unsafe {
+                if let Err(e) = q.Signal(&fence, value) {
+                    REFUSED.hit();
+                    host::log!("stream: the copy queue refused a gate signal of {value} ({e}); passed on the processor");
+                    let _ = fence.Signal(value);
+                }
+                s.signalled.fetch_max(value, Ordering::AcqRel);
+                if s.is_primary_sync {
+                    note_copy_signalled(value);
+                }
+                if let Some(kind) = host::frames::copy_fence_kind(fence.as_raw() as usize) {
+                    host::frames::copy_batch_signalled(kind, value, host::frames::qpc());
+                }
             }
-        },
-        Op::Signal { fence, value } => unsafe {
-            if let Err(e) = q.Signal(&fence, value) {
-                REFUSED.hit();
-                host::log!("stream: the copy queue refused a gate signal of {value} ({e}); passed on the processor");
-                let _ = fence.Signal(value);
-            }
-            s.signalled.fetch_max(value, Ordering::AcqRel);
-            if s.is_primary_sync {
-                note_copy_signalled(value);
-            }
-            if let Some(kind) = host::frames::copy_fence_kind(fence.as_raw() as usize) {
-                host::frames::copy_batch_signalled(kind, value, host::frames::qpc());
-            }
-        },
+            None
+        }
         Op::WaitComplete { fence, value } => {
             wait_fence_complete(&fence, value, s, wait_ev);
+            None
         }
-        Op::QueueWait { fence, value } => unsafe {
-            if fence.GetCompletedValue() >= value {
-                return;
+        Op::QueueWait { fence, value } => {
+            unsafe {
+                if fence.GetCompletedValue() >= value {
+                    return None;
+                }
+                if let Err(e) = q.Wait(&fence, value) {
+                    host::log!("stream: copy-queue GPU Wait({value}) refused: {e}");
+                }
             }
-            if let Err(e) = q.Wait(&fence, value) {
-                host::log!("stream: copy-queue GPU Wait({value}) refused: {e}");
-            }
-        },
+            None
+        }
     }
 }
 
@@ -3316,5 +3664,137 @@ mod heap_tests {
         gfx::unregister_window_part(&part);
         let errs = crate::testdev::errors(&dev);
         assert!(errs.is_empty(), "debug layer errors: {errs:?}");
+    }
+
+    /// I5: split `UpdateTileMappings` accounting keeps window-part gate waits separate from
+    /// driver call durations across every `(win/tex, UtmKind)` bucket, tracks `> 5 ms` slow calls
+    /// and maxes, and `exec_utm_on_resource` isolates gate contention from `do_utm` time.
+    #[test]
+    fn utm_split_stats_and_exec_separate_gate_wait_from_driver_time() {
+        let dev = crate::testdev::warp();
+        let tile = 65_536u64;
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 2 * tile,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut tex_res: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateReservedResource(&buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex_res) }.unwrap();
+        let tex_res = tex_res.unwrap();
+        let mut win_res: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateReservedResource(&buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut win_res) }.unwrap();
+        let win_res = win_res.unwrap();
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe {
+            dev.CreateHeap(
+                &D3D12_HEAP_DESC {
+                    SizeInBytes: tile,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: tile,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                },
+                &mut heap,
+            )
+        }
+        .unwrap();
+        let heap = heap.unwrap();
+
+        // 1) Op -> UtmKind classification covers all four mapping kinds.
+        let coord = D3D12_TILED_RESOURCE_COORDINATE::default();
+        let size = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
+        assert_eq!(
+            UtmKind::classify_op(&Op::Tiles { res: tex_res.clone(), region: Some((coord, size)), heap: Some(heap.clone()), start: 0, linear_span: None }),
+            UtmKind::CardMemory,
+        );
+        assert_eq!(
+            UtmKind::classify_op(&Op::Tiles { res: tex_res.clone(), region: Some((coord, size)), heap: None, start: 0, linear_span: None }),
+            UtmKind::NoMemory,
+        );
+        assert_eq!(
+            UtmKind::classify_op(&Op::Tiles { res: tex_res.clone(), region: None, heap: None, start: 0, linear_span: None }),
+            UtmKind::WholeResource,
+        );
+        assert_eq!(
+            UtmKind::classify_op(&Op::OneTile { res: win_res.clone(), at: 0, tiles: 1, heap: heap.clone(), start: 0 }),
+            UtmKind::Zeros,
+        );
+        assert_eq!(
+            UtmKind::classify_op(&Op::Zeros { res: win_res.clone(), at: 0, tiles: 1, heap: heap.clone(), run: 1, first: 0 }),
+            UtmKind::Zeros,
+        );
+
+        // 2) `UtmSplitStats` aggregates gate vs driver independently by `(win/tex, kind)`.
+        let stats = UtmSplitStats::new();
+        stats.record(UtmKind::CardMemory, UtmTiming { is_win: false, gate_us: 0, driver_us: 1200 }, 16);
+        stats.record(UtmKind::CardMemory, UtmTiming { is_win: false, gate_us: 0, driver_us: 7500 }, 64);
+        stats.record(UtmKind::CardMemory, UtmTiming { is_win: true, gate_us: 6200, driver_us: 400 }, 8);
+        stats.record(UtmKind::NoMemory, UtmTiming { is_win: false, gate_us: 0, driver_us: 300 }, 4);
+        stats.record(UtmKind::WholeResource, UtmTiming { is_win: false, gate_us: 0, driver_us: 900 }, 0);
+        stats.record(UtmKind::Zeros, UtmTiming { is_win: true, gate_us: 150, driver_us: 80 }, 32);
+        stats.record_gate_only(UtmKind::Zeros, 8100);
+
+        let tex_card = stats.bucket(false, UtmKind::CardMemory);
+        assert_eq!(tex_card.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(tex_card.tiles.load(Ordering::Relaxed), 80);
+        assert_eq!(tex_card.gate_us.load(Ordering::Relaxed), 0);
+        assert_eq!(tex_card.driver_us.load(Ordering::Relaxed), 8700);
+        assert_eq!(tex_card.over_5ms.load(Ordering::Relaxed), 1);
+        assert_eq!(tex_card.max_driver_us.load(Ordering::Relaxed), 7500);
+
+        let win_card = stats.bucket(true, UtmKind::CardMemory);
+        assert_eq!(win_card.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(win_card.tiles.load(Ordering::Relaxed), 8);
+        assert_eq!(win_card.gate_us.load(Ordering::Relaxed), 6200);
+        assert_eq!(win_card.driver_us.load(Ordering::Relaxed), 400);
+        assert_eq!(win_card.over_5ms.load(Ordering::Relaxed), 1);
+        assert_eq!(win_card.max_total_us.load(Ordering::Relaxed), 6600);
+        assert_eq!(win_card.max_gate_us.load(Ordering::Relaxed), 6200);
+        assert_eq!(win_card.max_driver_us.load(Ordering::Relaxed), 400);
+
+        let win_zeros = stats.bucket(true, UtmKind::Zeros);
+        assert_eq!(win_zeros.calls.load(Ordering::Relaxed), 1, "gate-only wait must not bump call count");
+        assert_eq!(win_zeros.gate_us.load(Ordering::Relaxed), 8250);
+        assert_eq!(win_zeros.driver_us.load(Ordering::Relaxed), 80);
+        assert_eq!(win_zeros.over_5ms.load(Ordering::Relaxed), 1);
+        assert_eq!(win_zeros.max_gate_us.load(Ordering::Relaxed), 8100);
+
+        let tex_null = stats.bucket(false, UtmKind::NoMemory);
+        assert_eq!(tex_null.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(tex_null.driver_us.load(Ordering::Relaxed), 300);
+        let tex_whole = stats.bucket(false, UtmKind::WholeResource);
+        assert_eq!(tex_whole.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(tex_whole.driver_us.load(Ordering::Relaxed), 900);
+
+        // 3) Live `exec_utm_on_resource`: non-window resource has `is_win=false, gate_us=0`;
+        // registered window part while `WINDOW_PART_GATE` is held puts the wait in `gate_us`,
+        // leaving `driver_us` measuring only `do_utm`.
+        let q: ID3D12CommandQueue = unsafe {
+            dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
+        }
+        .unwrap();
+        let mut win_val = 0u64;
+        let t_tex = exec_utm_on_resource(&q, &tex_res, None, &mut win_val, || {});
+        assert!(!t_tex.is_win);
+        assert_eq!(t_tex.gate_us, 0);
+
+        gfx::register_window_part(0x9c_0000_0000, 2 * tile, &win_res);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _g = gfx::lock_window_part_gate();
+            let _ = tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        });
+        rx.recv().unwrap();
+        let t_win = exec_utm_on_resource(&q, &win_res, None, &mut win_val, || {});
+        holder.join().unwrap();
+        gfx::unregister_window_part(&win_res);
+        assert!(t_win.is_win);
+        assert!(t_win.gate_us >= 5_000, "expected gate wait >= 5 ms, got {} us", t_win.gate_us);
+        assert!(t_win.driver_us < t_win.gate_us, "driver_us ({} us) should exclude gate_us ({} us)", t_win.driver_us, t_win.gate_us);
     }
 }

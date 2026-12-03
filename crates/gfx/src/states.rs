@@ -38,6 +38,8 @@ static GAME_SAME: host::Counter = host::Counter::new("gfx states: the game's leg
 static CLOSE_BACK: host::Counter = host::Counter::new("gfx states: buffers returned to COMMON at their list's close (the next list in the submission starts them there)");
 static LEFT_READ: host::Counter = host::Counter::new("gfx states: buffers a list only read, left in their read state at its close (no transition: error 1047's class)");
 static BATCH_CUTS: host::Counter = host::Counter::new("gfx states: submissions split before a list that needs COMMON on a buffer an earlier list in the batch left in a read state");
+static FAST_READ_HITS: host::Counter = host::Counter::new("gfx states: fast-read cache hits (lock-free read check skipped bufs mutex)");
+static FAST_READ_MISSES: host::Counter = host::Counter::new("gfx states: fast-read cache misses (fell through to bufs mutex)");
 
 const WRITES: i32 = D3D12_RESOURCE_STATE_COPY_DEST.0 | D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 | D3D12_RESOURCE_STATE_RESOLVE_DEST.0 | D3D12_RESOURCE_STATE_STREAM_OUT.0 | D3D12_RESOURCE_STATE_RENDER_TARGET.0 | D3D12_RESOURCE_STATE_DEPTH_WRITE.0;
 
@@ -96,8 +98,10 @@ pub(crate) fn read(list: *mut c_void, real: *mut c_void, bits: i32) {
     if lp.states_fast_read.0.load(std::sync::atomic::Ordering::Relaxed) == real as usize
         && (lp.states_fast_read.1.load(std::sync::atomic::Ordering::Relaxed) & bits) == bits
     {
+        FAST_READ_HITS.hit();
         return;
     }
+    FAST_READ_MISSES.hit();
     let mut g = lp.bufs.lock().unwrap();
     let Some(b) = g.at(real) else {
         lp.states_fast_read.0.store(real as usize, std::sync::atomic::Ordering::Relaxed);

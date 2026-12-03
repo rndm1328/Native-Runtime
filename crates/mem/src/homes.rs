@@ -466,6 +466,11 @@ fn open_section_range(
 ) -> windows::core::Result<(ID3D12Heap, usize)> {
     use windows::Win32::System::Memory::{MapViewOfFile3, UnmapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE};
     let map_bytes = if len == 0 { total_bytes } else { len };
+    enum ViewRefused {
+        Heap(windows::core::Error),
+        Map(windows::Win32::Foundation::WIN32_ERROR),
+    }
+    let mut refused: Option<ViewRefused> = None;
     if section_by_view() {
         let v = unsafe { MapViewOfFile3(handle, Some(windows::Win32::System::Threading::GetCurrentProcess()), None, offset, len, VIRTUAL_ALLOCATION_TYPE(0), PAGE_READWRITE.0, None) };
         if !v.Value.is_null() {
@@ -486,20 +491,24 @@ fn open_section_range(
                     if len != 0 {
                         return Err(e);
                     }
-                    if SECTION_BY_MAPPING.get() < 8 {
-                        host::log!("mem: a section's view refused as a Direct3D 12 heap ({e}): opened by its handle (its commit stays charged after the run)");
-                    }
+                    refused = Some(ViewRefused::Heap(e));
                 }
             }
         } else if len != 0 {
             return Err(windows::core::Error::from_thread());
-        } else if SECTION_BY_MAPPING.get() < 8 {
-            host::log!("mem: a view of our own of a section refused ({:?}): the section is opened by its handle (its commit stays charged after the run)", unsafe { windows::Win32::Foundation::GetLastError() });
+        } else {
+            refused = Some(ViewRefused::Map(unsafe { windows::Win32::Foundation::GetLastError() }));
         }
     } else if len != 0 {
         return Err(windows::Win32::Foundation::E_INVALIDARG.into());
     }
-    SECTION_BY_MAPPING.hit();
+    if SECTION_BY_MAPPING.hit() <= 8 {
+        match refused {
+            Some(ViewRefused::Heap(e)) => host::log!("mem: a section's view refused as a Direct3D 12 heap ({e}): opened by its handle (its commit stays charged after the run)"),
+            Some(ViewRefused::Map(err)) => host::log!("mem: a view of our own of a section refused ({err:?}): the section is opened by its handle (its commit stays charged after the run)"),
+            None => {}
+        }
+    }
     Ok((unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }?, 0))
 }
 
@@ -1222,6 +1231,7 @@ struct SlowRow([std::sync::atomic::AtomicU64; 3]);
 /// beyond 64 shares the final spill set using atomic `fetch_add`.
 const EXCLUSIVE_SETS: usize = 64;
 const COUNT_SETS: usize = EXCLUSIVE_SETS + 1;
+static COUNT_SETS_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 thread_local! {
     static COUNT_SET: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
@@ -1233,8 +1243,12 @@ fn count_set() -> usize {
     if s != usize::MAX {
         return s;
     }
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let s = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).min(EXCLUSIVE_SETS);
+    static FLUSH_REGISTERED: std::sync::Once = std::sync::Once::new();
+    FLUSH_REGISTERED.call_once(|| {
+        host::meter::on_tick(flush_read_meters);
+        host::on_write(flush_read_meters_nonblocking);
+    });
+    let s = COUNT_SETS_NEXT.fetch_add(1, std::sync::atomic::Ordering::AcqRel).min(EXCLUSIVE_SETS);
     COUNT_SET.set(s);
     s
 }
@@ -1387,6 +1401,54 @@ pub(crate) fn note_buffer_span(base: usize, region_size: usize, off: usize, len:
     }
 }
 
+fn read_meter_name(k: usize, use_: Use) -> &'static str {
+    static NAMES: [[std::sync::OnceLock<&'static str>; 2]; 32] = [const { [const { std::sync::OnceLock::new() }; 2] }; 32];
+    NAMES[k][use_ as usize].get_or_init(|| {
+        let what = if use_ == Use::Bind { "binds" } else { "views" };
+        Box::leak(format!("mem: declared bytes of PC-memory {what}: {}", crate::class_name(k)).into_boxed_str())
+    })
+}
+
+static LAST_FLUSHED_READ_BYTES: std::sync::Mutex<[[u64; 2]; 32]> = std::sync::Mutex::new([[0; 2]; 32]);
+
+fn flush_read_meters_inner(try_only: bool) {
+    let mut last = if try_only {
+        match LAST_FLUSHED_READ_BYTES.try_lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        }
+    } else {
+        LAST_FLUSHED_READ_BYTES.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let active = COUNT_SETS_NEXT.load(std::sync::atomic::Ordering::Acquire).min(COUNT_SETS);
+    if active == 0 {
+        return;
+    }
+    for k in 0..32 {
+        for (u, use_) in [(0usize, Use::Bind), (1usize, Use::View)] {
+            let mut cur = 0u64;
+            for set in &READ_BYTES[..active] {
+                cur = cur.wrapping_add(set[k].0[u].load(std::sync::atomic::Ordering::Relaxed));
+            }
+            let prev = last[k][u];
+            if cur > prev {
+                let delta = cur - prev;
+                last[k][u] = cur;
+                host::meter::count(read_meter_name(k, use_), delta, false);
+            }
+        }
+    }
+}
+
+/// Publish monotonic deltas of `READ_BYTES` to `host::meter` once per second and at exit.
+pub(crate) fn flush_read_meters() {
+    flush_read_meters_inner(false);
+}
+
+fn flush_read_meters_nonblocking() {
+    flush_read_meters_inner(true);
+}
+
 fn reads(pc: u8, bytes: u64, use_: Use) {
     if pc == 0 {
         return;
@@ -1395,15 +1457,9 @@ fn reads(pc: u8, bytes: u64, use_: Use) {
         UNSIZED.hit();
         return;
     }
-    let k = (pc - 1) as usize;
+    let k = ((pc - 1) as usize).min(31);
     let set = count_set();
     add_counter_cell(set, &READ_BYTES[set][k].0[use_ as usize], bytes);
-    static NAMES: [[std::sync::OnceLock<&'static str>; 2]; 32] = [const { [const { std::sync::OnceLock::new() }; 2] }; 32];
-    let name = NAMES[k][use_ as usize].get_or_init(|| {
-        let what = if use_ == Use::Bind { "bound" } else { "in views written" };
-        Box::leak(format!("mem: bytes the card reads from PC memory, {what}: {}", crate::class_name(k)).into_boxed_str())
-    });
-    host::meter::count(name, bytes, false);
 }
 static OPEN_FAILED: host::Counter = host::Counter::new("mem: PC memory refused as a Direct3D 12 heap");
 static POOL_SECTION_OPENED: host::Counter = host::Counter::new("mem: opens of the streaming pool's section as a Direct3D 12 heap (slow form; 0 if its pages are to be let go once sent)");
@@ -3058,5 +3114,80 @@ mod tests {
                 CloseHandle(h).unwrap();
             }
         }
+    }
+
+    /// WS2.4 + I4: `reads()` records into sharded lock-free cells without calling
+    /// `host::meter::count` per bind, and `flush_read_meters()` publishes exact monotonic deltas
+    /// under the renamed declared-bytes meter names across multiple threads and multiple flushes.
+    #[test]
+    fn reads_flushes_exact_multithreaded_deltas_to_renamed_meters() {
+        let _serial = crate::serial();
+        let k = crate::class_index("coherent pool");
+        let pc = (k + 1) as u8;
+        let bind_name = read_meter_name(k, Use::Bind);
+        let view_name = read_meter_name(k, Use::View);
+        assert_eq!(bind_name, "mem: declared bytes of PC-memory binds: coherent pool");
+        assert_eq!(view_name, "mem: declared bytes of PC-memory views: coherent pool");
+
+        // Drain any counts from earlier tests first.
+        flush_read_meters();
+        let bind0 = host::meter::count_total(bind_name);
+        let view0 = host::meter::count_total(view_name);
+
+        // Round 1: 4 concurrent threads performing binds and views.
+        let threads1: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        reads(pc, 128, Use::Bind);
+                    }
+                    for _ in 0..100 {
+                        reads(pc, 512, Use::View);
+                    }
+                    // Card-homed (pc == 0) is never counted.
+                    reads(0, 4096, Use::Bind);
+                })
+            })
+            .collect();
+        for h in threads1 {
+            h.join().unwrap();
+        }
+
+        // Before flush, `reads()` must not have pushed directly into `host::meter`.
+        assert_eq!(host::meter::count_total(bind_name), bind0);
+        assert_eq!(host::meter::count_total(view_name), view0);
+
+        flush_read_meters();
+        let r1_bind = 4 * 200 * 128;
+        let r1_view = 4 * 100 * 512;
+        assert_eq!(host::meter::count_total(bind_name), bind0 + r1_bind);
+        assert_eq!(host::meter::count_total(view_name), view0 + r1_view);
+
+        // Repeated flush with no new reads publishes zero delta.
+        flush_read_meters();
+        assert_eq!(host::meter::count_total(bind_name), bind0 + r1_bind);
+        assert_eq!(host::meter::count_total(view_name), view0 + r1_view);
+
+        // Round 2: 3 more concurrent threads, followed by a second flush.
+        let threads2: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        reads(pc, 64, Use::Bind);
+                    }
+                    for _ in 0..25 {
+                        reads(pc, 256, Use::View);
+                    }
+                })
+            })
+            .collect();
+        for h in threads2 {
+            h.join().unwrap();
+        }
+        flush_read_meters();
+        let r2_bind = 3 * 50 * 64;
+        let r2_view = 3 * 25 * 256;
+        assert_eq!(host::meter::count_total(bind_name), bind0 + r1_bind + r2_bind);
+        assert_eq!(host::meter::count_total(view_name), view0 + r1_view + r2_view);
     }
 }
