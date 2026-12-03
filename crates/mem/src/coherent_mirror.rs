@@ -43,7 +43,8 @@ use windows::Win32::System::Diagnostics::Debug::{
     EXCEPTION_POINTERS,
 };
 use windows::Win32::System::Memory::{
-    VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE,
+    VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_PROTECTION_FLAGS,
+    PAGE_READONLY, PAGE_READWRITE,
 };
 
 const PAGE: usize = crate::PAGE;
@@ -75,6 +76,9 @@ static STATIC_FLUSHED_PAGES: host::Counter =
     host::Counter::new("mem: coherent_mirror dirty static 64 KiB pages flushed to VRAM");
 static STATIC_DIFF_FLUSHES: host::Counter = host::Counter::new(
     "mem: coherent_mirror dirty static pages diff-flushed while prior GPU reads in flight",
+);
+static RACED_WRITE_FAULTS: host::Counter = host::Counter::new(
+    "mem: coherent_mirror write faults on a page another thread had made writable meanwhile (the write tried again)",
 );
 static PROMOTED_DYNAMIC: host::Counter = host::Counter::new(
     "mem: coherent_mirror hot-written pages promoted to dynamic ring (zero future faults)",
@@ -329,8 +333,47 @@ fn install_veh_once() {
     });
 }
 
+/// Whether the page at `va` is committed and writable now.
+fn writable_now(va: usize) -> bool {
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: a query of our own address space into a struct of ours.
+    let got = unsafe { VirtualQuery(Some(va as *const _), &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+    got != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+/// The armed static page `page` took a write: writable again, dirty, counted. False when the
+/// mirror holds no armed record of the page.
+fn serve_static_write_fault(page: usize) -> bool {
+    let mut g = MIRROR.write().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = g.as_mut() else {
+        return false;
+    };
+    let Some(sp) = m.static_pages.get_mut(&page) else {
+        return false;
+    };
+    if !sp.armed {
+        return false;
+    }
+    let mut old = PAGE_PROTECTION_FLAGS(0);
+    if unsafe { VirtualProtect(page as *const _, PAGE, PAGE_READWRITE, &mut old) }.is_err() {
+        return false;
+    }
+    sp.armed = false;
+    sp.dirty = true;
+    let now = Instant::now();
+    if now.saturating_duration_since(sp.window_start) >= Duration::from_secs(1) {
+        sp.window_start = now;
+        sp.faults_in_window = 1;
+    } else {
+        sp.faults_in_window = sp.faults_in_window.saturating_add(1);
+    }
+    ANY_STATIC_DIRTY.store(true, Ordering::Release);
+    STATIC_WRITE_FAULTS.hit();
+    true
+}
+
 unsafe extern "system" fn coherent_mirror_veh(ep: *mut EXCEPTION_POINTERS) -> i32 {
-    if ep.is_null() || !HAS_ARMED_STATIC.load(Ordering::Acquire) {
+    if ep.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let rec = unsafe { &*(*ep).ExceptionRecord };
@@ -346,32 +389,20 @@ unsafe extern "system" fn coherent_mirror_veh(ep: *mut EXCEPTION_POINTERS) -> i3
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let page = fault_va & !(PAGE - 1);
-    let mut g = MIRROR.write().unwrap_or_else(|e| e.into_inner());
-    let Some(m) = g.as_mut() else {
-        return EXCEPTION_CONTINUE_SEARCH;
-    };
-    let Some(sp) = m.static_pages.get_mut(&page) else {
-        return EXCEPTION_CONTINUE_SEARCH;
-    };
-    if !sp.armed {
-        return EXCEPTION_CONTINUE_SEARCH;
+    if HAS_ARMED_STATIC.load(Ordering::Acquire) && serve_static_write_fault(page) {
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
-    let mut old = PAGE_PROTECTION_FLAGS(0);
-    if unsafe { VirtualProtect(page as *const _, PAGE, PAGE_READWRITE, &mut old) }.is_err() {
-        return EXCEPTION_CONTINUE_SEARCH;
+    // Not an armed page of ours now. A second thread that faulted on the same read-only page
+    // comes here once the first thread's fault is served (the wait for `MIRROR` is where it
+    // stood meanwhile), and so does a write that faulted just before the page left the static
+    // tier (promotion, blacklist, the region's end): each of those made the page writable
+    // before it let the lock go. The write is tried again; passed on as not ours, it ended the
+    // run as an access violation nobody handled.
+    if writable_now(fault_va) {
+        RACED_WRITE_FAULTS.hit();
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
-    sp.armed = false;
-    sp.dirty = true;
-    let now = Instant::now();
-    if now.saturating_duration_since(sp.window_start) >= Duration::from_secs(1) {
-        sp.window_start = now;
-        sp.faults_in_window = 1;
-    } else {
-        sp.faults_in_window = sp.faults_in_window.saturating_add(1);
-    }
-    ANY_STATIC_DIRTY.store(true, Ordering::Release);
-    STATIC_WRITE_FAULTS.hit();
-    EXCEPTION_CONTINUE_EXECUTION
+    EXCEPTION_CONTINUE_SEARCH
 }
 
 /// Register a newly allocated `"coherent pool"` region so VB/IB binds inside it can be shadowed.
@@ -1182,6 +1213,74 @@ mod tests {
         assert_eq!(STATIC_WRITE_FAULTS.get(), f_before);
 
         discard_list(LIST_A);
+        unregister_region(base, size);
+        *MIRROR.write().unwrap() = None;
+        unsafe {
+            let _ = VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+    }
+
+    /// Two threads write one armed page at once: the second one's fault reaches the handler
+    /// after the first one's was served (the page writable again, its record no longer armed).
+    /// Its write is tried again and lands; it is not passed on as a fault nobody owns.
+    #[test]
+    fn coherent_mirror_second_writer_of_an_armed_page_retries() {
+        let _serial = crate::serial();
+        let dev = crate::card::probe::device(true); // WARP
+        let size = 2 * PAGE;
+        let ptr = unsafe { VirtualAlloc(None, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!ptr.is_null());
+        let base = ptr as usize;
+        {
+            let mut g = MIRROR.write().unwrap();
+            *g = Some(Mirror { allow_upload_fallback: true, test_dev: Some(dev.clone()), ..Mirror::default() });
+        }
+        register_region(base, size, true);
+        const LIST_A: usize = 0x3001;
+        let raced0 = RACED_WRITE_FAULTS.get();
+        let mut raced = false;
+        for round in 0..40u64 {
+            // Armed again each round: a fresh page of the two, by turns.
+            let page = base + (round as usize % 2) * PAGE;
+            {
+                // Put the page back as a first bind finds it: no record, writable.
+                let mut g = MIRROR.write().unwrap();
+                let m = g.as_mut().unwrap();
+                if m.static_pages.remove(&page).is_some() {
+                    let mut old = PAGE_PROTECTION_FLAGS(0);
+                    unsafe { VirtualProtect(page as *const _, PAGE, PAGE_READWRITE, &mut old) }.unwrap();
+                }
+            }
+            if bind_vb_ib(LIST_A + round as usize, true, page as u64, 4096).is_none() {
+                // The static pool has no free slot left for another round.
+                break;
+            }
+            // The first writer's part, done by hand under the lock while the second writer
+            // stands in the handler waiting for it.
+            let g = MIRROR.write().unwrap();
+            let writer = std::thread::spawn(move || {
+                unsafe { std::ptr::write_volatile((page + 64) as *mut u64, 0x5EC0_0000 + round) };
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            let mut g = g;
+            {
+                let sp = g.as_mut().unwrap().static_pages.get_mut(&page).unwrap();
+                assert!(sp.armed, "round {round}: the bind armed the page");
+                let mut old = PAGE_PROTECTION_FLAGS(0);
+                unsafe { VirtualProtect(page as *const _, PAGE, PAGE_READWRITE, &mut old) }.unwrap();
+                sp.armed = false;
+                sp.dirty = true;
+            }
+            drop(g);
+            writer.join().expect("the second writer's write went through");
+            assert_eq!(unsafe { std::ptr::read_volatile((page + 64) as *const u64) }, 0x5EC0_0000 + round);
+            discard_list(LIST_A + round as usize);
+            if RACED_WRITE_FAULTS.get() > raced0 {
+                raced = true;
+                break;
+            }
+        }
+        assert!(raced, "no round had the second writer waiting in the handler");
         unregister_region(base, size);
         *MIRROR.write().unwrap() = None;
         unsafe {

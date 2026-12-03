@@ -317,6 +317,7 @@ const PLACED_MAX_TILES: u64 = 128;
 static SMALL_MADE: host::Counter = host::Counter::new("stream: small streamed textures placed at 4 KiB in shared heaps (no 64 KiB tile per level)");
 static PLACED_MADE: host::Counter = host::Counter::new("stream: non-reserved streamed textures placed at 64 KiB in shared heaps (no CreateCommittedResource3)");
 static PLACED_2D_MADE: host::Counter = host::Counter::new("stream: 2D streamed textures placed at 64 KiB in shared heaps (bypassed reserved + UpdateTileMappings)");
+static PLACED_2D_REUSED: host::Counter = host::Counter::new("stream: 2D streamed textures placed in a free run of a heap already held while the card's headroom was short (no new card memory)");
 static PRE_HEAP_MADE: host::Counter = host::Counter::new("stream: shared texture heaps made off wire_lock via Pre::Heap (small/placed)");
 static FINISH_HEAP_OFFLOCK: host::Counter = host::Counter::new("stream: texture tile heaps made off wire_lock before convert_batch finish");
 static HEAP_RACE_SAVED: host::Counter = host::Counter::new("stream: duplicate off-lock CreateHeap calls avoided by single-flight re-check");
@@ -343,6 +344,33 @@ fn placed_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PLACED_TEXTURES").as_deref() != Ok("0"))
 }
 
+/// `VICTORY_PLACED_2D_TILES=<n>`, when set.
+fn placed_2d_override() -> Option<u64> {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| std::env::var("VICTORY_PLACED_2D_TILES").ok().and_then(|v| v.parse::<u64>().ok()))
+}
+
+/// The cap of [`placed_2d_max_tiles`] with full headroom (512 KiB).
+const PLACED_2D_FULL: u64 = 8;
+
+/// Whether a 2D texture the headroom rule turns down is still placed where a heap already held
+/// has a free run for it (`VICTORY_PLACED_2D_REUSE=0`: off). The rule saves card memory by not
+/// making new heaps; a free run of a held heap is card memory spent already, and the other way
+/// for the texture is a reserved resource with a tile-mapping call for each of its levels and
+/// one more when it goes. In a run that panned for 250 s the card's headroom sat at the rule's
+/// 1.2 GiB line: placing stopped for 90 s with 720 MB free inside the held heaps, and the tile
+/// mapping time went from about 0.2 s a second to 0.4-0.9.
+fn placed_2d_reuse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PLACED_2D_REUSE").as_deref() != Ok("0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The card's `(used, budget)` for [`placed_2d_max_tiles`] in a test.
+    static TEST_CARD_INFO: std::cell::Cell<Option<Option<(u64, u64)>>> = const { std::cell::Cell::new(None) };
+}
+
 /// Maximum 64 KiB tile count for placing 2D single-slice streamed textures directly in shared
 /// `placed_heaps` instead of creating reserved resources + `UpdateTileMappings` (`0` disables).
 /// Explicit `VICTORY_PLACED_2D_TILES=<n>` overrides both single-mip and multi-mip textures.
@@ -353,18 +381,17 @@ fn placed_on() -> bool {
 /// `MostDetailedMip` gating on placed 2D textures, this bypasses 40-60% of `CreateReservedResource2`
 /// and texture `UpdateTileMappings` calls with zero extra upper-mip copy work.
 fn placed_2d_max_tiles(mips: u16) -> u64 {
-    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    if let Some(n) = *OVERRIDE.get_or_init(|| {
-        std::env::var("VICTORY_PLACED_2D_TILES")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-    }) {
+    if let Some(n) = placed_2d_override() {
         return n;
     }
     if mips <= 1 {
-        return 8;
+        return PLACED_2D_FULL;
     }
-    match mem::residency::card_memory_info() {
+    #[cfg(test)]
+    let info = TEST_CARD_INFO.with(|c| c.get()).unwrap_or_else(mem::residency::card_memory_info);
+    #[cfg(not(test))]
+    let info = mem::residency::card_memory_info();
+    match info {
         Some((used, budget)) => {
             let free = budget.saturating_sub(used);
             if free >= 2_500 << 20 {
@@ -4523,12 +4550,25 @@ impl D3dCard {
     /// Whether a 2D single-slice streamed texture should be placed directly in `placed_heaps`
     /// (bypassing reserved resource + `UpdateTileMappings` map/unmap overhead) rather than
     /// tiled on demand. Disabled while `OVER_BUDGET` is active so VRAM headroom stays protected.
-    fn small_2d_placed_fits(&mut self, desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
-        let max = placed_2d_max_tiles(desc.MipLevels);
-        if max == 0 || OVER_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed().as_secs() < 2) {
+    /// The tiles, and whether the texture is placed only because a heap already held has a
+    /// free run for it ([`placed_2d_reuse_on`]): the headroom rule turned it down. Such a
+    /// placement makes no heap: it is taken only while the free tiles stay at or above the line
+    /// under which a heap is made ahead (`placed_heap_wanted`).
+    fn small_2d_placed_fit(&mut self, desc: &D3D12_RESOURCE_DESC) -> Option<(u64, bool)> {
+        if OVER_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed().as_secs() < 2) {
             return None;
         }
-        self.placed_fits(desc).filter(|&t| t <= max)
+        let max = placed_2d_max_tiles(desc.MipLevels);
+        if max != 0 {
+            if let Some(tiles) = self.placed_fits(desc).filter(|&t| t <= max) {
+                return Some((tiles, false));
+            }
+        }
+        if placed_2d_override().is_some() || !placed_2d_reuse_on() {
+            return None;
+        }
+        let tiles = self.placed_fits(desc).filter(|&t| t <= PLACED_2D_FULL)?;
+        (self.placed_tiles.can_take(tiles, 1) && self.placed_tiles.free_now() >= TILE_CHUNK / 2 + tiles).then_some((tiles, true))
     }
 
     /// Place a non-reserved whole texture at 64 KiB alignment in a shared `placed_heaps` chunk via
@@ -5174,11 +5214,10 @@ impl D3dCard {
         }
         let reservable_2d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
             && (desc.DepthOrArraySize == 1 || desc.MipLevels > 1);
-        let placed_tiles = if reservable_2d {
-            self.small_2d_placed_fits(&desc)
-        } else {
-            self.placed_fits(&desc)
-        };
+        // (Whether a 2D texture is placed only for a free run of a held heap: counted where its
+        // run is taken, here for one made ahead and in `texture` for one made there.)
+        let fit_2d = if reservable_2d { self.small_2d_placed_fit(&desc) } else { None };
+        let placed_tiles = if reservable_2d { fit_2d.map(|(tiles, _)| tiles) } else { self.placed_fits(&desc) };
         if reservable_2d && placed_tiles.is_none() {
             if self.free_reserved.get(&reserved_key(&desc)).is_some_and(|v| !v.is_empty()) {
                 return Pre::Here;
@@ -5189,6 +5228,9 @@ impl D3dCard {
             if let Some((c, at)) = self.placed_tiles.take(tiles, 1) {
                 if self.placed_tiles.free_now() < TILE_CHUNK / 2 {
                     HEAPS_LOW.store(true, std::sync::atomic::Ordering::Release);
+                }
+                if fit_2d.is_some_and(|(_, reused)| reused) {
+                    PLACED_2D_REUSED.hit();
                 }
                 let heap = self.placed_heaps[c].as_ref().expect("a run's heap is held while the run is").clone();
                 return Pre::Make(PreMake {
@@ -5338,7 +5380,12 @@ impl D3dCard {
             }
         };
         let reservable_2d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && (slices == 1 || mips > 1);
-        let small_2d_placed = small.is_none() && reservable_2d && self.small_2d_placed_fits(&desc).is_some();
+        // A texture made ahead in a placed run is used as it is: the run is its own already, and
+        // the question asked again (headroom may have moved, the run is no longer free) would turn
+        // it down and waste both.
+        let premade_2d = matches!(&premade, Some(Premade { desc: pd, kind: PremadeKind::Placed64k { res: Some(_), .. } }) if *pd == desc);
+        let fit_2d = if small.is_none() && reservable_2d && !premade_2d { self.small_2d_placed_fit(&desc) } else { None };
+        let small_2d_placed = small.is_none() && reservable_2d && (premade_2d || fit_2d.is_some());
         let want_reserved = small.is_none() && reservable_2d && !small_2d_placed;
         let placed = if small.is_none() && !want_reserved {
             let p = match premade.take() {
@@ -5358,6 +5405,9 @@ impl D3dCard {
             };
             if p.is_some() && small_2d_placed {
                 PLACED_2D_MADE.hit();
+                if fit_2d.is_some_and(|(_, reused)| reused) {
+                    PLACED_2D_REUSED.hit();
+                }
             }
             p
         } else {
@@ -10593,6 +10643,63 @@ mod fill_tests {
     /// mapped), handles reverse-order unmaps (base unmapped first, then mip 0), and never drops
     /// a neighboring texture whose base tile is still mapped even if the evicted texture's
     /// unmapped upper mips spanned across the neighbor's base VA.
+    /// With the card's headroom under the rule's line, a multi-mip 2D texture is still placed
+    /// where a heap already held has a free run for it, and makes no heap; not once the free
+    /// tiles would fall under the line a heap is made ahead at, and not over the budget.
+    #[test]
+    fn a_2d_texture_short_of_headroom_is_placed_in_a_free_run_of_a_held_heap() {
+        use crate::card::tests::WINDOW_TESTS;
+        let _one = WINDOW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = crate::testdev::warp();
+        let mut card = D3dCard::new(dev, |_, _| {}).unwrap();
+        card.small_ok = true;
+        card.placed_ok = true;
+        *OVER_BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let base = 0x7_e000_0000u64;
+        let mut next_id = 0u64;
+        // 512x512 BC1 with its whole chain: under 512 KiB, more than one level.
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 10,
+            Format: DXGI_FORMAT_BC1_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        let gib = 1u64 << 30;
+        // Plenty of headroom: placed, and the first heap is made.
+        TEST_CARD_INFO.with(|c| c.set(Some(Some((4 * gib, 16 * gib)))));
+        let va0 = base;
+        card.texture(va0, &desc, &mut |_, _| { next_id += 1; next_id });
+        assert!(card.textures[&va0].placed.is_some(), "placed with headroom");
+        let heaps = card.placed_heaps.len();
+        let (made, reused) = (PLACED_2D_MADE.get(), PLACED_2D_REUSED.get());
+        // 1 GiB of headroom, under the 1.2 GiB line: the rule says no, the held heap has room.
+        TEST_CARD_INFO.with(|c| c.set(Some(Some((15 * gib, 16 * gib)))));
+        assert_eq!(placed_2d_max_tiles(desc.MipLevels), 0, "the headroom rule turns it down");
+        let d0: D3D12_RESOURCE_DESC = card.textures[&va0].desc;
+        assert!(matches!(card.small_2d_placed_fit(&d0), Some((_, true))), "a free run of the held heap takes it");
+        let va1 = base + 0x10_0000;
+        card.texture(va1, &desc, &mut |_, _| { next_id += 1; next_id });
+        assert!(card.textures[&va1].placed.is_some(), "placed short of headroom");
+        assert_eq!(card.placed_heaps.len(), heaps, "no heap made for it");
+        assert_eq!((PLACED_2D_MADE.get(), PLACED_2D_REUSED.get()), (made + 1, reused + 1));
+        // Over the budget: not placed.
+        *OVER_BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        assert!(card.small_2d_placed_fit(&d0).is_none(), "not while over the budget");
+        *OVER_BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // The free tiles at the line a heap is made ahead at: the texture would take them under it.
+        let spare = card.placed_tiles.free_now() - TILE_CHUNK / 2;
+        let held = card.placed_tiles.take(spare, 1).expect("the rest of the heap above the line");
+        assert!(card.small_2d_placed_fit(&d0).is_none(), "not under the line a heap is made ahead at");
+        card.placed_tiles.give(held.0, held.1, spare);
+        assert!(card.small_2d_placed_fit(&d0).is_some());
+        TEST_CARD_INFO.with(|c| c.set(None));
+    }
+
     #[test]
     fn unmap_evicts_dead_streamed_textures_and_preserves_downres_and_packed_neighbors() {
         use crate::card::tests::{wait_idle, WINDOW_TESTS};

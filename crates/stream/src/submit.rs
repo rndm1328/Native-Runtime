@@ -284,6 +284,20 @@ static LIVE_SUBMITTERS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
 /// Maximum tile ops drained per barrier-free batch in `run()`.
 const MAX_TILE_BATCH: usize = 4096;
+
+/// The unmap queue's ops queued (the batch being made among them) up to which it looks for
+/// urgent work before every resource of a batch; past it, before every eighth as before, so a
+/// long streaming burst cannot hold the memory its unmaps give back.
+const UNMAP_YIELD_BACKLOG: usize = 2 * MAX_TILE_BATCH;
+
+/// Whether the unmap queue looks for urgent work (`UrgentGate::yield_briefly`) before resource
+/// `res_idx` of a tile batch, with `queued` ops on its queue. An unmap gives memory back and
+/// nothing waits for it; a copy the game's submission waits for does, and both end in the
+/// same lock of the adapter. Before every eighth resource only, eight unmap calls ran back to
+/// back while a copy stood ready: 23,496 looks for 342,359 unmap calls in a 250 s panning run.
+fn unmap_yields_at(res_idx: usize, queued: usize) -> bool {
+    (res_idx & 7) == 0 || queued <= UNMAP_YIELD_BACKLOG
+}
 /// Pure tile ops accumulate briefly when no barrier is queued so concurrent arrivals coalesce,
 /// draining immediately once this many ops arrive or `LINGER_TIMEOUT` elapses.
 const LINGER_THRESHOLD: usize = 256;
@@ -395,8 +409,10 @@ impl Submitter {
         } else {
             "stream: microseconds q_unmap submitter waited for cross-queue fence completion"
         };
+        // The unmap queue waits longer for more of a burst's ops than the copy queues: nothing
+        // waits for an unmap, and ops of one resource gathered into one batch make fewer calls.
         let linger_timeout = if is_unmap {
-            std::time::Duration::from_millis(2)
+            std::time::Duration::from_millis(8)
         } else if is_primary_sync {
             std::time::Duration::from_micros(150)
         } else {
@@ -1452,13 +1468,13 @@ fn make_tile_batch(
     };
 
     for (res_idx, rptr) in order.into_iter().enumerate() {
-        if (res_idx & 7) == 0 {
-            if let Some(gate) = s.urgent_gate.as_ref() {
-                if s.is_unmap {
+        if let Some(gate) = s.urgent_gate.as_ref() {
+            if s.is_unmap {
+                if unmap_yields_at(res_idx, s.queued.load(Ordering::Relaxed)) {
                     gate.yield_briefly();
-                } else if !s.is_primary_sync {
-                    gate.yield_for_sync();
                 }
+            } else if (res_idx & 7) == 0 && !s.is_primary_sync {
+                gate.yield_for_sync();
             }
         }
         let mut ops = by_res.remove(&rptr).unwrap();
@@ -3164,6 +3180,16 @@ mod heap_tests {
         drop(sub);
         let errs = crate::testdev::errors(&dev);
         assert!(errs.is_empty(), "debug layer errors: {errs:?}");
+    }
+
+    /// The unmap queue looks for urgent work before every resource while its backlog is small,
+    /// and before every eighth once the backlog has grown past the line.
+    #[test]
+    fn the_unmap_queue_yields_before_every_resource_until_its_backlog_grows() {
+        for i in 0..32 {
+            assert!(unmap_yields_at(i, 0) && unmap_yields_at(i, UNMAP_YIELD_BACKLOG), "resource {i}");
+            assert_eq!(unmap_yields_at(i, UNMAP_YIELD_BACKLOG + 1), i % 8 == 0, "resource {i}, past the line");
+        }
     }
 
     #[test]
