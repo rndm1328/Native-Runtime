@@ -3,3 +3,18 @@
 /.victory-paths.json
 /.victory-work
 /.native-syms.tsv
+
+# Clean-room guardrails: never commit binaries, game archives, shader/pipeline artifacts, logs, or captures.
+*.exe
+*.dll
+*.pdb
+*.dmp
+*.log
+*.rpf
+*.dxil
+*.dxbc
+*.pipelines.tsv
+*.wpix
+*.rgd
+*.rdc
+shader.pack

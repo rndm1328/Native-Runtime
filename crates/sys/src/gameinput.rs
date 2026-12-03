@@ -96,12 +96,12 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
-/// Opt-in GTA V PC-style keyboard bindings for the stand-in gamepad
-/// (`VICTORY_KBM_GTA=1`). Left stick stays W/A/S/D; right stick is driven by
+/// Opt-in PC-style keyboard bindings for the stand-in gamepad
+/// (`VICTORY_KBM_PCSTYLE=1`). Left stick stays W/A/S/D; right stick is driven by
 /// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
 /// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
 /// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
-const GTA_BUTTONS: [(u8, u32); 26] = [
+const PCSTYLE_BUTTONS: [(u8, u32); 26] = [
     (0x1B, MENU),           // Esc (also unlocks mouse look)
     (b'P', MENU),           // Pause / Map
     (b'V', VIEW),           // Change camera perspective
@@ -130,13 +130,13 @@ const GTA_BUTTONS: [(u8, u32); 26] = [
     (b'G', LEFT),           // G: Throw / Context left (D-pad Left)
 ];
 
-/// Whether GTA mouse-look lock (`~` / `F2`) is currently active; read by
+/// Whether PC-style mouse-look lock (`~` / `F2`) is currently active; read by
 /// `lifecycle` on `WM_SETCURSOR` to auto-hide the Windows cursor inside the
 /// game window's client area while locked.
 #[cfg(windows)]
 static CURSOR_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Returns true while GTA mouse-look lock (`~` / `F2`) is active and the
+/// Returns true while PC-style mouse-look lock (`~` / `F2`) is active and the
 /// cursor should be hidden inside the client area.
 #[cfg(windows)]
 pub(crate) fn cursor_locked() -> bool {
@@ -152,15 +152,15 @@ fn parse_env_flag(value: &str) -> bool {
     )
 }
 
-/// GTA V PC-style keyboard + mouse stand-in pad (`VICTORY_KBM_GTA=1`).
+/// PC-style keyboard + mouse stand-in pad (`VICTORY_KBM_PCSTYLE=1`).
 /// Off by default so the existing keyboard table and tests stay unchanged.
-fn gta_kbm() -> bool {
+fn pcstyle_kbm() -> bool {
     static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| parse_env_flag(&v)));
+        LazyLock::new(|| std::env::var("VICTORY_KBM_PCSTYLE").is_ok_and(|v| parse_env_flag(&v)));
     *ENABLED
 }
 
-/// Mouse-look sensitivity multiplier for `VICTORY_KBM_GTA=1`
+/// Mouse-look sensitivity multiplier for `VICTORY_KBM_PCSTYLE=1`
 /// (`VICTORY_MOUSE_SENS`, default `1.0`).
 #[cfg(windows)]
 fn mouse_sens() -> f32 {
@@ -174,7 +174,7 @@ fn mouse_sens() -> f32 {
     *SENS
 }
 
-/// Invert mouse Y axis for `VICTORY_KBM_GTA=1` (`VICTORY_MOUSE_INVERT_Y=1`).
+/// Invert mouse Y axis for `VICTORY_KBM_PCSTYLE=1` (`VICTORY_MOUSE_INVERT_Y=1`).
 #[cfg(windows)]
 fn mouse_invert_y() -> bool {
     static INVERT: LazyLock<bool> =
@@ -345,7 +345,7 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
-    /// Extra stand-in pad input from the mouse when `VICTORY_KBM_GTA=1`.
+    /// Extra stand-in pad input from the mouse when `VICTORY_KBM_PCSTYLE=1`.
     /// When `active` is false (a physical controller owns input), any active
     /// mouse-look capture must be released without warping the cursor.
     fn mouse_pad(&mut self, _active: bool) -> PadState {
@@ -354,10 +354,10 @@ trait Source: Send {
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
-    fallback_for(keys, gta_kbm())
+    fallback_for(keys, pcstyle_kbm())
 }
 
-fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
+fn fallback_for(keys: &[KeyState], pcstyle: bool) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -365,14 +365,14 @@ fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
             0.0
         }
     };
-    let table: &[(u8, u32)] = if gta { &GTA_BUTTONS } else { &FALLBACK_BUTTONS };
+    let table: &[(u8, u32)] = if pcstyle { &PCSTYLE_BUTTONS } else { &FALLBACK_BUTTONS };
     PadState {
         buttons: table
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: if gta { 0.0 } else { on(b'Z') },
-        right_trigger: if gta { 0.0 } else { on(b'C') },
+        left_trigger: if pcstyle { 0.0 } else { on(b'Z') },
+        right_trigger: if pcstyle { 0.0 } else { on(b'C') },
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
@@ -1520,7 +1520,7 @@ mod host {
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
-            if !gta_kbm() || !active {
+            if !pcstyle_kbm() || !active {
                 self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();
             }
@@ -1871,5 +1871,24 @@ mod contract_tests {
         let (sx, _) = slow.step_with_half_life(0, 0, dt, 1.0, false, 0.045);
         let (fx, _) = fast.step_with_half_life(0, 0, dt, 1.0, false, 0.016);
         assert!(fx < sx && fx > 0.0, "16 ms half-life decays faster than 45 ms: {fx} vs {sx}");
+    }
+
+    #[test]
+    fn pcstyle_kbm_layout_and_env_flag_parsing() {
+        assert!(parse_env_flag("1"));
+        assert!(parse_env_flag(" true "));
+        assert!(parse_env_flag("YES"));
+        assert!(parse_env_flag("On"));
+        assert!(!parse_env_flag("0"));
+        assert!(!parse_env_flag("false"));
+        assert!(!parse_env_flag(""));
+
+        let key = |vk: u8| KeyState { virtual_key: vk, ..Default::default() };
+        // Default layout: Z/C drive triggers, Space is unbound.
+        let def = fallback_for(&[key(b'Z'), key(b'C'), key(0x20)], false);
+        assert_eq!((def.left_trigger, def.right_trigger, def.buttons), (1.0, 1.0, 0));
+        // PC-style layout: Space -> X, Left Shift -> A, Z -> D-pad Down (triggers come from mouse).
+        let pc = fallback_for(&[key(0x20), key(0xA0), key(b'Z')], true);
+        assert_eq!((pc.left_trigger, pc.right_trigger, pc.buttons), (0.0, 0.0, X | A | DOWN));
     }
 }

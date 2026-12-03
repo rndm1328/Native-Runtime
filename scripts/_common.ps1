@@ -48,6 +48,30 @@ function Get-VictoryAmdVarName {
     return ""
 }
 
+# Quotes a single argument for Windows CreateProcess / CommandLineToArgvW. Windows PowerShell's
+# Start-Process joins string[] -ArgumentList with spaces without quoting spaces, quotes, or
+# trailing backslashes, which splits paths containing spaces into multiple argv entries.
+function Format-Win32Arg {
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    if ($null -eq $Value -or $Value.Length -eq 0) {
+        return '""'
+    }
+    if ($Value -notmatch '[\s"]') {
+        return $Value
+    }
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
+function Format-Win32ArgList {
+    param([AllowEmptyCollection()][string[]]$Arguments = @())
+    if ($null -eq $Arguments -or $Arguments.Count -eq 0) {
+        return ""
+    }
+    return (@($Arguments | ForEach-Object { Format-Win32Arg $_ }) -join " ")
+}
+
 # Deterministic dual-lane 32-bit FNV-1a scope folder matching gfx::pipelib::cache_scope (`amd-<16hex>`).
 function Get-VictoryPipelineScope {
     param([string]$Marker = "")

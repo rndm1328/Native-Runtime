@@ -323,7 +323,7 @@ try {
             PassThru = $true
         }
         if ($GameArgs.Count -gt 0) {
-            $startParams["ArgumentList"] = $GameArgs
+            $startParams["ArgumentList"] = Format-Win32ArgList $GameArgs
         }
         $proc = Start-Process @startParams
 

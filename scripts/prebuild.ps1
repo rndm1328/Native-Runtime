@@ -185,9 +185,10 @@ try {
         }
 
         Write-SkipFile
+        $prebuildArgs = Format-Win32ArgList @("--prebuild", $ListsDir)
         $parallelLog = Join-Path $logDir "prebuild-$Profile-parallel.out"
-        Write-Host "Phase 1: Parallel prebuild ($exe --prebuild $ListsDir, timeout ${TimeoutSeconds}s)..."
-        $proc = Start-Process -FilePath $exe -ArgumentList @("--prebuild", $ListsDir) `
+        Write-Host "Phase 1: Parallel prebuild ($exe $prebuildArgs, timeout ${TimeoutSeconds}s)..."
+        $proc = Start-Process -FilePath $exe -ArgumentList $prebuildArgs `
             -NoNewWindow -PassThru -RedirectStandardOutput $parallelLog -RedirectStandardError "$parallelLog.err"
         $null = $proc.Handle
 
@@ -228,7 +229,7 @@ try {
         for ($round = 1; $round -le $MaxRounds; $round++) {
             Write-SkipFile
             Remove-Item Env:\VICTORY_PREBUILD_ONLY -ErrorAction SilentlyContinue
-            $p = Start-Process -FilePath $exe -ArgumentList @("--prebuild", $ListsDir) `
+            $p = Start-Process -FilePath $exe -ArgumentList $prebuildArgs `
                 -NoNewWindow -PassThru -RedirectStandardOutput $singleLog -RedirectStandardError "$singleLog.err"
             $null = $p.Handle
 
@@ -288,7 +289,7 @@ try {
                 $retryPassed = $false
                 try {
                     $env:VICTORY_PREBUILD_ONLY = $onlyFile
-                    $rp = Start-Process -FilePath $exe -ArgumentList @("--prebuild", $ListsDir) `
+                    $rp = Start-Process -FilePath $exe -ArgumentList $prebuildArgs `
                         -NoNewWindow -PassThru -RedirectStandardOutput $retryLog -RedirectStandardError "$retryLog.err"
                     $null = $rp.Handle
                     $rSeen = ""

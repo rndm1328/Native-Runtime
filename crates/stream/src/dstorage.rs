@@ -5,11 +5,13 @@
 //! The objects are COM-shaped: a method table pointer first. Slots the game is not known to
 //! call stop by name.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::FileExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -1074,6 +1076,32 @@ static STATUSES: host::Counter = host::Counter::new("stream: DirectStorage statu
 static SUPERSEDED: host::Counter = host::Counter::new("stream: DirectStorage statuses whose entry the game enqueued again before they settled (the newer one sets it)");
 static CLOSED_PENDING: host::Counter = host::Counter::new("stream: DirectStorage requests submitted at their queue's close (enqueued, never submitted)");
 static STATUSES_SET: host::Counter = host::Counter::new("stream: DirectStorage statuses set complete");
+static WORKER_HANDLES: OnceLock<Vec<std::thread::JoinHandle<()>>> = OnceLock::new();
+
+#[inline]
+fn filetime_us(ft: windows::Win32::Foundation::FILETIME) -> u64 {
+    let ticks_100ns = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    ticks_100ns / 10
+}
+
+/// Cumulative on-core CPU time across all initialized DirectStorage stream workers
+/// `(worker_count, user_us, kernel_us)`, sampled lock-free via `GetThreadTimes` at exit/report.
+fn worker_cpu_us() -> Option<(usize, u64, u64)> {
+    use windows::Win32::Foundation::{FILETIME, HANDLE};
+    use windows::Win32::System::Threading::GetThreadTimes;
+    let handles = WORKER_HANDLES.get()?;
+    let (mut user_us, mut kernel_us) = (0u64, 0u64);
+    for h in handles {
+        let (mut created, mut exited, mut kernel, mut user) =
+            (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        // SAFETY: `JoinHandle` stays alive for the lifetime of the leaked worker pool.
+        if unsafe { GetThreadTimes(HANDLE(h.as_raw_handle()), &mut created, &mut exited, &mut kernel, &mut user) }.is_ok() {
+            user_us = user_us.saturating_add(filetime_us(user));
+            kernel_us = kernel_us.saturating_add(filetime_us(kernel));
+        }
+    }
+    Some((handles.len(), user_us, kernel_us))
+}
 
 /// With the run's files (host::on_write: exit, stop, crash, stall): every DirectStorage request
 /// not finished, by queue (file, offset, length, destination kind, compression, age, what it
@@ -1093,6 +1121,38 @@ pub fn write_pending() {
         tex_jobs.map_or("idle".to_string(), |n| format!("{n} jobs")),
         urgent_jobs.map_or("idle".to_string(), |n| format!("{n} jobs"))
     );
+    let wall_decode_us = DECODE_US.get();
+    let plain_us = BY_CODEC[0][3].get();
+    let bcpack_us: u64 = BY_CODEC[1..=7].iter().map(|c| c[3].get()).sum();
+    let zlib_us = BY_CODEC[8][3].get();
+    if wall_decode_us > 0 || BY_CODEC.iter().any(|c| c[0].get() > 0) {
+        let plain_out_gb = BY_CODEC[0][2].get() as f64 / (1024.0 * 1024.0 * 1024.0);
+        let bcpack_reqs: u64 = BY_CODEC[1..=7].iter().map(|c| c[0].get()).sum();
+        let bcpack_out_gb: f64 = BY_CODEC[1..=7].iter().map(|c| c[2].get()).sum::<u64>() as f64 / (1024.0 * 1024.0 * 1024.0);
+        let zlib_out_gb = BY_CODEC[8][2].get() as f64 / (1024.0 * 1024.0 * 1024.0);
+        host::log!(
+            "stream: decode wall by codec: total {:.2} s — zlib {:.2} s ({} reqs, {:.2} GiB out), BCPack {:.2} s ({} reqs, {:.2} GiB out), plain {:.2} s ({} reqs, {:.2} GiB out)",
+            wall_decode_us as f64 / 1e6,
+            zlib_us as f64 / 1e6,
+            BY_CODEC[8][0].get(),
+            zlib_out_gb,
+            bcpack_us as f64 / 1e6,
+            bcpack_reqs,
+            bcpack_out_gb,
+            plain_us as f64 / 1e6,
+            BY_CODEC[0][0].get(),
+            plain_out_gb,
+        );
+    }
+    if let Some((n_workers, user_us, kernel_us)) = worker_cpu_us() {
+        let total_cpu_s = user_us.saturating_add(kernel_us) as f64 / 1e6;
+        host::log!(
+            "stream: worker CPU time ({n_workers} workers): {total_cpu_s:.2} s (user {:.2} s, kernel {:.2} s) vs wall decode {:.2} s",
+            user_us as f64 / 1e6,
+            kernel_us as f64 / 1e6,
+            wall_decode_us as f64 / 1e6,
+        );
+    }
     for (k, slot) in RUNNING.iter().enumerate() {
         if let Some((q, seq, since)) = slot.try_lock().ok().and_then(|g| *g) {
             let what = if q == 0 { "a stream task".to_string() } else { format!("request {seq} of queue {q:#x}") };
@@ -1163,8 +1223,9 @@ fn workers() -> &'static Workers {
     WORKERS.get_or_init(|| {
         let n = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(2);
         let w: &'static Workers = Box::leak(Box::new(Workers { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new(), n }));
+        let mut handles = Vec::with_capacity(n);
         for k in 0..n {
-            std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name(format!("stream worker {k}"))
                 .spawn(move || {
                     crate::wire::set_thread_known_prio(windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL.0);
@@ -1299,7 +1360,9 @@ fn workers() -> &'static Workers {
                     }
                 })
                 .expect("a stream worker thread");
+            handles.push(handle);
         }
+        let _ = WORKER_HANDLES.set(handles);
         w
     })
 }
@@ -1467,15 +1530,16 @@ fn read_at(f: &File, mut buf: &mut [u8], mut at: u64) -> std::io::Result<()> {
 }
 
 /// The decoding a request's options ask for, into the whole destination.
-/// Gate 3's figures, by what a request asks for: requests, bytes in, bytes out. Index 0 a plain
-/// read, 1-7 BCPack of that BC format, 8 zlib.
-static BY_CODEC: [[host::Counter; 3]; 9] = {
+/// Gate 3's figures, by what a request asks for: requests, bytes in, bytes out, and microseconds
+/// decoding. Index 0 a plain read, 1-7 BCPack of that BC format, 8 zlib.
+static BY_CODEC: [[host::Counter; 4]; 9] = {
     macro_rules! c {
         ($n:literal) => {
             [
                 host::Counter::new(concat!("stream: requests, ", $n)),
                 host::Counter::new(concat!("stream: bytes in, ", $n)),
                 host::Counter::new(concat!("stream: bytes out, ", $n)),
+                host::Counter::new(concat!("stream: microseconds decoding, ", $n)),
             ]
         };
     }
@@ -1485,10 +1549,19 @@ static TO_PAGES: host::Counter = host::Counter::new("stream: requests to a page 
 static FROM_MEMORY: host::Counter = host::Counter::new("stream: requests from memory");
 static DECODE_US: host::Counter = host::Counter::new("stream: microseconds decoding, all workers");
 
+/// Accumulate `elapsed_ns` into a per-thread sub-microsecond remainder (`0..1_000`) and return
+/// the whole microseconds carried out, avoiding systematic truncation on short decodes.
+#[inline]
+fn carry_ns_to_us(rem: &mut u64, elapsed_ns: u64) -> u64 {
+    let total = rem.saturating_add(elapsed_ns);
+    *rem = total % 1_000;
+    total / 1_000
+}
+
 pub fn decode(options: u64, src: &[u8], dst: &mut [u8]) -> Hr {
     let bc = (options >> 1 & 15) as u8;
     let codec = if options & OPT_ZLIB != 0 { 8 } else { usize::from(bc.min(7)) };
-    let [n, bytes_in, bytes_out] = &BY_CODEC[codec];
+    let [n, bytes_in, bytes_out, decode_us] = &BY_CODEC[codec];
     n.hit();
     bytes_in.add(src.len() as u64);
     bytes_out.add(dst.len() as u64);
@@ -1500,7 +1573,14 @@ pub fn decode(options: u64, src: &[u8], dst: &mut [u8]) -> Hr {
     }
     let started = std::time::Instant::now();
     let hr = decode_inner(options, bc, src, dst);
-    let us = started.elapsed().as_micros() as u64;
+    let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let us = CODEC_NS_REM.with(|rem| {
+        let mut r = rem.get();
+        let u = carry_ns_to_us(&mut r[codec], elapsed_ns);
+        rem.set(r);
+        u
+    });
+    decode_us.add(us);
     DECODE_US.add(us);
     host::frames::add_dstorage_decode_us(us);
     WORKER_US.with(|c| {
@@ -1517,6 +1597,8 @@ thread_local! {
         let name: &'static str = Box::leak(format!("stream: microseconds decoding, {n}").into_boxed_str());
         &*Box::leak(Box::new(host::Counter::new(name)))
     });
+    /// Per-codec sub-microsecond nanosecond remainders for this thread (zero cross-thread traffic).
+    static CODEC_NS_REM: Cell<[u64; 9]> = const { Cell::new([0; 9]) };
 }
 
 static LONGER_SOURCE: host::Counter = host::Counter::new("stream: uncompressed requests whose source is longer than the destination (the destination's length copied)");
@@ -2293,6 +2375,81 @@ mod tests {
             *m.lock().unwrap() = true;
             cv.notify_all();
         }
+    }
+
+    #[test]
+    fn carry_ns_to_us_preserves_submicrosecond_totals() {
+        let mut rem = 0u64;
+        assert_eq!(carry_ns_to_us(&mut rem, 400), 0);
+        assert_eq!(rem, 400);
+        assert_eq!(carry_ns_to_us(&mut rem, 400), 0);
+        assert_eq!(rem, 800);
+        assert_eq!(carry_ns_to_us(&mut rem, 400), 1);
+        assert_eq!(rem, 200);
+
+        // 1,000 sub-microsecond decodes of 333 ns each must accumulate to 333 us (not 0 us).
+        let mut rem2 = 0u64;
+        let mut total_us = 0u64;
+        for _ in 0..1_000 {
+            total_us += carry_ns_to_us(&mut rem2, 333);
+        }
+        assert_eq!(total_us, 333);
+        assert_eq!(rem2, 0);
+
+        // High-32-bit FILETIME conversion check: 10 seconds = 100_000_000 ticks (100 ns each).
+        let ft = windows::Win32::Foundation::FILETIME {
+            dwLowDateTime: 0x0000_0000,
+            dwHighDateTime: 1,
+        };
+        assert_eq!(filetime_us(ft), (1u64 << 32) / 10);
+    }
+
+    #[test]
+    fn per_codec_decode_timers_track_codecs_and_worker_cpu() {
+        // Ensure worker pool is initialized so `worker_cpu_us()` reports live worker handles.
+        let _ = workers();
+        let (n_workers, _, _) = worker_cpu_us().expect("worker handles initialized");
+        assert!(n_workers >= 2, "expected >= 2 stream workers, got {n_workers}");
+
+        let plain_src = vec![0xA5u8; 256 * 1024];
+        let mut plain_dst = vec![0u8; plain_src.len()];
+        let plain_before = BY_CODEC[0][3].get();
+        let total_before = DECODE_US.get();
+        // Repeat enough copies to reliably cross at least several microseconds even on fast CPUs.
+        for _ in 0..64 {
+            assert_eq!(decode(0, &plain_src, &mut plain_dst), S_OK);
+        }
+        let plain_after = BY_CODEC[0][3].get();
+        assert!(plain_after > plain_before, "plain decode timer must advance ({plain_before} -> {plain_after})");
+
+        // Build a valid stored-block zlib stream of 64 KiB (Adler-32 + RFC 1950 framing).
+        let data: Vec<u8> = (0..65536u32).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+        let mut z = vec![0x78, 0x01];
+        for (idx, chunk) in data.chunks(32768).enumerate() {
+            let last = u8::from((idx + 1) * 32768 >= data.len());
+            let len = chunk.len() as u16;
+            z.push(last);
+            z.extend_from_slice(&len.to_le_bytes());
+            z.extend_from_slice(&(!len).to_le_bytes());
+            z.extend_from_slice(chunk);
+        }
+        z.extend_from_slice(&inflate::adler32(&data).to_be_bytes());
+        let mut z_dst = vec![0u8; data.len()];
+        let zlib_before = BY_CODEC[8][3].get();
+        for _ in 0..32 {
+            assert_eq!(decode(OPT_ZLIB, &z, &mut z_dst), S_OK);
+        }
+        assert_eq!(z_dst, data);
+        let zlib_after = BY_CODEC[8][3].get();
+        let total_after = DECODE_US.get();
+        assert!(zlib_after > zlib_before, "zlib decode timer must advance ({zlib_before} -> {zlib_after})");
+        assert!(
+            total_after >= total_before + (plain_after - plain_before).min(1) + (zlib_after - zlib_before).min(1),
+            "DECODE_US must advance alongside per-codec timers"
+        );
+        let counters = host::counters();
+        assert!(counters.iter().any(|(n, _)| *n == "stream: microseconds decoding, plain"));
+        assert!(counters.iter().any(|(n, _)| *n == "stream: microseconds decoding, zlib"));
     }
 
     trait WideZ {

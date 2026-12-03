@@ -1,8 +1,9 @@
 //! The processor, as the game is told it (PLAN section 6): the physical cores, each a single
 //! thread, numbered from 0; a core number in an affinity mask maps onto that physical core's
 //! first logical processor (`core`, default), both SMT siblings (`VICTORY_CPU_AFFINITY=smt`),
-//! or is left unpinned (`VICTORY_CPU_AFFINITY=none`). Game core bits beyond the PC's physical
-//! core count fold modulo the core count so non-zero affinity requests never collapse to mask 0.
+//! or is left unpinned (`VICTORY_CPU_AFFINITY=none`). Masks containing any game core bit beyond
+//! the PC's physical core count were written for a wider console layout and widen to all PC cores
+//! (in the active `core`/`smt` mode) rather than folding modulo the core count onto a subset.
 
 use std::sync::OnceLock;
 
@@ -84,29 +85,37 @@ fn topology() -> &'static Topology {
     })
 }
 
-/// Game numbering (bit n = core n) to this PC's logical processors, folding bits `>= cores.len()`
-/// onto existing physical cores so non-zero requests never become mask 0.
+/// Logical-processor mask for one physical core under `mode`.
+#[inline]
+fn core_mask(c: u64, mode: AffinityMode) -> u64 {
+    match mode {
+        AffinityMode::Core => c & c.wrapping_neg(),
+        AffinityMode::Smt | AffinityMode::None => c,
+    }
+}
+
+/// Game numbering (bit n = core n) to this PC's logical processors. Masks with any bit
+/// `>= cores.len()` were written for a wider console core layout: widen them to all PC cores
+/// (under `mode`) instead of folding modulo `cores.len()` onto a subset of cores, while keeping
+/// a zero mask as zero.
 fn to_pc_with(cores: &[u64], mask: u64, mode: AffinityMode) -> (u64, bool) {
     if cores.is_empty() || mask == 0 {
         return (0, false);
     }
     let ncores = cores.len();
+    let valid_bits = if ncores >= 64 { u64::MAX } else { (1u64 << ncores) - 1 };
+    if mask & !valid_bits != 0 {
+        let all = cores.iter().fold(0u64, |acc, &c| acc | core_mask(c, mode));
+        return (all, true);
+    }
     let mut out = 0u64;
-    let mut folded = false;
     let mut rem = mask;
     while rem != 0 {
         let bit = rem.trailing_zeros() as usize;
         rem &= rem - 1;
-        if bit >= ncores {
-            folded = true;
-        }
-        let c = cores[bit % ncores];
-        out |= match mode {
-            AffinityMode::Core => c & c.wrapping_neg(),
-            AffinityMode::Smt | AffinityMode::None => c,
-        };
+        out |= core_mask(cores[bit], mode);
     }
-    (out, folded)
+    (out, false)
 }
 
 /// This PC's logical processors to game numbering: core n is set if any of its threads is.
@@ -116,7 +125,7 @@ fn to_game(cores: &[u64], mask: u64) -> u64 {
 
 static ASKED: host::Counter = host::Counter::new("sys: processor topology asked");
 static PINNED: host::Counter = host::Counter::new("sys: thread affinities set (game cores to physical cores)");
-static FOLDED: host::Counter = host::Counter::new("sys: thread affinities with out-of-range game cores folded onto PC cores");
+static WIDENED: host::Counter = host::Counter::new("sys: thread affinities with out-of-range game cores widened to all PC cores");
 static SKIPPED: host::Counter = host::Counter::new("sys: thread affinities skipped (VICTORY_CPU_AFFINITY=none)");
 
 /// GetLogicalProcessorInformation: the PC's own records, every mask in game numbering and
@@ -168,13 +177,14 @@ pub(crate) unsafe extern "system" fn set_thread_group_affinity(thread: isize, ne
         return 1;
     }
     let mut pc = *new;
-    let (pc_mask, folded) = to_pc_with(cores, game_mask, mode);
+    let (pc_mask, widened) = to_pc_with(cores, game_mask, mode);
     pc.mask = pc_mask;
-    if folded {
-        FOLDED.hit();
+    if widened {
+        WIDENED.hit();
     }
     if PINNED.hit() <= 64 {
-        host::log!("sys: thread affinity game {game_mask:#x} -> logical processors {:#x}", pc.mask);
+        let note = if widened { " (widened: out-of-range game cores)" } else { "" };
+        host::log!("sys: thread affinity game {game_mask:#x} -> logical processors {:#x}{note}", pc.mask);
     }
     let r = SetThreadGroupAffinity(thread, &pc, old);
     if r != 0 && !old.is_null() {
@@ -208,24 +218,79 @@ mod tests {
     }
 
     #[test]
-    fn out_of_range_game_cores_fold_onto_existing_cores() {
+    fn out_of_range_game_cores_widen_to_all_pc_cores() {
         // 8 physical cores / 16 logical processors (e.g. 9800X3D).
         let cores: Vec<u64> = (0..8).map(|n| 3u64 << (2 * n)).collect();
         // Zero mask stays zero (not silently fabricated).
         assert_eq!(to_pc_with(&cores, 0, AffinityMode::Core), (0, false));
         assert_eq!(to_pc_with(&cores, 0, AffinityMode::Smt), (0, false));
-        // Game cores 8..12 (0x1f00) fold to cores 0..4 (non-zero!).
-        assert_eq!(to_pc_with(&cores, 0x1f00, AffinityMode::Core), (0x0155, true));
-        assert_eq!(to_pc_with(&cores, 0x1f00, AffinityMode::Smt), (0x03ff, true));
-        // Game core 13 (0x2000) folds to core 5.
-        assert_eq!(to_pc_with(&cores, 0x2000, AffinityMode::Core), (1 << 10, true));
-        assert_eq!(to_pc_with(&cores, 0x2000, AffinityMode::Smt), (3 << 10, true));
-        // Game cores 8..13 (0x3f00) fold to cores 0..5.
-        assert_eq!(to_pc_with(&cores, 0x3f00, AffinityMode::Core), (0x0555, true));
-        assert_eq!(to_pc_with(&cores, 0x3f00, AffinityMode::Smt), (0x0fff, true));
-        // Game cores 0..13 (0x3fff) cover all 8 cores.
+        // Empty topology stays zero.
+        assert_eq!(to_pc_with(&[], 0x1f00, AffinityMode::Smt), (0, false));
+        // In-range masks still pin directly without widening.
+        assert_eq!(to_pc_with(&cores, 0x001f, AffinityMode::Core), (0x0155, false));
+        assert_eq!(to_pc_with(&cores, 0x001f, AffinityMode::Smt), (0x03ff, false));
+        assert_eq!(to_pc_with(&cores, 0x00ff, AffinityMode::Core), (0x5555, false));
+        assert_eq!(to_pc_with(&cores, 0x00ff, AffinityMode::Smt), (0xffff, false));
+        // Game cores 8..12 (0x1f00) widen to all 8 PC cores rather than folding onto 0..4.
+        assert_eq!(to_pc_with(&cores, 0x1f00, AffinityMode::Core), (0x5555, true));
+        assert_eq!(to_pc_with(&cores, 0x1f00, AffinityMode::Smt), (0xffff, true));
+        // Game core 13 (0x2000) widens to all 8 PC cores.
+        assert_eq!(to_pc_with(&cores, 0x2000, AffinityMode::Core), (0x5555, true));
+        assert_eq!(to_pc_with(&cores, 0x2000, AffinityMode::Smt), (0xffff, true));
+        // Game cores 8..13 (0x3f00) widen to all 8 PC cores.
+        assert_eq!(to_pc_with(&cores, 0x3f00, AffinityMode::Core), (0x5555, true));
+        assert_eq!(to_pc_with(&cores, 0x3f00, AffinityMode::Smt), (0xffff, true));
+        // Mixed in-range + out-of-range mask (e.g. core 0 + core 8) widens to all 8 PC cores.
+        assert_eq!(to_pc_with(&cores, 0x0101, AffinityMode::Core), (0x5555, true));
+        assert_eq!(to_pc_with(&cores, 0x0101, AffinityMode::Smt), (0xffff, true));
+        // Game cores 0..13 (0x3fff) widen to all 8 cores.
         assert_eq!(to_pc_with(&cores, 0x3fff, AffinityMode::Core), (0x5555, true));
         assert_eq!(to_pc_with(&cores, 0x3fff, AffinityMode::Smt), (0xffff, true));
+        // On a 16-core PC, 0x1f00 (cores 8..12) is in range and pins directly to cores 8..12.
+        let cores16: Vec<u64> = (0..16).map(|n| 3u64 << (2 * n)).collect();
+        assert_eq!(to_pc_with(&cores16, 0x1f00, AffinityMode::Core), (0x0155_0000, false));
+        assert_eq!(to_pc_with(&cores16, 0x1f00, AffinityMode::Smt), (0x03ff_0000, false));
+        // On a 64-core topology, valid_bits computation must not shift-overflow.
+        let cores64: Vec<u64> = (0..64).map(|n| 1u64 << n).collect();
+        assert_eq!(to_pc_with(&cores64, 1u64 << 63, AffinityMode::Core), (1u64 << 63, false));
+        assert_eq!(to_pc_with(&cores64, u64::MAX, AffinityMode::Smt), (u64::MAX, false));
+    }
+
+    #[test]
+    fn out_of_range_mask_clears_prior_narrow_pin() {
+        #[link(name = "kernel32", kind = "raw-dylib")]
+        extern "system" {
+            fn GetCurrentThread() -> isize;
+        }
+        let ncores = topology().cores.len();
+        if ncores == 0 || ncores >= 64 || affinity_mode() == AffinityMode::None {
+            return;
+        }
+        let all_game = (1u64 << ncores) - 1;
+        std::thread::spawn(move || unsafe {
+            let thr = GetCurrentThread();
+            let mut initial = GroupAffinity::default();
+            assert_ne!(get_thread_group_affinity(thr, &mut initial), 0);
+            if initial.mask != all_game {
+                // Process affinity was externally narrowed; skip live widen check.
+                return;
+            }
+            let pin0 = GroupAffinity { mask: 1, group: initial.group, reserved: [0; 3] };
+            let mut prev = GroupAffinity::default();
+            assert_ne!(set_thread_group_affinity(thr, &pin0, &mut prev), 0);
+            let mut cur = GroupAffinity::default();
+            assert_ne!(get_thread_group_affinity(thr, &mut cur), 0);
+            assert_eq!(cur.mask, 1, "thread pinned to game core 0");
+
+            // Widening with an out-of-range mask must clear the core-0 pin rather than skip it.
+            let wide = GroupAffinity { mask: 1u64 << ncores, group: initial.group, reserved: [0; 3] };
+            assert_ne!(set_thread_group_affinity(thr, &wide, &mut prev), 0);
+            assert_eq!(prev.mask, 1, "previous affinity reported game core 0");
+            assert_ne!(get_thread_group_affinity(thr, &mut cur), 0);
+            assert_eq!(cur.mask, all_game, "out-of-range mask widened thread back to all PC cores");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

@@ -116,7 +116,7 @@ pub fn close(handle: usize) {
 mod tests {
     #[test]
     fn archives_are_named_by_extension() {
-        assert!(super::is_archive(r"G:\x64\levels\rdr3\terrain.RPF"));
+        assert!(super::is_archive(r"G:\x64\levels\world\terrain.RPF"));
         assert!(!super::is_archive(r"G:\x64\data\x.rpf.bak"));
     }
 }
