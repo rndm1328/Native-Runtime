@@ -1671,6 +1671,139 @@ fn cvt_16bit_int_from_f16_saturates_and_honors_modifiers() {
     );
 }
 
+/// `v_mad_u64_u32` gives `{carry, D} = a * b + c` (65 bits): the two dwords
+/// of the result and the carry out, with the addend in a register pair of
+/// its own and sharing a register with the second factor. The sums carry
+/// and do not, some with the result's high dword equal to the addend's
+/// (then no carry: a carry leaves the result's high dword below the
+/// addend's, as a * b < 2^64 - 2^32). Every case runs; the mismatches are
+/// counted by device, form and output before the test fails.
+#[test]
+fn v_mad_u64_u32_matches_its_definition() {
+    let factors: [u32; 6] = [0, 1, 2, 0xFFFF, 0x8000_0000, 0xFFFF_FFFF];
+    let addends: [u64; 9] = [
+        0,
+        1,
+        0xFFFF_FFFF,
+        0x1_0000_0000,
+        0x1_FFFF_FFFF,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFE_0000_0002,
+        0xFFFF_FFFF_0000_0000,
+        0xFFFF_FFFF_FFFF_FFFF,
+    ];
+    let mut inputs: Vec<[u32; 4]> = Vec::new();
+    for &a in &factors {
+        for &b in &factors {
+            for &c in &addends {
+                inputs.push([a, b, c as u32, (c >> 32) as u32]);
+            }
+        }
+    }
+    let mut counts: std::collections::BTreeMap<(String, &str, &str), usize> = Default::default();
+    let mut first: Vec<String> = Vec::new();
+    // v_mad_u64_u32 v[5:6], s20, v1, v2, v[3:4] and, sharing v2,
+    // v_mad_u64_u32 v[5:6], s20, v1, v2, v[2:3] (VOP3B: s20 in bits 14:8);
+    // then v0 = the carry (v_cndmask_b32_e64 v0, 0, 1, s20), v5 or v6.
+    for (third, form) in [(3u8, "v[3:4]"), (2, "v[2:3]")] {
+        for output in ["carry", "low", "high"] {
+            let mut body = vec![
+                0x35 << 26 | 0x176 << 16 | 20 << 8 | 5,
+                vgpr(1) as u32 | (vgpr(2) as u32) << 9 | (vgpr(third) as u32) << 18,
+            ];
+            match output {
+                "carry" => body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20))),
+                "low" => body.push(vop1(0x001, 0, vgpr(5))),
+                _ => body.push(vop1(0x001, 0, vgpr(6))),
+            }
+            let shader = build_valu_cs(&body);
+            let at = usize::from(third) - 1;
+            run_cases(&shader, &inputs, |backend, _, inp, got| {
+                let (a, b) = (inp[0], inp[1]);
+                let c = u64::from(inp[at]) | u64::from(inp[at + 1]) << 32;
+                let sum = u128::from(a) * u128::from(b) + u128::from(c);
+                let want = match output {
+                    "carry" => (sum >> 64) as u32,
+                    "low" => sum as u32,
+                    _ => (sum >> 32) as u32,
+                };
+                if got != want {
+                    *counts.entry((backend.to_owned(), form, output)).or_default() += 1;
+                    if first.len() < 12 {
+                        first.push(format!("{backend} {form} {output}: v_mad_u64_u32({a:#010x}, {b:#010x}, {c:#018x}) = {got:#010x}, want {want:#010x}"));
+                    }
+                }
+            });
+        }
+    }
+    for ((backend, form, output), n) in &counts {
+        eprintln!("v_mad_u64_u32 {backend} {form} {output}: {n} of {} wrong", inputs.len());
+    }
+    assert!(counts.is_empty(), "v_mad_u64_u32 mismatches: {counts:?}\n{}", first.join("\n"));
+}
+
+/// A float inline constant in a 64-bit operand reads as the double, in the
+/// vector reader (`v_lshrrev_b64` by 0, `v_cmp_eq_u64`) and in the scalar
+/// one (`s_mov_b64`), as LLVM's AMDGPU disassembler decodes its 64-bit
+/// integer operand types. The expected values are that reading, so this
+/// checks the translation, not the console. Every case runs; the mismatches
+/// are listed before the test fails.
+#[test]
+fn inline_float_constants_read_as_doubles_in_64_bit_operands() {
+    // Codes 240..=248: 0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi).
+    let doubles: [(u8, u64); 9] = [
+        (240, 0x3FE0_0000_0000_0000),
+        (241, 0xBFE0_0000_0000_0000),
+        (242, 0x3FF0_0000_0000_0000),
+        (243, 0xBFF0_0000_0000_0000),
+        (244, 0x4000_0000_0000_0000),
+        (245, 0xC000_0000_0000_0000),
+        (246, 0x4010_0000_0000_0000),
+        (247, 0xC010_0000_0000_0000),
+        (248, 0x3FC4_5F30_6DC9_C882),
+    ];
+    let mut wrong: Vec<String> = Vec::new();
+    for (code, bits) in doubles {
+        for dword in 0..2u8 {
+            // v_lshrrev_b64 v[5:6], 0, c (VOP3 0x300), then v0 = v5 or v6.
+            let mut vector = vop3(0x300, 5, 0x80, u16::from(code), 0x80).to_vec();
+            vector.push(vop1(0x001, 0, vgpr(5 + dword)));
+            // s_mov_b64 s[20:21], c (SOP1 4), then v0 = s20 or s21.
+            let scalar = [
+                0xBE80_0000 | 20 << 16 | 0x04 << 8 | u32::from(code),
+                vop1(0x001, 0, sgpr(20 + dword)),
+            ];
+            let want = (bits >> (32 * u32::from(dword))) as u32;
+            for (form, body) in [("v_lshrrev_b64", &vector[..]), ("s_mov_b64", &scalar[..])] {
+                let shader = build_valu_cs(body);
+                run_cases(&shader, &[[0; 4]], |backend, _, _, got| {
+                    if got != want {
+                        wrong.push(format!("{backend}: {form} of constant {code}, dword {dword}: {got:#010x}, want {want:#010x}"));
+                    }
+                });
+            }
+        }
+    }
+    // v_cmp_eq_u64 s20, 1.0, v[1:2], then v0 = 1 where s20 is set: true for
+    // the double 1.0 alone.
+    let mut body = vop3(0x0e2, 20, 242, vgpr(1), 0x80).to_vec();
+    body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20)));
+    let shader = build_valu_cs(&body);
+    let cases: [([u32; 4], u32); 3] = [
+        ([0, 0x3FF0_0000, 0, 0], 1),
+        ([0x3F80_0000, 0, 0, 0], 0),
+        ([0x3F80_0000, 0x3FF0_0000, 0, 0], 0),
+    ];
+    let inputs: Vec<[u32; 4]> = cases.iter().map(|c| c.0).collect();
+    run_cases(&shader, &inputs, |backend, i, inp, got| {
+        let (lo, hi, want) = (inp[0], inp[1], cases[i].1);
+        if got != want {
+            wrong.push(format!("{backend}: v_cmp_eq_u64 1.0, {hi:#010x}_{lo:08x}: {got}, want {want}"));
+        }
+    });
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 const S_BARRIER: u32 = 0xBF8A_0000;
 
 /// VOP2 `op vdst, src0, vsrc1`.

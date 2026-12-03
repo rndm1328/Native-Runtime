@@ -622,7 +622,7 @@ pub fn bvh_page_cache() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass except `WIDE` (`DEFAULT`).
+/// - unset: every pass except `WIDE` and `LICM` (`DEFAULT`).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -632,7 +632,9 @@ pub fn bvh_page_cache() -> bool {
 ///   (off unless asked), 128 immutable metadata loads (`t255`/`t244`) as pure
 ///   plus nearest-dominator (LCA) handle hoisting (`VICTORY_OPT_HANDLES=0`
 ///   disables independently), 256 read-only buffer/CBV loads as pure in
-///   write-free shaders (`VICTORY_OPT_PURE_CBV=0` disables independently).
+///   write-free shaders (`VICTORY_OPT_PURE_CBV=0` disables independently),
+///   512 loop-invariant code motion (off unless asked: `959` is the usual
+///   passes with it, `1023` every pass).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -2570,12 +2572,13 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 447, "all passes except wide loads");
+        assert_eq!(usual, 447, "all passes except wide loads and loop-invariant code motion");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("511")), all);
+        assert_eq!(parse_shader_opt(Some("1023")), all);
+        assert_eq!(parse_shader_opt(Some("959")), usual | super::bitcode::opt::LICM);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

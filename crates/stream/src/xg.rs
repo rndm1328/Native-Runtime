@@ -16,6 +16,7 @@ const E_NOTIMPL: Hr = 0x8000_4001u32 as i32;
 
 static SUGGESTED: host::Counter = host::Counter::new("xg: swizzle modes suggested (4KB_S: the game's streamed textures are all 4KB_S, inferred)");
 static COMPUTERS: host::Counter = host::Counter::new("xg: texture computers made");
+static NO_FORMAT: host::Counter = host::Counter::new("xg: texture computers made for a description without a format (laid out as one byte per element; the first logged)");
 static NOT_READ: host::Counter = host::Counter::new("xg: texture computers refused (a description layout does not read)");
 static LAYOUTS: host::Counter = host::Counter::new("xg: layouts filled (slot +0x10)");
 static COPIES: host::Counter = host::Counter::new("xg: levels copied into the console layout (slot +0x40)");
@@ -29,8 +30,20 @@ unsafe fn desc(d: *const c_void) -> D3D12_RESOURCE_DESC {
     unsafe { std::ptr::read_unaligned(d.cast()) }
 }
 
+/// DXGI_FORMAT_R8_UNORM: one byte per element.
+const ONE_BYTE: u32 = 61;
+
+/// A description without a format (DXGI_FORMAT_UNKNOWN) is laid out as one byte per element.
+/// The caller of this library need not look at the answer of `XGCreateTextureComputer` before
+/// it calls the computer through its out pointer, so a description `layout` can give a shape
+/// to gets a computer, not a refusal: with none made the call goes through whatever the out
+/// pointer held. Counted and logged where the computer is made (`NO_FORMAT`).
 fn shape(d: &D3D12_RESOURCE_DESC) -> Option<Shape> {
-    Shape::of(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0 as u32, d.Layout.0 as u32, d.SampleDesc.Count)
+    let format = match d.Format.0 as u32 {
+        0 => ONE_BYTE,
+        f => f,
+    };
+    Shape::of(d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, format, d.Layout.0 as u32, d.SampleDesc.Count)
 }
 
 /// exe: X-389. `HRESULT (desc being built, 0, u32* Layout)`: called only when the texture's
@@ -122,6 +135,9 @@ pub extern "system" fn create_texture_computer(d: *const c_void, out: *mut *mut 
             s
         }
     };
+    if d.Format.0 == 0 && NO_FORMAT.hit() == 1 {
+        host::log!("xg: computer for dim {} {}x{}x{} levels {} layout {:#x} without a format: laid out as one byte per element", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Layout.0);
+    }
     COMPUTERS.hit();
     let c = Box::new(Computer { vtbl: &vtbl().0, refs: AtomicU32::new(1), shape, format: d.Format.0 as u32 });
     unsafe { *out = Box::into_raw(c).cast() };
@@ -524,6 +540,38 @@ mod tests {
         assert_eq!(off(c, 0, 9, 0, 0, 0, 0, std::ptr::null_mut()), 0, "past the last level");
         assert_eq!(off(c, 1, 0, 0, 0, 0, 0, std::ptr::null_mut()), 0, "a plane it does not have");
         assert_eq!(rel(c), 0);
+    }
+
+    /// A description without a format still gets a computer (one byte per element), and the
+    /// computer answers its layout and its 64 KiB tiling: a 1x1 one-dimensional texture is one
+    /// packed tail.
+    #[test]
+    fn a_description_without_a_format_still_gets_a_computer() {
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            Width: 1,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 0,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x10a),
+            ..Default::default()
+        };
+        let mut c = std::ptr::null_mut();
+        assert_eq!(create_texture_computer((&d as *const D3D12_RESOURCE_DESC).cast(), &mut c), S_OK);
+        assert!(!c.is_null());
+        let (mut total, mut packed, mut tile, mut count) = (0u32, D3D12_PACKED_MIP_INFO::default(), D3D12_TILE_SHAPE::default(), 1u32);
+        let mut subs = [D3D12_SUBRESOURCE_TILING::default(); 1];
+        unsafe {
+            let f: extern "system" fn(*mut c_void, *mut u32, *mut D3D12_PACKED_MIP_INFO, *mut D3D12_TILE_SHAPE, *mut u32, u32, *mut D3D12_SUBRESOURCE_TILING) -> Hr = slot(c, 0x50);
+            assert_eq!(f(c, &mut total, &mut packed, &mut tile, &mut count, 0, subs.as_mut_ptr()), S_OK);
+        }
+        assert!(total >= 1, "{total} tiles");
+        unsafe {
+            let rel: extern "system" fn(*mut c_void) -> u32 = slot(c, 0x08);
+            assert_eq!(rel(c), 0);
+        }
     }
 
     /// +0x50 on a 64 KiB texture (the game's tiled textures are 0x10a, X-348): one entry per
